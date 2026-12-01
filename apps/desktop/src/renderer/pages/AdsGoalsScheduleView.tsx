@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
   resolveEffectiveCostPerPhoneCap,
@@ -14,7 +14,7 @@ export interface AdsGoalsScheduleViewProps {
   activeDatePreset: AdsDatePreset;
   canManage: boolean;
   saving: boolean;
-  onSaveConfig: (nextConfig: AdsWorkspaceOptimizerConfig) => Promise<void>;
+  onSaveConfig: (nextConfig: AdsWorkspaceOptimizerConfig) => Promise<boolean | void>;
   onOpenAdvancedModal: () => void;
 }
 
@@ -24,11 +24,11 @@ function numOrZero(raw: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function nullableFloat(raw: string): number | null {
-  const trimmed = raw.trim();
+function parseNullableDecimal(raw: string): number | null {
+  const trimmed = raw.trim().replace(',', '.');
   if (!trimmed) return null;
-  const n = Number(trimmed.replace(/[^\d.]/g, ''));
-  return Number.isFinite(n) && n > 0 ? n : null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : Number.NaN;
 }
 
 function fmtVnd(amount: number): string {
@@ -44,22 +44,46 @@ export function AdsGoalsScheduleView({
   onOpenAdvancedModal,
 }: AdsGoalsScheduleViewProps) {
   const [draft, setDraft] = useState<AdsWorkspaceOptimizerConfig>(config);
-  const [selectedScheduleId, setSelectedScheduleId] = useState<string>(
-    ADS_SCHEDULE_TEMPLATE_PREVIEWS[1]?.id ?? ADS_SCHEDULE_TEMPLATE_PREVIEWS[0].id,
+  const [closeRateText, setCloseRateText] = useState<string>(
+    config.economics.phoneCloseRatePct !== null ? String(config.economics.phoneCloseRatePct) : '',
   );
+  const [cirText, setCirText] = useState<string>(String(config.economics.targetMarketingCostPct));
+  const [dirty, setDirty] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const configSigRef = useRef<string>(JSON.stringify(config));
 
   useEffect(() => {
+    const nextSig = JSON.stringify(config);
+    if (nextSig === configSigRef.current) return;
+    if (dirty && config.updatedAt === draft.updatedAt) return;
+    configSigRef.current = nextSig;
     setDraft(config);
+    setCloseRateText(config.economics.phoneCloseRatePct !== null ? String(config.economics.phoneCloseRatePct) : '');
+    setCirText(String(config.economics.targetMarketingCostPct));
+    setDirty(false);
     setLocalError(null);
-  }, [config]);
+  }, [config, dirty, draft.updatedAt]);
 
-  const liveCap = useMemo(() => resolveEffectiveCostPerPhoneCap(draft), [draft]);
+  const parsedCir = useMemo(() => parseNullableDecimal(cirText), [cirText]);
+  const parsedCloseRate = useMemo(() => parseNullableDecimal(closeRateText), [closeRateText]);
+  const cirValid = parsedCir !== null && Number.isFinite(parsedCir) && parsedCir >= 1 && parsedCir <= 80;
+  const closeRateValid =
+    parsedCloseRate === null || (Number.isFinite(parsedCloseRate) && parsedCloseRate >= 0.5 && parsedCloseRate <= 100);
+
+  const previewConfig = useMemo<AdsWorkspaceOptimizerConfig>(() => ({
+    ...draft,
+    economics: {
+      ...draft.economics,
+      targetMarketingCostPct: cirValid ? parsedCir! : Number.NaN,
+      phoneCloseRatePct: closeRateValid ? parsedCloseRate : null,
+    },
+  }), [cirValid, closeRateValid, draft, parsedCir, parsedCloseRate]);
+
+  const liveCap = useMemo(() => resolveEffectiveCostPerPhoneCap(previewConfig), [previewConfig]);
 
   const applyQuickTemplate = (aov: number, closePct: number, cirPct: number, capturePct: number) => {
     setDraft((prev) => ({
       ...prev,
-      presetId: 'messenger_lead_vn',
       kpi: {
         ...prev.kpi,
         targetPhoneCaptureRatePct: capturePct,
@@ -72,10 +96,21 @@ export function AdsGoalsScheduleView({
         useCirPhoneCap: true,
       },
     }));
+    setCloseRateText(String(closePct));
+    setCirText(String(cirPct));
+    setDirty(true);
     setLocalError(null);
   };
 
   const handleSave = async () => {
+    if (!cirValid) {
+      setLocalError('Mốc chi phí Marketing (%) phải nằm trong khoảng 1 đến 80.');
+      return;
+    }
+    if (!closeRateValid) {
+      setLocalError('Tỷ lệ chốt đơn từ SĐT (%) phải để trống hoặc nằm trong khoảng 0,5 đến 100.');
+      return;
+    }
     const resolvedPreset = resolveManualOrdersDatePreset(
       config.economics,
       draft.economics,
@@ -85,6 +120,8 @@ export function AdsGoalsScheduleView({
       ...draft,
       economics: {
         ...draft.economics,
+        targetMarketingCostPct: parsedCir!,
+        phoneCloseRatePct: parsedCloseRate,
         manualOrdersDatePreset: resolvedPreset,
       },
     };
@@ -94,7 +131,10 @@ export function AdsGoalsScheduleView({
       return;
     }
     setLocalError(null);
-    await onSaveConfig(validated);
+    const saved = await onSaveConfig(validated);
+    if (saved !== false) {
+      setDirty(false);
+    }
   };
 
   return (
@@ -114,6 +154,7 @@ export function AdsGoalsScheduleView({
           <button
             type="button"
             className="v2-ads__filter-chip"
+            title="Điền nháp AOV (dùng chung cho mục tiêu & POAS), % chốt SĐT và mốc MKT 15% (bấm Lưu để áp dụng)"
             disabled={!canManage}
             onClick={() => applyQuickTemplate(5_000_000, 20, 15, 22)}
           >
@@ -122,6 +163,7 @@ export function AdsGoalsScheduleView({
           <button
             type="button"
             className="v2-ads__filter-chip"
+            title="Điền nháp AOV (dùng chung cho mục tiêu & POAS), % chốt SĐT và mốc MKT 15% (bấm Lưu để áp dụng)"
             disabled={!canManage}
             onClick={() => applyQuickTemplate(1_500_000, 25, 15, 25)}
           >
@@ -138,43 +180,43 @@ export function AdsGoalsScheduleView({
               step={100000}
               disabled={!canManage}
               value={draft.economics.avgOrderValueVnd}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                economics: { ...p.economics, avgOrderValueVnd: numOrZero(e.currentTarget.value) },
-              }))}
+              onChange={(e) => {
+                setDirty(true);
+                setDraft((p) => ({
+                  ...p,
+                  economics: { ...p.economics, avgOrderValueVnd: numOrZero(e.currentTarget.value) },
+                }));
+              }}
             />
           </label>
 
           <label className="v2-ads__field">
             <span>2. Tỷ lệ chốt đơn từ SĐT (%)</span>
             <input
-              type="number"
-              min={0.5}
-              max={100}
-              step={0.5}
-              placeholder="Ví dụ: 20"
+              type="text"
+              inputMode="decimal"
+              placeholder="Ví dụ: 20 hoặc 0.8"
               disabled={!canManage}
-              value={draft.economics.phoneCloseRatePct ?? ''}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                economics: { ...p.economics, phoneCloseRatePct: nullableFloat(e.currentTarget.value) },
-              }))}
+              value={closeRateText}
+              onChange={(e) => {
+                setDirty(true);
+                setCloseRateText(e.currentTarget.value);
+              }}
             />
           </label>
 
           <label className="v2-ads__field">
             <span>3. Mốc chi phí Marketing (%)</span>
             <input
-              type="number"
-              min={1}
-              max={80}
-              step={0.5}
+              type="text"
+              inputMode="decimal"
+              placeholder="Ví dụ: 15"
               disabled={!canManage}
-              value={draft.economics.targetMarketingCostPct}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                economics: { ...p.economics, targetMarketingCostPct: numOrZero(e.currentTarget.value) },
-              }))}
+              value={cirText}
+              onChange={(e) => {
+                setDirty(true);
+                setCirText(e.currentTarget.value);
+              }}
             />
           </label>
         </div>
@@ -184,7 +226,9 @@ export function AdsGoalsScheduleView({
           <div className="v2-ads__cir-formula">
             <CostIcon className="v2-ads__chip-icon" />
             <span>
-              Trần Giá/SĐT = AOV ({fmtVnd(draft.economics.avgOrderValueVnd)}) x Chốt SĐT ({draft.economics.phoneCloseRatePct ?? '?'}%) x MKT ({draft.economics.targetMarketingCostPct}%)
+              Trần Giá/SĐT = AOV ({fmtVnd(draft.economics.avgOrderValueVnd)}) x Chốt SĐT (
+              {closeRateValid && parsedCloseRate !== null ? `${parsedCloseRate}%` : '?'}) x MKT (
+              {cirValid ? `${parsedCir}%` : '?'})
             </span>
           </div>
           <div className="v2-ads__cir-metrics">
@@ -197,12 +241,16 @@ export function AdsGoalsScheduleView({
               </strong>
             </div>
             <div className="is-highlight">
-              <small>Trần Giá / SĐT (Đạt &le; {draft.economics.targetMarketingCostPct}%)</small>
-              <strong>{fmtVnd(liveCap.effectiveCostPerPhoneCapVnd)}</strong>
+              <small>
+                {liveCap.capSource === 'cir_formula' && cirValid
+                  ? `Trần Giá / SĐT (Đạt <= ${parsedCir}%)`
+                  : 'Ngưỡng Giá / SĐT hiện hành'}
+              </small>
+              <strong>{cirValid ? fmtVnd(liveCap.effectiveCostPerPhoneCapVnd) : '-'}</strong>
             </div>
             <div>
               <small>Ngưỡng Tốt để Scale (&le; 70%)</small>
-              <strong>{fmtVnd(liveCap.goodCostPerPhoneCapVnd)}</strong>
+              <strong>{cirValid ? fmtVnd(liveCap.goodCostPerPhoneCapVnd) : '-'}</strong>
             </div>
           </div>
 
@@ -211,12 +259,17 @@ export function AdsGoalsScheduleView({
               type="checkbox"
               disabled={!canManage}
               checked={draft.economics.useCirPhoneCap}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                economics: { ...p.economics, useCirPhoneCap: e.currentTarget.checked },
-              }))}
+              onChange={(e) => {
+                setDirty(true);
+                setDraft((p) => ({
+                  ...p,
+                  economics: { ...p.economics, useCirPhoneCap: e.currentTarget.checked },
+                }));
+              }}
             />
-            <span>Tự động áp dụng Trần Giá/SĐT từ công thức MKT {draft.economics.targetMarketingCostPct}% để chấm đèn KPI</span>
+            <span>
+              Tự động áp dụng Trần Giá/SĐT từ công thức MKT {cirValid ? `${parsedCir}%` : 'mục tiêu'} để chấm đèn KPI
+            </span>
           </label>
         </div>
 
@@ -230,10 +283,13 @@ export function AdsGoalsScheduleView({
               step={1}
               disabled={!canManage}
               value={draft.kpi.targetPhoneCaptureRatePct}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                kpi: { ...p.kpi, targetPhoneCaptureRatePct: numOrZero(e.currentTarget.value) },
-              }))}
+              onChange={(e) => {
+                setDirty(true);
+                setDraft((p) => ({
+                  ...p,
+                  kpi: { ...p.kpi, targetPhoneCaptureRatePct: numOrZero(e.currentTarget.value) },
+                }));
+              }}
             />
           </label>
 
@@ -245,10 +301,13 @@ export function AdsGoalsScheduleView({
               step={5000}
               disabled={!canManage}
               value={draft.kpi.targetCostPerMessageVnd}
-              onChange={(e) => setDraft((p) => ({
-                ...p,
-                kpi: { ...p.kpi, targetCostPerMessageVnd: numOrZero(e.currentTarget.value) },
-              }))}
+              onChange={(e) => {
+                setDirty(true);
+                setDraft((p) => ({
+                  ...p,
+                  kpi: { ...p.kpi, targetCostPerMessageVnd: numOrZero(e.currentTarget.value) },
+                }));
+              }}
             />
           </label>
 
@@ -261,10 +320,13 @@ export function AdsGoalsScheduleView({
                 step={10000}
                 disabled={!canManage}
                 value={draft.kpi.targetCostPerPhoneLeadVnd}
-                onChange={(e) => setDraft((p) => ({
-                  ...p,
-                  kpi: { ...p.kpi, targetCostPerPhoneLeadVnd: numOrZero(e.currentTarget.value) },
-                }))}
+                onChange={(e) => {
+                  setDirty(true);
+                  setDraft((p) => ({
+                    ...p,
+                    kpi: { ...p.kpi, targetCostPerPhoneLeadVnd: numOrZero(e.currentTarget.value) },
+                  }));
+                }}
               />
             </label>
           )}
@@ -293,7 +355,7 @@ export function AdsGoalsScheduleView({
               disabled={saving}
               onClick={() => { void handleSave(); }}
             >
-              {saving ? 'Đang lưu...' : 'Lưu mục tiêu KPI'}
+              {saving ? 'Đang lưu...' : dirty ? 'Lưu mục tiêu KPI*' : 'Lưu mục tiêu KPI'}
             </button>
           ) : (
             <span className="v2-ads__sync-meta">Chỉ Quản trị viên (owner/manager) mới được lưu mục tiêu KPI.</span>
@@ -301,7 +363,7 @@ export function AdsGoalsScheduleView({
         </div>
       </section>
 
-      {/* Right: Birch-style 1-Sentence Rule Card + 3-Radio Schedule Selector */}
+      {/* Right: Birch-style 1-Sentence Rule Card + Honest Read-Only Schedule Preview */}
       <section className="v2-ads__panel v2-ads__goals-panel" aria-label="Luật cảnh báo và lịch theo dõi">
         <div className="v2-ads__panel-head">
           <div>
@@ -320,8 +382,10 @@ export function AdsGoalsScheduleView({
           <div className="v2-ads__birch-rule-row">
             <span className="v2-ads__birch-op">NẾU</span>
             <span>
-              <strong>Giá / SĐT</strong> &gt; <strong>{fmtVnd(liveCap.effectiveCostPerPhoneCapVnd)}</strong>
-              {' '}HOẶC <strong>Tỷ lệ ra SĐT</strong> &lt; <strong>{draft.kpi.targetPhoneCaptureRatePct}%</strong>
+              <strong>Giá / SĐT</strong> &gt; <strong>{fmtVnd(liveCap.failCostPerPhoneCapVnd)}</strong>
+              {' '}HOẶC <strong>Tỷ lệ ra SĐT</strong> &lt;{' '}
+              <strong>{Number((draft.kpi.targetPhoneCaptureRatePct * 0.8).toFixed(1))}%</strong>
+              {' '}(80% mục tiêu {draft.kpi.targetPhoneCaptureRatePct}%)
             </span>
           </div>
           <div className="v2-ads__birch-rule-row">
@@ -338,34 +402,22 @@ export function AdsGoalsScheduleView({
           </div>
         </div>
 
-        <div className="v2-ads__birch-schedule" role="radiogroup" aria-label="Chọn tần suất theo dõi mẫu">
-          {ADS_SCHEDULE_TEMPLATE_PREVIEWS.map((tpl) => {
-            const active = selectedScheduleId === tpl.id;
-            return (
-              <label
-                key={tpl.id}
-                className={`v2-ads__birch-radio${active ? ' is-active' : ''}`}
-              >
-                <input
-                  type="radio"
-                  name="ads-schedule-preview"
-                  checked={active}
-                  onChange={() => setSelectedScheduleId(tpl.id)}
-                />
-                <div>
-                  <div className="v2-ads__birch-radio-top">
-                    <strong>{tpl.name}</strong>
-                    <span className="v2-ads__pill">{tpl.cadenceLabel}</span>
-                  </div>
-                  <p>{tpl.description}</p>
+        <div className="v2-ads__birch-schedule" aria-label="Các mẫu lịch theo dõi dự kiến Pha 2">
+          {ADS_SCHEDULE_TEMPLATE_PREVIEWS.map((tpl) => (
+            <article key={tpl.id} className="v2-ads__birch-radio">
+              <div>
+                <div className="v2-ads__birch-radio-top">
+                  <strong>{tpl.name}</strong>
+                  <span className="v2-ads__pill">{tpl.cadenceLabel}</span>
                 </div>
-              </label>
-            );
-          })}
+                <p>{tpl.description}</p>
+              </div>
+            </article>
+          ))}
         </div>
 
         <p className="v2-ads__panel-hint">
-          Ghi chú: Ở Pha 1 hệ thống chỉ hoạt động chế độ đọc và tạo bản nháp an toàn. Chạy lịch tự động nền và đồng bộ doanh thu/giá vốn từ Pancake POS sẽ được kích hoạt ở Pha 2.
+          Ghi chú: Ở Pha 1 các lịch trên là bản xem trước chỉ đọc. Tính năng bật/tắt chạy lịch tự động nền và đồng bộ doanh thu/giá vốn từ Pancake POS sẽ được kích hoạt ở Pha 2.
         </p>
       </section>
     </div>

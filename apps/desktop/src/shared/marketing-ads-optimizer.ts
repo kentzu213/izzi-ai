@@ -143,6 +143,7 @@ export interface AdsPhoneCirSummary {
   derivedCostPerPhoneCapVnd: number | null;
   goodCostPerPhoneCapVnd: number;
   effectiveCostPerPhoneCapVnd: number;
+  failCostPerPhoneCapVnd: number;
   capSource: 'cir_formula' | 'manual_kpi';
   requiredRevenueAtTargetCirVnd: number | null;
   estimatedRevenueFromPhonesVnd: number | null;
@@ -812,17 +813,20 @@ export function resolveEffectiveCostPerPhoneCap(
   expectedRevenuePerPhoneVnd: number | null;
   derivedCostPerPhoneCapVnd: number | null;
   effectiveCostPerPhoneCapVnd: number;
+  failCostPerPhoneCapVnd: number;
   goodCostPerPhoneCapVnd: number;
   capSource: 'cir_formula' | 'manual_kpi';
 } {
   const aov = Math.max(0, config.economics.avgOrderValueVnd || 0);
   const closeRate = config.economics.phoneCloseRatePct;
-  const cirPct = Math.max(1, Math.min(80, config.economics.targetMarketingCostPct || 15));
+  const rawCir = config.economics.targetMarketingCostPct;
+  const validCir = typeof rawCir === 'number' && Number.isFinite(rawCir) && rawCir >= 1 && rawCir <= 80;
+  const cirPct = validCir ? rawCir : null;
   const expectedRevenuePerPhoneVnd =
     aov > 0 && closeRate !== null && Number.isFinite(closeRate) && closeRate > 0
       ? Math.round(aov * (closeRate / 100))
       : null;
-  const derivedCostPerPhoneCapVnd = expectedRevenuePerPhoneVnd !== null
+  const derivedCostPerPhoneCapVnd = expectedRevenuePerPhoneVnd !== null && cirPct !== null
     ? Math.max(5_000, Math.round(expectedRevenuePerPhoneVnd * (cirPct / 100)))
     : null;
   const capSource: 'cir_formula' | 'manual_kpi' =
@@ -832,11 +836,15 @@ export function resolveEffectiveCostPerPhoneCap(
   const effectiveCostPerPhoneCapVnd = capSource === 'cir_formula'
     ? derivedCostPerPhoneCapVnd!
     : config.kpi.targetCostPerPhoneLeadVnd;
+  const failCostPerPhoneCapVnd = capSource === 'cir_formula'
+    ? effectiveCostPerPhoneCapVnd
+    : Math.round(effectiveCostPerPhoneCapVnd * 1.25);
   const goodCostPerPhoneCapVnd = Math.round(effectiveCostPerPhoneCapVnd * 0.7);
   return {
     expectedRevenuePerPhoneVnd,
     derivedCostPerPhoneCapVnd,
     effectiveCostPerPhoneCapVnd,
+    failCostPerPhoneCapVnd,
     goodCostPerPhoneCapVnd,
     capSource,
   };
@@ -846,6 +854,8 @@ export function resolveEffectiveCostPerPhoneCap(
  * Deterministic Phone-First + Marketing Cost Ratio (CIR, default 15%) summary.
  * Works immediately without POS revenue via `requiredRevenueAtTargetCirVnd = spend / CIR%`,
  * and unlocks Cách B (`AOV * closeRate * CIR%`) when the user supplies AOV & close rate.
+ * Honors Socrates honesty gate: marks `overallStatus = 'insufficient_data'` whenever >=40% of
+ * CRM phone leads are unattributed so incomplete attribution cannot mislabel the whole account.
  */
 export function computePhoneCirSummary(
   overview: Pick<AdsOverviewPayload, 'blended' | 'pages' | 'reportingCurrency' | 'fxRates'>,
@@ -857,10 +867,15 @@ export function computePhoneCirSummary(
   const rawSpend = Math.max(0, overview.blended.spend || 0);
   const spendVnd = fx.multiplier !== null ? rawSpend * fx.multiplier : null;
   const msgs = Math.max(0, overview.blended.messagingConversations || 0);
+  const totalCrm = Math.max(0, overview.blended.crmPhoneLeads || 0);
   const activePages = overview.pages.filter((p) => p.spend > 0 || p.messagingConversations > 0);
   const attributedLeads = overview.blended.attributedCrmPhoneLeads !== undefined
     ? overview.blended.attributedCrmPhoneLeads
     : activePages.reduce((sum, p) => sum + p.crmPhoneLeads, 0);
+  const unattributedLeads = overview.blended.unattributedCrmPhoneLeads !== undefined
+    ? overview.blended.unattributedCrmPhoneLeads
+    : Math.max(0, totalCrm - attributedLeads);
+  const unattributedRatioPct = totalCrm > 0 ? (unattributedLeads / totalCrm) * 100 : 0;
 
   const actualPhoneCaptureRatePct = overview.blended.attributedPhoneCaptureRate !== undefined
     ? overview.blended.attributedPhoneCaptureRate
@@ -887,13 +902,11 @@ export function computePhoneCirSummary(
   if (
     spendVnd === null
     || (spendVnd < config.kpi.minSpendSampleVnd && msgs < config.kpi.minMessagesSample)
+    || (totalCrm > 0 && unattributedRatioPct >= 40)
   ) {
     overallStatus = 'insufficient_data';
   } else {
-    const capLimit = cap.capSource === 'cir_formula'
-      ? cap.effectiveCostPerPhoneCapVnd
-      : cap.effectiveCostPerPhoneCapVnd * 1.15;
-    const costOverCap = actualCostPerPhoneVnd !== null && actualCostPerPhoneVnd > capLimit;
+    const costOverCap = actualCostPerPhoneVnd !== null && actualCostPerPhoneVnd > cap.failCostPerPhoneCapVnd;
     const rateTooLow =
       actualPhoneCaptureRatePct !== null
       && actualPhoneCaptureRatePct < config.kpi.targetPhoneCaptureRatePct * 0.8;
@@ -923,6 +936,7 @@ export function computePhoneCirSummary(
     derivedCostPerPhoneCapVnd: cap.derivedCostPerPhoneCapVnd,
     goodCostPerPhoneCapVnd: cap.goodCostPerPhoneCapVnd,
     effectiveCostPerPhoneCapVnd: cap.effectiveCostPerPhoneCapVnd,
+    failCostPerPhoneCapVnd: cap.failCostPerPhoneCapVnd,
     capSource: cap.capSource,
     requiredRevenueAtTargetCirVnd,
     estimatedRevenueFromPhonesVnd,
@@ -1028,12 +1042,10 @@ export function evaluateCampaignKpi(
 
   // 3. Downstream Page CRM Phone Capture context (if mapped and page has meaningful messages)
   const phoneCap = resolveEffectiveCostPerPhoneCap(config);
-  const phoneFailThreshold = phoneCap.capSource === 'cir_formula'
-    ? phoneCap.effectiveCostPerPhoneCapVnd
-    : phoneCap.effectiveCostPerPhoneCapVnd * 1.25;
+  const phoneFailThreshold = phoneCap.failCostPerPhoneCapVnd;
   const phoneCapLabel = phoneCap.capSource === 'cir_formula'
     ? `trần MKT ${config.economics.targetMarketingCostPct}% (${fmtVnd(phoneCap.effectiveCostPerPhoneCapVnd)})`
-    : `mục tiêu (${fmtVnd(phoneCap.effectiveCostPerPhoneCapVnd)})`;
+    : `ngưỡng cảnh báo (${fmtVnd(phoneCap.failCostPerPhoneCapVnd)})`;
 
   if (page && page.messagingConversations >= kpi.minMessagesSample) {
     if (pageCostPerPhone !== null && pageCostPerPhone > phoneFailThreshold) {

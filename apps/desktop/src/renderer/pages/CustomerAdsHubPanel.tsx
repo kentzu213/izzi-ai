@@ -625,7 +625,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         setStatus(statusRes.status);
       }
       if (configRes && configRes.ok) {
-        setOptimizerConfig(configRes.config);
+        setOptimizerConfig((prev) =>
+          JSON.stringify(prev) === JSON.stringify(configRes.config) ? prev : configRes.config,
+        );
       }
       if (skillsRes && skillsRes.ok) {
         setOptimizerSkills(skillsRes.skills);
@@ -823,23 +825,25 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     [overview?.pages],
   );
 
-  const saveKpiConfig = useCallback(async (nextConfig: AdsWorkspaceOptimizerConfig) => {
+  const saveKpiConfig = useCallback(async (nextConfig: AdsWorkspaceOptimizerConfig): Promise<boolean> => {
     const adsApi = getAdsApi();
-    if (!adsApi?.saveOptimizerConfig || !canManage) return;
+    if (!adsApi?.saveOptimizerConfig || !canManage) return false;
     setSavingKpiConfig(true);
     setError(null);
     try {
       const res = await adsApi.saveOptimizerConfig(nextConfig);
       if (!res.ok) {
         setError(res.message);
-        return;
+        return false;
       }
       setOptimizerConfig(res.config);
       setKpiModalOpen(false);
       setAnalysisResult(null);
       setNotice('Đã lưu cấu hình KPI 3 mức và Hồ sơ Giá vốn.');
+      return true;
     } catch {
       setError('Không lưu được cấu hình KPI & Giá vốn. Thử lại sau.');
+      return false;
     } finally {
       setSavingKpiConfig(false);
     }
@@ -865,9 +869,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setDrawerOpen(false);
   }, []);
 
-  const runOptimizerPrompt = useCallback(async (prompt: string, campaignIdsOverride?: string[]) => {
+  const runOptimizerPrompt = useCallback(async (prompt: string, campaignIdsOverride?: string[]): Promise<boolean> => {
     const adsApi = getAdsApi();
-    if (!adsApi?.analyzeWithPrompt || !overview || !canAnalyze) return;
+    if (!adsApi?.analyzeWithPrompt || !overview || !canAnalyze) return false;
     const reqSeq = ++analysisSeqRef.current;
     const targetIds = campaignIdsOverride !== undefined ? campaignIdsOverride : drawerCampaignIds;
     setAnalyzingAi(true);
@@ -879,16 +883,18 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         overview,
         config: optimizerConfig,
       });
-      if (reqSeq !== analysisSeqRef.current) return;
+      if (reqSeq !== analysisSeqRef.current) return false;
       if (!res.ok) {
         setAnalysisError(res.message);
-        return;
+        return false;
       }
       setAnalysisResult(res);
+      return true;
     } catch {
       if (reqSeq === analysisSeqRef.current) {
         setAnalysisError('Không gọi được Trợ lý Tối ưu Quảng cáo. Thử lại sau.');
       }
+      return false;
     } finally {
       if (reqSeq === analysisSeqRef.current) {
         setAnalyzingAi(false);
@@ -1116,11 +1122,28 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
       {/* Tier 1B: AI-First 3-SubView Switcher + Compact Context Filters */}
       <div className="v2-ads__filter-bar">
-        <div className="v2-project-tabs v2-ads__subview-tabs" role="tablist" aria-label="Góc nhìn Quảng cáo Ads">
+        <div
+          className="v2-project-tabs v2-ads__subview-tabs"
+          role="tablist"
+          aria-label="Góc nhìn Quảng cáo Ads"
+          onKeyDown={(e) => {
+            const order: AdsSubView[] = ['ai_home', 'campaigns', 'goals'];
+            const idx = order.indexOf(activeSubView);
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              setActiveSubView(order[(idx + 1) % order.length]);
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              setActiveSubView(order[(idx - 1 + order.length) % order.length]);
+            }
+          }}
+        >
           <button
+            id="v2-ads-subtab-ai_home"
             type="button"
             role="tab"
             aria-selected={activeSubView === 'ai_home'}
+            aria-controls="v2-ads-subpanel-ai_home"
             className={`v2-tab${activeSubView === 'ai_home' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('ai_home')}
           >
@@ -1131,9 +1154,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             )}
           </button>
           <button
+            id="v2-ads-subtab-campaigns"
             type="button"
             role="tab"
             aria-selected={activeSubView === 'campaigns'}
+            aria-controls="v2-ads-subpanel-campaigns"
             className={`v2-tab${activeSubView === 'campaigns' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('campaigns')}
           >
@@ -1141,9 +1166,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             <span>Chiến dịch &amp; Page{spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}</span>
           </button>
           <button
+            id="v2-ads-subtab-goals"
             type="button"
             role="tab"
             aria-selected={activeSubView === 'goals'}
+            aria-controls="v2-ads-subpanel-goals"
             className={`v2-tab${activeSubView === 'goals' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('goals')}
           >
@@ -1284,6 +1311,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           </div>
         </section>
       ) : activeSubView === 'ai_home' ? (
+        <div id="v2-ads-subpanel-ai_home" role="tabpanel" aria-labelledby="v2-ads-subtab-ai_home">
         <AdsAiCommandView
           overview={overview}
           config={optimizerConfig}
@@ -1312,7 +1340,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             setAnalysisError(null);
           }}
         />
+        </div>
       ) : activeSubView === 'goals' ? (
+        <div id="v2-ads-subpanel-goals" role="tabpanel" aria-labelledby="v2-ads-subtab-goals">
         <AdsGoalsScheduleView
           config={optimizerConfig}
           activeDatePreset={datePreset}
@@ -1321,8 +1351,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           onSaveConfig={saveKpiConfig}
           onOpenAdvancedModal={() => setKpiModalOpen(true)}
         />
+        </div>
       ) : (
-        <>
+        <div id="v2-ads-subpanel-campaigns" role="tabpanel" aria-labelledby="v2-ads-subtab-campaigns" className="v2-ads__ai-home">
           {/* Sub-view 2: TrueProfit-Style Campaigns Table First, then Page Reconciliation & Trend Chart */}
           <section className="v2-ads__panel v2-ads__campaigns-panel" aria-label="Bảng chiến dịch quảng cáo">
             <div className="v2-ads__table-toolbar">
@@ -1766,13 +1797,14 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             ? p.costPerPhoneLead * vndFx.multiplier
                             : null;
                           const capVnd = accountKpiSummary?.phoneCir.effectiveCostPerPhoneCapVnd ?? optimizerConfig.kpi.targetCostPerPhoneLeadVnd;
+                          const failCapVnd = accountKpiSummary?.phoneCir.failCostPerPhoneCapVnd ?? Math.round(capVnd * 1.25);
                           const goodCapVnd = accountKpiSummary?.phoneCir.goodCostPerPhoneCapVnd ?? Math.round(capVnd * 0.7);
                           const cppClass =
                             pageCppVnd === null
                               ? ''
                               : pageCppVnd <= goodCapVnd
                                 ? 'v2-ads__text-good'
-                                : pageCppVnd <= capVnd
+                                : pageCppVnd <= failCapVnd
                                   ? 'v2-ads__text-warn'
                                   : 'v2-ads__text-danger';
 
@@ -1872,7 +1904,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               )}
             </section>
           </div>
-        </>
+        </div>
       )}
 
       {modalOpen && (
@@ -2053,7 +2085,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         savingLessonId={savingLessonId}
         savedLessonIds={savedLessonIds}
         onClose={closeOptimizerDrawer}
-        onRunPrompt={runOptimizerPrompt}
+        onRunPrompt={async (prompt) => { await runOptimizerPrompt(prompt); }}
         onSaveLesson={saveOptimizerLesson}
         onOpenKpiConfig={() => setKpiModalOpen(true)}
       />

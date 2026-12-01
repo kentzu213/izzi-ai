@@ -34,7 +34,7 @@ export interface AdsAiCommandViewProps {
   savedLessonIds: ReadonlySet<string>;
   formatCurrency: (amount: number, currency: string) => string;
   formatMetricCost: (amount: number | null, currency: string) => string;
-  onRunInlinePrompt: (prompt: string) => Promise<void>;
+  onRunInlinePrompt: (prompt: string) => Promise<boolean>;
   onOpenDrawerForCampaigns: (campaignIds: string[]) => void;
   onOpenDrawerFullAnalysis: () => void;
   onSaveLesson: (card: AdsDraftActionCard) => Promise<void>;
@@ -126,8 +126,8 @@ export function AdsAiCommandView({
   const handleSubmitPrompt = async (override?: string) => {
     const text = (override ?? promptInput).trim();
     if (!text || !canAnalyze || analyzingAi) return;
-    if (!override) setPromptInput('');
-    await onRunInlinePrompt(text);
+    const ok = await onRunInlinePrompt(text);
+    if (ok && !override) setPromptInput('');
   };
 
   if (!overview || !summary || !phoneCir) {
@@ -161,9 +161,10 @@ export function AdsAiCommandView({
           ? 'warn'
           : 'danger';
 
-  // Goal bar 2: Cost per Phone vs Effective Cap (15% CIR or manual)
+  // Goal bar 2: Cost per Phone vs unified fail threshold (15% CIR cap or manual +25% threshold)
   const cppActual = phoneCir.actualCostPerPhoneVnd;
   const cppCap = phoneCir.effectiveCostPerPhoneCapVnd;
+  const cppFail = phoneCir.failCostPerPhoneCapVnd;
   const cppFill = cppActual !== null && cppCap > 0
     ? clampPct((cppActual / cppCap) * 100)
     : 0;
@@ -172,7 +173,7 @@ export function AdsAiCommandView({
       ? 'neutral'
       : cppActual <= phoneCir.goodCostPerPhoneCapVnd
         ? 'good'
-        : cppActual <= cppCap
+        : cppActual <= cppFail
           ? 'warn'
           : 'danger';
 
@@ -362,29 +363,50 @@ export function AdsAiCommandView({
       {/* Row 3: Madgicx Action Queue + AdScale Inline 1-Prompt */}
       <section className="v2-ads__panel v2-ads__ai-inbox" aria-label="Danh sách việc AI đề xuất">
         <div className="v2-ads__ai-inbox-head">
-          <div className="v2-project-tabs v2-ads__segment-tabs" role="tablist" aria-label="Bộ lọc hộp đề xuất AI">
+          <div
+            className="v2-project-tabs v2-ads__segment-tabs"
+            role="tablist"
+            aria-label="Bộ lọc hộp đề xuất AI"
+            onKeyDown={(e) => {
+              const order: InboxTab[] = ['active', 'saved', 'dismissed'];
+              const idx = order.indexOf(inboxTab);
+              if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setInboxTab(order[(idx + 1) % order.length]);
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setInboxTab(order[(idx - 1 + order.length) % order.length]);
+              }
+            }}
+          >
             <button
+              id="v2-ads-inbox-tab-active"
               type="button"
               role="tab"
               aria-selected={inboxTab === 'active'}
+              aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'active' ? ' is-active' : ''}`}
               onClick={() => setInboxTab('active')}
             >
               Cần xử lý ({activeCards.length})
             </button>
             <button
+              id="v2-ads-inbox-tab-saved"
               type="button"
               role="tab"
               aria-selected={inboxTab === 'saved'}
+              aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'saved' ? ' is-active' : ''}`}
               onClick={() => setInboxTab('saved')}
             >
               Đã lưu ({savedCards.length})
             </button>
             <button
+              id="v2-ads-inbox-tab-dismissed"
               type="button"
               role="tab"
               aria-selected={inboxTab === 'dismissed'}
+              aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'dismissed' ? ' is-active' : ''}`}
               onClick={() => setInboxTab('dismissed')}
             >
@@ -424,6 +446,11 @@ export function AdsAiCommandView({
           </div>
         )}
 
+        <div
+          id="v2-ads-inbox-panel"
+          role="tabpanel"
+          aria-labelledby={`v2-ads-inbox-tab-${inboxTab}`}
+        >
         {visibleCards.length === 0 ? (
           <div className="v2-ads__empty-inline">
             {inboxTab === 'active'
@@ -487,6 +514,7 @@ export function AdsAiCommandView({
             })}
           </div>
         )}
+        </div>
 
         {/* Inline AI Answer Card (when triggered from 1-Prompt bar) */}
         {analysisError && (

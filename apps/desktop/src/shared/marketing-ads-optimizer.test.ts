@@ -454,15 +454,34 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(cap.expectedRevenuePerPhoneVnd).toBe(1_000_000);
     expect(cap.derivedCostPerPhoneCapVnd).toBe(150_000);
     expect(cap.effectiveCostPerPhoneCapVnd).toBe(150_000);
+    expect(cap.failCostPerPhoneCapVnd).toBe(150_000);
     expect(cap.goodCostPerPhoneCapVnd).toBe(105_000);
     expect(cap.capSource).toBe('cir_formula');
 
+    // Manual cap uses unified +25% fail threshold across account, campaign, and UI
+    const manualCap = resolveEffectiveCostPerPhoneCap(baseCfg);
+    expect(manualCap.capSource).toBe('manual_kpi');
+    expect(manualCap.failCostPerPhoneCapVnd).toBe(Math.round(baseCfg.kpi.targetCostPerPhoneLeadVnd * 1.25));
+
+    // Socrates honesty gate: 74.4% unattributed leads (>=40%) must mark overallStatus as insufficient_data
     const cirSummary = computePhoneCirSummary(overview, cirCfg);
     expect(cirSummary.requiredRevenueAtTargetCirVnd).toBe(Math.round(6_419_231 / 0.15));
     expect(cirSummary.actualCostPerPhoneVnd).toBe(Math.round(6_419_231 / 31));
     expect(cirSummary.estimatedRevenueFromPhonesVnd).toBe(31_000_000);
     expect(cirSummary.estimatedMarketingCostPct).toBe(20.7);
-    expect(cirSummary.overallStatus).toBe('not_met');
+    expect(cirSummary.overallStatus).toBe('insufficient_data');
+
+    // Once attribution coverage is healthy (<40% unattributed), 207k/SĐT > 150k cap accurately flags not_met
+    const cleanAttrOverview = {
+      ...overview,
+      blended: {
+        ...overview.blended,
+        crmPhoneLeads: 33,
+        attributedCrmPhoneLeads: 31,
+        unattributedCrmPhoneLeads: 2,
+      },
+    };
+    expect(computePhoneCirSummary(cleanAttrOverview, cirCfg).overallStatus).toBe('not_met');
 
     // Campaign on Đồ Thờ Hồng Hưng (323k/SĐT > 150k cap) gets flagged citing 15% MKT cap
     const hhEval = evaluateCampaignKpi(overview.campaigns[0], overview.pages[0], cirCfg);

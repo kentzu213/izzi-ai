@@ -23,7 +23,7 @@ export interface AdsKpiConfigModalProps {
   config: AdsWorkspaceOptimizerConfig;
   overview: AdsOverviewPayload | null;
   onClose: () => void;
-  onSave: (nextConfig: AdsWorkspaceOptimizerConfig) => Promise<void>;
+  onSave: (nextConfig: AdsWorkspaceOptimizerConfig) => Promise<boolean | void>;
 }
 
 function numOrZero(raw: string): number {
@@ -51,20 +51,49 @@ export function AdsKpiConfigModal({
 }: AdsKpiConfigModalProps) {
   const [draft, setDraft] = useState<AdsWorkspaceOptimizerConfig>(config);
   const [localError, setLocalError] = useState<string | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasOpenRef = useRef<boolean>(false);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
+      returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setDraft(config);
       setLocalError(null);
       window.setTimeout(() => closeBtnRef.current?.focus(), 0);
+    } else if (!open && wasOpenRef.current) {
+      returnFocusRef.current?.focus();
+      returnFocusRef.current = null;
     }
+    wasOpenRef.current = open;
   }, [config, open]);
 
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (event.key === 'Tab' && modalRef.current) {
+        const focusables = modalRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !modalRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !modalRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -144,7 +173,7 @@ export function AdsKpiConfigModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="v2-ads__modal v2-ads__modal--wide">
+      <div ref={modalRef} className="v2-ads__modal v2-ads__modal--wide">
         <div className="v2-ads__modal-head">
           <div>
             <h3 id="v2-ads-kpi-modal-title">

@@ -106,7 +106,7 @@ describe('CustomerAdsHubPanel', () => {
         savedLessonIds: new Set<string>(),
         formatCurrency: formatAdsCurrency,
         formatMetricCost: formatAdsMetricCost,
-        onRunInlinePrompt: async () => undefined,
+        onRunInlinePrompt: async () => true,
         onOpenDrawerForCampaigns: () => undefined,
         onOpenDrawerFullAnalysis: () => undefined,
         onSaveLesson: async () => undefined,
