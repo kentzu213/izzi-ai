@@ -130,6 +130,10 @@ export interface CustomerCareServiceOptions {
    * Required: a missing, throwing or null hook denies every retried lookup.
    */
   currentIdentityId: () => string | null;
+  /** Optional synchronous getter for the selected workspace id so cached read authority invalidates on workspace switch. */
+  currentWorkspaceId?: () => string | null;
+  /** Optional short TTL (ms) for read-only authority checks, with concurrent in-flight coalescing. Default 0 (disabled). */
+  authorityReadCacheMs?: number;
   /** Care Facebook Page backend. Absent ⇒ every snapshot reports the Page connection as `unsupported`. */
   facebook?: CareFacebookGateway;
   /** Phase B1 inbox and lead routes. Absent ⇒ every inbox and lead call answers `unsupported`. */
@@ -731,7 +735,17 @@ export class CustomerCareService {
   private readonly autoReply?: CareAutoReplyGateway;
   private readonly onCareChanged?: () => void;
   private readonly crm?: CareCrmGateway;
+  private readonly currentWorkspaceId?: () => string | null;
+  private readonly authorityReadCacheMs: number;
   private readonly pageConnections = new CarePageConnectionCoordinator();
+  private cachedAuthority: { authority: CustomerCareAuthority; expiresAt: number; epoch: number } | null = null;
+  private readAuthorityInFlight: {
+    identityId: string | null;
+    workspaceId: string | null;
+    epoch: number;
+    promise: Promise<CustomerCareAuthority | string>;
+  } | null = null;
+  private authorityCacheEpoch = 0;
 
   constructor(options: CustomerCareServiceOptions) {
     this.store = options.store;
@@ -740,12 +754,21 @@ export class CustomerCareService {
     this.selectFacts = options.selectFacts;
     this.now = options.now ?? (() => new Date());
     this.currentIdentityId = options.currentIdentityId;
+    this.currentWorkspaceId = options.currentWorkspaceId;
+    this.authorityReadCacheMs = Math.max(0, options.authorityReadCacheMs ?? 0);
     this.facebook = options.facebook;
     this.leads = options.leads;
     this.onFacebookInboxChanged = options.onFacebookInboxChanged;
     this.autoReply = options.autoReply;
     this.onCareChanged = options.onCareChanged;
     this.crm = options.crm;
+  }
+
+  /** Drops any cached read authority and prevents in-flight lookups from populating the cache. */
+  invalidateAuthorityCache(): void {
+    this.authorityCacheEpoch += 1;
+    this.cachedAuthority = null;
+    this.readAuthorityInFlight = null;
   }
 
   private async boundedSelection(input: { system: string; user: string }): Promise<string> {
@@ -769,7 +792,7 @@ export class CustomerCareService {
 
   /** Throws only a fixed public auth/unavailable error; the IPC parent maps it for the renderer. */
   async getSnapshot(): Promise<CustomerCareSnapshot> {
-    const authority = await this.resolveAuthority();
+    const authority = await this.resolveReadAuthority();
     if (typeof authority === 'string') throw new Error(authority);
     const [connection] = await Promise.all([
       this.readPageConnection(authority),
@@ -781,7 +804,7 @@ export class CustomerCareService {
   /** Fast local-only read of approved Shop Facts without blocking on remote Page/backfill status checks. */
   async getLocalApprovedFacts(): Promise<CustomerCareFact[]> {
     try {
-      const authority = await this.resolveAuthority();
+      const authority = await this.resolveReadAuthority();
       if (typeof authority === 'string') return [];
       const loaded = this.loadSetup(authority);
       if (!loaded.setup) return [];
@@ -793,7 +816,7 @@ export class CustomerCareService {
   }
 
   async saveSetup(input: unknown): Promise<CustomerCareMutationResult> {
-    const authority = await this.resolveAuthority();
+    const authority = await this.resolveMutationAuthority();
     if (typeof authority === 'string') return { ok: false, error: authority };
     if (!MUTATION_ROLES.includes(authority.role)) return { ok: false, error: CUSTOMER_CARE_FORBIDDEN_ERROR };
     if (!this.encryptionAvailable()) return { ok: false, error: CUSTOMER_CARE_ENCRYPTION_ERROR };
@@ -852,10 +875,10 @@ export class CustomerCareService {
 
   /** Phase C: owner, manager and editor read the state; `canManage` tells the screen who may switch it. */
   async getAutoReply(): Promise<CustomerCareAutoReplyResult> {
-    const gate = await this.autoReplyAuthority(CARE_LEAD_READ_ROLES);
+    const gate = await this.autoReplyAuthority(CARE_LEAD_READ_ROLES, true);
     if (!gate.ok) return gate;
     const { authority, autoReply } = gate;
-    const result = await this.runFacebookCall(authority, () => autoReply.getAutoReply(authority.workspaceId));
+    const result = await this.runFacebookCall(authority, () => autoReply.getAutoReply(authority.workspaceId), { readOnly: true });
     if (!result.ok) return result;
     return {
       ok: true,
@@ -898,7 +921,7 @@ export class CustomerCareService {
    * passing failure must not overwrite good graph state with "unknown".
    */
   async readGraphSnapshot(): Promise<CareGraphSnapshot | null> {
-    const authority = await this.resolveAuthority();
+    const authority = await this.resolveReadAuthority();
     if (typeof authority === 'string' || !CARE_LEAD_READ_ROLES.includes(authority.role)) return null;
     const { setup } = this.loadSetup(authority);
     const connection = await this.readPageConnection(authority);
@@ -907,7 +930,7 @@ export class CustomerCareService {
     let autoReply: CustomerCareAutoReplyState | null = null;
     const gateway = this.autoReply;
     if (gateway && connection.state === 'connected') {
-      const result = await this.runFacebookCall(authority, () => gateway.getAutoReply(authority.workspaceId));
+      const result = await this.runFacebookCall(authority, () => gateway.getAutoReply(authority.workspaceId), { readOnly: true });
       if (!result.ok) return null;
       autoReply = result.value ? copyCareAutoReplyState(result.value) : null;
     }
@@ -928,6 +951,7 @@ export class CustomerCareService {
         const crmResult: { ok: true; value: CareCrmPage } | CustomerCareFacebookFailure = await this.runFacebookCall(
           authority,
           (): Promise<CareFacebookResult<CareCrmPage>> => crmGateway.listCrm(authority.workspaceId, currentCursor, { scope }),
+          { readOnly: true },
         );
         if (!crmResult.ok) {
           if (crmResult.error === 'access_changed') return null;
@@ -1127,13 +1151,14 @@ export class CustomerCareService {
 
   /** Owner/manager only. Polls the workspace's async 90-day Messenger backfill job status. */
   async getBackfillStatus(): Promise<CustomerCareBackfillStatusResult> {
-    const gate = await this.facebookAuthority();
+    const gate = await this.facebookAuthority(true);
     if (!gate.ok) return gate;
     const { authority, facebook } = gate;
     if (!facebook.getBackfillStatus) return { ok: false, error: 'unsupported' };
     const result = await this.runFacebookCall(
       authority,
       () => facebook.getBackfillStatus!(authority.workspaceId),
+      { readOnly: true },
     );
     if (!result.ok) return result;
     const wasRunning = Boolean(this.pageConnections.getRunningBackfillJob(authority.workspaceId));
@@ -1160,10 +1185,10 @@ export class CustomerCareService {
 
   /** Owner, manager and editor read the inbox state; `canManage` tells the screen who may switch it. */
   async getFacebookInbox(): Promise<CustomerCareInboxResult> {
-    const gate = await this.leadsAuthority(CARE_LEAD_READ_ROLES);
+    const gate = await this.leadsAuthority(CARE_LEAD_READ_ROLES, true);
     if (!gate.ok) return gate;
     const { authority, leads } = gate;
-    const result = await this.runFacebookCall(authority, () => leads.getInbox(authority.workspaceId));
+    const result = await this.runFacebookCall(authority, () => leads.getInbox(authority.workspaceId), { readOnly: true });
     if (!result.ok) return result;
     return {
       ok: true,
@@ -1194,10 +1219,14 @@ export class CustomerCareService {
   async listLeads(input: unknown): Promise<CustomerCareLeadListResult> {
     const parsed = parseCareLeadListInput(input);
     if (!parsed) return { ok: false, error: 'invalid_input' };
-    const gate = await this.leadsAuthority(CARE_LEAD_READ_ROLES);
+    const gate = await this.leadsAuthority(CARE_LEAD_READ_ROLES, true);
     if (!gate.ok) return gate;
     const { authority, leads } = gate;
-    const result = await this.runFacebookCall(authority, () => leads.listLeads(authority.workspaceId, parsed.cursor));
+    const result = await this.runFacebookCall(
+      authority,
+      () => leads.listLeads(authority.workspaceId, parsed.cursor),
+      { readOnly: true },
+    );
     if (!result.ok) return result;
     return {
       ok: true,
@@ -1269,12 +1298,16 @@ export class CustomerCareService {
   async listCrm(input: unknown): Promise<CustomerCareCrmListResult> {
     const parsed = parseCareCrmListInput(input);
     if (!parsed) return { ok: false, error: 'invalid_input' };
-    const gate = await this.crmAuthority();
+    const gate = await this.crmAuthority(true);
     if (!gate.ok) return gate;
     const { authority, crm } = gate;
     // The identity pause belongs to this account and workspace (a hash, never the ids); "Làm mới" tries it anyway.
     const options = { scope: scopeHash(authority), retryIdentity: parsed.retryIdentity === true };
-    const result = await this.runFacebookCall(authority, () => crm.listCrm(authority.workspaceId, parsed.cursor, options));
+    const result = await this.runFacebookCall(
+      authority,
+      () => crm.listCrm(authority.workspaceId, parsed.cursor, options),
+      { readOnly: true },
+    );
     if (!result.ok) return result;
     const page = result.value;
     return {
@@ -1409,11 +1442,11 @@ export class CustomerCareService {
     };
   }
 
-  /** Fresh authority for a CRM call: signed in, owner/manager/editor, and the CRM backend present. */
-  private async crmAuthority(): Promise<
+  /** Fresh (or short-TTL cached for read-only calls) authority for a CRM call: signed in, owner/manager/editor, and CRM backend present. */
+  private async crmAuthority(readOnly = false): Promise<
     { ok: true; authority: CustomerCareAuthority; crm: CareCrmGateway } | CustomerCareFacebookFailure
   > {
-    const authority = await this.resolveAuthority();
+    const authority = readOnly ? await this.resolveReadAuthority() : await this.resolveMutationAuthority();
     if (authority === CUSTOMER_CARE_UNAVAILABLE_ERROR) return { ok: false, error: 'unavailable' };
     if (typeof authority === 'string') return { ok: false, error: 'auth' };
     if (!canUseCareCrm(authority.role)) return { ok: false, error: 'forbidden' };
@@ -1421,11 +1454,11 @@ export class CustomerCareService {
     return { ok: true, authority, crm: this.crm };
   }
 
-  /** Fresh authority for an inbox or lead call: signed in, one of `roles`, and the B1 backend present. */
-  private async leadsAuthority(roles: readonly CustomerCareRole[]): Promise<
+  /** Fresh (or short-TTL cached for read-only calls) authority for an inbox or lead call. */
+  private async leadsAuthority(roles: readonly CustomerCareRole[], readOnly = false): Promise<
     { ok: true; authority: CustomerCareAuthority; leads: CareLeadsGateway } | CustomerCareFacebookFailure
   > {
-    const authority = await this.resolveAuthority();
+    const authority = readOnly ? await this.resolveReadAuthority() : await this.resolveMutationAuthority();
     if (authority === CUSTOMER_CARE_UNAVAILABLE_ERROR) return { ok: false, error: 'unavailable' };
     if (typeof authority === 'string') return { ok: false, error: 'auth' };
     if (!roles.includes(authority.role)) return { ok: false, error: 'forbidden' };
@@ -1433,11 +1466,11 @@ export class CustomerCareService {
     return { ok: true, authority, leads: this.leads };
   }
 
-  /** Fresh authority for an automatic reply call: signed in, one of `roles`, and the Phase C backend present. */
-  private async autoReplyAuthority(roles: readonly CustomerCareRole[]): Promise<
+  /** Fresh (or short-TTL cached for read-only calls) authority for an automatic reply call. */
+  private async autoReplyAuthority(roles: readonly CustomerCareRole[], readOnly = false): Promise<
     { ok: true; authority: CustomerCareAuthority; autoReply: CareAutoReplyGateway } | CustomerCareFacebookFailure
   > {
-    const authority = await this.resolveAuthority();
+    const authority = readOnly ? await this.resolveReadAuthority() : await this.resolveMutationAuthority();
     if (authority === CUSTOMER_CARE_UNAVAILABLE_ERROR) return { ok: false, error: 'unavailable' };
     if (typeof authority === 'string') return { ok: false, error: 'auth' };
     if (!roles.includes(authority.role)) return { ok: false, error: 'forbidden' };
@@ -1445,11 +1478,11 @@ export class CustomerCareService {
     return { ok: true, authority, autoReply: this.autoReply };
   }
 
-  /** Fresh authority for a Page mutation: signed in, owner/manager, and a Facebook backend present. */
-  private async facebookAuthority(): Promise<
+  /** Fresh (or short-TTL cached for read-only calls) authority for a Facebook Page call. */
+  private async facebookAuthority(readOnly = false): Promise<
     { ok: true; authority: CustomerCareAuthority; facebook: CareFacebookGateway } | CustomerCareFacebookFailure
   > {
-    const authority = await this.resolveAuthority();
+    const authority = readOnly ? await this.resolveReadAuthority() : await this.resolveMutationAuthority();
     if (authority === CUSTOMER_CARE_UNAVAILABLE_ERROR) return { ok: false, error: 'unavailable' };
     if (typeof authority === 'string') return { ok: false, error: 'auth' };
     if (!MUTATION_ROLES.includes(authority.role)) return { ok: false, error: 'forbidden' };
@@ -1464,6 +1497,7 @@ export class CustomerCareService {
   private async runFacebookCall<T>(
     authority: CustomerCareAuthority,
     call: () => Promise<CareFacebookResult<T>>,
+    options?: { readOnly?: boolean },
   ): Promise<{ ok: true; value: T } | CustomerCareFacebookFailure> {
     let result: CareFacebookResult<T>;
     try {
@@ -1471,9 +1505,15 @@ export class CustomerCareService {
     } catch {
       result = { ok: false, error: 'unavailable' };
     }
-    const current = await this.resolveAuthority();
+    if (!result.ok && (result.error === 'auth' || result.error === 'forbidden')) {
+      this.invalidateAuthorityCache();
+    }
+    const current = options?.readOnly ? await this.resolveReadAuthority() : await this.resolveMutationAuthority();
     if (current === CUSTOMER_CARE_UNAVAILABLE_ERROR) return { ok: false, error: 'unavailable' };
-    if (typeof current === 'string' || !sameAuthority(authority, current)) return { ok: false, error: 'access_changed' };
+    if (typeof current === 'string' || !sameAuthority(authority, current)) {
+      this.invalidateAuthorityCache();
+      return { ok: false, error: 'access_changed' };
+    }
     return result.ok ? result : facebookFailure(result);
   }
 
@@ -1510,6 +1550,9 @@ export class CustomerCareService {
           timer = setTimeout(() => reject(new Error('care-status-timeout')), FACEBOOK_STATUS_TIMEOUT_MS);
         }),
       ]);
+      if (!result.ok && (result.error === 'auth' || result.error === 'forbidden')) {
+        this.invalidateAuthorityCache();
+      }
       return this.pageConnections.applyStatus(authority.workspaceId, result);
     } catch {
       return { state: 'unavailable' };
@@ -1657,6 +1700,76 @@ export class CustomerCareService {
     };
   }
 
+  /** Clears read-authority cache before every write/mutation and returns fresh live authority. */
+  private async resolveMutationAuthority(): Promise<CustomerCareAuthority | string> {
+    this.invalidateAuthorityCache();
+    return this.resolveAuthority();
+  }
+
+  /** Coalesced + short-TTL read authority check, invalidated on identity/workspace switch or mutation. */
+  private async resolveReadAuthority(): Promise<CustomerCareAuthority | string> {
+    if (this.authorityReadCacheMs <= 0) return this.resolveAuthority();
+    const identityId = this.readIdentityId();
+    const workspaceId = this.readWorkspaceId();
+    const nowMs = this.now().getTime();
+    const cached = this.cachedAuthority;
+    if (cached) {
+      const workspaceMatches = this.currentWorkspaceId === undefined
+        || (workspaceId !== null && cached.authority.workspaceId === workspaceId);
+      if (
+        cached.epoch === this.authorityCacheEpoch
+        && nowMs < cached.expiresAt
+        && identityId !== null
+        && cached.authority.identityId === identityId
+        && workspaceMatches
+      ) {
+        return cached.authority;
+      }
+      this.cachedAuthority = null;
+    }
+
+    const epoch = this.authorityCacheEpoch;
+    const inFlight = this.readAuthorityInFlight;
+    if (
+      inFlight
+      && inFlight.epoch === epoch
+      && inFlight.identityId === identityId
+      && inFlight.workspaceId === workspaceId
+    ) {
+      return inFlight.promise;
+    }
+
+    const pending: NonNullable<CustomerCareService['readAuthorityInFlight']> = {
+      identityId,
+      workspaceId,
+      epoch,
+      promise: this.resolveAuthority()
+        .then((resolved) => {
+          if (typeof resolved !== 'string' && epoch === this.authorityCacheEpoch && this.authorityReadCacheMs > 0) {
+            const currentIdentity = this.readIdentityId();
+            const currentWs = this.readWorkspaceId();
+            const workspaceMatches = this.currentWorkspaceId === undefined
+              || (currentWs !== null && resolved.workspaceId === currentWs);
+            if (currentIdentity === resolved.identityId && workspaceMatches) {
+              this.cachedAuthority = {
+                authority: resolved,
+                expiresAt: this.now().getTime() + this.authorityReadCacheMs,
+                epoch,
+              };
+            }
+          }
+          return resolved;
+        })
+        .finally(() => {
+          if (this.readAuthorityInFlight === pending) {
+            this.readAuthorityInFlight = null;
+          }
+        }),
+    };
+    this.readAuthorityInFlight = pending;
+    return pending.promise;
+  }
+
   /** Returns the live authority, or the fixed public error explaining why access is denied. */
   private async resolveAuthority(): Promise<CustomerCareAuthority | string> {
     const identityBefore = this.readIdentityId();
@@ -1681,6 +1794,16 @@ export class CustomerCareService {
     // Never apply a newly signed-in account's authority to a request made under the previous one.
     if (retried && authority.identityId !== identityBefore) return CUSTOMER_CARE_AUTH_ERROR;
     return authority;
+  }
+
+  private readWorkspaceId(): string | null {
+    if (!this.currentWorkspaceId) return null;
+    try {
+      const workspaceId = this.currentWorkspaceId();
+      return typeof workspaceId === 'string' && workspaceId ? workspaceId : null;
+    } catch {
+      return null;
+    }
   }
 
   private readIdentityId(): string | null {

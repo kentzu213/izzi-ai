@@ -271,3 +271,132 @@ describe('care-leads input parsers', () => {
     expect(parseCareLeadPurgeInput(Object.create({ leadId: LEAD_ID }))).toBeNull();
   });
 });
+
+describe('CustomerCareService read authority cache and coalescing', () => {
+  it('coalesces concurrent reads into one authority lookup and serves within TTL', async () => {
+    const leads = new FakeLeads();
+    let nowMs = 10_000;
+    let authorityCalls = 0;
+    let releaseLookup: (() => void) | null = null;
+    const identityId: string | null = IDENTITY_A;
+    const workspaceId: string | null = WORKSPACE_A;
+
+    const service = new CustomerCareService({
+      store: new MemorySettings(),
+      crypto: storage,
+      now: () => new Date(nowMs),
+      authorityReadCacheMs: 15_000,
+      currentIdentityId: () => identityId,
+      currentWorkspaceId: () => workspaceId,
+      resolveAuthority: async () => {
+        authorityCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve;
+        });
+        return { identityId: identityId!, workspaceId: workspaceId!, role: 'owner' };
+      },
+      leads,
+    });
+
+    const p1 = service.getFacebookInbox();
+    const p2 = service.listLeads({ cursor: null });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(authorityCalls).toBe(1);
+    releaseLookup!();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(authorityCalls).toBe(1);
+
+    // Within 15s TTL: cached read requires zero extra authority lookups.
+    nowMs += 5_000;
+    const r3 = await service.listLeads({ cursor: null });
+    expect(r3.ok).toBe(true);
+    expect(authorityCalls).toBe(1);
+
+    // Beyond 15s TTL: re-resolves authority once on a fresh service clock.
+    const service2 = new CustomerCareService({
+      store: new MemorySettings(),
+      crypto: storage,
+      now: () => new Date(nowMs),
+      authorityReadCacheMs: 15_000,
+      currentIdentityId: () => IDENTITY_A,
+      currentWorkspaceId: () => WORKSPACE_A,
+      resolveAuthority: async () => {
+        authorityCalls += 1;
+        return OWNER;
+      },
+      leads,
+    });
+    await service2.getFacebookInbox();
+    expect(authorityCalls).toBe(2);
+    nowMs += 16_000;
+    await service2.listLeads({ cursor: null });
+    expect(authorityCalls).toBe(3);
+  });
+
+  it('invalidates read cache on workspace/identity change, mutations, and never caches failures', async () => {
+    const leads = new FakeLeads();
+    let nowMs = 1_000;
+    let authorityCalls = 0;
+    let currentIdentity: string | null = IDENTITY_A;
+    let currentWorkspace: string | null = WORKSPACE_A;
+    let lookupValue: unknown = OWNER;
+
+    const service = new CustomerCareService({
+      store: new MemorySettings(),
+      crypto: storage,
+      now: () => new Date(nowMs),
+      authorityReadCacheMs: 15_000,
+      currentIdentityId: () => currentIdentity,
+      currentWorkspaceId: () => currentWorkspace,
+      resolveAuthority: async () => {
+        authorityCalls += 1;
+        return lookupValue as CustomerCareAuthority | null;
+      },
+      leads,
+    });
+
+    // Failures are never cached ('unavailable' also triggers resolveAuthority's 1 retry = 2 lookups).
+    lookupValue = 'unavailable';
+    expect(await service.getFacebookInbox()).toEqual({ ok: false, error: 'unavailable' });
+    lookupValue = null;
+    expect(await service.getFacebookInbox()).toEqual({ ok: false, error: 'auth' });
+    expect(authorityCalls).toBe(3);
+
+    // Valid authority is cached.
+    lookupValue = OWNER;
+    expect((await service.getFacebookInbox()).ok).toBe(true);
+    expect(authorityCalls).toBe(4);
+    expect((await service.listLeads({ cursor: null })).ok).toBe(true);
+    expect(authorityCalls).toBe(4);
+
+    // Workspace switch invalidates immediately.
+    currentWorkspace = WORKSPACE_B;
+    lookupValue = { identityId: IDENTITY_A, workspaceId: WORKSPACE_B, role: 'owner' };
+    const swRes = await service.listLeads({ cursor: null });
+    expect(swRes.ok && swRes.workspaceId).toBe(WORKSPACE_B);
+    expect(authorityCalls).toBe(5);
+
+    // Identity switch invalidates immediately.
+    currentIdentity = IDENTITY_B;
+    lookupValue = { identityId: IDENTITY_B, workspaceId: WORKSPACE_B, role: 'owner' };
+    expect((await service.getFacebookInbox()).ok).toBe(true);
+    expect(authorityCalls).toBe(6);
+
+    // Mutation clears cache and resolves fresh pre+post authority.
+    expect((await service.setLeadStatus({ leadId: LEAD_ID, status: 'contacted' })).ok).toBe(true);
+    expect(authorityCalls).toBe(8);
+    expect((await service.listLeads({ cursor: null })).ok).toBe(true);
+    expect(authorityCalls).toBe(9);
+
+    // Backend auth/forbidden clears cache.
+    leads.inboxResult = { ok: false, error: 'forbidden' };
+    expect(await service.getFacebookInbox()).toEqual({ ok: false, error: 'forbidden' });
+    leads.inboxResult = { ok: true, value: INBOX };
+    nowMs += 100;
+    expect((await service.getFacebookInbox()).ok).toBe(true);
+    expect(authorityCalls).toBe(10);
+  });
+});

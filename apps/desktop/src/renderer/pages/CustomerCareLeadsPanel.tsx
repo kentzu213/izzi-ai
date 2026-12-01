@@ -109,10 +109,12 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
   const [purgeBusyId, setPurgeBusyId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const documentVisible = useDocumentVisible();
+  const keepLeadsRef = useRef(true);
   const mountedRef = useRef(true);
   const seenLeadIdsRef = useRef<Set<string> | null>(null);
   // Bumped by every status change or purge: a refresh that started before it must not undo it on screen.
   const mutationRef = useRef(0);
+  const lastLeadsFetchKeyRef = useRef<string | null>(null);
   const hasCrmOnlyPages = Boolean(pageNames && Object.keys(pageNames).length > 0);
 
   useEffect(() => {
@@ -126,10 +128,12 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
     setSelectedLeadId(null);
     setLeadsLoaded(false);
     seenLeadIdsRef.current = null;
+    lastLeadsFetchKeyRef.current = null;
   }, []);
 
   // A section that turned hidden (role lowered, Page gone) or failed keeps no phones in memory.
   const keepLeads = keepsLeadsInMemory(view) || (view.state === 'hidden' && hasCrmOnlyPages);
+  keepLeadsRef.current = keepLeads;
   useEffect(() => {
     if (!keepLeads) dropLeads();
   }, [keepLeads, dropLeads]);
@@ -159,6 +163,10 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
     try {
       const result = await api.listLeads({ cursor: null });
       if (!mountedRef.current) return;
+      if (!keepLeadsRef.current) {
+        dropLeads();
+        return;
+      }
       const tickMs = Date.now();
       setNow(tickMs);
       if (!result.ok) {
@@ -178,7 +186,7 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
       setError('');
       if (hasNewLead) dispatchCrmUpdated();
     } catch {
-      if (mountedRef.current) setError(GENERIC_ERROR);
+      if (mountedRef.current && keepLeadsRef.current) setError(GENERIC_ERROR);
     }
   }, [scopeKey, dropLeads]);
 
@@ -187,8 +195,10 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
   }, [loadInbox]);
 
   const sectionReady = view.state === 'ready' || (view.state === 'hidden' && hasCrmOnlyPages);
+  const canLoadInitialLeads = view.state === 'loading' || sectionReady;
   const inboxEnabled = view.state === 'ready' && view.inbox.enabled;
   const visible = active && documentVisible;
+  const wasVisibleRef = useRef(visible);
   const polling = shouldPollLeads({
     active,
     documentVisible,
@@ -196,17 +206,23 @@ export function CustomerCareLeadsPanel({ scopeKey, onCompose, onOpenCrm, pageNam
     hasConnectedPage: view.state === 'ready' || hasCrmOnlyPages,
   });
 
-  // Leads load whenever the section comes on screen; new ones are polled every 60s across connected Pages.
+  // Leads load concurrently on initial mount when visible, and again whenever returning to screen or every 60s.
   useEffect(() => {
-    if (!sectionReady || !visible) return undefined;
-    void refreshLeads();
-    if (!polling) return undefined;
+    const becameVisible = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!visible || !canLoadInitialLeads) return undefined;
+    const needsInitial = lastLeadsFetchKeyRef.current !== scopeKey;
+    if (needsInitial || (becameVisible && sectionReady)) {
+      lastLeadsFetchKeyRef.current = scopeKey;
+      void refreshLeads();
+    }
+    if (!sectionReady || !polling) return undefined;
     const timer = setInterval(() => {
       void loadInbox(true);
       void refreshLeads();
     }, CARE_LEADS_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [sectionReady, visible, polling, loadInbox, refreshLeads]);
+  }, [canLoadInitialLeads, sectionReady, visible, polling, scopeKey, loadInbox, refreshLeads]);
 
   const syncNow = async () => {
     const api = getCareLeadsApi();

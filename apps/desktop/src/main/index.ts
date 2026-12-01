@@ -1035,6 +1035,8 @@ function setupIPC() {
     crypto: safeStorage,
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    currentWorkspaceId: () => customerMarketingService.getActiveWorkspaceId(),
+    authorityReadCacheMs: 15_000,
     facebook: careFacebookClient,
     leads: careFacebookClient,
     autoReply: careFacebookClient,

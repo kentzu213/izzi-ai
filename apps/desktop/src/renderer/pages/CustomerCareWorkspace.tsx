@@ -73,6 +73,23 @@ const EMPTY_SETUP: CustomerCareSetup = {
   facts: [],
 };
 
+const MAX_SNAPSHOT_CACHE_ENTRIES = 20;
+const SNAPSHOT_CACHE = new Map<string, CustomerCareSnapshot>();
+
+function writeSnapshotCache(scopeKey: string, snapshot: CustomerCareSnapshot): void {
+  if (SNAPSHOT_CACHE.has(scopeKey)) SNAPSHOT_CACHE.delete(scopeKey);
+  SNAPSHOT_CACHE.set(scopeKey, snapshot);
+  while (SNAPSHOT_CACHE.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
+    const oldest = SNAPSHOT_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    SNAPSHOT_CACHE.delete(oldest);
+  }
+}
+
+function deleteSnapshotCache(scopeKey: string): void {
+  SNAPSHOT_CACHE.delete(scopeKey);
+}
+
 function getCustomerCareApi(): CustomerCareApi | null {
   const electronApi = window.electronAPI as typeof window.electronAPI & {
     customerCare?: CustomerCareApi;
@@ -173,10 +190,22 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
   const loadSnapshot = useCallback(async () => {
     const operation = ++operationRef.current;
     const api = getCustomerCareApi();
-    setLoading(true);
-    snapshotRef.current = null;
-    setSnapshot(null);
-    setSetup(EMPTY_SETUP);
+    const cached = SNAPSHOT_CACHE.get(scopeKey) ?? null;
+    const hasCached = Boolean(cached && cached.workspaceId === scopeKey);
+    if (hasCached && cached) {
+      snapshotRef.current = cached;
+      setSnapshot(cached);
+      setSetup(cached.setup ?? EMPTY_SETUP);
+      const cachedNoFacts = (cached.setup?.facts.length ?? 0) === 0;
+      setSetupOpen(cachedNoFacts);
+      setAssistOpen(cachedNoFacts);
+      setLoading(false);
+    } else {
+      setLoading(true);
+      snapshotRef.current = null;
+      setSnapshot(null);
+      setSetup(EMPTY_SETUP);
+    }
     setSaving(false);
     setAssisting(false);
     setResult(null);
@@ -185,6 +214,10 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
     pageFlowRef.current = INITIAL_PAGE_FLOW;
     setPageFlow(INITIAL_PAGE_FLOW);
     if (!api) {
+      deleteSnapshotCache(scopeKey);
+      snapshotRef.current = null;
+      setSnapshot(null);
+      setSetup(EMPTY_SETUP);
       setError('Chăm sóc khách hàng cần chạy trong Izzi AI Desktop.');
       setLoading(false);
       return;
@@ -193,15 +226,22 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
       const next = await api.getSnapshot();
       if (operation !== operationRef.current) return;
       if (next.workspaceId !== scopeKey) {
+        deleteSnapshotCache(scopeKey);
+        snapshotRef.current = null;
+        setSnapshot(null);
+        setSetup(EMPTY_SETUP);
         setError('Phạm vi chăm sóc khách hàng không khớp workspace hiện tại. Hãy tải lại workspace.');
         return;
       }
+      writeSnapshotCache(scopeKey, next);
       snapshotRef.current = next;
       setSnapshot(next);
       setSetup(next.setup ?? EMPTY_SETUP);
-      const hasNoFacts = (next.setup?.facts.length ?? 0) === 0;
-      setSetupOpen(hasNoFacts);
-      setAssistOpen(hasNoFacts);
+      if (!hasCached) {
+        const hasNoFacts = (next.setup?.facts.length ?? 0) === 0;
+        setSetupOpen(hasNoFacts);
+        setAssistOpen(hasNoFacts);
+      }
       const nextConnectedPageId = next.pageConnection.state === 'connected' ? next.pageConnection.pageId : null;
       if (
         nextConnectedPageId
@@ -217,6 +257,10 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
       }
     } catch (reason) {
       if (operation === operationRef.current) {
+        deleteSnapshotCache(scopeKey);
+        snapshotRef.current = null;
+        setSnapshot(null);
+        setSetup(EMPTY_SETUP);
         setError(publicError(reason, 'Không tải được cấu hình chăm sóc khách hàng.'));
       }
     } finally {
@@ -251,6 +295,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
       setNotice(step.notice);
     }
     if (step.snapshot) {
+      writeSnapshotCache(step.snapshot.workspaceId, step.snapshot);
       snapshotRef.current = step.snapshot;
       setSnapshot(step.snapshot);
     }
@@ -311,6 +356,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
         if (!active) return;
         if (!res.ok) {
           if (res.error === 'auth' || res.error === 'forbidden' || res.error === 'access_changed') {
+            deleteSnapshotCache(scopeKey);
             const current = snapshotRef.current;
             if (current) {
               const { backfillJob: _cleared, ...clean } = current;
@@ -433,6 +479,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
     try {
       const response = await api.disconnectFacebookPage();
       if (operation === operationRef.current) {
+        if (response.ok) deleteSnapshotCache(scopeKey);
         applyPageStep(pageFlowOnActionResult(pageFlowRef.current, response, scopeKey, PAGE_DISCONNECTED_NOTICE));
       }
     } catch (reason) {
@@ -466,6 +513,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
         return;
       }
       if (response.snapshot) {
+        writeSnapshotCache(response.snapshot.workspaceId, response.snapshot);
         snapshotRef.current = response.snapshot;
         setSnapshot(response.snapshot);
         setSetup(response.snapshot.setup ?? setup);
@@ -591,7 +639,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
         </div>
       )}
 
-      {loading ? (
+      {loading && !snapshot ? (
         <div className="ccw__loading" role="status">Đang tải cấu hình theo workspace…</div>
       ) : (
         <>
@@ -649,27 +697,31 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
               onBackfillCurrent={() => { void backfillCurrentPage(); }}
             />
           )}
+        </>
+      )}
 
-          {(snapshot?.pageConnection.state === 'connected' || (snapshot?.crmPages?.length ?? 0) > 0) && (
-            <>
-              {snapshot?.pageConnection.state === 'connected' && (
-                <CustomerCareAutoReplyPanel
-                  key={`auto-${scopeKey}`}
-                  scopeKey={scopeKey}
-                  refreshKey={autoReplyRefresh}
-                  onEnabledChange={setAutoReplyOn}
-                />
-              )}
-              <CustomerCareLeadsPanel
-                key={`${scopeKey}-${leadsRefresh}`}
-                scopeKey={scopeKey}
-                onCompose={composeFromLead}
-                onOpenCrm={onOpenCrm}
-                pageNames={pageNames}
-              />
-            </>
+      {(loading || snapshot?.pageConnection.state === 'connected' || (snapshot?.crmPages?.length ?? 0) > 0) && (
+        <>
+          {(loading || snapshot?.pageConnection.state === 'connected') && (
+            <CustomerCareAutoReplyPanel
+              key={`auto-${scopeKey}`}
+              scopeKey={scopeKey}
+              refreshKey={autoReplyRefresh}
+              onEnabledChange={setAutoReplyOn}
+            />
           )}
+          <CustomerCareLeadsPanel
+            key={`${scopeKey}-${leadsRefresh}`}
+            scopeKey={scopeKey}
+            onCompose={composeFromLead}
+            onOpenCrm={onOpenCrm}
+            pageNames={pageNames}
+          />
+        </>
+      )}
 
+      {(!loading || snapshot) && (
+        <>
           <details
             className="ccw__details"
             open={setupOpen}

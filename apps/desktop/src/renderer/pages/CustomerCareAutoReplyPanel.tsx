@@ -48,6 +48,7 @@ export function CustomerCareAutoReplyPanel({ scopeKey, refreshKey, onEnabledChan
   const mountedRef = useRef(true);
   // Bumped by every switch change: a read that started before it must not undo it on screen.
   const sequenceRef = useRef(0);
+  const wasActiveRef = useRef(active);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -86,10 +87,12 @@ export function CustomerCareAutoReplyPanel({ scopeKey, refreshKey, onEnabledChan
   }, [load, refreshKey]);
 
   const sectionReady = view.state === 'ready';
-  // Read again whenever the tab comes back on screen, then every minute while it stays there.
+  // Read again whenever the tab comes back on screen (skipping the initial loading -> ready transition), then every minute.
   useEffect(() => {
+    const becameActive = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
     if (!sectionReady || !active) return undefined;
-    void load(true);
+    if (becameActive) void load(true);
     const timer = setInterval(() => { void load(true); }, CARE_AUTO_REPLY_REFRESH_MS);
     return () => clearInterval(timer);
   }, [sectionReady, active, load]);
