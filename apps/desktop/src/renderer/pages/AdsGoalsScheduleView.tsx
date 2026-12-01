@@ -55,8 +55,28 @@ export function AdsGoalsScheduleView({
   useEffect(() => {
     const nextSig = JSON.stringify(config);
     if (nextSig === configSigRef.current) return;
-    if (dirty && config.updatedAt === draft.updatedAt) return;
     configSigRef.current = nextSig;
+    if (dirty) {
+      if (config.updatedAt === draft.updatedAt) return;
+      // Preserve unsaved Goals fields while merging non-Goals updates (e.g. COGS/POAS saved in Advanced modal)
+      setDraft((prev) => ({
+        ...config,
+        kpi: {
+          ...config.kpi,
+          targetPhoneCaptureRatePct: prev.kpi.targetPhoneCaptureRatePct,
+          targetCostPerMessageVnd: prev.kpi.targetCostPerMessageVnd,
+          targetCostPerPhoneLeadVnd: prev.kpi.targetCostPerPhoneLeadVnd,
+        },
+        economics: {
+          ...config.economics,
+          avgOrderValueVnd: prev.economics.avgOrderValueVnd,
+          phoneCloseRatePct: prev.economics.phoneCloseRatePct,
+          targetMarketingCostPct: prev.economics.targetMarketingCostPct,
+          useCirPhoneCap: prev.economics.useCirPhoneCap,
+        },
+      }));
+      return;
+    }
     setDraft(config);
     setCloseRateText(config.economics.phoneCloseRatePct !== null ? String(config.economics.phoneCloseRatePct) : '');
     setCirText(String(config.economics.targetMarketingCostPct));
@@ -382,7 +402,7 @@ export function AdsGoalsScheduleView({
           <div className="v2-ads__birch-rule-row">
             <span className="v2-ads__birch-op">NẾU</span>
             <span>
-              <strong>Giá / SĐT</strong> &gt; <strong>{fmtVnd(liveCap.failCostPerPhoneCapVnd)}</strong>
+              <strong>Giá / SĐT</strong> &gt; <strong>{cirValid ? fmtVnd(liveCap.failCostPerPhoneCapVnd) : '?'}</strong>
               {' '}HOẶC <strong>Tỷ lệ ra SĐT</strong> &lt;{' '}
               <strong>{Number((draft.kpi.targetPhoneCaptureRatePct * 0.8).toFixed(1))}%</strong>
               {' '}(80% mục tiêu {draft.kpi.targetPhoneCaptureRatePct}%)

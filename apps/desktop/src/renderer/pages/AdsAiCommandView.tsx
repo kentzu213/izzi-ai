@@ -146,14 +146,16 @@ export function AdsAiCommandView({
   const dateLabel = ADS_DATE_PRESET_LABELS[overview.datePreset];
   const msgs = overview.blended.messagingConversations ?? 0;
 
-  // Goal bar 1: Phone capture rate
+  const overallInsufficient = phoneCir.overallStatus === 'insufficient_data';
+
+  // Goal bar 1: Phone capture rate (neutralized when Socrates attribution/sample gate marks account insufficient_data)
   const captureActual = phoneCir.actualPhoneCaptureRatePct;
   const captureTarget = config.kpi.targetPhoneCaptureRatePct;
   const captureFill = captureActual !== null && captureTarget > 0
     ? clampPct((captureActual / captureTarget) * 100)
     : 0;
   const captureTone =
-    captureActual === null
+    overallInsufficient || captureActual === null
       ? 'neutral'
       : captureActual >= captureTarget
         ? 'good'
@@ -161,7 +163,7 @@ export function AdsAiCommandView({
           ? 'warn'
           : 'danger';
 
-  // Goal bar 2: Cost per Phone vs unified fail threshold (15% CIR cap or manual +25% threshold)
+  // Goal bar 2: Cost per Phone vs unified fail threshold (neutralized when account is insufficient_data)
   const cppActual = phoneCir.actualCostPerPhoneVnd;
   const cppCap = phoneCir.effectiveCostPerPhoneCapVnd;
   const cppFail = phoneCir.failCostPerPhoneCapVnd;
@@ -169,7 +171,7 @@ export function AdsAiCommandView({
     ? clampPct((cppActual / cppCap) * 100)
     : 0;
   const cppTone =
-    cppActual === null
+    overallInsufficient || cppActual === null
       ? 'neutral'
       : cppActual <= phoneCir.goodCostPerPhoneCapVnd
         ? 'good'
@@ -185,11 +187,13 @@ export function AdsAiCommandView({
     ? clampPct((phoneCir.estimatedMarketingCostPct! / phoneCir.targetMarketingCostPct) * 100)
     : (totalEvalCamps > 0 ? clampPct((passingCamps / totalEvalCamps) * 100) : 0);
   const thirdBarTone = hasEstimatedCir
-    ? (phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct * 0.75
-      ? 'good'
-      : phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct
-        ? 'warn'
-        : 'danger')
+    ? (overallInsufficient
+      ? 'neutral'
+      : phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct * 0.75
+        ? 'good'
+        : phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct
+          ? 'warn'
+          : 'danger')
     : (totalEvalCamps === 0
       ? 'neutral'
       : summary.counts.not_met === 0
@@ -370,12 +374,13 @@ export function AdsAiCommandView({
             onKeyDown={(e) => {
               const order: InboxTab[] = ['active', 'saved', 'dismissed'];
               const idx = order.indexOf(inboxTab);
-              if (e.key === 'ArrowRight') {
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
                 e.preventDefault();
-                setInboxTab(order[(idx + 1) % order.length]);
-              } else if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                setInboxTab(order[(idx - 1 + order.length) % order.length]);
+                const next = e.key === 'ArrowRight'
+                  ? order[(idx + 1) % order.length]
+                  : order[(idx - 1 + order.length) % order.length];
+                setInboxTab(next);
+                document.getElementById(`v2-ads-inbox-tab-${next}`)?.focus();
               }
             }}
           >
@@ -383,6 +388,7 @@ export function AdsAiCommandView({
               id="v2-ads-inbox-tab-active"
               type="button"
               role="tab"
+              tabIndex={inboxTab === 'active' ? 0 : -1}
               aria-selected={inboxTab === 'active'}
               aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'active' ? ' is-active' : ''}`}
@@ -394,6 +400,7 @@ export function AdsAiCommandView({
               id="v2-ads-inbox-tab-saved"
               type="button"
               role="tab"
+              tabIndex={inboxTab === 'saved' ? 0 : -1}
               aria-selected={inboxTab === 'saved'}
               aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'saved' ? ' is-active' : ''}`}
@@ -405,6 +412,7 @@ export function AdsAiCommandView({
               id="v2-ads-inbox-tab-dismissed"
               type="button"
               role="tab"
+              tabIndex={inboxTab === 'dismissed' ? 0 : -1}
               aria-selected={inboxTab === 'dismissed'}
               aria-controls="v2-ads-inbox-panel"
               className={`v2-tab${inboxTab === 'dismissed' ? ' is-active' : ''}`}

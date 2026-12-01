@@ -1129,12 +1129,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           onKeyDown={(e) => {
             const order: AdsSubView[] = ['ai_home', 'campaigns', 'goals'];
             const idx = order.indexOf(activeSubView);
-            if (e.key === 'ArrowRight') {
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
               e.preventDefault();
-              setActiveSubView(order[(idx + 1) % order.length]);
-            } else if (e.key === 'ArrowLeft') {
-              e.preventDefault();
-              setActiveSubView(order[(idx - 1 + order.length) % order.length]);
+              const next = e.key === 'ArrowRight'
+                ? order[(idx + 1) % order.length]
+                : order[(idx - 1 + order.length) % order.length];
+              setActiveSubView(next);
+              document.getElementById(`v2-ads-subtab-${next}`)?.focus();
             }
           }}
         >
@@ -1142,8 +1143,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             id="v2-ads-subtab-ai_home"
             type="button"
             role="tab"
+            tabIndex={activeSubView === 'ai_home' ? 0 : -1}
             aria-selected={activeSubView === 'ai_home'}
-            aria-controls="v2-ads-subpanel-ai_home"
+            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'ai_home' ? 'v2-ads-subpanel-ai_home' : undefined}
             className={`v2-tab${activeSubView === 'ai_home' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('ai_home')}
           >
@@ -1157,8 +1159,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             id="v2-ads-subtab-campaigns"
             type="button"
             role="tab"
+            tabIndex={activeSubView === 'campaigns' ? 0 : -1}
             aria-selected={activeSubView === 'campaigns'}
-            aria-controls="v2-ads-subpanel-campaigns"
+            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'campaigns' ? 'v2-ads-subpanel-campaigns' : undefined}
             className={`v2-tab${activeSubView === 'campaigns' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('campaigns')}
           >
@@ -1169,8 +1172,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             id="v2-ads-subtab-goals"
             type="button"
             role="tab"
+            tabIndex={activeSubView === 'goals' ? 0 : -1}
             aria-selected={activeSubView === 'goals'}
-            aria-controls="v2-ads-subpanel-goals"
+            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'goals' ? 'v2-ads-subpanel-goals' : undefined}
             className={`v2-tab${activeSubView === 'goals' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('goals')}
           >
@@ -1799,8 +1803,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           const capVnd = accountKpiSummary?.phoneCir.effectiveCostPerPhoneCapVnd ?? optimizerConfig.kpi.targetCostPerPhoneLeadVnd;
                           const failCapVnd = accountKpiSummary?.phoneCir.failCostPerPhoneCapVnd ?? Math.round(capVnd * 1.25);
                           const goodCapVnd = accountKpiSummary?.phoneCir.goodCostPerPhoneCapVnd ?? Math.round(capVnd * 0.7);
+                          const attributionIncomplete = (accountKpiSummary?.unattributedRatioPct ?? 0) >= 40;
                           const cppClass =
-                            pageCppVnd === null
+                            attributionIncomplete || pageCppVnd === null
                               ? ''
                               : pageCppVnd <= goodCapVnd
                                 ? 'v2-ads__text-good'

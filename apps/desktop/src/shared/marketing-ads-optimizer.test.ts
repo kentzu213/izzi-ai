@@ -5,6 +5,7 @@ import {
   computeAdsUnitEconomics,
   computePhoneCirSummary,
   diagnoseAdsSnapshot,
+  evaluateAccountKpiSummary,
   evaluateCampaignKpi,
   getDefaultAdsOptimizerConfig,
   resolveEffectiveCostPerPhoneCap,
@@ -483,10 +484,16 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     };
     expect(computePhoneCirSummary(cleanAttrOverview, cirCfg).overallStatus).toBe('not_met');
 
-    // Campaign on Đồ Thờ Hồng Hưng (323k/SĐT > 150k cap) gets flagged citing 15% MKT cap
-    const hhEval = evaluateCampaignKpi(overview.campaigns[0], overview.pages[0], cirCfg);
-    expect(hhEval.status).toBe('not_met');
-    expect(hhEval.reasons.some((r) => r.includes('trần MKT 15%'))).toBe(true);
+    // Socrates gate extends to campaign-level CRM phone flags when account attribution >=40% incomplete
+    const firstCampId = overview.campaigns[0].id;
+    const incompleteAcctEval = evaluateAccountKpiSummary(overview, cirCfg);
+    expect(incompleteAcctEval.evaluationsById[firstCampId].reasons.some((r) => r.includes('>=40% SĐT CRM'))).toBe(true);
+    expect(incompleteAcctEval.evaluationsById[firstCampId].reasons.some((r) => r.includes('trần MKT 15%'))).toBe(false);
+
+    // Under healthy attribution (<40% unattributed), campaign on Đồ Thờ Hồng Hưng (323k/SĐT > 150k cap) flags not_met citing 15% MKT cap
+    const cleanAcctEval = evaluateAccountKpiSummary(cleanAttrOverview, cirCfg);
+    expect(cleanAcctEval.evaluationsById[firstCampId].status).toBe('not_met');
+    expect(cleanAcctEval.evaluationsById[firstCampId].reasons.some((r) => r.includes('trần MKT 15%'))).toBe(true);
 
     // Non-VND without FX rate must NOT fabricate VND required revenue or Cost/Phone
     const usdNoFx = { ...overview, reportingCurrency: 'USD', fxRates: undefined };

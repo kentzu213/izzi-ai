@@ -850,6 +850,10 @@ export function resolveEffectiveCostPerPhoneCap(
   };
 }
 
+function computeUnattributedRatioPct(totalCrm: number, unattributedLeads: number): number | null {
+  return totalCrm > 0 ? Number(((unattributedLeads / totalCrm) * 100).toFixed(1)) : null;
+}
+
 /**
  * Deterministic Phone-First + Marketing Cost Ratio (CIR, default 15%) summary.
  * Works immediately without POS revenue via `requiredRevenueAtTargetCirVnd = spend / CIR%`,
@@ -875,7 +879,7 @@ export function computePhoneCirSummary(
   const unattributedLeads = overview.blended.unattributedCrmPhoneLeads !== undefined
     ? overview.blended.unattributedCrmPhoneLeads
     : Math.max(0, totalCrm - attributedLeads);
-  const unattributedRatioPct = totalCrm > 0 ? (unattributedLeads / totalCrm) * 100 : 0;
+  const unattributedRatioPct = computeUnattributedRatioPct(totalCrm, unattributedLeads);
 
   const actualPhoneCaptureRatePct = overview.blended.attributedPhoneCaptureRate !== undefined
     ? overview.blended.attributedPhoneCaptureRate
@@ -902,7 +906,7 @@ export function computePhoneCirSummary(
   if (
     spendVnd === null
     || (spendVnd < config.kpi.minSpendSampleVnd && msgs < config.kpi.minMessagesSample)
-    || (totalCrm > 0 && unattributedRatioPct >= 40)
+    || (unattributedRatioPct !== null && unattributedRatioPct >= 40)
   ) {
     overallStatus = 'insufficient_data';
   } else {
@@ -955,7 +959,7 @@ export function evaluateCampaignKpi(
   campaign: UnifiedAdCampaign,
   page: AdsPageBreakdown | undefined,
   config: AdsWorkspaceOptimizerConfig,
-  currencyCtx?: { reportingCurrency?: string; fxRates?: Record<string, number> },
+  currencyCtx?: { reportingCurrency?: string; fxRates?: Record<string, number>; attributionIncomplete?: boolean },
 ): AdsCampaignKpiEvaluation {
   const { kpi } = config;
   const reasons: string[] = [];
@@ -1048,7 +1052,11 @@ export function evaluateCampaignKpi(
     : `ngưỡng cảnh báo (${fmtVnd(phoneCap.failCostPerPhoneCapVnd)})`;
 
   if (page && page.messagingConversations >= kpi.minMessagesSample) {
-    if (pageCostPerPhone !== null && pageCostPerPhone > phoneFailThreshold) {
+    if (currencyCtx?.attributionIncomplete) {
+      reasons.push(
+        'Tạm giữ chưa gắn cờ đỏ Giá/SĐT ở cấp chiến dịch vì >=40% SĐT CRM toàn tài khoản chưa gắn Ads.',
+      );
+    } else if (pageCostPerPhone !== null && pageCostPerPhone > phoneFailThreshold) {
       redFlags += 1;
       reasons.push(
         `Page đối soát có Giá/SĐT (${fmtVnd(pageCostPerPhone)}) vượt ${phoneCapLabel}.`,
@@ -1093,6 +1101,17 @@ export function evaluateAccountKpiSummary(
     pageById.set(p.pageId, p);
   }
 
+  const totalCrm = overview.blended.crmPhoneLeads ?? 0;
+  const activePages = overview.pages.filter((p) => p.spend > 0 || p.messagingConversations > 0);
+  const attributedLeads = overview.blended.attributedCrmPhoneLeads !== undefined
+    ? overview.blended.attributedCrmPhoneLeads
+    : activePages.reduce((sum, p) => sum + p.crmPhoneLeads, 0);
+  const unattributedLeads = overview.blended.unattributedCrmPhoneLeads !== undefined
+    ? overview.blended.unattributedCrmPhoneLeads
+    : Math.max(0, totalCrm - attributedLeads);
+  const unattributedRatioPct = computeUnattributedRatioPct(totalCrm, unattributedLeads);
+  const attributionIncomplete = unattributedRatioPct !== null && unattributedRatioPct >= 40;
+
   const counts: Record<AdsKpiStatus, number> = {
     not_met: 0,
     met: 0,
@@ -1100,7 +1119,11 @@ export function evaluateAccountKpiSummary(
     insufficient_data: 0,
   };
   const evaluationsById: Record<string, AdsCampaignKpiEvaluation> = {};
-  const currencyCtx = { reportingCurrency: overview.reportingCurrency, fxRates: overview.fxRates };
+  const currencyCtx = {
+    reportingCurrency: overview.reportingCurrency,
+    fxRates: overview.fxRates,
+    attributionIncomplete,
+  };
 
   for (const camp of overview.campaigns) {
     const evalResult = evaluateCampaignKpi(
@@ -1114,18 +1137,6 @@ export function evaluateAccountKpiSummary(
       counts[evalResult.status] += 1;
     }
   }
-
-  const totalCrm = overview.blended.crmPhoneLeads ?? 0;
-  const activePages = overview.pages.filter((p) => p.spend > 0 || p.messagingConversations > 0);
-  const attributedLeads = overview.blended.attributedCrmPhoneLeads !== undefined
-    ? overview.blended.attributedCrmPhoneLeads
-    : activePages.reduce((sum, p) => sum + p.crmPhoneLeads, 0);
-  const unattributedLeads = overview.blended.unattributedCrmPhoneLeads !== undefined
-    ? overview.blended.unattributedCrmPhoneLeads
-    : Math.max(0, totalCrm - attributedLeads);
-  const unattributedRatioPct = totalCrm > 0
-    ? Number(((unattributedLeads / totalCrm) * 100).toFixed(1))
-    : null;
 
   const economics = computeAdsUnitEconomics(overview, config.economics);
   const phoneCir = computePhoneCirSummary(overview, config);
