@@ -219,6 +219,7 @@ export function ensureSqliteSchema(db: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_scheduled_session_runs_session ON scheduled_session_runs(session_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_user_data_type ON user_data(type);
+    CREATE INDEX IF NOT EXISTS idx_user_data_type_dirty ON user_data(is_dirty, type);
     CREATE INDEX IF NOT EXISTS idx_installed_extensions_display_name ON installed_extensions(display_name);
     CREATE INDEX IF NOT EXISTS idx_diagnostic_events_timestamp ON diagnostic_events(timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated_at ON chat_sessions(updated_at DESC);
@@ -230,6 +231,7 @@ export function ensureSqliteSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_agent_memories_pinned ON agent_memories(pinned);
     CREATE INDEX IF NOT EXISTS idx_offline_queue_seq ON offline_queue(seq ASC);
     CREATE INDEX IF NOT EXISTS idx_agent_runs_updated_at ON agent_runs(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_runs_status_updated ON agent_runs(status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_run_entries_run_id ON agent_run_entries(run_id, created_at ASC);
     -- Reads are always scoped to a boundary and ordered by when the interaction
     -- was observed, so the index carries the tie-break too and stays deterministic.

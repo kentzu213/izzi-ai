@@ -767,4 +767,62 @@ describe('CareCrmClient POST /crm/team and POST /crm/bulk-assign', () => {
     expect(result.ok && result.value.assignedCount).toBe(824);
     expect(result.ok && result.value.updated).toHaveLength(824);
   });
+
+  it('coalesces concurrent in-flight listCrm calls, reuses RAM cache within TTL, and invalidates on retryIdentity or writes', async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      calls += 1;
+      if (url.includes('/crm/profile')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          leadId: LEAD_ID,
+          row: ROW,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      return json(LIST_BODY);
+    });
+    const instance = new CareCrmClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: fetchImpl as unknown as typeof fetch, listCacheMs: 10_000 },
+    );
+
+    const [a, b] = await Promise.all([
+      instance.listCrm(WORKSPACE, null, { scope: 's1' }),
+      instance.listCrm(WORKSPACE, null, { scope: 's1' }),
+    ]);
+    expect(a.ok && b.ok).toBe(true);
+    expect(calls).toBe(1);
+
+    // Subsequent call within TTL reuses RAM cache without hitting network.
+    const c = await instance.listCrm(WORKSPACE, null, { scope: 's1' });
+    expect(c.ok).toBe(true);
+    expect(calls).toBe(1);
+
+    // Explicit refresh bypasses cache.
+    await instance.listCrm(WORKSPACE, null, { scope: 's1', retryIdentity: true });
+    expect(calls).toBe(2);
+
+    // Save mutation clears cache so next read fetches fresh data.
+    await instance.saveCrmProfile(WORKSPACE, {
+      leadId: LEAD_ID,
+      expectedUpdatedAt: null,
+      profile: {
+        stage: 'consulting',
+        ownerUserId: null,
+        addressForm: null,
+        occasion: null,
+        neededBy: null,
+        productFactIds: [],
+        nextStep: null,
+        nextStepDueAt: null,
+        lostReason: null,
+        purchasedAt: null,
+        note: null,
+      },
+    });
+    await instance.listCrm(WORKSPACE, null, { scope: 's1' });
+    expect(calls).toBe(4);
+  });
 });

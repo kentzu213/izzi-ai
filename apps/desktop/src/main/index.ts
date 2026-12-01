@@ -1005,6 +1005,7 @@ function setupIPC() {
     baseUrl: DESKTOP_RUNTIME_PROFILE.marketingApiBaseUrl
       ?? process.env.IZZI_NATIVE_MARKETING_API_URL,
     allowLoopback: DESKTOP_RUNTIME_PROFILE.customerMarketingStaging,
+    listCacheMs: 12_000,
   });
   careLeadNotifier = new CareLeadNotifier({
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
@@ -1064,10 +1065,7 @@ function setupIPC() {
   registerCustomerCareIpc(customerCareService, careFacebookOAuth);
   const careSalesCoachService = new CareSalesCoachService({
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
-    readApprovedFacts: async () => {
-      const snap = await customerCareService.getSnapshot();
-      return snap.setup?.facts ?? [];
-    },
+    readApprovedFacts: () => customerCareService.getLocalApprovedFacts(),
     knowledgeStore,
     chat: (payload, signal) => izziAgent.chat(payload, undefined, { signal }),
     onKnowledgeMutated: () => {

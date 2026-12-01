@@ -42,6 +42,8 @@ import {
 
 /** The CRM tab asks for fresh rows this often while it is on screen. */
 export const CRM_REFRESH_MS = 30_000;
+/** Full multi-page reload interval when revisiting an already-populated CRM tab. */
+export const CRM_FULL_RELOAD_ON_SHOW_MS = 5 * 60_000;
 /** 50 pages of up to 100: the newest 5,000 customers. */
 export const CRM_MAX_PAGES = 50;
 /** Default DOM batch size in table and card lists so 5,000 loaded customers render at 60fps. */
@@ -936,10 +938,28 @@ const DEFAULT_SALER_ROUTING: CustomerCareCrmSalerRoutingConfig = {
  * transient failure on `page > 0` keeps the rows already loaded and marks `truncated: true` + `partialFailure`.
  * `retryIdentity` ("Làm mới"): main tries the identity read again on the first page even while it is paused.
  */
-export async function loadCrmPages(
+export type CrmLoadedPage = Extract<CrmLoadResult, { ok: true }>;
+
+export function loadCrmPages(
   list: (input: CustomerCareCrmListInput) => Promise<CustomerCareCrmListResult>,
   maxPages: number = CRM_MAX_PAGES,
-  options: { retryIdentity?: boolean; strictAllPages?: boolean } = {},
+  options: {
+    retryIdentity?: boolean;
+    strictAllPages?: boolean;
+    onPage?: (partial: CrmLoadedPage) => void | boolean;
+  } = {},
+): Promise<CrmLoadResult> {
+  return loadCrmPagesImpl(list, maxPages, options);
+}
+
+async function loadCrmPagesImpl(
+  list: (input: CustomerCareCrmListInput) => Promise<CustomerCareCrmListResult>,
+  maxPages: number,
+  options: {
+    retryIdentity?: boolean;
+    strictAllPages?: boolean;
+    onPage?: (partial: CrmLoadedPage) => void | boolean;
+  },
 ): Promise<CrmLoadResult> {
   let cursor: string | null = null;
   let first: Extract<CustomerCareCrmListResult, { ok: true }> | null = null;
@@ -950,6 +970,30 @@ export async function loadCrmPages(
   const seen = new Set<string>();
   const pageSources: CustomerCareCrmPageSource[] = [];
   const seenPages = new Set<string>();
+
+  const buildSnapshot = (): CrmLoadedPage | null => {
+    if (!first) return null;
+    return {
+      ok: true,
+      workspaceId: first.workspaceId,
+      role: first.role,
+      canDelete: first.canDelete,
+      rows: [...rows],
+      assignees: first.assignees,
+      pageSources: [...pageSources],
+      salers: first.salers ?? [],
+      salerRouting: first.salerRouting ?? { ...DEFAULT_SALER_ROUTING },
+      salerTeamRevision: first.salerTeamRevision ?? 0,
+      pages,
+      complete: cursor === null && !partialFailure,
+      truncated: Boolean(partialFailure) || (cursor !== null && pages >= maxPages),
+      ...(partialFailure ? { partialFailure } : {}),
+      identityEnabled: first.identityEnabled,
+      identityUnavailable,
+      consentAsk: first.consentAsk,
+    };
+  };
+
   for (let page = 0; page < maxPages; page += 1) {
     const result = await list(page === 0 && options.retryIdentity ? { cursor: null, retryIdentity: true } : { cursor });
     if (!result.ok) {
@@ -977,27 +1021,12 @@ export async function loadCrmPages(
     }
     cursor = result.nextCursor;
     if (cursor === null) break;
+    if (options.onPage && page + 1 < maxPages) {
+      const snap = buildSnapshot();
+      if (snap && options.onPage(snap) === false) break;
+    }
   }
-  if (!first) return { ok: false, error: 'invalid-response' };
-  return {
-    ok: true,
-    workspaceId: first.workspaceId,
-    role: first.role,
-    canDelete: first.canDelete,
-    rows,
-    assignees: first.assignees,
-    pageSources,
-    salers: first.salers ?? [],
-    salerRouting: first.salerRouting ?? { ...DEFAULT_SALER_ROUTING },
-    salerTeamRevision: first.salerTeamRevision ?? 0,
-    pages,
-    complete: cursor === null && !partialFailure,
-    truncated: Boolean(partialFailure) || (cursor !== null && pages >= maxPages),
-    ...(partialFailure ? { partialFailure } : {}),
-    identityEnabled: first.identityEnabled,
-    identityUnavailable,
-    consentAsk: first.consentAsk,
-  };
+  return buildSnapshot() ?? { ok: false, error: 'invalid-response' };
 }
 
 /**
@@ -1049,6 +1078,23 @@ export function crmRefreshCooldownLeft(lastFullLoadMs: number | null, nowMs: num
 /** Opening the tab reloads every page, unless the last full load is less than one refresh period old. */
 export function crmShouldLoadOnShow(lastFullLoadMs: number | null, nowMs: number): boolean {
   return lastFullLoadMs === null || nowMs - lastFullLoadMs >= CRM_REFRESH_MS;
+}
+
+/**
+ * Decides what to fetch when reopening an already-mounted CRM tab:
+ * - `'full'` if never loaded or `>= 5 minutes` stale
+ * - `'page1'` delta refresh if rows are already in memory and `30s..5m` elapsed (auto-escalates if >100 new leads arrived)
+ * - `null` if fresh (`< 30s`)
+ */
+export function crmShowReloadMode(
+  lastFullLoadMs: number | null,
+  nowMs: number,
+  hasRows: boolean,
+): 'full' | 'page1' | null {
+  if (!hasRows || lastFullLoadMs === null || nowMs - lastFullLoadMs >= CRM_FULL_RELOAD_ON_SHOW_MS) {
+    return 'full';
+  }
+  return nowMs - lastFullLoadMs >= CRM_REFRESH_MS ? 'page1' : null;
 }
 
 /**

@@ -771,9 +771,25 @@ export class CustomerCareService {
   async getSnapshot(): Promise<CustomerCareSnapshot> {
     const authority = await this.resolveAuthority();
     if (typeof authority === 'string') throw new Error(authority);
-    const connection = await this.readPageConnection(authority);
-    await this.refreshRunningBackfillJob(authority);
+    const [connection] = await Promise.all([
+      this.readPageConnection(authority),
+      this.refreshRunningBackfillJob(authority),
+    ]);
     return this.buildSnapshot(authority, connection);
+  }
+
+  /** Fast local-only read of approved Shop Facts without blocking on remote Page/backfill status checks. */
+  async getLocalApprovedFacts(): Promise<CustomerCareFact[]> {
+    try {
+      const authority = await this.resolveAuthority();
+      if (typeof authority === 'string') return [];
+      const loaded = this.loadSetup(authority);
+      if (!loaded.setup) return [];
+      const nowMs = this.now().getTime();
+      return loaded.setup.facts.filter((fact) => isActive(fact, nowMs));
+    } catch {
+      return [];
+    }
   }
 
   async saveSetup(input: unknown): Promise<CustomerCareMutationResult> {

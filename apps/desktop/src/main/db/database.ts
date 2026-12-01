@@ -179,6 +179,10 @@ export class DatabaseManager {
   initialize() {
     this.db = new Database(this.dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('temp_store = MEMORY');
+    this.db.pragma('cache_size = -16000');
+    this.db.pragma('mmap_size = 67108864');
     this.db.pragma('foreign_keys = ON');
 
     ensureSqliteSchema(this.db);

@@ -41,7 +41,8 @@ export const CRM_VIRTUAL_LEAD_PREFIX = 'crm-virtual:lead:';
 export const CRM_VIRTUAL_LINK_PREFIX = 'crm-virtual:link:';
 
 const CACHE_TTL_MS = 15_000;
-const DEFAULT_INITIAL_WAIT_MS = 1_200;
+const BASE_GRAPH_CACHE_TTL_MS = 30_000;
+const DEFAULT_INITIAL_WAIT_MS = 200;
 const DEFAULT_WARM_VERIFY_WAIT_MS = 3_000;
 const DEFAULT_MAX_LOAD_MS = 12_000;
 export const MAX_CANVAS_LEAD_NODES = 240;
@@ -508,13 +509,21 @@ export function createMyGraphWithCrmApi(
   let generation = 0;
   let disposed = false;
   let deferredByTimeout = false;
+  let cachedCloudNodes: { at: number; res: Awaited<ReturnType<GraphApi['fetchNodes']>> } | null = null;
+  let cachedCloudLinks: { at: number; res: Awaited<ReturnType<GraphApi['fetchLinks']>> } | null = null;
   const positions = new Map<string, { x?: number; y?: number }>();
   const overlayReadyListeners = new Set<() => void>();
+
+  const clearCloudCache = () => {
+    cachedCloudNodes = null;
+    cachedCloudLinks = null;
+  };
 
   const clearCache = () => {
     cache = null;
     generation += 1;
     deferredByTimeout = false;
+    clearCloudCache();
   };
 
   const notifyOverlayReady = () => {
@@ -739,12 +748,23 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(parentId) || isVirtualCrmId(topicId)) {
         return Promise.resolve({ data: null, error: READONLY_ERROR, status: 403 });
       }
+      clearCloudCache();
       return baseApi.createNode(data);
     },
 
     async fetchNodes() {
+      const fetchCloudNodes = async () => {
+        if (cachedCloudNodes && now() - cachedCloudNodes.at < BASE_GRAPH_CACHE_TTL_MS) {
+          return cachedCloudNodes.res;
+        }
+        const res = await baseApi.fetchNodes();
+        if (!res.error && res.data) {
+          cachedCloudNodes = { at: now(), res };
+        }
+        return res;
+      };
       const [cloudRes, dataset] = await Promise.all([
-        baseApi.fetchNodes(),
+        fetchCloudNodes(),
         loadDatasetWithinBudget(initialWaitMs),
       ]);
       if (cloudRes.error || !cloudRes.data) return cloudRes;
@@ -760,8 +780,18 @@ export function createMyGraphWithCrmApi(
     },
 
     async fetchLinks() {
+      const fetchCloudLinks = async () => {
+        if (cachedCloudLinks && now() - cachedCloudLinks.at < BASE_GRAPH_CACHE_TTL_MS) {
+          return cachedCloudLinks.res;
+        }
+        const res = await baseApi.fetchLinks();
+        if (!res.error && res.data) {
+          cachedCloudLinks = { at: now(), res };
+        }
+        return res;
+      };
       const [cloudRes, dataset] = await Promise.all([
-        baseApi.fetchLinks(),
+        fetchCloudLinks(),
         loadDatasetWithinBudget(initialWaitMs),
       ]);
       if (cloudRes.error || !cloudRes.data) return cloudRes;
@@ -853,6 +883,7 @@ export function createMyGraphWithCrmApi(
         }
         return { data: { node: null }, error: null, status: 200 };
       }
+      clearCloudCache();
       return baseApi.updateNode(id, data);
     },
 
@@ -860,6 +891,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
+      clearCloudCache();
       return baseApi.removeNode(id);
     },
 
@@ -867,6 +899,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(data.sourceId) || isVirtualCrmId(data.targetId)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
+      clearCloudCache();
       return baseApi.createLink(data);
     },
 
@@ -874,6 +907,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
+      clearCloudCache();
       return baseApi.updateLink(id, data);
     },
 
@@ -881,6 +915,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
+      clearCloudCache();
       return baseApi.removeLink(id);
     },
 

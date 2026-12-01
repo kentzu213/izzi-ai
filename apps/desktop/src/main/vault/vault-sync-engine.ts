@@ -118,6 +118,15 @@ export function ensureVaultCacheSchema(db: WorkDb): void {
       content,
       node_type
     );
+
+    CREATE INDEX IF NOT EXISTS idx_local_graph_nodes_type_updated
+      ON local_graph_nodes(node_type, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_local_graph_nodes_topic
+      ON local_graph_nodes(topic_id);
+    CREATE INDEX IF NOT EXISTS idx_local_graph_links_source
+      ON local_graph_links(source_id);
+    CREATE INDEX IF NOT EXISTS idx_local_graph_links_target
+      ON local_graph_links(target_id);
   `);
 }
 

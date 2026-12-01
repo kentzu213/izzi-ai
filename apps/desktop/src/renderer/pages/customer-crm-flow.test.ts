@@ -9,6 +9,7 @@ import type {
 import {
   CRM_CONFLICT_MESSAGE,
   CRM_FORBIDDEN_MESSAGE,
+  CRM_FULL_RELOAD_ON_SHOW_MS,
   CRM_MAX_PAGES,
   CRM_OWNER_NOT_ELIGIBLE_MESSAGE,
   CRM_REFRESH_COOLDOWN_MS,
@@ -37,6 +38,7 @@ import {
   crmSaveDecision,
   crmSaveFailureView,
   crmShouldLoadOnShow,
+  crmShowReloadMode,
   crmShouldSkipNextTick,
   crmVisibleRows,
   effectiveCrmRenderLimit,
@@ -930,5 +932,49 @@ describe('multi-Page source attribution and unified filter bar', () => {
       { label: 'Saler', value: 'Đại' },
       { label: 'Bước chăm sóc', value: 'B2 · Chưa nghe (2 lần)' },
     ]);
+  });
+
+  it('streams Page 1 immediately via onPage, aborts if callback returns false, and picks smart reload mode on tab revisit', async () => {
+    const mkOk = (rows: CustomerCareCrmRow[], nextCursor: string | null): CustomerCareCrmListResult => ({
+      ok: true,
+      workspaceId: WORKSPACE,
+      role: 'owner',
+      canDelete: true,
+      rows,
+      nextCursor,
+      assignees: [],
+      identityEnabled: null,
+      identityUnavailable: false,
+      consentAsk: null,
+    });
+    const pages = [
+      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111101' })], 'c1'),
+      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111102' })], 'c2'),
+      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111103' })], null),
+    ];
+    const emittedCounts: number[] = [];
+    let calls = 0;
+    const res = await loadCrmPages(
+      async () => {
+        calls += 1;
+        return pages.shift()!;
+      },
+      CRM_MAX_PAGES,
+      {
+        onPage: (partial) => {
+          emittedCounts.push(partial.rows.length);
+          // Stop cleanly after page 2 to verify cancellation.
+          return partial.rows.length < 2;
+        },
+      },
+    );
+    expect(emittedCounts).toEqual([1, 2]);
+    expect(calls).toBe(2);
+    expect(res.ok && res.rows).toHaveLength(2);
+
+    expect(crmShowReloadMode(null, NOW, false)).toBe('full');
+    expect(crmShowReloadMode(NOW - 5_000, NOW, true)).toBeNull();
+    expect(crmShowReloadMode(NOW - CRM_REFRESH_MS, NOW, true)).toBe('page1');
+    expect(crmShowReloadMode(NOW - CRM_FULL_RELOAD_ON_SHOW_MS, NOW, true)).toBe('full');
   });
 });

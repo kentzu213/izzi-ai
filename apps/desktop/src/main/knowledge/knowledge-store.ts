@@ -172,6 +172,10 @@ export function ensureKnowledgeSchema(db: WorkDb): void {
       ON knowledge_records(scope, workspace_id, topic_key, agent, state);
     CREATE INDEX IF NOT EXISTS idx_knowledge_state_created
       ON knowledge_records(state, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_active_created
+      ON knowledge_records(state, created_at DESC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_conflict_lookup
+      ON knowledge_records(scope, workspace_id, topic_key, state, id);
 
     CREATE TRIGGER IF NOT EXISTS knowledge_events_no_update
     BEFORE UPDATE ON knowledge_events
@@ -318,7 +322,40 @@ export class KnowledgeStore implements SessionCandidateHook {
     return others.filter((other) => this.sourceCurrent(other)).map((other) => other.id);
   }
 
-  private toRecord(row: KnowledgeRow): KnowledgeRecord {
+  /** Batch conflict resolution in 1 SQLite query so `list()`/`recall()`/`search()` avoid N+1 scans. */
+  private toRecordsBatch(rows: readonly KnowledgeRow[]): KnowledgeRecord[] {
+    if (rows.length === 0) return [];
+    const activeTargets = rows.filter((r) => r.state === 'active' && this.sourceCurrent(r));
+    const conflictIdsById = new Map<string, string[]>();
+    if (activeTargets.length > 0) {
+      const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
+      const peers = this.db.all<KnowledgeRow>(
+        `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY id ASC`,
+      );
+      const groups = new Map<string, string[]>();
+      for (const peer of peers) {
+        if (!targetTopics.has(peer.topic_key) || !this.sourceCurrent(peer)) continue;
+        const partitionKey =
+          peer.scope === 'role'
+            ? `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}\0${peer.agent ?? ''}`
+            : `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}`;
+        const list = groups.get(partitionKey);
+        if (list) list.push(peer.id);
+        else groups.set(partitionKey, [peer.id]);
+      }
+      for (const r of activeTargets) {
+        const partitionKey =
+          r.scope === 'role'
+            ? `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}\0${r.agent ?? ''}`
+            : `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}`;
+        const allIds = groups.get(partitionKey) ?? [];
+        conflictIdsById.set(r.id, allIds.filter((id) => id !== r.id));
+      }
+    }
+    return rows.map((row) => this.toRecord(row, conflictIdsById.get(row.id)));
+  }
+
+  private toRecord(row: KnowledgeRow, precomputedConflicts?: string[]): KnowledgeRecord {
     const nowMs = this.nowFn().getTime();
     let relations: KnowledgeRelation[] = [];
     try {
@@ -354,7 +391,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       state: row.state,
       sourceCurrent: this.sourceCurrent(row),
       expired: Date.parse(row.review_after) <= nowMs,
-      conflicts: this.conflictsFor(row),
+      conflicts: precomputedConflicts ?? this.conflictsFor(row),
       cloudNodeId: row.cloud_node_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -746,7 +783,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       `SELECT * FROM knowledge_records${where} ORDER BY created_at DESC, id ASC${lim}`,
       ...params,
     );
-    return rows.map((r) => this.toRecord(r));
+    return this.toRecordsBatch(rows);
   }
 
   /**
@@ -824,16 +861,16 @@ export class KnowledgeStore implements SessionCandidateHook {
         return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
       });
 
-    const out: KnowledgeRecord[] = [];
+    const selectedRows: KnowledgeRow[] = [];
     let chars = 0;
     for (const { row } of ranked) {
       const sz = row.title.length + row.summary.length;
       if (chars + sz > MAX_RETRIEVAL_TEXT) continue;
-      out.push(this.toRecord(row));
+      selectedRows.push(row);
       chars += sz;
-      if (out.length >= limit) break;
+      if (selectedRows.length >= limit) break;
     }
-    return out;
+    return this.toRecordsBatch(selectedRows);
   }
 
   /** Local FTS5 search over active/candidate knowledge records (works 100% offline). */
@@ -853,7 +890,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         matchExpr,
         lim,
       );
-      return rows.map((r) => this.toRecord(r));
+      return this.toRecordsBatch(rows);
     } catch {
       return [];
     }

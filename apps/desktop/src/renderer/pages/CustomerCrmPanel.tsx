@@ -64,7 +64,7 @@ import {
   crmRowsOnSaved,
   crmSaveDecision,
   crmSaveFailureView,
-  crmShouldLoadOnShow,
+  crmShowReloadMode,
   crmShouldSkipNextTick,
   crmVisibleRows,
   CrmLoadSequence,
@@ -76,6 +76,7 @@ import {
   resolveCrmPageLabel,
   snapshotPageSources,
   type CrmFilter,
+  type CrmLoadedPage,
   type CrmPersonaFilter,
   type CrmProductOption,
   type CrmRowEdit,
@@ -344,6 +345,7 @@ export function CustomerCrmPanel() {
   const [revealId, setRevealId] = useState<string | null>(null);
   const [purgingId, setPurgingId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [streamingMore, setStreamingMore] = useState(false);
   /** "Làm mới" rests for 15 s after a full reload. */
   const [refreshResting, setRefreshResting] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
@@ -466,6 +468,7 @@ export function CustomerCrmPanel() {
     if (mode === 'full') {
       lastFullLoadAtRef.current = Date.now();
       setRefreshing(true);
+      setStreamingMore(false);
       setRefreshResting(true);
       if (restTimerRef.current !== null) clearTimeout(restTimerRef.current);
       restTimerRef.current = setTimeout(() => {
@@ -473,20 +476,10 @@ export function CustomerCrmPanel() {
         if (mountedRef.current) setRefreshResting(false);
       }, crmRefreshCooldownLeft(lastFullLoadAtRef.current, Date.now()));
     }
-    try {
-      const result = await loadCrmPages((input) => api.listCrm(input), mode === 'full' ? CRM_MAX_PAGES : 1, {
-        retryIdentity: retryIdentity && mode === 'full',
-      });
-      if (!mountedRef.current || !sequenceRef.current.isCurrent(seq)) return;
+    let productsFetchedForScope = false;
+    const applyLoadedPage = (result: CrmLoadedPage, partialStream: boolean): boolean => {
+      if (!mountedRef.current || !sequenceRef.current.isCurrent(seq)) return false;
       setNow(Date.now());
-      if (!result.ok) {
-        const view = crmFailureView(result);
-        if (crmShouldSkipNextTick(result)) skipTicksRef.current = 1;
-        if (view.dropRows) dropAll(view.message);
-        else if (scopeRef.current === null) setPhase({ state: 'blocked', message: view.message });
-        else setError(view.message);
-        return;
-      }
       const switched = scopeRef.current !== result.workspaceId;
       if (switched && scopeRef.current !== null) {
         // Another workspace is active now: nothing from the previous one stays on screen.
@@ -503,21 +496,24 @@ export function CustomerCrmPanel() {
           // Page 1 of another workspace is not enough: read all of it.
           scopeRef.current = null;
           void loadRef.current('full');
-          return;
+          return false;
         }
       }
       scopeRef.current = result.workspaceId;
-      const needsFullAfterPage1 = mode === 'page1'
+      const needsFullAfterPage1 = !partialStream
+        && mode === 'page1'
         && crmPage1NeedsFullReload(rowsRef.current, result.rows, result.complete);
       updateRows((current) => (mode === 'full'
-        ? crmRowsOnRefresh(current, result.rows, removedRef.current)
+        ? (partialStream ? crmRowsOnFirstPage(current, result.rows, false, removedRef.current) : crmRowsOnRefresh(current, result.rows, removedRef.current))
         : crmRowsOnFirstPage(current, result.rows, result.complete, removedRef.current)));
-      const present = new Set(rowsRef.current.map((row) => row.leadId));
-      for (const leadId of Object.keys(editsRef.current)) {
-        if (!present.has(leadId)) queueRef.current?.cancel(leadId);
+      if (!partialStream) {
+        const present = new Set(rowsRef.current.map((row) => row.leadId));
+        for (const leadId of Object.keys(editsRef.current)) {
+          if (!present.has(leadId)) queueRef.current?.cancel(leadId);
+        }
+        updateEdits((current) => Object.fromEntries(Object.entries(current).filter(([leadId]) => present.has(leadId))));
+        setDrawerId((current) => (current !== null && present.has(current) ? current : null));
       }
-      updateEdits((current) => Object.fromEntries(Object.entries(current).filter(([leadId]) => present.has(leadId))));
-      setDrawerId((current) => (current !== null && present.has(current) ? current : null));
       if (result.partialFailure && crmShouldSkipNextTick(result.partialFailure)) skipTicksRef.current = 1;
       setMeta((current) => ({
         role: result.role,
@@ -526,32 +522,62 @@ export function CustomerCrmPanel() {
         pageSources: switched
           ? result.pageSources
           : mergeCrmPageSources(
-            mode === 'full' && !result.partialFailure ? result.pageSources : (current?.pageSources ?? NO_PAGE_SOURCES),
+            mode === 'full' && !partialStream && !result.partialFailure
+              ? result.pageSources
+              : (current?.pageSources ?? NO_PAGE_SOURCES),
             result.pageSources,
           ),
         salers: result.salers,
         salerRouting: result.salerRouting,
         salerTeamRevision: result.salerTeamRevision,
-        // Only an every-page load knows whether more than 5,000 customers exist or a later page hit a transient error.
-        truncated: mode === 'full' ? result.truncated : (current?.truncated ?? false),
-        partial: mode === 'full' ? Boolean(result.partialFailure) : (current?.partial ?? false),
+        // Only the completed every-page load knows whether more than 5,000 customers exist.
+        truncated: !partialStream && mode === 'full' ? result.truncated : (current?.truncated ?? false),
+        partial: !partialStream && mode === 'full' ? Boolean(result.partialFailure) : (current?.partial ?? false),
         identityEnabled: result.identityEnabled,
         identityUnavailable: result.identityUnavailable,
         consentAsk: result.consentAsk?.text ?? null,
       }));
       setPhase({ state: 'ready' });
+      setStreamingMore(partialStream);
       setLastSyncedAt(Date.now());
       setError('');
-      if (switched || mode === 'full') void loadProducts(api, result.workspaceId);
+      if ((switched || mode === 'full') && !productsFetchedForScope) {
+        productsFetchedForScope = true;
+        void loadProducts(api, result.workspaceId);
+      }
       if (needsFullAfterPage1 && mountedRef.current) void loadRef.current('full');
+      return true;
+    };
+
+    try {
+      const result = await loadCrmPages((input) => api.listCrm(input), mode === 'full' ? CRM_MAX_PAGES : 1, {
+        retryIdentity: retryIdentity && mode === 'full',
+        onPage: mode === 'full' ? (partial) => applyLoadedPage(partial, true) : undefined,
+      });
+      if (!mountedRef.current || !sequenceRef.current.isCurrent(seq)) return;
+      if (!result.ok) {
+        setNow(Date.now());
+        setStreamingMore(false);
+        const view = crmFailureView(result);
+        if (crmShouldSkipNextTick(result)) skipTicksRef.current = 1;
+        if (view.dropRows) dropAll(view.message);
+        else if (scopeRef.current === null) setPhase({ state: 'blocked', message: view.message });
+        else setError(view.message);
+        return;
+      }
+      applyLoadedPage(result, false);
     } catch {
       if (!mountedRef.current || !sequenceRef.current.isCurrent(seq)) return;
       skipTicksRef.current = 1;
+      setStreamingMore(false);
       if (scopeRef.current === null) setPhase({ state: 'blocked', message: GENERIC_LOAD_ERROR });
       else setError(GENERIC_LOAD_ERROR);
     } finally {
       // The spinner belongs to the latest full reload; one dropped and started again keeps it going.
-      if (sequenceRef.current.finish(seq) && mountedRef.current) setRefreshing(false);
+      if (sequenceRef.current.finish(seq) && mountedRef.current) {
+        setRefreshing(false);
+        setStreamingMore(false);
+      }
     }
   }, [dropAll, loadProducts, updateEdits, updateRows]);
 
@@ -754,7 +780,8 @@ export function CustomerCrmPanel() {
   // tick reads page 1 only. A tick after a 429 or a 503 is skipped.
   useEffect(() => {
     if (!visible) return undefined;
-    if (crmShouldLoadOnShow(lastFullLoadAtRef.current, Date.now())) void load('full');
+    const reloadMode = crmShowReloadMode(lastFullLoadAtRef.current, Date.now(), rowsRef.current.length > 0);
+    if (reloadMode) void load(reloadMode);
     const timer = setInterval(() => {
       if (skipTicksRef.current > 0) {
         skipTicksRef.current -= 1;
@@ -1141,7 +1168,9 @@ export function CustomerCrmPanel() {
               📊 Bao quát Saler
             </button>
             <span className="v2-crm__meta" aria-live="polite">
-              ● Đồng bộ liên tục{lastSyncedAt !== null ? ` · Cập nhật ${new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' }).format(lastSyncedAt)}` : ''}
+              {streamingMore
+                ? `● Đang nạp thêm khách (${rows.length}+)…`
+                : `● Đồng bộ liên tục${lastSyncedAt !== null ? ` · Cập nhật ${new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' }).format(lastSyncedAt)}` : ''}`}
             </span>
             {refreshResting && !refreshing && <span className="v2-crm__meta" id="v2-crm-refresh-note">Vừa tải xong</span>}
             <button

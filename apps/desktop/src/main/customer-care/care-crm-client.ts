@@ -126,10 +126,19 @@ function rejectReasonOf(body: unknown): unknown {
     : undefined;
 }
 
+export interface CareCrmClientOptions extends NativeMarketingClientOptions {
+  /** Short-lived RAM-only coalescing TTL for identical `listCrm` pages (default 0 ms). */
+  listCacheMs?: number;
+}
+
 export class CareCrmClient implements CareCrmGateway {
   private readonly baseUrl: string | null;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly listCacheMs: number;
+  /** RAM-only concurrent in-flight deduplication and short-TTL page cache (never written to disk). */
+  private readonly inFlightList = new Map<string, Promise<CareFacebookResult<CareCrmPage>>>();
+  private readonly listCache = new Map<string, { at: number; result: CareFacebookResult<CareCrmPage> }>();
   /**
    * The identity read is paused for this account and workspace (`scope`) until `until`: set when it failed and the
    * read without it worked. Another scope starts afresh.
@@ -153,11 +162,16 @@ export class CareCrmClient implements CareCrmGateway {
 
   constructor(
     private readonly auth: NativeMarketingTokenProvider,
-    options: NativeMarketingClientOptions = {},
+    options: CareCrmClientOptions = {},
   ) {
     this.baseUrl = resolveNativeMarketingBaseUrl(options.baseUrl, options.allowLoopback);
     this.timeoutMs = options.timeoutMs ?? 8_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.listCacheMs = Math.max(0, options.listCacheMs ?? 0);
+  }
+
+  private invalidateListCache(): void {
+    this.listCache.clear();
   }
 
   /**
@@ -166,6 +180,42 @@ export class CareCrmClient implements CareCrmGateway {
    */
   async listCrm(workspaceId: string, cursor: string | null, options: CareCrmListOptions = {}): Promise<CareFacebookResult<CareCrmPage>> {
     if (!isCareFacebookChoiceId(workspaceId) || (cursor !== null && !isCareLeadsCursor(cursor))) return INVALID_REQUEST;
+    const scope = options.scope ?? workspaceId;
+    const key = `${scope}\0${workspaceId}\0${cursor ?? ''}`;
+    const now = Date.now();
+    if (options.retryIdentity === true) {
+      this.invalidateListCache();
+    } else if (this.listCacheMs > 0) {
+      const hit = this.listCache.get(key);
+      if (hit && now - hit.at < this.listCacheMs) {
+        return hit.result;
+      }
+      if (hit) this.listCache.delete(key);
+    }
+
+    const pending = this.inFlightList.get(key);
+    if (pending) return pending;
+
+    const run = this.fetchListCrmPage(workspaceId, cursor, options).then((res) => {
+      if (this.listCacheMs > 0 && res.ok) {
+        if (this.listCache.size >= 120) this.listCache.clear();
+        this.listCache.set(key, { at: Date.now(), result: res });
+      }
+      return res;
+    }).finally(() => {
+      if (this.inFlightList.get(key) === run) {
+        this.inFlightList.delete(key);
+      }
+    });
+    this.inFlightList.set(key, run);
+    return run;
+  }
+
+  private async fetchListCrmPage(
+    workspaceId: string,
+    cursor: string | null,
+    options: CareCrmListOptions = {},
+  ): Promise<CareFacebookResult<CareCrmPage>> {
     const path = `/crm?workspaceId=${encodeURIComponent(workspaceId)}`;
     const query = cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`;
     const scope = options.scope ?? workspaceId;
@@ -316,6 +366,7 @@ export class CareCrmClient implements CareCrmGateway {
       result = await postProfile(editableProfile11(input.profile));
     }
     if (!result.ok) return result;
+    this.invalidateListCache();
     if (result.status === CONFLICT_STATUS) {
       const current = parseCareCrmConflictBody(result.body, workspaceId, leadId);
       return current ? { ok: true, value: { kind: 'conflict', leadId, profile: current } } : INVALID_RESPONSE;
@@ -341,6 +392,7 @@ export class CareCrmClient implements CareCrmGateway {
       }),
     });
     if (!result.ok) return result;
+    this.invalidateListCache();
     if (result.status === CONFLICT_STATUS) {
       const conflict = parseCareCrmTeamConflictBody(result.body, workspaceId);
       return conflict ? { ok: true, value: { kind: 'conflict', ...conflict } } : INVALID_RESPONSE;
@@ -376,6 +428,7 @@ export class CareCrmClient implements CareCrmGateway {
       skippedCount += parsed.skippedCount;
       updated.push(...parsed.updated);
     }
+    this.invalidateListCache();
     return {
       ok: true,
       value: { assignedCount, conflictCount, skippedCount, updated },
@@ -397,6 +450,7 @@ export class CareCrmClient implements CareCrmGateway {
       body: JSON.stringify(careCrmIdentityRequestBody(workspaceId, input)),
     }, { raw: true });
     if (!result.ok) return result;
+    this.invalidateListCache();
     if (result.status >= 200 && result.status < 300) {
       const identity = parseCareCrmIdentityActionBody(result.body, workspaceId, leadId);
       return identity ? { ok: true, value: { kind: 'applied', leadId, identity } } : INVALID_RESPONSE;
@@ -419,6 +473,7 @@ export class CareCrmClient implements CareCrmGateway {
       body: JSON.stringify({ workspaceId, leadId }),
     }, { raw: true, timeoutMs: Math.max(this.timeoutMs, CARE_CRM_IDENTITY_REFRESH_TIMEOUT_MS) });
     if (!result.ok) return result;
+    this.invalidateListCache();
     if (result.status >= 200 && result.status < 300) {
       const refreshed = parseCareCrmIdentityRefreshBody(result.body, workspaceId, leadId);
       return refreshed ? { ok: true, value: { kind: 'refreshed', leadId, ...refreshed } } : INVALID_RESPONSE;
