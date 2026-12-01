@@ -2,6 +2,7 @@ import { ipcMain } from 'electron';
 import { isTrustedMarketingSender } from './marketing-ipc';
 import type { MarketingAdsService } from './marketing-ads-service';
 import type { MarketingAdsOAuthCoordinator } from './marketing-ads-oauth';
+import type { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
 
 const PUBLIC_ERROR = 'Không thể truy cập Quản lý Quảng cáo. Vui lòng kiểm tra đăng nhập và quyền workspace.';
 
@@ -14,9 +15,21 @@ const METHODS = [
   'takeOAuthEvent',
 ] as const;
 
+const OPTIMIZER_METHODS = [
+  'getOptimizerConfig',
+  'saveOptimizerConfig',
+  'listOptimizerSkills',
+  'analyzeWithPrompt',
+  'saveOptimizerLesson',
+] as const;
+
 export function registerMarketingAdsIpc(
   service: Pick<MarketingAdsService, 'getStatus' | 'saveMetaAccounts' | 'disconnectMetaAds' | 'getOverview'>,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
+  optimizer?: Pick<
+    MarketingAdsOptimizerService,
+    'getConfig' | 'saveConfig' | 'listSkills' | 'analyzeWithPrompt' | 'saveLesson'
+  >,
 ): void {
   for (const method of METHODS) {
     ipcMain.handle(`marketingAds:${method}`, async (event, input: unknown) => {
@@ -30,6 +43,26 @@ export function registerMarketingAdsIpc(
         return oauth.takeOAuthEvent();
       } catch {
         throw new Error(PUBLIC_ERROR);
+      }
+    });
+  }
+
+  for (const method of OPTIMIZER_METHODS) {
+    ipcMain.handle(`marketingAds:${method}`, async (event, input: unknown) => {
+      if (!isTrustedMarketingSender(event)) {
+        return { ok: false, error: 'forbidden', message: 'Nguồn gọi không được tin cậy.' };
+      }
+      if (!optimizer) {
+        return { ok: false, error: 'unavailable', message: 'Trợ lý Tối ưu Quảng cáo chưa sẵn sàng.' };
+      }
+      try {
+        if (method === 'getOptimizerConfig') return await optimizer.getConfig();
+        if (method === 'saveOptimizerConfig') return await optimizer.saveConfig(input);
+        if (method === 'listOptimizerSkills') return await optimizer.listSkills();
+        if (method === 'analyzeWithPrompt') return await optimizer.analyzeWithPrompt(input);
+        return await optimizer.saveLesson(input);
+      } catch {
+        return { ok: false, error: 'unavailable', message: PUBLIC_ERROR };
       }
     });
   }

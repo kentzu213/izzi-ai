@@ -31,6 +31,14 @@ import type {
   MarketingAdsStatusResult,
 } from '../../shared/marketing-ads-types';
 import type {
+  AdsOptimizationAnalysisResult,
+  AdsOptimizerConfigResult,
+  AdsOptimizerFailure,
+  AdsOptimizerSkillSummary,
+  AdsPromptAnalysisInput,
+  AdsWorkspaceOptimizerConfig,
+} from '../../shared/marketing-ads-optimizer';
+import type {
   LiveProfileReadResult,
   LiveProfileWriteResult,
 } from '../../shared/memory-trace/live-profile';
@@ -765,6 +773,16 @@ declare global {
       getOverview(input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
+      getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
+      saveOptimizerConfig(input: AdsWorkspaceOptimizerConfig): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
+      listOptimizerSkills(): Promise<{ ok: true; skills: AdsOptimizerSkillSummary[] } | AdsOptimizerFailure>;
+      analyzeWithPrompt(input: AdsPromptAnalysisInput): Promise<AdsOptimizationAnalysisResult | AdsOptimizerFailure>;
+      saveOptimizerLesson(input: {
+        title: string;
+        summary: string;
+        topicKey?: string;
+        kind?: 'lesson' | 'procedure' | 'pitfall';
+      }): Promise<{ ok: true; recordId: string } | AdsOptimizerFailure>;
     };
     agentProfiles?: {
       get(): Promise<AgentProfilesResult>;

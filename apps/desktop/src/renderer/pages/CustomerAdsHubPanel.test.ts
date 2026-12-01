@@ -26,6 +26,8 @@ describe('CustomerAdsHubPanel', () => {
 
     expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
     expect(html).toContain('Chỉ đọc');
+    expect(html).toContain('KPI &amp; Giá vốn');
+    expect(html).toContain('Tối ưu AI');
     expect(html).toContain('Tất cả');
     expect(html).toContain('Facebook Ads');
     expect(html).toContain('YouTube Ads');
@@ -132,12 +134,16 @@ describe('CustomerAdsHubPanel', () => {
     expect(sorted.map((a) => a.id)).toEqual(['act_1', 'act_2']);
   });
 
-  it('keeps Ads Hub strictly read-only without ad-delivery or budget mutation controls and zero em-dashes', () => {
+  it('keeps Ads Hub and optimizer UI strictly read-only without ad-delivery or budget mutation controls and zero em-dashes', () => {
     const source = readFileSync(fileURLToPath(new URL('./CustomerAdsHubPanel.tsx', import.meta.url)), 'utf8');
+    const drawerSource = readFileSync(fileURLToPath(new URL('./AdsOptimizerDrawer.tsx', import.meta.url)), 'utf8');
+    const modalSource = readFileSync(fileURLToPath(new URL('./AdsKpiConfigModal.tsx', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
-    expect(source).not.toContain('—');
-    expect(source).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
-    expect(source).not.toMatch(/pauseCampaign|updateBudget|createCampaign/);
+    for (const fileSrc of [source, drawerSource, modalSource]) {
+      expect(fileSrc).not.toContain('—');
+      expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
+      expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign/);
+    }
   });
 });

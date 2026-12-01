@@ -1,0 +1,414 @@
+import { describe, expect, it } from 'vitest';
+import type { AdsOverviewPayload } from './marketing-ads-types';
+import {
+  buildAdsOptimizerLlmPrompt,
+  computeAdsUnitEconomics,
+  diagnoseAdsSnapshot,
+  evaluateCampaignKpi,
+  getDefaultAdsOptimizerConfig,
+  resolveManualOrdersDatePreset,
+  validateAdsOptimizerConfig,
+} from './marketing-ads-optimizer';
+
+function buildRealisticOverview(): AdsOverviewPayload {
+  return {
+    workspaceId: '11111111-1111-4111-8111-111111111111',
+    datePreset: 'last_7d',
+    platform: 'facebook_ads',
+    accountId: null,
+    pageId: null,
+    reportingCurrency: 'VND',
+    fxRates: { USD: 25450 },
+    hasMixedCurrencies: true,
+    syncedAt: '2026-12-01T09:15:00.000Z',
+    cached: true,
+    connectedProviders: ['facebook_ads'],
+    blended: {
+      spend: 6_419_231,
+      impressions: 44_589,
+      clicks: 1_012,
+      reach: 26_000,
+      ctr: 2.27,
+      cpc: 6_342,
+      cpm: 143_964,
+      messagingConversations: 139,
+      costPerMessagingConversation: 46_182,
+      crmPhoneLeads: 121,
+      costPerPhoneLead: 53_051,
+      phoneCaptureRate: 87.1,
+      attributedCrmPhoneLeads: 31,
+      unattributedCrmPhoneLeads: 90,
+      attributedCostPerPhoneLead: 207_072,
+      attributedPhoneCaptureRate: 22.3,
+      crmDeposits: 0,
+      costPerDeposit: null,
+    },
+    channels: [],
+    accounts: [],
+    pages: [
+      {
+        pageId: '100001',
+        pageName: 'Đông Thờ Hồng Hưng',
+        spend: 4_534_012,
+        impressions: 24_000,
+        clicks: 520,
+        messagingConversations: 79,
+        costPerMessagingConversation: 57_392,
+        crmPhoneLeads: 14,
+        costPerPhoneLead: 323_858,
+        phoneCaptureRate: 17.7,
+        crmDeposits: 0,
+        costPerDeposit: null,
+        campaignsCount: 16,
+      },
+      {
+        pageId: '100002',
+        pageName: 'Xưởng Tranh Đồng Đại Long Nam Định',
+        spend: 1_545_853,
+        originalSpendByCurrency: { USD: 60.74 },
+        impressions: 15_000,
+        clicks: 276,
+        messagingConversations: 58,
+        costPerMessagingConversation: 26_652,
+        crmPhoneLeads: 17,
+        costPerPhoneLead: 90_931,
+        phoneCaptureRate: 29.3,
+        crmDeposits: 0,
+        costPerDeposit: null,
+        campaignsCount: 22,
+      },
+      {
+        pageId: '229830',
+        pageName: null,
+        spend: 339_386,
+        impressions: 5_589,
+        clicks: 249,
+        messagingConversations: 2,
+        costPerMessagingConversation: 169_693,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: 0,
+        crmDeposits: 0,
+        costPerDeposit: null,
+        campaignsCount: 3,
+      },
+    ],
+    campaigns: [
+      {
+        id: '10000001',
+        adAccountId: 'act_1',
+        adAccountName: 'SLINE 3',
+        provider: 'facebook_ads',
+        name: 'TN HH - CN Khung Đồng T11',
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 500_000,
+        lifetimeBudget: null,
+        pageId: '100001',
+        pageName: 'Đông Thờ Hồng Hưng',
+        spend: 2_168_757,
+        impressions: 12_000,
+        clicks: 323,
+        reach: 7_200,
+        ctr: 2.69,
+        cpc: 6_714,
+        cpm: 180_730,
+        frequency: 1.65,
+        messagingConversations: 32,
+        costPerMessagingConversation: 67_774,
+        health: 'good',
+        healthReasons: [],
+      },
+      {
+        id: '10000002',
+        adAccountId: 'act_2',
+        adAccountName: 'Đồng ĐL',
+        provider: 'facebook_ads',
+        name: 'TN Đồng ĐL 9/11 camp cũ tốt',
+        status: 'PAUSED',
+        effectiveStatus: 'PAUSED',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 400_000,
+        lifetimeBudget: null,
+        pageId: '100002',
+        pageName: 'Xưởng Tranh Đồng Đại Long Nam Định',
+        currency: 'USD',
+        originalSpend: 60.74,
+        originalCostPerMessagingConversation: 1.05,
+        spend: 1_545_853,
+        impressions: 15_000,
+        clicks: 276,
+        reach: 9_100,
+        ctr: 1.84,
+        cpc: 5_601,
+        cpm: 103_057,
+        frequency: 1.65,
+        messagingConversations: 58,
+        costPerMessagingConversation: 26_652,
+        health: 'paused',
+        healthReasons: [],
+      },
+      {
+        id: '10000003',
+        adAccountId: 'act_1',
+        adAccountName: 'SLINE 3',
+        provider: 'facebook_ads',
+        name: 'VNC | SLINE 3 | Tổng kết T10/2026',
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 300_000,
+        lifetimeBudget: null,
+        pageId: '229830',
+        pageName: null,
+        spend: 339_386,
+        impressions: 5_589,
+        clicks: 249,
+        reach: 3_287,
+        ctr: 4.45,
+        cpc: 1_363,
+        cpm: 60_724,
+        frequency: 1.7,
+        messagingConversations: 2,
+        costPerMessagingConversation: 169_693,
+        health: 'high_cost',
+        healthReasons: ['high_cost'],
+      },
+    ],
+    daily: [],
+  };
+}
+
+describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
+  it('validates config bounds strictly and rejects delivered > confirmed or danger < warn frequency', () => {
+    const base = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    expect(validateAdsOptimizerConfig(base)).not.toBeNull();
+
+    expect(validateAdsOptimizerConfig({
+      ...base,
+      kpi: { ...base.kpi, maxFrequencyWarn: 3.5, maxFrequencyDanger: 2.5 },
+    })).toBeNull();
+
+    expect(validateAdsOptimizerConfig({
+      ...base,
+      kpi: { ...base.kpi, minSpendSampleVnd: 0 },
+    })).toBeNull();
+
+    expect(validateAdsOptimizerConfig({
+      ...base,
+      economics: { ...base.economics, manualConfirmedOrders: 5, manualDeliveredOrders: 8 },
+    })).toBeNull();
+  });
+
+  it('computes honest missing_sales_data when deposits=0 and calculates exact Break-Even ROAS, Net ROAS, POAS, ROI when orders match datePreset', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    const emptySales = computeAdsUnitEconomics(overview, cfg.economics);
+    expect(emptySales.dataCoverageStatus).toBe('missing_sales_data');
+    expect(emptySales.poas).toBeNull();
+    expect(emptySales.netRoas).toBeNull();
+    expect(emptySales.mer).toBeNull();
+    expect(emptySales.breakEvenRoas).toBeGreaterThan(2.5);
+
+    const withOrders = computeAdsUnitEconomics(overview, {
+      ...cfg.economics,
+      grossMarginPct: 45,
+      avgOrderValueVnd: 3_000_000,
+      shippingAndCodFeePerOrderVnd: 50_000,
+      returnRatePct: 10,
+      returnCostPerOrderVnd: 80_000,
+      salesCommissionPct: 4,
+      taxAndPaymentFeePct: 1,
+      manualOrdersDatePreset: 'last_7d',
+      manualConfirmedOrders: 12,
+      manualDeliveredOrders: 10,
+      manualShopTotalRevenueVnd: 45_000_000,
+    });
+    expect(withOrders.dataCoverageStatus).toBe('complete');
+    expect(withOrders.estimatedGrossRevenueVnd).toBe(36_000_000);
+    expect(withOrders.estimatedNetRevenueVnd).toBe(30_000_000);
+    // Contribution margin = 30M - (16.5M COGS + 1.5M comm/tax + 600k ship + 160k return) = 11.24M
+    expect(withOrders.contributionMarginPreAdsVnd).toBe(11_240_000);
+    expect(withOrders.netProfitAfterAdsVnd).toBe(11_240_000 - 6_419_231);
+    expect(withOrders.poas).toBe(1.75);
+    expect(withOrders.netRoas).toBe(4.67);
+    expect(withOrders.mer).toBe(7.01);
+    expect(withOrders.trueRoiPct).toBeGreaterThan(0);
+
+    // MER must remain null when manualShopTotalRevenueVnd is absent (never aliased to Net ROAS)
+    const noShopRev = computeAdsUnitEconomics(overview, {
+      ...cfg.economics,
+      manualOrdersDatePreset: 'last_7d',
+      manualConfirmedOrders: 12,
+      manualDeliveredOrders: 10,
+      manualShopTotalRevenueVnd: null,
+    });
+    expect(noShopRev.netRoas).not.toBeNull();
+    expect(noShopRev.mer).toBeNull();
+
+    // Window mismatch: manual orders entered for last_7d must NOT be divided by last_30d spend
+    const wrongWindow = computeAdsUnitEconomics(
+      { ...overview, datePreset: 'last_30d' },
+      {
+        ...cfg.economics,
+        manualOrdersDatePreset: 'last_7d',
+        manualConfirmedOrders: 12,
+        manualDeliveredOrders: 10,
+        manualShopTotalRevenueVnd: 45_000_000,
+      },
+    );
+    expect(wrongWindow.dataCoverageStatus).toBe('missing_sales_data');
+    expect(wrongWindow.poas).toBeNull();
+    expect(wrongWindow.mer).toBeNull();
+  });
+
+  it('guards against non-VND reporting currency without FX rate, ARCHIVED campaigns, over-target good tier, and scaling while POAS < 1', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    // Non-VND reporting without FX rate fails closed to insufficient_data and null POAS
+    const usdOverview = {
+      ...overview,
+      reportingCurrency: 'USD',
+      fxRates: undefined,
+    };
+    const usdEval = evaluateCampaignKpi(usdOverview.campaigns[1], usdOverview.pages[1], cfg, {
+      reportingCurrency: 'USD',
+    });
+    expect(usdEval.status).toBe('insufficient_data');
+    expect(computeAdsUnitEconomics(usdOverview, {
+      ...cfg.economics,
+      manualOrdersDatePreset: 'last_7d',
+      manualConfirmedOrders: 10,
+      manualDeliveredOrders: 9,
+    }).poas).toBeNull();
+
+    // Cost/Message at 1.2x target CANNOT reach 'good' even with low frequency & strong page capture
+    const overTargetCamp = {
+      ...overview.campaigns[1],
+      effectiveStatus: 'ACTIVE',
+      costPerMessagingConversation: 60_000, // 1.2x target (50,000)
+    };
+    expect(evaluateCampaignKpi(overTargetCamp, overview.pages[1], cfg).status).toBe('met');
+
+    // ARCHIVED campaign must NOT be proposed as a paused winner
+    const archivedOverview: AdsOverviewPayload = {
+      ...overview,
+      campaigns: overview.campaigns.map((c) => (
+        c.id === '10000002' ? { ...c, effectiveStatus: 'ARCHIVED' } : c
+      )),
+    };
+    const archivedDiag = diagnoseAdsSnapshot(archivedOverview, [], cfg);
+    expect(archivedDiag.draftActions.some((a) => a.id.startsWith('draft-revive-'))).toBe(false);
+
+    // When POAS < 1.0, suppress scale cards even if an active campaign looks cheap per message
+    const unprofitableOverview: AdsOverviewPayload = {
+      ...overview,
+      campaigns: overview.campaigns.map((c) => (
+        c.id === '10000002' ? { ...c, effectiveStatus: 'ACTIVE' } : c
+      )),
+    };
+    const losingCfg = {
+      ...cfg,
+      economics: {
+        ...cfg.economics,
+        avgOrderValueVnd: 1_000_000,
+        manualOrdersDatePreset: 'last_7d' as const,
+        manualConfirmedOrders: 2,
+        manualDeliveredOrders: 2,
+      },
+    };
+    const losingDiag = diagnoseAdsSnapshot(unprofitableOverview, [], losingCfg);
+    expect(losingDiag.accountSummary.economics.poas).toBeLessThan(1.0);
+    expect(losingDiag.draftActions.some((a) => a.category === 'scale')).toBe(false);
+  });
+
+  it('preserves manualOrdersDatePreset when only margin changes and formats non-VND currency honestly in LLM prompt', () => {
+    const prev = {
+      manualOrdersDatePreset: 'last_7d' as const,
+      manualConfirmedOrders: 40,
+      manualDeliveredOrders: 36,
+      manualShopTotalRevenueVnd: null,
+    };
+    // Saving a margin edit while viewing last_30d must NOT relabel 7-day orders as 30-day orders!
+    expect(resolveManualOrdersDatePreset(prev, {
+      manualConfirmedOrders: 40,
+      manualDeliveredOrders: 36,
+      manualShopTotalRevenueVnd: null,
+    }, 'last_30d')).toBe('last_7d');
+
+    // Editing order counts while viewing last_30d binds them to last_30d.
+    expect(resolveManualOrdersDatePreset(prev, {
+      manualConfirmedOrders: 95,
+      manualDeliveredOrders: 88,
+      manualShopTotalRevenueVnd: null,
+    }, 'last_30d')).toBe('last_30d');
+
+    // Clearing all manual inputs resets preset to null.
+    expect(resolveManualOrdersDatePreset(prev, {
+      manualConfirmedOrders: null,
+      manualDeliveredOrders: null,
+      manualShopTotalRevenueVnd: null,
+    }, 'last_30d')).toBeNull();
+
+    // Non-VND LLM prompt must NOT label raw USD spend as VND
+    const overview = buildRealisticOverview();
+    const usdNoFx = { ...overview, reportingCurrency: 'USD', fxRates: undefined };
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const diag = diagnoseAdsSnapshot(usdNoFx, [], cfg);
+    const prompt = buildAdsOptimizerLlmPrompt({
+      userPrompt: 'Phân tích tổng quan',
+      scopeLabel: diag.scopeLabel,
+      overview: usdNoFx,
+      selectedCampaigns: usdNoFx.campaigns,
+      accountSummary: diag.accountSummary,
+      findings: diag.findings,
+      draftActions: diag.draftActions,
+      skillsReferenceBlock: '',
+    });
+    expect(prompt.userMessage).toContain('Tiền tệ báo cáo: USD');
+    expect(prompt.userMessage).toContain('USD');
+    expect(prompt.userMessage).not.toContain('spendVnd');
+  });
+
+  it('enforces Minimum Sample Gate so low-spend VNC campaign is marked insufficient_data instead of false-positive kill', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const vnc = overview.campaigns[2]; // 339k spend, 2 messages, CTR 4.45%
+    const evalVnc = evaluateCampaignKpi(vnc, overview.pages[2], cfg);
+    expect(evalVnc.sampleSufficient).toBe(false);
+    expect(evalVnc.status).toBe('insufficient_data');
+
+    const winner = overview.campaigns[1]; // 1.54M spend, 58 msgs, 26.6k/msg, Page capture 29.3%
+    const evalWinner = evaluateCampaignKpi(winner, overview.pages[1], cfg);
+    expect(evalWinner.sampleSufficient).toBe(true);
+    expect(evalWinner.status).toBe('good');
+  });
+
+  it('diagnoses all 5 layers accurately on the real screenshot scenario with strictly draft_only non-destructive cards', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const result = diagnoseAdsSnapshot(overview, [], cfg);
+
+    expect(result.accountSummary.unattributedLeads).toBe(90);
+    expect(result.accountSummary.unattributedRatioPct).toBe(74.4);
+
+    // Layer 0 detects DATA_GAP
+    expect(result.findings.some((f) => f.layer === 'tracking_attribution' && f.state === 'unknown')).toBe(true);
+    // Layer 1 detects High-CTR + High-Cost paradox on VNC | SLINE 3
+    expect(result.findings.some((f) => f.layer === 'creative_attention' && f.title.includes('CTR cao'))).toBe(true);
+    // Layer 2 detects Paused Winner (TN Đồng ĐL 26.6k/tin) + Active Not Met (Khung Đồng T11)
+    expect(result.findings.some((f) => f.layer === 'auction_targeting' && f.title.includes('Tạm dừng'))).toBe(true);
+    // Layer 3 isolates weak Page funnel (Đông Thờ Hồng Hưng 17.7% < 22%)
+    expect(result.findings.some((f) => f.layer === 'messenger_crm_funnel' && f.state === 'fail')).toBe(true);
+    // Layer 4 flags missing sales data honestly
+    expect(result.findings.some((f) => f.layer === 'sales_profit_poas' && f.state === 'unknown')).toBe(true);
+
+    // All action cards must be strictly read-only drafts and non-destructive
+    expect(result.draftActions.length).toBeGreaterThanOrEqual(3);
+    expect(result.draftActions.every((c) => c.executionMode === 'draft_only')).toBe(true);
+    expect(result.draftActions.some((c) => /xóa vĩnh viễn|delete campaign/i.test(c.proposedChange))).toBe(false);
+  });
+});

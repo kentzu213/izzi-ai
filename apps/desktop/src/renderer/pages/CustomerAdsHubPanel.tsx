@@ -13,15 +13,27 @@ import {
   type UnifiedAdCampaign,
 } from '../../shared/marketing-ads-types';
 import {
+  ADS_KPI_STATUS_META,
+  evaluateAccountKpiSummary,
+  getDefaultAdsOptimizerConfig,
+  type AdsDraftActionCard,
+  type AdsOptimizationAnalysisResult,
+  type AdsOptimizerSkillSummary,
+  type AdsWorkspaceOptimizerConfig,
+} from '../../shared/marketing-ads-optimizer';
+import {
   CloseIcon,
   CostIcon,
   RefreshIcon,
   ResearchIcon,
   SettingsIcon,
   SetupIcon,
+  SparkIcon,
   StatusIcon,
   TrendUpIcon,
 } from '../components/AppIcons';
+import { AdsKpiConfigModal } from './AdsKpiConfigModal';
+import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import '../styles/v2/customer-ads.css';
 
 export interface CustomerAdsHubPanelProps {
@@ -45,7 +57,14 @@ const CHANNEL_TABS: ReadonlyArray<{ id: AdsProvider | 'all'; label: string }> = 
 ];
 
 type CampaignSegment = 'spending' | 'active' | 'all';
-type CampaignHealthFilter = 'all' | 'high_cost' | 'high_frequency' | 'unmapped';
+type CampaignHealthFilter =
+  | 'all'
+  | 'kpi_not_met'
+  | 'kpi_good'
+  | 'kpi_insufficient'
+  | 'high_cost'
+  | 'high_frequency'
+  | 'unmapped';
 type CampaignSortKey = 'spend' | 'messaging' | 'costPerMsg' | 'ctr' | 'frequency';
 type ModalAccountFilter = 'all' | 'enabled' | 'active';
 
@@ -495,17 +514,40 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [campaignPage, setCampaignPage] = useState<number>(1);
 
+  // Phase 1 Ads Optimizer Agent + KPI 3-tier + Unit Economics state (strictly read-only / draft-first).
+  const [optimizerConfig, setOptimizerConfig] = useState<AdsWorkspaceOptimizerConfig>(() =>
+    getDefaultAdsOptimizerConfig('messenger_lead_vn'),
+  );
+  const [optimizerSkills, setOptimizerSkills] = useState<AdsOptimizerSkillSummary[]>([]);
+  const [kpiModalOpen, setKpiModalOpen] = useState<boolean>(false);
+  const [savingKpiConfig, setSavingKpiConfig] = useState<boolean>(false);
+  const [selectedCampaignIds, setSelectedCampaignIds] = useState<string[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerCampaignIds, setDrawerCampaignIds] = useState<string[]>([]);
+  const [analyzingAi, setAnalyzingAi] = useState<boolean>(false);
+  const [analysisResult, setAnalysisResult] = useState<AdsOptimizationAnalysisResult | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [savingLessonId, setSavingLessonId] = useState<string | null>(null);
+  const [savedLessonIds, setSavedLessonIds] = useState<Set<string>>(() => new Set());
+
   const seqRef = useRef(0);
+  const analysisSeqRef = useRef(0);
   const hasOverviewRef = useRef(false);
   const modalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const canManage = role !== 'viewer' && role !== 'editor';
   const canMapCampaignPage = role !== 'viewer';
+  const canAnalyze = role !== 'viewer' && role !== 'reviewer';
 
   useEffect(() => {
     hasOverviewRef.current = overview !== null;
+    if (!overview) return;
+    const validIds = new Set(overview.campaigns.map((c) => c.id));
+    setSelectedCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
+    setDrawerCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [overview]);
 
   useEffect(() => {
+    analysisSeqRef.current += 1;
     setStatus(null);
     setOverview(null);
     setPageOptions([]);
@@ -515,6 +557,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setError(null);
     setNotice(null);
     setModalOpen(false);
+    setKpiModalOpen(false);
+    setDrawerOpen(false);
+    setAnalyzingAi(false);
+    setSelectedCampaignIds([]);
+    setDrawerCampaignIds([]);
+    setAnalysisResult(null);
+    setAnalysisError(null);
+    setSavedLessonIds(new Set());
+    setOptimizerConfig(getDefaultAdsOptimizerConfig('messenger_lead_vn'));
     setShowInactivePages(false);
     setCampaignSegment('spending');
     setHealthFilter('all');
@@ -545,7 +596,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setError(null);
 
     try {
-      const [statusRes, overviewRes, snapshotRes] = await Promise.all([
+      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes] = await Promise.all([
         adsApi.getStatus(),
         adsApi.getOverview({
           datePreset,
@@ -555,11 +606,19 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           refresh: forceRefresh,
         }),
         getCareSnapshotApi()?.getSnapshot().catch(() => null) ?? Promise.resolve(null),
+        adsApi.getOptimizerConfig?.().catch(() => null) ?? Promise.resolve(null),
+        adsApi.listOptimizerSkills?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       if (seq !== seqRef.current) return;
 
       if (statusRes.ok) {
         setStatus(statusRes.status);
+      }
+      if (configRes && configRes.ok) {
+        setOptimizerConfig(configRes.config);
+      }
+      if (skillsRes && skillsRes.ok) {
+        setOptimizerSkills(skillsRes.skills);
       }
       if (overviewRes.ok) {
         setOverview(overviewRes.overview);
@@ -790,6 +849,109 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     return formatOriginalSpendSummary(map, reportingCurrency);
   }, [activePages, reportingCurrency]);
 
+  const saveKpiConfig = useCallback(async (nextConfig: AdsWorkspaceOptimizerConfig) => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.saveOptimizerConfig || !canManage) return;
+    setSavingKpiConfig(true);
+    setError(null);
+    try {
+      const res = await adsApi.saveOptimizerConfig(nextConfig);
+      if (!res.ok) {
+        setError(res.message);
+        return;
+      }
+      setOptimizerConfig(res.config);
+      setKpiModalOpen(false);
+      setAnalysisResult(null);
+      setNotice('Đã lưu cấu hình KPI 3 mức và Hồ sơ Giá vốn.');
+    } catch {
+      setError('Không lưu được cấu hình KPI & Giá vốn. Thử lại sau.');
+    } finally {
+      setSavingKpiConfig(false);
+    }
+  }, [canManage]);
+
+  const openOptimizerFor = useCallback((campaignIds: string[]) => {
+    analysisSeqRef.current += 1;
+    setAnalyzingAi(false);
+    setDrawerCampaignIds(campaignIds);
+    setAnalysisResult(null);
+    setAnalysisError(null);
+    setDrawerOpen(true);
+  }, []);
+
+  const closeOptimizerDrawer = useCallback(() => {
+    analysisSeqRef.current += 1;
+    setAnalyzingAi(false);
+    setDrawerOpen(false);
+  }, []);
+
+  const runOptimizerPrompt = useCallback(async (prompt: string) => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.analyzeWithPrompt || !overview || !canAnalyze) return;
+    const reqSeq = ++analysisSeqRef.current;
+    setAnalyzingAi(true);
+    setAnalysisError(null);
+    try {
+      const res = await adsApi.analyzeWithPrompt({
+        prompt,
+        selectedCampaignIds: drawerCampaignIds,
+        overview,
+        config: optimizerConfig,
+      });
+      if (reqSeq !== analysisSeqRef.current) return;
+      if (!res.ok) {
+        setAnalysisError(res.message);
+        return;
+      }
+      setAnalysisResult(res);
+    } catch {
+      if (reqSeq === analysisSeqRef.current) {
+        setAnalysisError('Không gọi được Trợ lý Tối ưu Quảng cáo. Thử lại sau.');
+      }
+    } finally {
+      if (reqSeq === analysisSeqRef.current) {
+        setAnalyzingAi(false);
+      }
+    }
+  }, [canAnalyze, drawerCampaignIds, optimizerConfig, overview]);
+
+  const saveOptimizerLesson = useCallback(async (card: AdsDraftActionCard) => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.saveOptimizerLesson || !canAnalyze) return;
+    setSavingLessonId(card.id);
+    setAnalysisError(null);
+    try {
+      const res = await adsApi.saveOptimizerLesson({
+        title: card.title,
+        summary: `Quan sát: ${card.observation} | Nguyên nhân: ${card.diagnosis} | Đề xuất: ${card.proposedChange}`,
+        topicKey: `ads-lesson:${card.category}`,
+        kind: card.category === 'tracking' ? 'pitfall' : 'lesson',
+      });
+      if (!res.ok) {
+        setAnalysisError(res.message);
+        return;
+      }
+      setSavedLessonIds((prev) => new Set(prev).add(card.id));
+      setNotice('Đã lưu bài học tối ưu Ads vào Hộp duyệt tri thức (Zero-PII).');
+    } catch {
+      setAnalysisError('Không lưu được bài học tối ưu Ads. Thử lại sau.');
+    } finally {
+      setSavingLessonId(null);
+    }
+  }, [canAnalyze]);
+
+  const toggleCampaignSelected = useCallback((id: string) => {
+    setSelectedCampaignIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }, []);
+
+  const accountKpiSummary = useMemo(
+    () => (overview ? evaluateAccountKpiSummary(overview, optimizerConfig) : null),
+    [optimizerConfig, overview],
+  );
+
   // Campaign filtering, segmentation & sorting.
   const allCampaigns = useMemo(() => overview?.campaigns ?? [], [overview?.campaigns]);
   const spendingCampaignsCount = useMemo(
@@ -806,6 +968,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     const list = allCampaigns.filter((camp) => {
       if (campaignSegment === 'spending' && !isSpendingCampaign(camp)) return false;
       if (campaignSegment === 'active' && camp.effectiveStatus.toUpperCase() !== 'ACTIVE') return false;
+      const kpiStatus = accountKpiSummary?.evaluationsById[camp.id]?.status;
+      if (healthFilter === 'kpi_not_met' && kpiStatus !== 'not_met') return false;
+      if (healthFilter === 'kpi_good' && kpiStatus !== 'good') return false;
+      if (healthFilter === 'kpi_insufficient' && kpiStatus !== 'insufficient_data') return false;
       if (healthFilter === 'high_cost' && camp.health !== 'high_cost') return false;
       if (healthFilter === 'high_frequency' && camp.health !== 'high_frequency') return false;
       if (healthFilter === 'unmapped' && camp.pageId !== null) return false;
@@ -845,7 +1011,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       if (aVal !== bVal) return (aVal - bVal) * factor;
       return a.name.localeCompare(b.name, 'vi');
     });
-  }, [allCampaigns, campaignSearch, campaignSegment, healthFilter, sortDir, sortKey]);
+  }, [accountKpiSummary, allCampaigns, campaignSearch, campaignSegment, healthFilter, sortDir, sortKey]);
 
   const totalCampaignPages = Math.max(1, Math.ceil(filteredCampaigns.length / CAMPAIGN_PAGE_SIZE));
   const safeCampaignPage = Math.min(campaignPage, totalCampaignPages);
@@ -929,6 +1095,26 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               Cập nhật {formatClock(overview.syncedAt)}{overview.cached ? ' (cache)' : ''}
             </span>
           )}
+          <button
+            type="button"
+            className="v2-button v2-button--ghost v2-ads__btn"
+            onClick={() => setKpiModalOpen(true)}
+          >
+            <CostIcon className="v2-ads__btn-icon" />
+            KPI &amp; Giá vốn
+          </button>
+          <button
+            type="button"
+            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--ai"
+            disabled={!overview}
+            onClick={() => openOptimizerFor(selectedCampaignIds)}
+          >
+            <SparkIcon className="v2-ads__btn-icon" />
+            Tối ưu AI
+            {accountKpiSummary && accountKpiSummary.counts.not_met > 0 && (
+              <span className="v2-ads__badge-count">{accountKpiSummary.counts.not_met}</span>
+            )}
+          </button>
           <button
             type="button"
             className="v2-button v2-button--ghost v2-ads__btn"
@@ -1100,7 +1286,51 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </section>
       ) : (
         <>
-          {/* Tier 2: Executive KPI Strip (5 hairline-divided cells) */}
+          {/* Tier 1C: AI KPI Health & Data Blindspot Strip */}
+          {accountKpiSummary && (
+            <div className="v2-ads__ai-strip" role="region" aria-label="Tóm tắt đánh giá KPI và độ phủ dữ liệu">
+              <div className="v2-ads__ai-strip-metrics">
+                <button
+                  type="button"
+                  className="v2-ads__pill v2-ads__pill--danger v2-ads__pill-btn"
+                  onClick={() => { setHealthFilter('kpi_not_met'); setCampaignPage(1); }}
+                >
+                  Chưa đạt: {accountKpiSummary.counts.not_met}
+                </button>
+                <span className="v2-ads__pill v2-ads__pill--warn">
+                  Đạt KPI: {accountKpiSummary.counts.met}
+                </span>
+                <button
+                  type="button"
+                  className="v2-ads__pill v2-ads__pill--good v2-ads__pill-btn"
+                  onClick={() => { setHealthFilter('kpi_good'); setCampaignPage(1); }}
+                >
+                  Tốt (Scale): {accountKpiSummary.counts.good}
+                </button>
+                <span className="v2-ads__pill">
+                  Chưa đủ mẫu: {accountKpiSummary.counts.insufficient_data}
+                </span>
+                <span className="v2-ads__sync-meta">
+                  Độ phủ data: <strong>{accountKpiSummary.dataCoveragePct}%</strong>
+                  {accountKpiSummary.unattributedLeads > 0
+                    ? ` · ${accountKpiSummary.unattributedLeads} SĐT chưa gắn Ads`
+                    : ''}
+                </span>
+              </div>
+              <div className="v2-ads__header-actions">
+                <button
+                  type="button"
+                  className="v2-button v2-button--ghost v2-ads__reset-btn"
+                  onClick={() => openOptimizerFor(selectedCampaignIds)}
+                >
+                  <SparkIcon className="v2-ads__btn-icon" />
+                  Quét 5 tầng &amp; Tối ưu AI
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tier 2: Executive KPI Strip (6 hairline-divided cells) */}
           <div className="v2-ads__kpi-strip" role="region" aria-label="Chỉ số tổng hợp Ads và CRM">
             <article className="v2-ads__kpi-cell">
               <span className="v2-ads__kpi-label">Tổng Chi tiêu ({reportingCurrency})</span>
@@ -1159,6 +1389,25 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               <strong className="v2-ads__kpi-value">{(blended?.crmDeposits ?? 0).toLocaleString('vi-VN')} đơn</strong>
               <span className="v2-ads__kpi-sub">
                 Giá/Cọc: {formatAdsMetricCost(blended?.costPerDeposit ?? null, reportingCurrency)}
+              </span>
+            </article>
+
+            <article className="v2-ads__kpi-cell">
+              <span className="v2-ads__kpi-label">Lợi nhuận / POAS</span>
+              <strong className="v2-ads__kpi-value">
+                {accountKpiSummary?.economics.poas !== null && accountKpiSummary?.economics.poas !== undefined
+                  ? `${accountKpiSummary.economics.poas.toFixed(2)}x`
+                  : 'Thiếu đơn'}
+              </strong>
+              <span className="v2-ads__kpi-sub">
+                Hòa vốn ROAS: {accountKpiSummary?.economics.breakEvenRoas !== null && accountKpiSummary?.economics.breakEvenRoas !== undefined
+                  ? `${accountKpiSummary.economics.breakEvenRoas}x`
+                  : '-'}
+              </span>
+              <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">
+                {accountKpiSummary?.economics.netProfitAfterAdsVnd !== null && accountKpiSummary?.economics.netProfitAfterAdsVnd !== undefined
+                  ? `Lãi ròng: ${formatAdsCurrency(accountKpiSummary.economics.netProfitAfterAdsVnd, reportingCurrency)}`
+                  : 'Nhập KPI & Giá vốn'}
               </span>
             </article>
           </div>
@@ -1348,6 +1597,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                   {(
                     [
                       ['all', 'Tất cả'],
+                      ['kpi_not_met', 'Chưa đạt KPI'],
+                      ['kpi_good', 'Tốt (Scale)'],
+                      ['kpi_insufficient', 'Chưa đủ mẫu'],
                       ['high_cost', 'Giá cao'],
                       ['high_frequency', 'Tần suất cao'],
                       ['unmapped', 'Chưa gán Page'],
@@ -1407,10 +1659,49 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </div>
             ) : (
               <>
+                {selectedCampaignIds.length > 0 && (
+                  <div className="v2-ads__bulk-bar" role="region" aria-label="Hành động trên chiến dịch đã chọn">
+                    <span>Đã chọn <strong>{selectedCampaignIds.length}</strong> chiến dịch</span>
+                    <div className="v2-ads__header-actions">
+                      <button
+                        type="button"
+                        className="v2-button v2-button--primary v2-ads__reset-btn"
+                        onClick={() => openOptimizerFor(selectedCampaignIds)}
+                      >
+                        <SparkIcon className="v2-ads__btn-icon" />
+                        1-Prompt Tối ưu AI ({selectedCampaignIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        className="v2-button v2-button--ghost v2-ads__reset-btn"
+                        onClick={() => setSelectedCampaignIds([])}
+                      >
+                        Bỏ chọn
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="v2-ads__table-wrap">
                   <table className="v2-ads__table">
                     <thead>
                       <tr>
+                        <th className="v2-ads__col-check">
+                          <input
+                            type="checkbox"
+                            aria-label="Chọn tất cả chiến dịch trên trang này"
+                            checked={pagedCampaigns.length > 0 && pagedCampaigns.every((c) => selectedCampaignIds.includes(c.id))}
+                            onChange={(e) => {
+                              const checked = e.currentTarget.checked;
+                              const ids = pagedCampaigns.map((c) => c.id);
+                              setSelectedCampaignIds((prev) => (
+                                checked
+                                  ? Array.from(new Set([...prev, ...ids]))
+                                  : prev.filter((id) => !ids.includes(id))
+                              ));
+                            }}
+                          />
+                        </th>
                         <th className="v2-ads__col-sticky">Chiến dịch</th>
                         <th>Page đối soát</th>
                         <th>Trạng thái</th>
@@ -1454,12 +1745,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             Tần suất {sortKey === 'frequency' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
-                        <th>Sức khỏe</th>
+                        <th>Đánh giá KPI</th>
+                        <th>Tối ưu AI</th>
                       </tr>
                     </thead>
                     <tbody>
                       {pagedCampaigns.map((camp) => {
                         const health = ADS_HEALTH_META[camp.health];
+                        const kpiEval = accountKpiSummary?.evaluationsById[camp.id];
+                        const kpiMeta = kpiEval ? ADS_KPI_STATUS_META[kpiEval.status] : health;
                         const statusMeta = formatCampaignEffectiveStatus(camp.effectiveStatus);
                         const campOriginCurrency = camp.currency ?? accountCurrencyById.get(camp.adAccountId) ?? reportingCurrency;
                         const isForeignCurrency = campOriginCurrency.toUpperCase() !== reportingCurrency.toUpperCase();
@@ -1468,9 +1762,18 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           isForeignCurrency
                           && camp.originalCostPerMessagingConversation !== undefined
                           && camp.originalCostPerMessagingConversation !== null;
+                        const isChecked = selectedCampaignIds.includes(camp.id);
 
                         return (
-                          <tr key={camp.id}>
+                          <tr key={camp.id} className={isChecked ? 'is-selected' : undefined}>
+                            <td className="v2-ads__col-check">
+                              <input
+                                type="checkbox"
+                                aria-label={`Chọn chiến dịch ${camp.name}`}
+                                checked={isChecked}
+                                onChange={() => toggleCampaignSelected(camp.id)}
+                              />
+                            </td>
                             <td className="v2-ads__col-sticky">
                               <div className="v2-ads__camp-name">
                                 <strong title={camp.name}>{camp.name}</strong>
@@ -1518,9 +1821,22 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             <td className="is-num">{camp.ctr.toFixed(2)}%</td>
                             <td className="is-num">{camp.frequency.toFixed(2)}</td>
                             <td>
-                              <span className={`v2-ads__pill ${health.tone !== 'neutral' ? `v2-ads__pill--${health.tone}` : ''}`}>
-                                {health.label}
+                              <span
+                                className={`v2-ads__pill ${kpiMeta.tone !== 'neutral' ? `v2-ads__pill--${kpiMeta.tone}` : ''}`}
+                                title={kpiEval?.reasons.join(' | ') || health.label}
+                              >
+                                {kpiMeta.label}
                               </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="v2-button v2-button--ghost v2-ads__row-ai-btn"
+                                onClick={() => openOptimizerFor([camp.id])}
+                              >
+                                <SparkIcon className="v2-ads__btn-icon" />
+                                Tối ưu
+                              </button>
                             </td>
                           </tr>
                         );
@@ -1528,6 +1844,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                     </tbody>
                     <tfoot>
                       <tr>
+                        <td />
                         <td className="v2-ads__col-sticky">
                           <strong>Tổng ({filteredCampaigns.length} chiến dịch)</strong>
                         </td>
@@ -1547,7 +1864,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         <td className="is-num">
                           <strong>{campaignTotals.avgFreq.toFixed(2)}</strong>
                         </td>
-                        <td />
+                        <td colSpan={2} />
                       </tr>
                     </tfoot>
                   </table>
@@ -1739,6 +2056,35 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           </div>
         </div>
       )}
+      <AdsKpiConfigModal
+        open={kpiModalOpen}
+        canManage={canManage}
+        saving={savingKpiConfig}
+        activeDatePreset={datePreset}
+        config={optimizerConfig}
+        overview={overview}
+        onClose={() => setKpiModalOpen(false)}
+        onSave={saveKpiConfig}
+      />
+
+      <AdsOptimizerDrawer
+        open={drawerOpen}
+        suppressEscape={kpiModalOpen}
+        canAnalyze={canAnalyze}
+        overview={overview}
+        selectedCampaignIds={drawerCampaignIds}
+        config={optimizerConfig}
+        skills={optimizerSkills}
+        analyzing={analyzingAi}
+        analysisResult={analysisResult}
+        analysisError={analysisError}
+        savingLessonId={savingLessonId}
+        savedLessonIds={savedLessonIds}
+        onClose={closeOptimizerDrawer}
+        onRunPrompt={runOptimizerPrompt}
+        onSaveLesson={saveOptimizerLesson}
+        onOpenKpiConfig={() => setKpiModalOpen(true)}
+      />
     </section>
   );
 }

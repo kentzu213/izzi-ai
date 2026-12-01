@@ -2,3 +2,7 @@
 apps/desktop/resources/customer-marketing-skills/LICENSE -text
 apps/desktop/resources/customer-marketing-skills/registry.json -text
 apps/desktop/resources/customer-marketing-skills/skills/**/SKILL.md -text
+apps/desktop/resources/ads-optimizer-skills/LICENSE -text
+apps/desktop/resources/ads-optimizer-skills/NOTICE.txt -text
+apps/desktop/resources/ads-optimizer-skills/registry.json -text
+apps/desktop/resources/ads-optimizer-skills/skills/**/SKILL.md -text

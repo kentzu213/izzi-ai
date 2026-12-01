@@ -182,10 +182,10 @@
   background: color-mix(in srgb, var(--v2-text-primary) 10%, transparent);
 }
 
-/* Tier 2: Executive KPI Strip (1 container, 5 hairline-divided cells) */
+/* Tier 2: Executive KPI Strip (1 container, 6 hairline-divided cells) */
 .izzi-v2 .v2-ads__kpi-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   border: 1px solid var(--v2-border-default);
   border-radius: var(--v2-radius-card);
   background: var(--v2-bg-panel);
@@ -805,11 +805,11 @@
   clip: rect(0, 0, 0, 0);
 }
 
-/* Modal */
+/* Modal (z-index > drawer so KPI Config modal opened from inside Drawer always sits on top) */
 .izzi-v2 .v2-ads__modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 75;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -981,5 +981,426 @@
 
   .izzi-v2 .v2-ads__page-table tbody tr {
     transition: none;
+  }
+}
+
+/* Phase 1: AI KPI Health Strip, Bulk Bar, KPI Config Modal & Optimizer Slide-Over Drawer */
+.izzi-v2 .v2-ads__btn--ai {
+  border-color: color-mix(in srgb, var(--v2-brand-primary) 42%, transparent);
+  color: var(--v2-text-primary);
+}
+
+.izzi-v2 .v2-ads__badge-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--v2-radius-pill);
+  background: var(--v2-danger);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.izzi-v2 .v2-ads__ai-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border: 1px solid color-mix(in srgb, var(--v2-brand-primary) 28%, var(--v2-border-default));
+  border-radius: var(--v2-radius-card);
+  background: color-mix(in srgb, var(--v2-brand-primary) 6%, var(--v2-bg-panel));
+}
+
+.izzi-v2 .v2-ads__ai-strip-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.izzi-v2 .v2-ads__pill-btn {
+  cursor: pointer;
+}
+
+.izzi-v2 .v2-ads__bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--v2-brand-primary) 42%, transparent);
+  border-radius: var(--v2-radius-control);
+  background: color-mix(in srgb, var(--v2-brand-primary) 12%, var(--v2-bg-canvas));
+  font-size: 12px;
+}
+
+.izzi-v2 .v2-ads__col-check {
+  width: 32px;
+  text-align: center;
+}
+
+.izzi-v2 .v2-ads__table tbody tr.is-selected {
+  background: color-mix(in srgb, var(--v2-brand-primary) 9%, transparent);
+}
+
+.izzi-v2 .v2-ads__row-ai-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.izzi-v2 .v2-ads__modal--wide {
+  width: min(860px, 100%);
+}
+
+.izzi-v2 .v2-ads__config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.izzi-v2 .v2-ads__config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__config-heading {
+  margin: 0;
+  color: var(--v2-text-primary);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.izzi-v2 .v2-ads__preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  text-align: left;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+  color: var(--v2-text-primary);
+  cursor: pointer;
+}
+
+.izzi-v2 .v2-ads__preset-card.is-active {
+  border-color: color-mix(in srgb, var(--v2-brand-primary) 60%, transparent);
+  background: color-mix(in srgb, var(--v2-brand-primary) 13%, var(--v2-bg-canvas));
+}
+
+.izzi-v2 .v2-ads__preset-card strong {
+  font-size: 12.5px;
+}
+
+.izzi-v2 .v2-ads__preset-card span {
+  color: var(--v2-text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.izzi-v2 .v2-ads__config-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.izzi-v2 .v2-ads__form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--v2-text-secondary);
+}
+
+.izzi-v2 .v2-ads__field input {
+  height: 32px;
+  padding: 4px 9px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+  color: var(--v2-text-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.izzi-v2 .v2-ads__econ-preview {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--v2-info) 35%, transparent);
+  border-radius: var(--v2-radius-control);
+  background: color-mix(in srgb, var(--v2-info) 10%, var(--v2-bg-canvas));
+  font-size: 12px;
+}
+
+.izzi-v2 .v2-ads__econ-preview div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.izzi-v2 .v2-ads__econ-preview span {
+  color: var(--v2-text-secondary);
+  font-size: 11.5px;
+}
+
+/* Right Slide-Over Optimizer Drawer */
+.izzi-v2 .v2-ads__drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(8, 10, 14, 0.64);
+}
+
+.izzi-v2 .v2-ads__drawer {
+  width: min(520px, 100%);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--v2-border-default);
+  background: var(--v2-bg-panel);
+  overflow: hidden;
+}
+
+.izzi-v2 .v2-ads__drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--v2-border-default);
+}
+
+.izzi-v2 .v2-ads__drawer-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.izzi-v2 .v2-ads__drawer-head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 15.5px;
+  color: var(--v2-text-primary);
+}
+
+.izzi-v2 .v2-ads__drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.izzi-v2 .v2-ads__drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__drawer-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--v2-brand-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.izzi-v2 .v2-ads__skill-chips,
+.izzi-v2 .v2-ads__prompt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.izzi-v2 .v2-ads__prompt-chip {
+  height: auto;
+  padding: 5px 10px;
+  text-align: left;
+  line-height: 1.3;
+}
+
+.izzi-v2 .v2-ads__coverage-box {
+  padding: 10px 12px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+}
+
+.izzi-v2 .v2-ads__coverage-bar {
+  height: 6px;
+  border-radius: var(--v2-radius-pill);
+  background: color-mix(in srgb, var(--v2-text-primary) 10%, transparent);
+  overflow: hidden;
+}
+
+.izzi-v2 .v2-ads__coverage-fill {
+  height: 100%;
+  background: var(--v2-brand-primary);
+  border-radius: var(--v2-radius-pill);
+}
+
+.izzi-v2 .v2-ads__coverage-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  color: var(--v2-text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.izzi-v2 .v2-ads__prompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__prompt-input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+  color: var(--v2-text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+}
+
+.izzi-v2 .v2-ads__prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__ai-card {
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--v2-brand-primary) 40%, transparent);
+  border-radius: var(--v2-radius-control);
+  background: color-mix(in srgb, var(--v2-brand-primary) 8%, var(--v2-bg-canvas));
+}
+
+.izzi-v2 .v2-ads__ai-text {
+  white-space: pre-wrap;
+  color: var(--v2-text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.izzi-v2 .v2-ads__cards-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.izzi-v2 .v2-ads__action-card,
+.izzi-v2 .v2-ads__finding-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+}
+
+.izzi-v2 .v2-ads__action-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.izzi-v2 .v2-ads__action-card-head small {
+  color: var(--v2-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.izzi-v2 .v2-ads__action-title,
+.izzi-v2 .v2-ads__finding-title {
+  margin: 0;
+  color: var(--v2-text-primary);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.izzi-v2 .v2-ads__action-line {
+  margin: 0;
+  color: var(--v2-text-secondary);
+  font-size: 12px;
+  line-height: 1.42;
+}
+
+.izzi-v2 .v2-ads__action-line strong {
+  color: var(--v2-text-primary);
+}
+
+.izzi-v2 .v2-ads__action-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--v2-border-default) 70%, transparent);
+}
+
+.izzi-v2 .v2-ads__action-card-foot small {
+  color: var(--v2-text-secondary);
+  font-size: 11px;
+  flex: 1 1 200px;
+}
+
+@media (max-width: 900px) {
+  .izzi-v2 .v2-ads__preset-grid,
+  .izzi-v2 .v2-ads__config-columns {
+    grid-template-columns: 1fr;
   }
 }

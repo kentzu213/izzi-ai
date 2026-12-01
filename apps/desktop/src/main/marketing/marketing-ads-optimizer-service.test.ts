@@ -1,0 +1,275 @@
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
+import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
+import { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
+
+const WORKSPACE = '11111111-1111-4111-8111-111111111111';
+const BUNDLED_SKILLS_ROOT = join(__dirname, '..', '..', '..', 'resources', 'ads-optimizer-skills');
+
+function makeOverview(workspaceId = WORKSPACE): AdsOverviewPayload {
+  return {
+    workspaceId,
+    datePreset: 'last_7d',
+    platform: 'facebook_ads',
+    accountId: null,
+    pageId: null,
+    reportingCurrency: 'VND',
+    syncedAt: '2026-12-01T09:00:00.000Z',
+    cached: false,
+    connectedProviders: ['facebook_ads'],
+    blended: {
+      spend: 2_000_000,
+      impressions: 12_000,
+      clicks: 300,
+      reach: 7_500,
+      ctr: 2.5,
+      cpc: 6_667,
+      cpm: 166_667,
+      messagingConversations: 30,
+      costPerMessagingConversation: 66_667,
+      crmPhoneLeads: 15,
+      costPerPhoneLead: 133_333,
+      phoneCaptureRate: 50,
+      attributedCrmPhoneLeads: 6,
+      unattributedCrmPhoneLeads: 9,
+      attributedCostPerPhoneLead: 333_333,
+      attributedPhoneCaptureRate: 20,
+      crmDeposits: 0,
+      costPerDeposit: null,
+    },
+    channels: [],
+    accounts: [],
+    pages: [],
+    campaigns: [
+      {
+        id: '123456789',
+        adAccountId: 'act_11111',
+        adAccountName: 'TKQC 1',
+        provider: 'facebook_ads',
+        name: 'Camp Test 1',
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 500_000,
+        lifetimeBudget: null,
+        pageId: null,
+        pageName: null,
+        spend: 2_000_000,
+        impressions: 12_000,
+        clicks: 300,
+        reach: 7_500,
+        ctr: 2.5,
+        cpc: 6_667,
+        cpm: 166_667,
+        frequency: 3.2,
+        messagingConversations: 30,
+        costPerMessagingConversation: 66_667,
+        health: 'high_frequency',
+        healthReasons: ['high_frequency'],
+      },
+    ],
+    daily: [],
+  };
+}
+
+function makeMemorySettings() {
+  const store = new Map<string, string>();
+  return {
+    getSetting: (k: string) => store.get(k) ?? null,
+    setSetting: (k: string, v: string) => { store.set(k, v); },
+  };
+}
+
+describe('MarketingAdsOptimizerService', () => {
+  it('enforces RBAC for config saves and persists validated workspace config', async () => {
+    const settingsStore = makeMemorySettings();
+    const knowledgeStore = { capture: vi.fn(() => ({ id: 'rec-1' })) };
+    const chat = vi.fn();
+
+    const editorService = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'editor' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: knowledgeStore as never,
+      chat,
+    });
+    const cfg = getDefaultAdsOptimizerConfig('messenger_cod_deposit');
+    expect(await editorService.saveConfig(cfg)).toMatchObject({ ok: false, error: 'forbidden' });
+
+    const ownerService = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: knowledgeStore as never,
+      chat,
+      now: () => Date.parse('2026-12-01T10:00:00.000Z'),
+    });
+    const saved = await ownerService.saveConfig(cfg);
+    expect(saved.ok).toBe(true);
+    const loaded = await ownerService.getConfig();
+    expect(loaded).toMatchObject({
+      ok: true,
+      config: { presetId: 'messenger_cod_deposit', updatedAt: '2026-12-01T10:00:00.000Z' },
+    });
+
+    const skillsRes = await ownerService.listSkills();
+    expect(skillsRes.ok).toBe(true);
+    if (skillsRes.ok) {
+      expect(skillsRes.skills).toHaveLength(4);
+    }
+  });
+
+  it('blocks PII in prompts/lessons, enforces workspace match, and degrades cleanly to deterministic mode on HTTP 402', async () => {
+    const settingsStore = makeMemorySettings();
+    const capture = vi.fn(() => ({ id: 'rec-ads-1' }));
+    const onKnowledgeMutated = vi.fn();
+    const chat = vi.fn(async () => ({ reply: '', error: 'HTTP 402 insufficient quota' }));
+
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture } as never,
+      chat,
+      onKnowledgeMutated,
+    });
+
+    // Block raw phone in prompt
+    const piiPrompt = await service.analyzeWithPrompt({
+      prompt: 'Kiểm tra khách 0912345678 trong camp này',
+      selectedCampaignIds: ['123456789'],
+      overview: makeOverview(),
+    });
+    expect(piiPrompt).toMatchObject({ ok: false, error: 'pii_blocked' });
+    expect(chat).not.toHaveBeenCalled();
+
+    // Block cross-workspace overview injection
+    const crossWs = await service.analyzeWithPrompt({
+      prompt: 'Phân tích tần suất cao',
+      selectedCampaignIds: ['123456789'],
+      overview: makeOverview('22222222-2222-4222-8222-222222222222'),
+    });
+    expect(crossWs).toMatchObject({ ok: false, error: 'invalid_input' });
+
+    // Graceful 402 deterministic fallback
+    const fallbackRes = await service.analyzeWithPrompt({
+      prompt: 'Tại sao tần suất cao và giá tin đắt?',
+      selectedCampaignIds: ['123456789'],
+      overview: makeOverview(),
+    });
+    expect(fallbackRes.ok).toBe(true);
+    if (fallbackRes.ok) {
+      expect(fallbackRes.fallbackUsed).toBe(true);
+      expect(fallbackRes.mode).toBe('read_only_draft');
+      expect(fallbackRes.skillsUsed.length).toBeGreaterThan(0);
+      expect(fallbackRes.draftActions.length).toBeGreaterThan(0);
+    }
+
+    // Block PII in saved lesson
+    expect(await service.saveLesson({
+      title: 'Khách 0987654321 bom hàng',
+      summary: 'Không chạy lại camp này cho khách 0987654321.',
+    })).toMatchObject({ ok: false, error: 'pii_blocked' });
+    expect(capture).not.toHaveBeenCalled();
+
+    // Accept anonymized Zero-PII lesson
+    const savedLesson = await service.saveLesson({
+      title: 'Tần suất > 3.0 cần xoay 3 hook mới',
+      summary: 'Giữ nguyên mẫu cũ ở trạng thái PAUSED và bổ sung 3 biến thể hook mới trước khi giảm ngân sách.',
+      topicKey: 'ads-lesson:creative',
+    });
+    expect(savedLesson).toEqual({ ok: true, recordId: 'rec-ads-1' });
+    expect(onKnowledgeMutated).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({
+      evidence: 'derived',
+      confidence: 0.7,
+    }));
+  });
+
+  it('blocks viewer/reviewer from analysis, handles successful AI synthesis, and fails closed if identity changes mid-call', async () => {
+    const settingsStore = makeMemorySettings();
+    const knowledgeStore = { capture: vi.fn(() => ({ id: 'rec-2' })) };
+
+    // Viewer and reviewer blocked
+    for (const role of ['viewer', 'reviewer'] as const) {
+      const restricted = new MarketingAdsOptimizerService({
+        resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role }),
+        currentIdentityId: () => 'u1',
+        settingsStore,
+        skillsRoot: BUNDLED_SKILLS_ROOT,
+        knowledgeStore: knowledgeStore as never,
+        chat: vi.fn(),
+      });
+      expect(await restricted.analyzeWithPrompt({
+        prompt: 'Phân tích chiến dịch này',
+        selectedCampaignIds: ['123456789'],
+        overview: makeOverview(),
+      })).toMatchObject({ ok: false, error: 'forbidden' });
+    }
+
+    // Successful AI synthesis path sanitizes em-dashes and never sets fallbackUsed
+    const okService = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: knowledgeStore as never,
+      chat: vi.fn(async () => ({
+        reply: 'Kết luận nhanh — Tần suất đạt 3.2 vượt ngưỡng, cần xoay 3 hook mới ở trạng thái PAUSED.',
+      })),
+    });
+    const okRes = await okService.analyzeWithPrompt({
+      prompt: 'Kiểm tra creative fatigue',
+      selectedCampaignIds: ['123456789'],
+      overview: makeOverview(),
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.fallbackUsed).toBe(false);
+      expect(okRes.aiSynthesis).toContain('Kết luận nhanh - Tần suất');
+      expect(okRes.aiSynthesis).not.toContain('—');
+    }
+
+    // Post-await identity change fails closed instead of leaking cross-user reply
+    let activeUser = 'u1';
+    const raceService = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: activeUser, workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => activeUser,
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: knowledgeStore as never,
+      chat: vi.fn(async () => {
+        activeUser = 'u2';
+        return { reply: 'Phân tích của tài khoản cũ không được phép trả về cho u2.' };
+      }),
+    });
+    const raceRes = await raceService.analyzeWithPrompt({
+      prompt: 'Phân tích tổng quan',
+      selectedCampaignIds: ['123456789'],
+      overview: makeOverview(),
+    });
+    expect(raceRes).toMatchObject({ ok: false, error: 'auth' });
+
+    // Storage write error on saveConfig returns bounded unavailable without leaking raw error
+    const failingStoreService = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore: {
+        getSetting: () => null,
+        setSetting: () => { throw new Error('SQLITE_FULL internal detail'); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: knowledgeStore as never,
+      chat: vi.fn(),
+    });
+    const saveErr = await failingStoreService.saveConfig(getDefaultAdsOptimizerConfig('messenger_lead_vn'));
+    expect(saveErr).toMatchObject({ ok: false, error: 'unavailable' });
+    if (!saveErr.ok) {
+      expect(saveErr.message).not.toContain('SQLITE_FULL');
+    }
+  });
+});

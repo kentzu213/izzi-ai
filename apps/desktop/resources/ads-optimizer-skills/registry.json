@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/AgriciDaniel/claude-ads",
+    "revision": "fc3908e786c318776df89a3a098333da377364be",
+    "license": "MIT",
+    "licenseFile": "LICENSE",
+    "licenseSha256": "6c5d85fdf991602534a4542ea46e5f93ac15fc246ca5023cced6b8553bfcdc10"
+  },
+  "skills": [
+    {
+      "id": "meta-ads-audit",
+      "version": "1.0.0",
+      "layer": "audit",
+      "relativePath": "skills/meta-ads-audit/SKILL.md",
+      "sha256": "85ebb87f2030d3e723b809b12c4ae0507060df41d6150230a89de69709d3ce52",
+      "matchTerms": [
+        "audit",
+        "meta ads",
+        "facebook ads",
+        "ctr",
+        "cpm",
+        "frequency",
+        "tần suất",
+        "học máy",
+        "learning",
+        "chẩn đoán",
+        "giá cao"
+      ],
+      "promptCharacterLimit": 8000
+    },
+    {
+      "id": "vn-messenger-pancake",
+      "version": "1.1.0",
+      "layer": "attribution",
+      "relativePath": "skills/vn-messenger-pancake/SKILL.md",
+      "sha256": "3d4f2dbca5114bbff2ab8abfc0bf569ee2c5afa3ebe35711b2c758e6c48c9b01",
+      "matchTerms": [
+        "messenger",
+        "pancake",
+        "pos",
+        "sđt",
+        "crm",
+        "page",
+        "đối soát",
+        "capi",
+        "cọc",
+        "chốt",
+        "cod",
+        "hoàn hàng",
+        "tỷ lệ ra sđt"
+      ],
+      "promptCharacterLimit": 8000
+    },
+    {
+      "id": "ads-unit-economics",
+      "version": "1.0.0",
+      "layer": "economics",
+      "relativePath": "skills/ads-unit-economics/SKILL.md",
+      "sha256": "26e8890e6c7a50d2675f35181c3efa1809d1262587b2a955ada2bfab82e213b3",
+      "matchTerms": [
+        "roas",
+        "poas",
+        "roi",
+        "mer",
+        "lợi nhuận",
+        "giá vốn",
+        "cogs",
+        "hòa vốn",
+        "break-even",
+        "chi phí",
+        "biên lợi nhuận"
+      ],
+      "promptCharacterLimit": 8000
+    },
+    {
+      "id": "ads-optimize-creative",
+      "version": "1.0.0",
+      "layer": "optimize",
+      "relativePath": "skills/ads-optimize-creative/SKILL.md",
+      "sha256": "ea7f2944493dadd5d87e184927cbc801ca8a5067098f6d1637931183278dda58",
+      "matchTerms": [
+        "tối ưu",
+        "optimize",
+        "scale",
+        "nhân bản",
+        "ngân sách",
+        "budget",
+        "creative",
+        "hook",
+        "fatigue",
+        "mỏi",
+        "viết lại",
+        "kịch bản"
+      ],
+      "promptCharacterLimit": 8000
+    }
+  ]
+}

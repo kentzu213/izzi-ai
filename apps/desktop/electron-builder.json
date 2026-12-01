@@ -37,6 +37,10 @@
     {
       "from": "resources/customer-marketing-skills",
       "to": "customer-marketing-skills"
+    },
+    {
+      "from": "resources/ads-optimizer-skills",
+      "to": "ads-optimizer-skills"
     }
   ],
 

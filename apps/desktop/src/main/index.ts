@@ -119,6 +119,8 @@ import { AgentProfileS3Coordinator } from './agents/memory/agent-profile-s3';
 import { MarketingAdsClient } from './marketing/marketing-ads-client';
 import { MarketingAdsService } from './marketing/marketing-ads-service';
 import { MarketingAdsOAuthCoordinator } from './marketing/marketing-ads-oauth';
+import { MarketingAdsOptimizerService } from './marketing/marketing-ads-optimizer-service';
+import { resolveAdsOptimizerSkillsRoot } from './marketing/marketing-ads-skills';
 import { registerMarketingAdsIpc } from './marketing/marketing-ads-ipc';
 import { CustomerMarketingService } from './customer-marketing/customer-marketing-service';
 import { MarketingScheduler } from './customer-marketing/marketing-scheduler';
@@ -1095,7 +1097,24 @@ function setupIPC() {
     },
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
   });
-  registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth);
+  const marketingAdsOptimizerService = new MarketingAdsOptimizerService({
+    resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
+    currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    settingsStore: dbManager,
+    skillsRoot: resolveAdsOptimizerSkillsRoot({
+      isPackaged: app.isPackaged,
+      appPath: app.getAppPath(),
+      resourcesPath: process.resourcesPath,
+    }),
+    knowledgeStore,
+    chat: (payload, signal) => izziAgent.chat(payload, undefined, { signal }),
+    onKnowledgeMutated: () => {
+      recallProvider.invalidate();
+      vaultSyncEngine?.projectLocalKnowledgeNow();
+      void vaultSyncEngine?.syncNow();
+    },
+  });
+  registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService);
   registerAgentProfileIpc(agentProfileService);
   // Care → MyGraph: three count-only nodes, written only when they change; the Director reads them back
   // from the synced node list, so the Care block costs no request at planning time.

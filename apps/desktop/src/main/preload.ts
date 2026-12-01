@@ -12,6 +12,14 @@ import type {
   MarketingAdsStatusResult,
 } from '../shared/marketing-ads-types';
 import type {
+  AdsOptimizationAnalysisResult,
+  AdsOptimizerConfigResult,
+  AdsOptimizerFailure,
+  AdsOptimizerSkillSummary,
+  AdsPromptAnalysisInput,
+  AdsWorkspaceOptimizerConfig,
+} from '../shared/marketing-ads-optimizer';
+import type {
   AgentBootstrapPayload,
   AgentMemory,
   AgentRun,
@@ -796,6 +804,21 @@ const electronAPI = {
       ipcRenderer.on('marketingAds:oauthEvent', handler);
       return () => { ipcRenderer.removeListener('marketingAds:oauthEvent', handler); };
     },
+    getOptimizerConfig: (): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:getOptimizerConfig'),
+    saveOptimizerConfig: (input: AdsWorkspaceOptimizerConfig): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:saveOptimizerConfig', input),
+    listOptimizerSkills: (): Promise<{ ok: true; skills: AdsOptimizerSkillSummary[] } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:listOptimizerSkills'),
+    analyzeWithPrompt: (input: AdsPromptAnalysisInput): Promise<AdsOptimizationAnalysisResult | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:analyzeWithPrompt', input),
+    saveOptimizerLesson: (input: {
+      title: string;
+      summary: string;
+      topicKey?: string;
+      kind?: 'lesson' | 'procedure' | 'pitfall';
+    }): Promise<{ ok: true; recordId: string } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:saveOptimizerLesson', input),
   },
   // Agent profiles (MyGraph agent memory, S2): distilled on request, used only after the owner approves.
   agentProfiles: {
