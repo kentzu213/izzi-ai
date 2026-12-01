@@ -14,9 +14,12 @@ import {
   sortAdAccountsForModal,
   splitActivePages,
 } from './CustomerAdsHubPanel';
+import { AdsAiCommandView } from './AdsAiCommandView';
+import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
 
 describe('CustomerAdsHubPanel', () => {
-  it('renders the redesigned command header, channel filters and connect CTA without em-dashes', () => {
+  it('renders the AI-first command header, 3 sub-views, compact filters and connect CTA without em-dashes', () => {
     const html = renderToStaticMarkup(
       createElement(CustomerAdsHubPanel, {
         workspaceId: '11111111-1111-4111-8111-111111111111',
@@ -26,9 +29,9 @@ describe('CustomerAdsHubPanel', () => {
 
     expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
     expect(html).toContain('Chỉ đọc');
-    expect(html).toContain('KPI &amp; Giá vốn');
-    expect(html).toContain('Tối ưu AI');
-    expect(html).toContain('Tất cả');
+    expect(html).toContain('Hôm nay &amp; AI');
+    expect(html).toContain('Chiến dịch &amp; Page');
+    expect(html).toContain('Mục tiêu 15% &amp; Lịch');
     expect(html).toContain('Facebook Ads');
     expect(html).toContain('YouTube Ads');
     expect(html).toContain('TikTok Ads');
@@ -36,6 +39,104 @@ describe('CustomerAdsHubPanel', () => {
     expect(html).toContain('Tất cả TKQC');
     expect(html).toContain('Tất cả Page');
     expect(html).not.toContain('—');
+  });
+
+  it('renders AdsAiCommandView and AdsGoalsScheduleView with Cách B 15% MKT formula and zero em-dashes', () => {
+    const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const cfg = {
+      ...baseCfg,
+      economics: {
+        ...baseCfg.economics,
+        avgOrderValueVnd: 5_000_000,
+        phoneCloseRatePct: 20,
+        targetMarketingCostPct: 15,
+        useCirPhoneCap: true,
+      },
+    };
+    const sampleOverview = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d' as const,
+      platform: 'facebook_ads' as const,
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      fxRates: { USD: 25450 },
+      hasMixedCurrencies: true,
+      syncedAt: '2026-12-01T10:00:00.000Z',
+      cached: false,
+      connectedProviders: ['facebook_ads' as const],
+      blended: {
+        spend: 6_419_231,
+        impressions: 44_569,
+        clicks: 1_012,
+        reach: 25_000,
+        ctr: 2.27,
+        cpc: 6_343,
+        cpm: 143_984,
+        messagingConversations: 139,
+        costPerMessagingConversation: 46_182,
+        crmPhoneLeads: 121,
+        costPerPhoneLead: 53_051,
+        phoneCaptureRate: 87.1,
+        attributedCrmPhoneLeads: 31,
+        unattributedCrmPhoneLeads: 90,
+        attributedCostPerPhoneLead: 207_072,
+        attributedPhoneCaptureRate: 22.3,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [],
+      pages: [],
+      campaigns: [],
+      daily: [],
+    };
+
+    const aiHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: sampleOverview,
+        config: cfg,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onRunInlinePrompt: async () => undefined,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(aiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
+    expect(aiHtml).toContain('22.3%');
+    expect(aiHtml).toContain('Mục tiêu KPI (Mốc MKT 15%)');
+    expect(aiHtml).toContain('150.000');
+    expect(aiHtml).toContain('42.794.873');
+    expect(aiHtml).not.toContain('—');
+
+    const goalsHtml = renderToStaticMarkup(
+      createElement(AdsGoalsScheduleView, {
+        config: cfg,
+        activeDatePreset: 'last_7d',
+        canManage: true,
+        saving: false,
+        onSaveConfig: async () => undefined,
+        onOpenAdvancedModal: () => undefined,
+      }),
+    );
+    expect(goalsHtml).toContain('Công thức Trần Giá / SĐT (Cách B');
+    expect(goalsHtml).toContain('150.000');
+    expect(goalsHtml).toContain('105.000');
+    expect(goalsHtml).toContain('Xem trước Pha 1');
+    expect(goalsHtml).not.toContain('—');
   });
 
   it('hides Meta Ads connect button for read-only editor/viewer roles', () => {
@@ -136,11 +237,13 @@ describe('CustomerAdsHubPanel', () => {
 
   it('keeps Ads Hub and optimizer UI strictly read-only without ad-delivery or budget mutation controls and zero em-dashes', () => {
     const source = readFileSync(fileURLToPath(new URL('./CustomerAdsHubPanel.tsx', import.meta.url)), 'utf8');
+    const aiViewSource = readFileSync(fileURLToPath(new URL('./AdsAiCommandView.tsx', import.meta.url)), 'utf8');
+    const goalsViewSource = readFileSync(fileURLToPath(new URL('./AdsGoalsScheduleView.tsx', import.meta.url)), 'utf8');
     const drawerSource = readFileSync(fileURLToPath(new URL('./AdsOptimizerDrawer.tsx', import.meta.url)), 'utf8');
     const modalSource = readFileSync(fileURLToPath(new URL('./AdsKpiConfigModal.tsx', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
-    for (const fileSrc of [source, drawerSource, modalSource]) {
+    for (const fileSrc of [source, aiViewSource, goalsViewSource, drawerSource, modalSource]) {
       expect(fileSrc).not.toContain('—');
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
       expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign/);

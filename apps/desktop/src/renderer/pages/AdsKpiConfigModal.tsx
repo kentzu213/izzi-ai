@@ -101,6 +101,9 @@ export function AdsKpiConfigModal({
       ...preset,
       economics: {
         ...preset.economics,
+        targetMarketingCostPct: prev.economics.targetMarketingCostPct,
+        phoneCloseRatePct: prev.economics.phoneCloseRatePct,
+        useCirPhoneCap: prev.economics.useCirPhoneCap,
         manualConfirmedOrders: prev.economics.manualConfirmedOrders,
         manualDeliveredOrders: prev.economics.manualDeliveredOrders,
         manualShopTotalRevenueVnd: prev.economics.manualShopTotalRevenueVnd,

@@ -3,9 +3,11 @@ import type { AdsOverviewPayload } from './marketing-ads-types';
 import {
   buildAdsOptimizerLlmPrompt,
   computeAdsUnitEconomics,
+  computePhoneCirSummary,
   diagnoseAdsSnapshot,
   evaluateCampaignKpi,
   getDefaultAdsOptimizerConfig,
+  resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
 } from './marketing-ads-optimizer';
@@ -410,5 +412,69 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(result.draftActions.length).toBeGreaterThanOrEqual(3);
     expect(result.draftActions.every((c) => c.executionMode === 'draft_only')).toBe(true);
     expect(result.draftActions.some((c) => /xóa vĩnh viễn|delete campaign/i.test(c.proposedChange))).toBe(false);
+  });
+
+  it('derives Cách B Cost/Phone ceiling from AOV x closeRate x 15% CIR, enforces FX safety, and migrates legacy configs cleanly', () => {
+    const overview = buildRealisticOverview();
+    const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    // Legacy beta.139 saved config missing the 3 new CIR fields must still validate with defaults (15%, null, true)
+    const legacyRaw = JSON.parse(JSON.stringify(baseCfg)) as Record<string, Record<string, unknown>>;
+    delete legacyRaw.economics.targetMarketingCostPct;
+    delete legacyRaw.economics.phoneCloseRatePct;
+    delete legacyRaw.economics.useCirPhoneCap;
+    const migrated = validateAdsOptimizerConfig(legacyRaw);
+    expect(migrated).not.toBeNull();
+    expect(migrated!.economics.targetMarketingCostPct).toBe(15);
+    expect(migrated!.economics.phoneCloseRatePct).toBeNull();
+    expect(migrated!.economics.useCirPhoneCap).toBe(true);
+
+    // Invalid CIR / close rate bounds must be rejected
+    expect(validateAdsOptimizerConfig({
+      ...baseCfg,
+      economics: { ...baseCfg.economics, targetMarketingCostPct: 95 },
+    })).toBeNull();
+    expect(validateAdsOptimizerConfig({
+      ...baseCfg,
+      economics: { ...baseCfg.economics, phoneCloseRatePct: 0 },
+    })).toBeNull();
+
+    // Cách B math for Xưởng Đồng Đại Long: AOV 5,000,000 x 20% close x 15% MKT = 150,000 đ/SĐT cap
+    const cirCfg = {
+      ...baseCfg,
+      economics: {
+        ...baseCfg.economics,
+        avgOrderValueVnd: 5_000_000,
+        phoneCloseRatePct: 20,
+        targetMarketingCostPct: 15,
+        useCirPhoneCap: true,
+      },
+    };
+    const cap = resolveEffectiveCostPerPhoneCap(cirCfg);
+    expect(cap.expectedRevenuePerPhoneVnd).toBe(1_000_000);
+    expect(cap.derivedCostPerPhoneCapVnd).toBe(150_000);
+    expect(cap.effectiveCostPerPhoneCapVnd).toBe(150_000);
+    expect(cap.goodCostPerPhoneCapVnd).toBe(105_000);
+    expect(cap.capSource).toBe('cir_formula');
+
+    const cirSummary = computePhoneCirSummary(overview, cirCfg);
+    expect(cirSummary.requiredRevenueAtTargetCirVnd).toBe(Math.round(6_419_231 / 0.15));
+    expect(cirSummary.actualCostPerPhoneVnd).toBe(Math.round(6_419_231 / 31));
+    expect(cirSummary.estimatedRevenueFromPhonesVnd).toBe(31_000_000);
+    expect(cirSummary.estimatedMarketingCostPct).toBe(20.7);
+    expect(cirSummary.overallStatus).toBe('not_met');
+
+    // Campaign on Đồ Thờ Hồng Hưng (323k/SĐT > 150k cap) gets flagged citing 15% MKT cap
+    const hhEval = evaluateCampaignKpi(overview.campaigns[0], overview.pages[0], cirCfg);
+    expect(hhEval.status).toBe('not_met');
+    expect(hhEval.reasons.some((r) => r.includes('trần MKT 15%'))).toBe(true);
+
+    // Non-VND without FX rate must NOT fabricate VND required revenue or Cost/Phone
+    const usdNoFx = { ...overview, reportingCurrency: 'USD', fxRates: undefined };
+    const usdCir = computePhoneCirSummary(usdNoFx, cirCfg);
+    expect(usdCir.requiredRevenueAtTargetCirVnd).toBeNull();
+    expect(usdCir.actualCostPerPhoneVnd).toBeNull();
+    expect(usdCir.estimatedMarketingCostPct).toBeNull();
+    expect(usdCir.overallStatus).toBe('insufficient_data');
   });
 });

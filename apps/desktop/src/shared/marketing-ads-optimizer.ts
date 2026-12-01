@@ -57,6 +57,12 @@ export interface AdsEconomicsConfig {
   grossMarginPct: number;
   /** Average order value (VND) used when POS order totals are not yet synced. */
   avgOrderValueVnd: number;
+  /** Target marketing cost ratio as % of revenue (CIR, e.g. 15% for Xuong Dong Dai Long). */
+  targetMarketingCostPct: number;
+  /** Estimated close rate from attributed phone leads to paid orders (%, null if not configured yet). */
+  phoneCloseRatePct: number | null;
+  /** When true and AOV + phoneCloseRatePct are set, derives Cost/Phone cap = AOV * closeRate * targetMarketingCostPct. */
+  useCirPhoneCap: boolean;
   /** Average outbound shipping + COD collection fee per order (VND). */
   shippingAndCodFeePerOrderVnd: number;
   /** Expected or observed COD return/cancellation rate (0-80%). */
@@ -128,6 +134,24 @@ export interface AdsCampaignKpiEvaluation {
   pageCostPerPhoneLeadVnd: number | null;
 }
 
+export interface AdsPhoneCirSummary {
+  targetMarketingCostPct: number;
+  avgOrderValueVnd: number;
+  phoneCloseRatePct: number | null;
+  useCirPhoneCap: boolean;
+  expectedRevenuePerPhoneVnd: number | null;
+  derivedCostPerPhoneCapVnd: number | null;
+  goodCostPerPhoneCapVnd: number;
+  effectiveCostPerPhoneCapVnd: number;
+  capSource: 'cir_formula' | 'manual_kpi';
+  requiredRevenueAtTargetCirVnd: number | null;
+  estimatedRevenueFromPhonesVnd: number | null;
+  estimatedMarketingCostPct: number | null;
+  actualPhoneCaptureRatePct: number | null;
+  actualCostPerPhoneVnd: number | null;
+  overallStatus: AdsKpiStatus;
+}
+
 export interface AdsAccountKpiSummary {
   counts: Record<AdsKpiStatus, number>;
   attributedLeads: number;
@@ -136,6 +160,7 @@ export interface AdsAccountKpiSummary {
   dataCoveragePct: number;
   evaluationsById: Record<string, AdsCampaignKpiEvaluation>;
   economics: AdsUnitEconomicsReport;
+  phoneCir: AdsPhoneCirSummary;
 }
 
 export interface AdsDiagnosticFinding {
@@ -233,23 +258,23 @@ export const ADS_PRESET_LABELS: Readonly<Record<AdsKpiPresetId, { label: string;
 export const ADS_ONE_CLICK_PROMPTS: ReadonlyArray<{ id: string; label: string; prompt: string }> = [
   {
     id: 'why_not_met',
-    label: 'Tại sao chưa đạt KPI & cách hạ giá?',
-    prompt: 'Phân tích các chiến dịch chưa đạt KPI, chỉ rõ nguyên nhân gốc ở tầng nào (Tracking, Creative, Target, Hội thoại hay Chốt đơn) và đề xuất 3 bước hạ giá an toàn.',
-  },
-  {
-    id: 'full_5_layer',
-    label: 'Quét toàn diện 5 tầng (Ads + CRM + POAS)',
-    prompt: 'Chẩn đoán toàn diện 5 tầng từ Meta Ads đến đối soát SĐT CRM/Pancake và lợi nhuận POAS/ROAS, nêu rõ lỗ hổng dữ liệu cần vá trước tiên.',
-  },
-  {
-    id: 'creative_fatigue',
-    label: 'Kiểm tra mỏi Creative & gợi ý 3 Hook mới',
-    prompt: 'Kiểm tra dấu hiệu Creative Fatigue (tần suất cao, CTR giảm hoặc CTR cao nhưng giá tin đắt) và đề xuất 3 góc Hook + câu chào Messenger mới để giữ đà hiệu quả.',
+    label: 'Vì sao Giá/SĐT vượt trần MKT 15%?',
+    prompt: 'Phân tích các chiến dịch và Page có Giá/SĐT vượt trần chi phí Marketing mục tiêu hoặc tỷ lệ ra SĐT thấp, tách rõ nguyên nhân từ Ads hay khâu tư vấn Page và đề xuất 3 bước xử lý an toàn.',
   },
   {
     id: 'safe_scale',
-    label: 'Tìm chiến dịch tốt để bật lại / Scale an toàn',
-    prompt: 'Tìm các chiến dịch đạt mức Tốt hoặc chiến dịch đang tạm dừng nhưng hiệu quả cao, lập kế hoạch scale ngân sách an toàn không làm reset Learning Phase.',
+    label: 'Camp nào ra SĐT tốt để bật lại / Scale?',
+    prompt: 'Tìm các chiến dịch đạt KPI Tốt hoặc chiến dịch đang tạm dừng nhưng có giá tin nhắn và tỷ lệ ra SĐT tốt, lập kế hoạch bật lại hoặc scale ngân sách an toàn không làm reset Learning Phase.',
+  },
+  {
+    id: 'page_compare',
+    label: 'So sánh hiệu quả SĐT giữa các Page',
+    prompt: 'So sánh tỷ lệ ra SĐT, Giá/SĐT và doanh số cần đạt theo mốc MKT mục tiêu giữa các Page hiện có, chỉ rõ Page nào đang bị nghẽn phễu tư vấn và điểm mù SĐT chưa gắn Ads.',
+  },
+  {
+    id: 'creative_fatigue',
+    label: 'Gợi ý 3 Hook & câu chào tăng tỷ lệ ra SĐT',
+    prompt: 'Kiểm tra dấu hiệu Creative Fatigue (tần suất cao hoặc CTR cao nhưng giá tin đắt) và gợi ý 3 góc Hook + câu chào Messenger mới giúp kéo khách để lại SĐT nhanh hơn.',
   },
 ];
 
@@ -307,6 +332,9 @@ export function getDefaultAdsOptimizerConfig(
       economics: {
         grossMarginPct: 42,
         avgOrderValueVnd: 3_500_000,
+        targetMarketingCostPct: 15,
+        phoneCloseRatePct: null,
+        useCirPhoneCap: true,
         shippingAndCodFeePerOrderVnd: 65_000,
         returnRatePct: 8,
         returnCostPerOrderVnd: 90_000,
@@ -340,6 +368,9 @@ export function getDefaultAdsOptimizerConfig(
       economics: {
         grossMarginPct: 45,
         avgOrderValueVnd: 2_500_000,
+        targetMarketingCostPct: 15,
+        phoneCloseRatePct: null,
+        useCirPhoneCap: true,
         shippingAndCodFeePerOrderVnd: 45_000,
         returnRatePct: 6,
         returnCostPerOrderVnd: 60_000,
@@ -372,6 +403,9 @@ export function getDefaultAdsOptimizerConfig(
     economics: {
       grossMarginPct: 40,
       avgOrderValueVnd: 2_000_000,
+      targetMarketingCostPct: 15,
+      phoneCloseRatePct: null,
+      useCirPhoneCap: true,
       shippingAndCodFeePerOrderVnd: 45_000,
       returnRatePct: 8,
       returnCostPerOrderVnd: 65_000,
@@ -448,6 +482,15 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
   const e = raw.economics;
   const grossMarginPct = boundedNum(e.grossMarginPct, 5, 95);
   const avgOrderValueVnd = boundedNum(e.avgOrderValueVnd, 0, 500_000_000);
+  const targetMarketingCostPct = e.targetMarketingCostPct === undefined
+    ? 15
+    : boundedNum(e.targetMarketingCostPct, 1, 80);
+  const phoneCloseRatePct = e.phoneCloseRatePct === undefined || e.phoneCloseRatePct === null
+    ? null
+    : boundedNum(e.phoneCloseRatePct, 0.5, 100);
+  const useCirPhoneCap = e.useCirPhoneCap === undefined
+    ? true
+    : (typeof e.useCirPhoneCap === 'boolean' ? e.useCirPhoneCap : null);
   const shippingAndCodFeePerOrderVnd = boundedNum(e.shippingAndCodFeePerOrderVnd, 0, 50_000_000);
   const returnRatePct = boundedNum(e.returnRatePct, 0, 80);
   const returnCostPerOrderVnd = boundedNum(e.returnCostPerOrderVnd, 0, 50_000_000);
@@ -468,6 +511,9 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
   if (
     grossMarginPct === null
     || avgOrderValueVnd === null
+    || targetMarketingCostPct === null
+    || (e.phoneCloseRatePct !== undefined && e.phoneCloseRatePct !== null && phoneCloseRatePct === null)
+    || useCirPhoneCap === null
     || shippingAndCodFeePerOrderVnd === null
     || returnRatePct === null
     || returnCostPerOrderVnd === null
@@ -506,6 +552,9 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
     economics: {
       grossMarginPct: Number(grossMarginPct.toFixed(1)),
       avgOrderValueVnd: Math.round(avgOrderValueVnd),
+      targetMarketingCostPct: Number(targetMarketingCostPct.toFixed(1)),
+      phoneCloseRatePct: phoneCloseRatePct !== null ? Number(phoneCloseRatePct.toFixed(1)) : null,
+      useCirPhoneCap,
       shippingAndCodFeePerOrderVnd: Math.round(shippingAndCodFeePerOrderVnd),
       returnRatePct: Number(returnRatePct.toFixed(1)),
       returnCostPerOrderVnd: Math.round(returnCostPerOrderVnd),
@@ -754,6 +803,137 @@ export function computeAdsUnitEconomics(
 }
 
 /**
+ * Computes the effective Cost/Phone ceiling from Cách B (`AOV * phoneCloseRatePct * targetMarketingCostPct`)
+ * when enabled and both AOV & phone close rate are provided, falling back cleanly to manual `kpi.targetCostPerPhoneLeadVnd`.
+ */
+export function resolveEffectiveCostPerPhoneCap(
+  config: Pick<AdsWorkspaceOptimizerConfig, 'kpi' | 'economics'>,
+): {
+  expectedRevenuePerPhoneVnd: number | null;
+  derivedCostPerPhoneCapVnd: number | null;
+  effectiveCostPerPhoneCapVnd: number;
+  goodCostPerPhoneCapVnd: number;
+  capSource: 'cir_formula' | 'manual_kpi';
+} {
+  const aov = Math.max(0, config.economics.avgOrderValueVnd || 0);
+  const closeRate = config.economics.phoneCloseRatePct;
+  const cirPct = Math.max(1, Math.min(80, config.economics.targetMarketingCostPct || 15));
+  const expectedRevenuePerPhoneVnd =
+    aov > 0 && closeRate !== null && Number.isFinite(closeRate) && closeRate > 0
+      ? Math.round(aov * (closeRate / 100))
+      : null;
+  const derivedCostPerPhoneCapVnd = expectedRevenuePerPhoneVnd !== null
+    ? Math.max(5_000, Math.round(expectedRevenuePerPhoneVnd * (cirPct / 100)))
+    : null;
+  const capSource: 'cir_formula' | 'manual_kpi' =
+    config.economics.useCirPhoneCap && derivedCostPerPhoneCapVnd !== null
+      ? 'cir_formula'
+      : 'manual_kpi';
+  const effectiveCostPerPhoneCapVnd = capSource === 'cir_formula'
+    ? derivedCostPerPhoneCapVnd!
+    : config.kpi.targetCostPerPhoneLeadVnd;
+  const goodCostPerPhoneCapVnd = Math.round(effectiveCostPerPhoneCapVnd * 0.7);
+  return {
+    expectedRevenuePerPhoneVnd,
+    derivedCostPerPhoneCapVnd,
+    effectiveCostPerPhoneCapVnd,
+    goodCostPerPhoneCapVnd,
+    capSource,
+  };
+}
+
+/**
+ * Deterministic Phone-First + Marketing Cost Ratio (CIR, default 15%) summary.
+ * Works immediately without POS revenue via `requiredRevenueAtTargetCirVnd = spend / CIR%`,
+ * and unlocks Cách B (`AOV * closeRate * CIR%`) when the user supplies AOV & close rate.
+ */
+export function computePhoneCirSummary(
+  overview: Pick<AdsOverviewPayload, 'blended' | 'pages' | 'reportingCurrency' | 'fxRates'>,
+  config: AdsWorkspaceOptimizerConfig,
+): AdsPhoneCirSummary {
+  const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
+  const targetMarketingCostPct = Math.max(1, Math.min(80, config.economics.targetMarketingCostPct || 15));
+  const cap = resolveEffectiveCostPerPhoneCap(config);
+  const rawSpend = Math.max(0, overview.blended.spend || 0);
+  const spendVnd = fx.multiplier !== null ? rawSpend * fx.multiplier : null;
+  const msgs = Math.max(0, overview.blended.messagingConversations || 0);
+  const activePages = overview.pages.filter((p) => p.spend > 0 || p.messagingConversations > 0);
+  const attributedLeads = overview.blended.attributedCrmPhoneLeads !== undefined
+    ? overview.blended.attributedCrmPhoneLeads
+    : activePages.reduce((sum, p) => sum + p.crmPhoneLeads, 0);
+
+  const actualPhoneCaptureRatePct = overview.blended.attributedPhoneCaptureRate !== undefined
+    ? overview.blended.attributedPhoneCaptureRate
+    : (msgs > 0 ? Number(((attributedLeads / msgs) * 100).toFixed(1)) : null);
+  const actualCostPerPhoneVnd = spendVnd !== null && attributedLeads > 0 && spendVnd > 0
+    ? Math.round(spendVnd / attributedLeads)
+    : null;
+  const requiredRevenueAtTargetCirVnd = spendVnd !== null && spendVnd > 0
+    ? Math.round(spendVnd / (targetMarketingCostPct / 100))
+    : null;
+  const estimatedRevenueFromPhonesVnd =
+    attributedLeads > 0 && cap.expectedRevenuePerPhoneVnd !== null
+      ? attributedLeads * cap.expectedRevenuePerPhoneVnd
+      : null;
+  const estimatedMarketingCostPct =
+    spendVnd !== null
+    && spendVnd > 0
+    && estimatedRevenueFromPhonesVnd !== null
+    && estimatedRevenueFromPhonesVnd > 0
+      ? Number(((spendVnd / estimatedRevenueFromPhonesVnd) * 100).toFixed(1))
+      : null;
+
+  let overallStatus: AdsKpiStatus;
+  if (
+    spendVnd === null
+    || (spendVnd < config.kpi.minSpendSampleVnd && msgs < config.kpi.minMessagesSample)
+  ) {
+    overallStatus = 'insufficient_data';
+  } else {
+    const capLimit = cap.capSource === 'cir_formula'
+      ? cap.effectiveCostPerPhoneCapVnd
+      : cap.effectiveCostPerPhoneCapVnd * 1.15;
+    const costOverCap = actualCostPerPhoneVnd !== null && actualCostPerPhoneVnd > capLimit;
+    const rateTooLow =
+      actualPhoneCaptureRatePct !== null
+      && actualPhoneCaptureRatePct < config.kpi.targetPhoneCaptureRatePct * 0.8;
+    const zeroPhonesOnSample = msgs >= config.kpi.minMessagesSample && attributedLeads === 0;
+    const rateStrong =
+      actualPhoneCaptureRatePct !== null
+      && actualPhoneCaptureRatePct >= config.kpi.targetPhoneCaptureRatePct;
+    const costStrong =
+      actualCostPerPhoneVnd !== null
+      && actualCostPerPhoneVnd <= cap.goodCostPerPhoneCapVnd;
+
+    if (costOverCap || rateTooLow || zeroPhonesOnSample) {
+      overallStatus = 'not_met';
+    } else if (rateStrong && costStrong) {
+      overallStatus = 'good';
+    } else {
+      overallStatus = 'met';
+    }
+  }
+
+  return {
+    targetMarketingCostPct,
+    avgOrderValueVnd: config.economics.avgOrderValueVnd,
+    phoneCloseRatePct: config.economics.phoneCloseRatePct,
+    useCirPhoneCap: config.economics.useCirPhoneCap,
+    expectedRevenuePerPhoneVnd: cap.expectedRevenuePerPhoneVnd,
+    derivedCostPerPhoneCapVnd: cap.derivedCostPerPhoneCapVnd,
+    goodCostPerPhoneCapVnd: cap.goodCostPerPhoneCapVnd,
+    effectiveCostPerPhoneCapVnd: cap.effectiveCostPerPhoneCapVnd,
+    capSource: cap.capSource,
+    requiredRevenueAtTargetCirVnd,
+    estimatedRevenueFromPhonesVnd,
+    estimatedMarketingCostPct,
+    actualPhoneCaptureRatePct,
+    actualCostPerPhoneVnd,
+    overallStatus,
+  };
+}
+
+/**
  * Evaluates a single campaign against customer-defined 3-tier KPI thresholds
  * with currency validation and an explicit Minimum Sample Gate (`insufficient_data`).
  */
@@ -847,16 +1027,24 @@ export function evaluateCampaignKpi(
   }
 
   // 3. Downstream Page CRM Phone Capture context (if mapped and page has meaningful messages)
+  const phoneCap = resolveEffectiveCostPerPhoneCap(config);
+  const phoneFailThreshold = phoneCap.capSource === 'cir_formula'
+    ? phoneCap.effectiveCostPerPhoneCapVnd
+    : phoneCap.effectiveCostPerPhoneCapVnd * 1.25;
+  const phoneCapLabel = phoneCap.capSource === 'cir_formula'
+    ? `trần MKT ${config.economics.targetMarketingCostPct}% (${fmtVnd(phoneCap.effectiveCostPerPhoneCapVnd)})`
+    : `mục tiêu (${fmtVnd(phoneCap.effectiveCostPerPhoneCapVnd)})`;
+
   if (page && page.messagingConversations >= kpi.minMessagesSample) {
-    if (pageCostPerPhone !== null && pageCostPerPhone > kpi.targetCostPerPhoneLeadVnd * 1.25) {
+    if (pageCostPerPhone !== null && pageCostPerPhone > phoneFailThreshold) {
       redFlags += 1;
       reasons.push(
-        `Page đối soát có Giá/SĐT (${fmtVnd(pageCostPerPhone)}) vượt mục tiêu (${fmtVnd(kpi.targetCostPerPhoneLeadVnd)}).`,
+        `Page đối soát có Giá/SĐT (${fmtVnd(pageCostPerPhone)}) vượt ${phoneCapLabel}.`,
       );
     } else if (
       pageCaptureRate !== null
       && pageCaptureRate >= kpi.targetPhoneCaptureRatePct
-      && (pageCostPerPhone === null || pageCostPerPhone <= kpi.targetCostPerPhoneLeadVnd)
+      && (pageCostPerPhone === null || pageCostPerPhone <= phoneCap.effectiveCostPerPhoneCapVnd)
     ) {
       greenFlags += 1;
     }
@@ -928,6 +1116,7 @@ export function evaluateAccountKpiSummary(
     : null;
 
   const economics = computeAdsUnitEconomics(overview, config.economics);
+  const phoneCir = computePhoneCirSummary(overview, config);
 
   // Honest coverage score (0-100): checks 4 data pillars (Meta spend, Page mapping, CRM attribution, Sales/POS profit).
   let coveragePoints = 0;
@@ -953,6 +1142,7 @@ export function evaluateAccountKpiSummary(
     dataCoveragePct: Math.min(100, Math.max(0, coveragePoints)),
     evaluationsById,
     economics,
+    phoneCir,
   };
 }
 
@@ -1328,17 +1518,23 @@ export function diagnoseAdsSnapshot(
     });
   }
 
-  // LAYER 4: Sales Profit, COD & POAS / ROAS
+  // LAYER 4: Sales Profit, COD & POAS / ROAS (or Phone-First CIR 15% benchmark when POS not yet linked)
   const econ = accountSummary.economics;
+  const cir = accountSummary.phoneCir;
   if (econ.dataCoverageStatus === 'missing_sales_data') {
+    const cirNote = cir.requiredRevenueAtTargetCirVnd !== null
+      ? `Theo mốc chi phí MKT ${cir.targetMarketingCostPct}%, mức chi hiện tại cần tối thiểu ${fmtVnd(cir.requiredRevenueAtTargetCirVnd)} doanh số${cir.capSource === 'cir_formula' ? ` (Trần Giá/SĐT: ${fmtVnd(cir.effectiveCostPerPhoneCapVnd)} từ AOV ${fmtVnd(cir.avgOrderValueVnd)} x chốt ${cir.phoneCloseRatePct}%)` : ''}.`
+      : `Đã tính Break-Even ROAS hòa vốn ${econ.breakEvenRoas !== null ? `${econ.breakEvenRoas}x` : 'N/A'}.`;
     findings.push({
       layer: 'sales_profit_poas',
       layerLabel: LAYER_LABELS.sales_profit_poas,
       state: 'unknown',
-      title: 'Chưa đủ dữ liệu bán hàng để kết luận Lãi/Lỗ (POAS)',
-      observation: `Đã tính được Break-Even ROAS hòa vốn là ${econ.breakEvenRoas !== null ? `${econ.breakEvenRoas}x` : 'N/A'} (biên ròng trước Ads ${econ.netContributionMarginPct ?? 0}%), nhưng chưa có số đơn chốt/cọc trong kỳ.`,
-      diagnosis: 'Thiếu dữ liệu đơn hàng thực tế từ Pancake POS / CRM khiến hệ thống không thể tính Net ROAS, POAS và True ROI.',
-      recommendation: 'Bấm "KPI & Giá vốn" để nhập số đơn chốt/giao thực tế trong kỳ (hoặc chờ Pha 2 đồng bộ trực tiếp Pancake POS) để Agent tối ưu theo lợi nhuận thật.',
+      title: `Chưa có doanh số chốt thực từ POS (đang bám mốc MKT ${cir.targetMarketingCostPct}%)`,
+      observation: `${cirNote}${cir.estimatedMarketingCostPct !== null ? ` % MKT ước tính từ SĐT hiện là ${cir.estimatedMarketingCostPct}% (chỉ mang tính ước lượng).` : ''}`,
+      diagnosis: 'Chưa đồng bộ đơn hàng chốt/giao từ Pancake POS nên hệ thống ưu tiên đánh giá theo Tỷ lệ ra SĐT và Trần Giá/SĐT theo mốc chi phí Marketing mục tiêu.',
+      recommendation: cir.capSource === 'cir_formula'
+        ? 'Giữ Giá/SĐT dưới trần MKT mục tiêu, hoặc nhập thêm số đơn thực / chờ Pha 2 nối Pancake POS để mở khóa POAS thực.'
+        : 'Vào mục "Mục tiêu 15% & Lịch" nhập Giá trị đơn TB (AOV) và % chốt từ SĐT để tự tính Trần Giá/SĐT chuẩn xưởng.',
       confidence: 'high',
       affectedCampaignIds: [],
     });
@@ -1437,11 +1633,19 @@ export function buildAdsOptimizerLlmPrompt(input: {
   }));
 
   const econ = input.accountSummary.economics;
+  const cir = input.accountSummary.phoneCir;
+  const cirLine = [
+    `Mốc chi phí MKT=${cir.targetMarketingCostPct}%`,
+    `Trần Giá/SĐT=${fmtVnd(cir.effectiveCostPerPhoneCapVnd)} (${cir.capSource === 'cir_formula' ? `tính từ AOV ${fmtVnd(cir.avgOrderValueVnd)} x chốt ${cir.phoneCloseRatePct}% x ${cir.targetMarketingCostPct}%` : 'ngưỡng nhập tay'})`,
+    `Doanh số cần mốc ${cir.targetMarketingCostPct}%=${cir.requiredRevenueAtTargetCirVnd !== null ? fmtVnd(cir.requiredRevenueAtTargetCirVnd) : 'N/A'}`,
+    cir.estimatedMarketingCostPct !== null ? `% MKT ước tính từ SĐT=${cir.estimatedMarketingCostPct}% (ước tính, chưa phải doanh thu POS)` : '% MKT ước tính=chưa nhập tỷ lệ chốt SĐT',
+  ].join(', ');
   const userMessage = [
     `Yêu cầu của khách hàng: ${input.userPrompt.trim().slice(0, 600)}`,
     `Phạm vi: ${input.scopeLabel} | Cửa sổ: ${input.overview.datePreset} | Tiền tệ báo cáo: ${fx.currency}`,
-    `Tổng quan: Chi tiêu=${fmtSpendForPrompt(input.overview.blended.spend)}, Tin=${input.overview.blended.messagingConversations}, SĐT đối soát=${input.accountSummary.attributedLeads}, SĐT chưa gắn Ads=${input.accountSummary.unattributedLeads}, Độ phủ data=${input.accountSummary.dataCoveragePct}%`,
-    `Tài chính tất định: Break-Even ROAS=${econ.breakEvenRoas ?? 'N/A'}x, Net ROAS=${econ.netRoas ?? 'N/A'}x, POAS=${econ.poas ?? 'N/A'}x, Lãi ròng=${econ.netProfitAfterAdsVnd !== null ? fmtVnd(econ.netProfitAfterAdsVnd) : 'Chưa đủ dữ liệu'}`,
+    `Tổng quan: Chi tiêu=${fmtSpendForPrompt(input.overview.blended.spend)}, Tin=${input.overview.blended.messagingConversations}, SĐT đối soát=${input.accountSummary.attributedLeads}, Tỷ lệ ra SĐT=${cir.actualPhoneCaptureRatePct !== null ? `${cir.actualPhoneCaptureRatePct}%` : 'N/A'}, Giá/SĐT=${cir.actualCostPerPhoneVnd !== null ? fmtVnd(cir.actualCostPerPhoneVnd) : 'N/A'}, SĐT chưa gắn Ads=${input.accountSummary.unattributedLeads}, Độ phủ data=${input.accountSummary.dataCoveragePct}%`,
+    `KPI SĐT & Mốc MKT: ${cirLine}`,
+    `Tài chính POS (nếu có): Break-Even ROAS=${econ.breakEvenRoas ?? 'N/A'}x, Net ROAS=${econ.netRoas ?? 'N/A'}x, POAS=${econ.poas ?? 'N/A'}x, Lãi ròng=${econ.netProfitAfterAdsVnd !== null ? fmtVnd(econ.netProfitAfterAdsVnd) : 'Chưa đủ dữ liệu'}`,
     `Chiến dịch trọng tâm (JSON): ${JSON.stringify(compactCampaigns)}`,
     `Phát hiện tất định 5 tầng: ${input.findings.map((f) => `[${f.state}] ${f.title}: ${f.diagnosis}`).join(' | ')}`,
     `Bản nháp hành động gợi ý sẵn: ${input.draftActions.map((a) => `[${a.priority}] ${a.title}`).join(' | ')}`,

@@ -14,8 +14,10 @@ import {
 } from '../../shared/marketing-ads-types';
 import {
   ADS_KPI_STATUS_META,
+  diagnoseAdsSnapshot,
   evaluateAccountKpiSummary,
   getDefaultAdsOptimizerConfig,
+  resolveVndMultiplier,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
@@ -32,9 +34,13 @@ import {
   StatusIcon,
   TrendUpIcon,
 } from '../components/AppIcons';
+import { AdsAiCommandView } from './AdsAiCommandView';
+import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import '../styles/v2/customer-ads.css';
+
+type AdsSubView = 'ai_home' | 'campaigns' | 'goals';
 
 export interface CustomerAdsHubPanelProps {
   workspaceId: string;
@@ -507,6 +513,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [modalFilter, setModalFilter] = useState<ModalAccountFilter>('all');
 
   const [showInactivePages, setShowInactivePages] = useState<boolean>(false);
+  const [activeSubView, setActiveSubView] = useState<AdsSubView>('ai_home');
+  const [showTechColumns, setShowTechColumns] = useState<boolean>(false);
   const [campaignSegment, setCampaignSegment] = useState<CampaignSegment>('spending');
   const [healthFilter, setHealthFilter] = useState<CampaignHealthFilter>('all');
   const [campaignSearch, setCampaignSearch] = useState<string>('');
@@ -566,6 +574,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setAnalysisError(null);
     setSavedLessonIds(new Set());
     setOptimizerConfig(getDefaultAdsOptimizerConfig('messenger_lead_vn'));
+    setActiveSubView('ai_home');
+    setShowTechColumns(false);
     setShowInactivePages(false);
     setCampaignSegment('spending');
     setHealthFilter('all');
@@ -799,55 +809,19 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     () => (overview?.hasMixedCurrencies ? formatFxBadge(overview.fxRates, reportingCurrency) : null),
     [overview?.fxRates, overview?.hasMixedCurrencies, reportingCurrency],
   );
-
-  const blended = overview?.blended;
+  const vndFx = useMemo(
+    () => resolveVndMultiplier(reportingCurrency, overview?.fxRates),
+    [overview?.fxRates, reportingCurrency],
+  );
 
   const { active: activePages, inactive: inactivePages } = useMemo(
     () => splitActivePages(overview?.pages ?? []),
     [overview?.pages],
   );
-
-  // Aggregate attributed vs unattributed CRM leads safely even if older backend payload lacks new fields.
-  const leadAttribution = useMemo(() => {
-    const totalCrm = blended?.crmPhoneLeads ?? 0;
-    const totalMsgs = blended?.messagingConversations ?? 0;
-    const totalSpend = blended?.spend ?? 0;
-    const hasExplicitAttributed = blended?.attributedCrmPhoneLeads !== undefined;
-
-    const attributedLeads = hasExplicitAttributed
-      ? (blended?.attributedCrmPhoneLeads ?? 0)
-      : activePages
-          .filter((p) => p.spend > 0 || p.messagingConversations > 0)
-          .reduce((sum, p) => sum + p.crmPhoneLeads, 0);
-
-    const unattributedLeads = blended?.unattributedCrmPhoneLeads ?? Math.max(0, totalCrm - attributedLeads);
-    const attributedCostPerLead = blended?.attributedCostPerPhoneLead !== undefined
-      ? blended.attributedCostPerPhoneLead
-      : (attributedLeads > 0 ? totalSpend / attributedLeads : null);
-    const attributedRate = blended?.attributedPhoneCaptureRate !== undefined
-      ? blended.attributedPhoneCaptureRate
-      : (totalMsgs > 0 ? (attributedLeads / totalMsgs) * 100 : null);
-
-    return {
-      totalCrm,
-      attributedLeads,
-      unattributedLeads,
-      attributedCostPerLead,
-      attributedRate,
-    };
-  }, [activePages, blended]);
-
-  const totalForeignSpendSummary = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const page of activePages) {
-      if (!page.originalSpendByCurrency) continue;
-      for (const [code, val] of Object.entries(page.originalSpendByCurrency)) {
-        if (code.toUpperCase() === reportingCurrency.toUpperCase() || !Number.isFinite(val)) continue;
-        map[code] = (map[code] ?? 0) + val;
-      }
-    }
-    return formatOriginalSpendSummary(map, reportingCurrency);
-  }, [activePages, reportingCurrency]);
+  const pageById = useMemo(
+    () => new Map<string, AdsPageBreakdown>((overview?.pages ?? []).map((p) => [p.pageId, p])),
+    [overview?.pages],
+  );
 
   const saveKpiConfig = useCallback(async (nextConfig: AdsWorkspaceOptimizerConfig) => {
     const adsApi = getAdsApi();
@@ -880,22 +854,28 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setDrawerOpen(true);
   }, []);
 
+  const openDrawerWithCurrentResult = useCallback(() => {
+    setDrawerCampaignIds([]);
+    setDrawerOpen(true);
+  }, []);
+
   const closeOptimizerDrawer = useCallback(() => {
     analysisSeqRef.current += 1;
     setAnalyzingAi(false);
     setDrawerOpen(false);
   }, []);
 
-  const runOptimizerPrompt = useCallback(async (prompt: string) => {
+  const runOptimizerPrompt = useCallback(async (prompt: string, campaignIdsOverride?: string[]) => {
     const adsApi = getAdsApi();
     if (!adsApi?.analyzeWithPrompt || !overview || !canAnalyze) return;
     const reqSeq = ++analysisSeqRef.current;
+    const targetIds = campaignIdsOverride !== undefined ? campaignIdsOverride : drawerCampaignIds;
     setAnalyzingAi(true);
     setAnalysisError(null);
     try {
       const res = await adsApi.analyzeWithPrompt({
         prompt,
-        selectedCampaignIds: drawerCampaignIds,
+        selectedCampaignIds: targetIds,
         overview,
         config: optimizerConfig,
       });
@@ -949,6 +929,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const accountKpiSummary = useMemo(
     () => (overview ? evaluateAccountKpiSummary(overview, optimizerConfig) : null),
+    [optimizerConfig, overview],
+  );
+  const aiRecommendationCount = useMemo(
+    () => (overview ? diagnoseAdsSnapshot(overview, [], optimizerConfig).draftActions.length : 0),
     [optimizerConfig, overview],
   );
 
@@ -1068,7 +1052,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   return (
     <section className="v2-ads" aria-labelledby="v2-ads-title">
-      {/* Tier 1A: Single-Line Command Header */}
+      {/* Tier 1A: Ultra-Clean Single-Line Command Header */}
       <header className="v2-ads__command-bar">
         <div className="v2-ads__command-left">
           <div className="v2-ads__title-row">
@@ -1085,7 +1069,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             )}
           </div>
           <p className="v2-ads__subtitle">
-            Theo dõi chi phí Meta Ads, YouTube Ads, TikTok Ads và đối soát SĐT thật từ CRM trên cùng một bảng.
+            Bám sát Tỷ lệ ra SĐT, Trần Giá/SĐT theo mốc chi phí Marketing {optimizerConfig.economics.targetMarketingCostPct}% và đề xuất tối ưu AI.
           </p>
         </div>
 
@@ -1095,26 +1079,6 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               Cập nhật {formatClock(overview.syncedAt)}{overview.cached ? ' (cache)' : ''}
             </span>
           )}
-          <button
-            type="button"
-            className="v2-button v2-button--ghost v2-ads__btn"
-            onClick={() => setKpiModalOpen(true)}
-          >
-            <CostIcon className="v2-ads__btn-icon" />
-            KPI &amp; Giá vốn
-          </button>
-          <button
-            type="button"
-            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--ai"
-            disabled={!overview}
-            onClick={() => openOptimizerFor(selectedCampaignIds)}
-          >
-            <SparkIcon className="v2-ads__btn-icon" />
-            Tối ưu AI
-            {accountKpiSummary && accountKpiSummary.counts.not_met > 0 && (
-              <span className="v2-ads__badge-count">{accountKpiSummary.counts.not_met}</span>
-            )}
-          </button>
           <button
             type="button"
             className="v2-button v2-button--ghost v2-ads__btn"
@@ -1150,31 +1114,66 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </div>
       </header>
 
-      {/* Tier 1B: Context Filter Strip */}
+      {/* Tier 1B: AI-First 3-SubView Switcher + Compact Context Filters */}
       <div className="v2-ads__filter-bar">
-        <div className="v2-project-tabs v2-ads__channel-tabs" role="group" aria-label="Kênh quảng cáo">
-          {CHANNEL_TABS.map((item) => {
-            const metaCountText = item.id === 'facebook_ads' && enabledAccounts.length > 0 ? ` (${enabledAccounts.length})` : '';
-            const isSoon = item.id === 'youtube_ads' || item.id === 'tiktok_ads';
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`v2-tab${platform === item.id ? ' is-active' : ''}`}
-                aria-pressed={platform === item.id}
-                onClick={() => {
-                  setPlatform(item.id);
-                  setCampaignPage(1);
-                }}
-              >
-                <span>{item.label}{metaCountText}</span>
-                {isSoon && <small className="v2-ads__soon-tag">Sắp mở</small>}
-              </button>
-            );
-          })}
+        <div className="v2-project-tabs v2-ads__subview-tabs" role="tablist" aria-label="Góc nhìn Quảng cáo Ads">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubView === 'ai_home'}
+            className={`v2-tab${activeSubView === 'ai_home' ? ' is-active' : ''}`}
+            onClick={() => setActiveSubView('ai_home')}
+          >
+            <SparkIcon className="v2-ads__btn-icon" />
+            <span>Hôm nay &amp; AI</span>
+            {aiRecommendationCount > 0 && (
+              <span className="v2-ads__badge-count">{aiRecommendationCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubView === 'campaigns'}
+            className={`v2-tab${activeSubView === 'campaigns' ? ' is-active' : ''}`}
+            onClick={() => setActiveSubView('campaigns')}
+          >
+            <TrendUpIcon className="v2-ads__btn-icon" />
+            <span>Chiến dịch &amp; Page{spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubView === 'goals'}
+            className={`v2-tab${activeSubView === 'goals' ? ' is-active' : ''}`}
+            onClick={() => setActiveSubView('goals')}
+          >
+            <CostIcon className="v2-ads__btn-icon" />
+            <span>Mục tiêu {optimizerConfig.economics.targetMarketingCostPct}% &amp; Lịch</span>
+          </button>
         </div>
 
         <div className="v2-ads__filter-selects">
+          <label htmlFor="v2-ads-channel">
+            <span>Kênh</span>
+            <select
+              id="v2-ads-channel"
+              value={platform}
+              onChange={(e) => {
+                setPlatform(e.currentTarget.value as AdsProvider | 'all');
+                setCampaignPage(1);
+              }}
+            >
+              {CHANNEL_TABS.map((item) => {
+                const isSoon = item.id === 'youtube_ads' || item.id === 'tiktok_ads';
+                return (
+                  <option key={item.id} value={item.id}>
+                    {item.label}{isSoon ? ' (Sắp mở)' : ''}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+
           <label htmlFor="v2-ads-date">
             <span>Thời gian</span>
             <select
@@ -1284,276 +1283,47 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             </button>
           </div>
         </section>
+      ) : activeSubView === 'ai_home' ? (
+        <AdsAiCommandView
+          overview={overview}
+          config={optimizerConfig}
+          reportingCurrency={reportingCurrency}
+          canAnalyze={canAnalyze}
+          skills={optimizerSkills}
+          analyzingAi={analyzingAi}
+          analysisResult={analysisResult}
+          analysisError={analysisError}
+          savingLessonId={savingLessonId}
+          savedLessonIds={savedLessonIds}
+          formatCurrency={formatAdsCurrency}
+          formatMetricCost={formatAdsMetricCost}
+          onRunInlinePrompt={(prompt) => runOptimizerPrompt(prompt, [])}
+          onOpenDrawerForCampaigns={openOptimizerFor}
+          onOpenDrawerFullAnalysis={openDrawerWithCurrentResult}
+          onSaveLesson={saveOptimizerLesson}
+          onGoToGoals={() => setActiveSubView('goals')}
+          onGoToCampaigns={(nextFilter) => {
+            if (nextFilter) setHealthFilter(nextFilter);
+            setCampaignPage(1);
+            setActiveSubView('campaigns');
+          }}
+          onClearAnalysis={() => {
+            setAnalysisResult(null);
+            setAnalysisError(null);
+          }}
+        />
+      ) : activeSubView === 'goals' ? (
+        <AdsGoalsScheduleView
+          config={optimizerConfig}
+          activeDatePreset={datePreset}
+          canManage={canManage}
+          saving={savingKpiConfig}
+          onSaveConfig={saveKpiConfig}
+          onOpenAdvancedModal={() => setKpiModalOpen(true)}
+        />
       ) : (
         <>
-          {/* Tier 1C: AI KPI Health & Data Blindspot Strip */}
-          {accountKpiSummary && (
-            <div className="v2-ads__ai-strip" role="region" aria-label="Tóm tắt đánh giá KPI và độ phủ dữ liệu">
-              <div className="v2-ads__ai-strip-metrics">
-                <button
-                  type="button"
-                  className="v2-ads__pill v2-ads__pill--danger v2-ads__pill-btn"
-                  onClick={() => { setHealthFilter('kpi_not_met'); setCampaignPage(1); }}
-                >
-                  Chưa đạt: {accountKpiSummary.counts.not_met}
-                </button>
-                <span className="v2-ads__pill v2-ads__pill--warn">
-                  Đạt KPI: {accountKpiSummary.counts.met}
-                </span>
-                <button
-                  type="button"
-                  className="v2-ads__pill v2-ads__pill--good v2-ads__pill-btn"
-                  onClick={() => { setHealthFilter('kpi_good'); setCampaignPage(1); }}
-                >
-                  Tốt (Scale): {accountKpiSummary.counts.good}
-                </button>
-                <span className="v2-ads__pill">
-                  Chưa đủ mẫu: {accountKpiSummary.counts.insufficient_data}
-                </span>
-                <span className="v2-ads__sync-meta">
-                  Độ phủ data: <strong>{accountKpiSummary.dataCoveragePct}%</strong>
-                  {accountKpiSummary.unattributedLeads > 0
-                    ? ` · ${accountKpiSummary.unattributedLeads} SĐT chưa gắn Ads`
-                    : ''}
-                </span>
-              </div>
-              <div className="v2-ads__header-actions">
-                <button
-                  type="button"
-                  className="v2-button v2-button--ghost v2-ads__reset-btn"
-                  onClick={() => openOptimizerFor(selectedCampaignIds)}
-                >
-                  <SparkIcon className="v2-ads__btn-icon" />
-                  Quét 5 tầng &amp; Tối ưu AI
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Tier 2: Executive KPI Strip (6 hairline-divided cells) */}
-          <div className="v2-ads__kpi-strip" role="region" aria-label="Chỉ số tổng hợp Ads và CRM">
-            <article className="v2-ads__kpi-cell">
-              <span className="v2-ads__kpi-label">Tổng Chi tiêu ({reportingCurrency})</span>
-              <strong className="v2-ads__kpi-value">{formatAdsCurrency(blended?.spend ?? 0, reportingCurrency)}</strong>
-              <span className="v2-ads__kpi-sub">
-                {(blended?.impressions ?? 0).toLocaleString('vi-VN')} hiển thị · CTR {(blended?.ctr ?? 0).toFixed(2)}%
-              </span>
-              {totalForeignSpendSummary && (
-                <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">{totalForeignSpendSummary}</span>
-              )}
-            </article>
-
-            <article className="v2-ads__kpi-cell">
-              <span className="v2-ads__kpi-label">Tin nhắn Ads &amp; Giá / Tin</span>
-              <strong className="v2-ads__kpi-value">
-                {(blended?.messagingConversations ?? 0).toLocaleString('vi-VN')} tin
-              </strong>
-              <span className="v2-ads__kpi-sub">
-                Giá/Tin: {formatAdsMetricCost(blended?.costPerMessagingConversation ?? null, reportingCurrency)}
-              </span>
-              <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">
-                CPC {formatAdsCurrency(blended?.cpc ?? 0, reportingCurrency)}
-              </span>
-            </article>
-
-            <article className="v2-ads__kpi-cell v2-ads__kpi-cell--northstar">
-              <span className="v2-ads__kpi-label">SĐT đối soát Ads &amp; Giá / SĐT</span>
-              <strong className="v2-ads__kpi-value">
-                {leadAttribution.attributedLeads.toLocaleString('vi-VN')} SĐT
-              </strong>
-              <span className="v2-ads__kpi-sub">
-                Giá/SĐT: {formatAdsMetricCost(leadAttribution.attributedCostPerLead, reportingCurrency)}
-              </span>
-              {leadAttribution.unattributedLeads > 0 && (
-                <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">
-                  +{leadAttribution.unattributedLeads.toLocaleString('vi-VN')} SĐT chưa gắn Ads (Tổng CRM: {leadAttribution.totalCrm.toLocaleString('vi-VN')})
-                </span>
-              )}
-            </article>
-
-            <article className="v2-ads__kpi-cell">
-              <span className="v2-ads__kpi-label">Tỷ lệ ra SĐT (Ads)</span>
-              <strong className="v2-ads__kpi-value">
-                {leadAttribution.attributedRate !== null && Number.isFinite(leadAttribution.attributedRate)
-                  ? `${leadAttribution.attributedRate.toFixed(1)}%`
-                  : '-'}
-              </strong>
-              <span className="v2-ads__kpi-sub">SĐT đối soát / Tin nhắn Ads</span>
-              <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">
-                CPM {formatAdsCurrency(blended?.cpm ?? 0, reportingCurrency)}
-              </span>
-            </article>
-
-            <article className="v2-ads__kpi-cell">
-              <span className="v2-ads__kpi-label">Khách cọc / Chốt</span>
-              <strong className="v2-ads__kpi-value">{(blended?.crmDeposits ?? 0).toLocaleString('vi-VN')} đơn</strong>
-              <span className="v2-ads__kpi-sub">
-                Giá/Cọc: {formatAdsMetricCost(blended?.costPerDeposit ?? null, reportingCurrency)}
-              </span>
-            </article>
-
-            <article className="v2-ads__kpi-cell">
-              <span className="v2-ads__kpi-label">Lợi nhuận / POAS</span>
-              <strong className="v2-ads__kpi-value">
-                {accountKpiSummary?.economics.poas !== null && accountKpiSummary?.economics.poas !== undefined
-                  ? `${accountKpiSummary.economics.poas.toFixed(2)}x`
-                  : 'Thiếu đơn'}
-              </strong>
-              <span className="v2-ads__kpi-sub">
-                Hòa vốn ROAS: {accountKpiSummary?.economics.breakEvenRoas !== null && accountKpiSummary?.economics.breakEvenRoas !== undefined
-                  ? `${accountKpiSummary.economics.breakEvenRoas}x`
-                  : '-'}
-              </span>
-              <span className="v2-ads__kpi-sub v2-ads__kpi-sub--muted">
-                {accountKpiSummary?.economics.netProfitAfterAdsVnd !== null && accountKpiSummary?.economics.netProfitAfterAdsVnd !== undefined
-                  ? `Lãi ròng: ${formatAdsCurrency(accountKpiSummary.economics.netProfitAfterAdsVnd, reportingCurrency)}`
-                  : 'Nhập KPI & Giá vốn'}
-              </span>
-            </article>
-          </div>
-
-          {/* Tier 3: Balanced 61/39 Analytics Row (Dual-Axis Chart + Compact Active Page Reconciliation) */}
-          <div className="v2-ads__analytics-row">
-            <DualAxisDailyChart daily={overview?.daily ?? []} currency={reportingCurrency} />
-
-            <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">
-              <div className="v2-ads__panel-head">
-                <div>
-                  <h3 className="v2-ads__panel-title">
-                    Đối soát theo Page ({activePages.length})
-                  </h3>
-                  <p className="v2-ads__panel-hint">Bấm vào 1 Page để lọc nhanh bảng chiến dịch bên dưới.</p>
-                </div>
-                {pageId !== 'all' && (
-                  <button
-                    type="button"
-                    className="v2-button v2-button--ghost v2-ads__reset-btn"
-                    onClick={() => {
-                      setPageId('all');
-                      setCampaignPage(1);
-                    }}
-                  >
-                    Bỏ chọn Page
-                  </button>
-                )}
-              </div>
-
-              {(overview?.pages.length ?? 0) === 0 ? (
-                <div className="v2-ads__empty-inline">
-                  Chưa có dữ liệu theo Page. Hãy gán chiến dịch vào Page ở bảng bên dưới để đối soát SĐT thật.
-                </div>
-              ) : (
-                <>
-                  <div className="v2-ads__page-table-wrap">
-                    <table className="v2-ads__page-table">
-                      <thead>
-                        <tr>
-                          <th>Page</th>
-                          <th className="is-num">Chi tiêu</th>
-                          <th className="is-num">Tin / SĐT</th>
-                          <th className="is-num">Giá / SĐT</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePages.map((p) => {
-                          const selected = pageId === p.pageId;
-                          const displayName = p.pageName || `Page ${p.pageId.slice(-6)}`;
-                          const foreignNote = formatOriginalSpendSummary(p.originalSpendByCurrency, reportingCurrency);
-                          const noAdsAccount = p.spend === 0 && p.campaignsCount === 0 && p.crmPhoneLeads > 0;
-                          const unnamed = !p.pageName;
-
-                          return (
-                            <tr
-                              key={p.pageId}
-                              className={selected ? 'is-selected' : undefined}
-                              tabIndex={0}
-                              aria-selected={selected}
-                              onClick={() => {
-                                setPageId(selected ? 'all' : p.pageId);
-                                setCampaignPage(1);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  setPageId(selected ? 'all' : p.pageId);
-                                  setCampaignPage(1);
-                                }
-                              }}
-                            >
-                              <td>
-                                <div className="v2-ads__page-name-cell">
-                                  <strong>{displayName}</strong>
-                                  <div className="v2-ads__page-badges">
-                                    <span>{p.campaignsCount} CD</span>
-                                    {unnamed && <span className="v2-ads__pill v2-ads__pill--warn">Chưa đồng bộ tên</span>}
-                                    {noAdsAccount && <span className="v2-ads__pill">Chưa gắn TKQC</span>}
-                                  </div>
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <div className="v2-ads__metric-stack">
-                                  <strong>{formatAdsCurrency(p.spend, reportingCurrency)}</strong>
-                                  {foreignNote && <small>{foreignNote}</small>}
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <div className="v2-ads__metric-stack">
-                                  <strong>{p.messagingConversations} tin</strong>
-                                  <small>
-                                    {p.crmPhoneLeads} SĐT
-                                    {p.phoneCaptureRate !== null ? ` (${p.phoneCaptureRate.toFixed(1)}%)` : ''}
-                                  </small>
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <strong>{p.spend > 0 ? formatAdsMetricCost(p.costPerPhoneLead, reportingCurrency) : '-'}</strong>
-                              </td>
-                            </tr>
-                          );
-                        })}
-
-                        {showInactivePages && inactivePages.map((p) => (
-                          <tr
-                            key={p.pageId}
-                            className={`v2-ads__page-inactive${pageId === p.pageId ? ' is-selected' : ''}`}
-                            onClick={() => {
-                              setPageId(pageId === p.pageId ? 'all' : p.pageId);
-                              setCampaignPage(1);
-                            }}
-                          >
-                            <td>
-                              <div className="v2-ads__page-name-cell">
-                                <span>{p.pageName || `Page ${p.pageId.slice(-6)}`}</span>
-                                <div className="v2-ads__page-badges"><span>{p.campaignsCount} CD</span></div>
-                              </div>
-                            </td>
-                            <td className="is-num">0 đ</td>
-                            <td className="is-num">0 tin / 0 SĐT</td>
-                            <td className="is-num">-</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {inactivePages.length > 0 && (
-                    <button
-                      type="button"
-                      className="v2-ads__collapse-toggle"
-                      aria-expanded={showInactivePages}
-                      onClick={() => setShowInactivePages((v) => !v)}
-                    >
-                      {showInactivePages
-                        ? `Ẩn ${inactivePages.length} Page không phát sinh`
-                        : `Hiện ${inactivePages.length} Page không phát sinh`}
-                    </button>
-                  )}
-                </>
-              )}
-            </section>
-          </div>
-
-          {/* Tier 4: Full-Width Actionable Campaign Performance Table */}
+          {/* Sub-view 2: TrueProfit-Style Campaigns Table First, then Page Reconciliation & Trend Chart */}
           <section className="v2-ads__panel v2-ads__campaigns-panel" aria-label="Bảng chiến dịch quảng cáo">
             <div className="v2-ads__table-toolbar">
               <div className="v2-ads__table-toolbar-left">
@@ -1621,19 +1391,29 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 </div>
               </div>
 
-              <label className="v2-ads__search-box" htmlFor="v2-ads-campaign-search">
-                <ResearchIcon className="v2-ads__search-icon" />
-                <input
-                  id="v2-ads-campaign-search"
-                  type="search"
-                  placeholder="Tìm chiến dịch, TKQC..."
-                  value={campaignSearch}
-                  onChange={(e) => {
-                    setCampaignSearch(e.currentTarget.value);
-                    setCampaignPage(1);
-                  }}
-                />
-              </label>
+              <div className="v2-ads__table-toolbar-right">
+                <button
+                  type="button"
+                  className={`v2-ads__filter-chip${showTechColumns ? ' is-active' : ''}`}
+                  aria-pressed={showTechColumns}
+                  onClick={() => setShowTechColumns((v) => !v)}
+                >
+                  {showTechColumns ? 'Ẩn CTR & Tần suất' : 'Hiện CTR & Tần suất'}
+                </button>
+                <label className="v2-ads__search-box" htmlFor="v2-ads-campaign-search">
+                  <ResearchIcon className="v2-ads__search-icon" />
+                  <input
+                    id="v2-ads-campaign-search"
+                    type="search"
+                    placeholder="Tìm chiến dịch, TKQC..."
+                    value={campaignSearch}
+                    onChange={(e) => {
+                      setCampaignSearch(e.currentTarget.value);
+                      setCampaignPage(1);
+                    }}
+                  />
+                </label>
+              </div>
             </div>
 
             {allCampaigns.length === 0 ? (
@@ -1714,39 +1494,43 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           </button>
                         </th>
                         <th
-                          className="is-num is-sortable"
+                          className="is-num is-sortable v2-ads__col-decision"
                           aria-sort={sortKey === 'messaging' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
                         >
                           <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('messaging')}>
-                            Tin nhắn {sortKey === 'messaging' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                            Tin · Tỷ lệ SĐT {sortKey === 'messaging' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
                         <th
-                          className="is-num is-sortable"
+                          className="is-num is-sortable v2-ads__col-decision"
                           aria-sort={sortKey === 'costPerMsg' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
                         >
                           <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('costPerMsg')}>
-                            Giá / Tin {sortKey === 'costPerMsg' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                            Giá/Tin · Giá/SĐT {sortKey === 'costPerMsg' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
-                        <th
-                          className="is-num is-sortable"
-                          aria-sort={sortKey === 'ctr' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
-                        >
-                          <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('ctr')}>
-                            CTR {sortKey === 'ctr' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
-                          </button>
-                        </th>
-                        <th
-                          className="is-num is-sortable"
-                          aria-sort={sortKey === 'frequency' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
-                        >
-                          <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('frequency')}>
-                            Tần suất {sortKey === 'frequency' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
-                          </button>
-                        </th>
-                        <th>Đánh giá KPI</th>
-                        <th>Tối ưu AI</th>
+                        {showTechColumns && (
+                          <>
+                            <th
+                              className="is-num is-sortable"
+                              aria-sort={sortKey === 'ctr' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
+                            >
+                              <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('ctr')}>
+                                CTR {sortKey === 'ctr' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                              </button>
+                            </th>
+                            <th
+                              className="is-num is-sortable"
+                              aria-sort={sortKey === 'frequency' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
+                            >
+                              <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('frequency')}>
+                                Tần suất {sortKey === 'frequency' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                              </button>
+                            </th>
+                          </>
+                        )}
+                        <th className="v2-ads__col-decision">KPI ({optimizerConfig.economics.targetMarketingCostPct}%)</th>
+                        <th>AI</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1762,6 +1546,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           isForeignCurrency
                           && camp.originalCostPerMessagingConversation !== undefined
                           && camp.originalCostPerMessagingConversation !== null;
+                        const mappedPage = camp.pageId ? pageById.get(camp.pageId) : undefined;
                         const isChecked = selectedCampaignIds.includes(camp.id);
 
                         return (
@@ -1809,18 +1594,35 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                                 )}
                               </div>
                             </td>
-                            <td className="is-num">{camp.messagingConversations.toLocaleString('vi-VN')}</td>
-                            <td className="is-num">
+                            <td className="is-num v2-ads__col-decision">
                               <div className="v2-ads__metric-stack">
-                                <span>{formatAdsMetricCost(camp.costPerMessagingConversation, reportingCurrency)}</span>
-                                {showNativeCost && (
-                                  <small>{formatAdsMetricCost(camp.originalCostPerMessagingConversation!, campOriginCurrency)}</small>
-                                )}
+                                <strong>{camp.messagingConversations.toLocaleString('vi-VN')} tin</strong>
+                                <small>
+                                  {mappedPage && mappedPage.phoneCaptureRate !== null
+                                    ? `Page ${mappedPage.phoneCaptureRate.toFixed(1)}% SĐT`
+                                    : (camp.pageId ? 'Chưa có SĐT' : 'Chưa gán Page')}
+                                </small>
                               </div>
                             </td>
-                            <td className="is-num">{camp.ctr.toFixed(2)}%</td>
-                            <td className="is-num">{camp.frequency.toFixed(2)}</td>
-                            <td>
+                            <td className="is-num v2-ads__col-decision">
+                              <div className="v2-ads__metric-stack">
+                                <span>{formatAdsMetricCost(camp.costPerMessagingConversation, reportingCurrency)}</span>
+                                {mappedPage && mappedPage.costPerPhoneLead !== null ? (
+                                  <small>
+                                    SĐT: {formatAdsMetricCost(mappedPage.costPerPhoneLead, reportingCurrency)}
+                                  </small>
+                                ) : showNativeCost ? (
+                                  <small>{formatAdsMetricCost(camp.originalCostPerMessagingConversation!, campOriginCurrency)}</small>
+                                ) : null}
+                              </div>
+                            </td>
+                            {showTechColumns && (
+                              <>
+                                <td className="is-num">{camp.ctr.toFixed(2)}%</td>
+                                <td className="is-num">{camp.frequency.toFixed(2)}</td>
+                              </>
+                            )}
+                            <td className="v2-ads__col-decision">
                               <span
                                 className={`v2-ads__pill ${kpiMeta.tone !== 'neutral' ? `v2-ads__pill--${kpiMeta.tone}` : ''}`}
                                 title={kpiEval?.reasons.join(' | ') || health.label}
@@ -1852,19 +1654,23 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         <td className="is-num">
                           <strong>{formatAdsCurrency(campaignTotals.spend, reportingCurrency)}</strong>
                         </td>
-                        <td className="is-num">
-                          <strong>{campaignTotals.messaging.toLocaleString('vi-VN')}</strong>
+                        <td className="is-num v2-ads__col-decision">
+                          <strong>{campaignTotals.messaging.toLocaleString('vi-VN')} tin</strong>
                         </td>
-                        <td className="is-num">
+                        <td className="is-num v2-ads__col-decision">
                           <strong>{formatAdsMetricCost(campaignTotals.costPerMsg, reportingCurrency)}</strong>
                         </td>
-                        <td className="is-num">
-                          <strong>{campaignTotals.ctr.toFixed(2)}%</strong>
-                        </td>
-                        <td className="is-num">
-                          <strong>{campaignTotals.avgFreq.toFixed(2)}</strong>
-                        </td>
-                        <td colSpan={2} />
+                        {showTechColumns && (
+                          <>
+                            <td className="is-num">
+                              <strong>{campaignTotals.ctr.toFixed(2)}%</strong>
+                            </td>
+                            <td className="is-num">
+                              <strong>{campaignTotals.avgFreq.toFixed(2)}</strong>
+                            </td>
+                          </>
+                        )}
+                        <td colSpan={2} className="v2-ads__col-decision" />
                       </tr>
                     </tfoot>
                   </table>
@@ -1900,6 +1706,172 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </>
             )}
           </section>
+
+          {/* Page Reconciliation (with 15% MKT Required Revenue) + Daily Trend Chart below table */}
+          <div className="v2-ads__analytics-row">
+            <DualAxisDailyChart daily={overview?.daily ?? []} currency={reportingCurrency} />
+
+            <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">
+              <div className="v2-ads__panel-head">
+                <div>
+                  <h3 className="v2-ads__panel-title">
+                    Đối soát theo Page ({activePages.length})
+                  </h3>
+                  <p className="v2-ads__panel-hint">
+                    Bấm vào 1 Page để lọc nhanh bảng chiến dịch phía trên (so sánh với trần MKT {optimizerConfig.economics.targetMarketingCostPct}%).
+                  </p>
+                </div>
+                {pageId !== 'all' && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--ghost v2-ads__reset-btn"
+                    onClick={() => {
+                      setPageId('all');
+                      setCampaignPage(1);
+                    }}
+                  >
+                    Bỏ chọn Page
+                  </button>
+                )}
+              </div>
+
+              {(overview?.pages.length ?? 0) === 0 ? (
+                <div className="v2-ads__empty-inline">
+                  Chưa có dữ liệu theo Page. Hãy gán chiến dịch vào Page ở bảng phía trên để đối soát SĐT thật.
+                </div>
+              ) : (
+                <>
+                  <div className="v2-ads__page-table-wrap">
+                    <table className="v2-ads__page-table">
+                      <thead>
+                        <tr>
+                          <th>Page</th>
+                          <th className="is-num">Chi tiêu / DS cần {optimizerConfig.economics.targetMarketingCostPct}%</th>
+                          <th className="is-num">Tin · SĐT</th>
+                          <th className="is-num">Giá / SĐT</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activePages.map((p) => {
+                          const selected = pageId === p.pageId;
+                          const displayName = p.pageName || `Page ${p.pageId.slice(-6)}`;
+                          const foreignNote = formatOriginalSpendSummary(p.originalSpendByCurrency, reportingCurrency);
+                          const noAdsAccount = p.spend === 0 && p.campaignsCount === 0 && p.crmPhoneLeads > 0;
+                          const unnamed = !p.pageName;
+                          const pageSpendVnd = vndFx.multiplier !== null ? p.spend * vndFx.multiplier : null;
+                          const requiredRev = pageSpendVnd !== null && pageSpendVnd > 0
+                            ? Math.round(pageSpendVnd / (optimizerConfig.economics.targetMarketingCostPct / 100))
+                            : null;
+                          const pageCppVnd = vndFx.multiplier !== null && p.costPerPhoneLead !== null
+                            ? p.costPerPhoneLead * vndFx.multiplier
+                            : null;
+                          const capVnd = accountKpiSummary?.phoneCir.effectiveCostPerPhoneCapVnd ?? optimizerConfig.kpi.targetCostPerPhoneLeadVnd;
+                          const goodCapVnd = accountKpiSummary?.phoneCir.goodCostPerPhoneCapVnd ?? Math.round(capVnd * 0.7);
+                          const cppClass =
+                            pageCppVnd === null
+                              ? ''
+                              : pageCppVnd <= goodCapVnd
+                                ? 'v2-ads__text-good'
+                                : pageCppVnd <= capVnd
+                                  ? 'v2-ads__text-warn'
+                                  : 'v2-ads__text-danger';
+
+                          return (
+                            <tr
+                              key={p.pageId}
+                              className={selected ? 'is-selected' : undefined}
+                              tabIndex={0}
+                              aria-selected={selected}
+                              onClick={() => {
+                                setPageId(selected ? 'all' : p.pageId);
+                                setCampaignPage(1);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setPageId(selected ? 'all' : p.pageId);
+                                  setCampaignPage(1);
+                                }
+                              }}
+                            >
+                              <td>
+                                <div className="v2-ads__page-name-cell">
+                                  <strong>{displayName}</strong>
+                                  <div className="v2-ads__page-badges">
+                                    <span>{p.campaignsCount} CD</span>
+                                    {unnamed && <span className="v2-ads__pill v2-ads__pill--warn">Chưa đồng bộ tên</span>}
+                                    {noAdsAccount && <span className="v2-ads__pill">Chưa gắn TKQC</span>}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="is-num">
+                                <div className="v2-ads__metric-stack">
+                                  <strong>{formatAdsCurrency(p.spend, reportingCurrency)}</strong>
+                                  {requiredRev !== null ? (
+                                    <small>DS cần: {formatAdsCurrency(requiredRev, 'VND')}</small>
+                                  ) : foreignNote ? (
+                                    <small>{foreignNote}</small>
+                                  ) : null}
+                                </div>
+                              </td>
+                              <td className="is-num">
+                                <div className="v2-ads__metric-stack">
+                                  <strong>{p.messagingConversations} tin</strong>
+                                  <small>
+                                    {p.crmPhoneLeads} SĐT
+                                    {p.phoneCaptureRate !== null ? ` (${p.phoneCaptureRate.toFixed(1)}%)` : ''}
+                                  </small>
+                                </div>
+                              </td>
+                              <td className="is-num">
+                                <strong className={cppClass}>
+                                  {p.spend > 0 ? formatAdsMetricCost(p.costPerPhoneLead, reportingCurrency) : '-'}
+                                </strong>
+                              </td>
+                            </tr>
+                          );
+                        })}
+
+                        {showInactivePages && inactivePages.map((p) => (
+                          <tr
+                            key={p.pageId}
+                            className={`v2-ads__page-inactive${pageId === p.pageId ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              setPageId(pageId === p.pageId ? 'all' : p.pageId);
+                              setCampaignPage(1);
+                            }}
+                          >
+                            <td>
+                              <div className="v2-ads__page-name-cell">
+                                <span>{p.pageName || `Page ${p.pageId.slice(-6)}`}</span>
+                                <div className="v2-ads__page-badges"><span>{p.campaignsCount} CD</span></div>
+                              </div>
+                            </td>
+                            <td className="is-num">0 đ</td>
+                            <td className="is-num">0 tin · 0 SĐT</td>
+                            <td className="is-num">-</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {inactivePages.length > 0 && (
+                    <button
+                      type="button"
+                      className="v2-ads__collapse-toggle"
+                      aria-expanded={showInactivePages}
+                      onClick={() => setShowInactivePages((v) => !v)}
+                    >
+                      {showInactivePages
+                        ? `Ẩn ${inactivePages.length} Page không phát sinh`
+                        : `Hiện ${inactivePages.length} Page không phát sinh`}
+                    </button>
+                  )}
+                </>
+              )}
+            </section>
+          </div>
         </>
       )}
 
