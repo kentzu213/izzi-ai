@@ -391,17 +391,17 @@
 }
 
 /* The graph toolbar keeps its layout inside .v2-mygraph; only its cyan/green accents move to the brand. */
-.izzi-v2 .v2-mygraph .graphview-scope :where(.toolbar-btn.primary, .toolbar-btn.synth, .import-tab.active) {
+.izzi-v2 .v2-mygraph .graphview-scope :where(.toolbar-btn.primary, .import-tab.active) {
   background: var(--v2-brand-primary) !important;
   color: #ffffff !important;
   border-color: var(--v2-brand-primary) !important;
   box-shadow: none !important;
 }
 
-.izzi-v2 .v2-mygraph .graphview-scope :where(.toolbar-btn.active, .toolbar-btn.detach-toggle, .btn-teal) {
+.izzi-v2 .v2-mygraph .graphview-scope :where(.toolbar-btn.active, .toolbar-btn.synth, .toolbar-btn.detach-toggle, .btn-teal) {
   background: rgba(124, 77, 255, 0.14) !important;
   background-image: none !important;
-  color: var(--v2-brand-primary) !important;
+  color: #e4d9ff !important;
   border-color: rgba(124, 77, 255, 0.45) !important;
   box-shadow: none !important;
 }

@@ -70,22 +70,99 @@ root.walkDecls((declaration) => {
 const banner = '/* AUTO-GENERATED from @kentzu213/graph-view/dist/graph.css — scoped under .graphview-scope, keyframes namespaced gv-*. Do not edit by hand. */\n';
 // Desktop has no web navbar. Its graph can be much narrower than the window
 // because the workspace sidebars remain open. Anchor overlays to the host and
-// use a container query rather than the browser viewport for compact panels.
+// reserve bottom clearance for Desktop's Live.md + Review Inbox launchers.
 const hostLayout = `
 /* Desktop host geometry: all overlay dimensions are relative to this island. */
-.graphview-scope { container: graphview / inline-size; }
-.graphview-scope .graph-toolbar { top: 16px; max-width: calc(100% - 32px); }
-.graphview-scope .graph-filter-panel { top: 70px; max-width: calc(100% - 32px); max-height: calc(100% - 86px); }
-.graphview-scope .search-bar { top: 70px; min-width: 0; max-width: calc(100% - 32px); }
-.graphview-scope .graph-stale-banner { top: 70px; max-width: calc(100% - 36px); }
-.graphview-scope .node-panel { top: 80px; width: min(320px, calc(100% - 32px)); max-height: calc(100% - 96px); }
-.graphview-scope .contrib-card { top: 70px; width: min(240px, calc(100% - 32px)); max-height: calc(100% - 86px); overflow-y: auto; }
-.graphview-scope .link-mode-banner { top: 70px; max-width: calc(100% - 32px); }
-@container graphview (max-width: 600px) {
-  .graphview-scope .graph-toolbar { left: 16px; right: 16px; transform: none; }
-  .graphview-scope .search-bar { left: 16px; right: 16px; transform: none; }
-  .graphview-scope .graph-filter-panel { width: min(236px, calc(100% - 32px)); }
-  .graphview-scope .node-panel { top: auto; bottom: 16px; right: 16px; max-height: 45%; }
+.graphview-scope {
+  container: graphview / inline-size;
+  --nx-top-inset: 0px;
+  --nx-desktop-dock-bottom: 50px;
+}
+.graphview-scope .nx-topbar {
+  top: 0;
+  left: 0;
+  right: 0;
+  max-width: none;
+}
+.graphview-scope .nx-canvas-hint {
+  top: 56px;
+}
+.graphview-scope .nx-legend {
+  top: 56px;
+}
+.graphview-scope .search-bar,
+.graphview-scope .graph-stale-banner,
+.graphview-scope .contrib-card,
+.graphview-scope .link-mode-banner {
+  top: 56px;
+}
+.graphview-scope .nx-vtoolbar {
+  top: auto;
+  bottom: 58px;
+  transform: none;
+  gap: 4px;
+}
+.graphview-scope .zoom-btn {
+  width: 28px;
+  height: 28px;
+}
+/* Re-assert NEXORA checkboxes and range tracks over Desktop legacy !important input rules. */
+.graphview-scope .nx-toggle-row input[type="checkbox"] {
+  border-radius: 4px !important;
+  border: 1.5px solid rgba(148, 175, 220, 0.3) !important;
+  background: rgba(6, 11, 20, 0.82) !important;
+  padding: 0 !important;
+}
+.graphview-scope .nx-toggle-row input[type="checkbox"]:checked {
+  border-color: #8b5cf6 !important;
+  background: #8b5cf6 !important;
+}
+.graphview-scope .nx-slider-field input[type="range"] {
+  border: 0 !important;
+  border-radius: 999px !important;
+  padding: 0 !important;
+  background: linear-gradient(
+    90deg,
+    #7c3aed 0%,
+    #a78bfa var(--nx-fill),
+    rgba(148, 175, 220, 0.18) var(--nx-fill),
+    rgba(148, 175, 220, 0.18) 100%
+  ) !important;
+}
+.graphview-scope .nx-slider-field input[type="range"]:focus {
+  box-shadow: none !important;
+}
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metrics {
+  left: 168px;
+  right: 236px;
+  bottom: 12px;
+  transform: none;
+  width: auto;
+  max-width: none;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metric-badge,
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metric-icon {
+  display: none;
+}
+.graphview-scope .nx-workstation.nx-tiny-host .nx-metrics {
+  left: 12px;
+  right: 236px;
+}
+@container graphview (max-width: 720px) {
+  .graphview-scope .nx-canvas-hint,
+  .graphview-scope .nx-minimap {
+    display: none;
+  }
+  .graphview-scope .nx-metrics,
+  .graphview-scope .nx-workstation.nx-compact-inspector .nx-metrics {
+    left: 12px;
+    right: 12px;
+    bottom: 52px;
+    transform: none;
+  }
 }
 `;
 const result = banner + root.toString() + hostLayout;

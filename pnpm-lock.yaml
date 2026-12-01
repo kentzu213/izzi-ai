@@ -53,8 +53,8 @@ importers:
   apps/desktop:
     dependencies:
       '@kentzu213/graph-view':
-        specifier: file:vendor/kentzu213-graph-view-0.2.0.tgz
-        version: file:apps/desktop/vendor/kentzu213-graph-view-0.2.0.tgz(react-dom@19.2.4(react@19.2.4))(react-force-graph-2d@1.29.2(react@19.2.4))(react@19.2.4)
+        specifier: file:vendor/kentzu213-graph-view-0.3.0.tgz
+        version: file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz(react-dom@19.2.4(react@19.2.4))(react-force-graph-2d@1.29.2(react@19.2.4))(react@19.2.4)
       '@supabase/supabase-js':
         specifier: ^2.49.0
         version: 2.101.0
@@ -966,9 +966,9 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@kentzu213/graph-view@file:apps/desktop/vendor/kentzu213-graph-view-0.2.0.tgz':
-    resolution: {integrity: sha512-91gr7nPu7WW31PRzl2sZQDDCKaDP3GT5QnE+X7uJPo7xv/jIi4PyVur2NYoYbaXE78gPbe+B/3ZkY0ztC0u+zg==, tarball: file:apps/desktop/vendor/kentzu213-graph-view-0.2.0.tgz}
-    version: 0.2.0
+  '@kentzu213/graph-view@file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz':
+    resolution: {integrity: sha512-e1pZ5vT0hPUPG9n0DL88WEamx6KTVN4YP27qzyY2TyolpibZstytJVpDmllIyjlgfGO6FO1L/BBUwWHzPnyRYg==, tarball: file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz}
+    version: 0.3.0
     peerDependencies:
       react: '>=18'
       react-dom: '>=18'
@@ -4406,7 +4406,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.5
 
-  '@kentzu213/graph-view@file:apps/desktop/vendor/kentzu213-graph-view-0.2.0.tgz(react-dom@19.2.4(react@19.2.4))(react-force-graph-2d@1.29.2(react@19.2.4))(react@19.2.4)':
+  '@kentzu213/graph-view@file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz(react-dom@19.2.4(react@19.2.4))(react-force-graph-2d@1.29.2(react@19.2.4))(react@19.2.4)':
     dependencies:
       react: 19.2.4
       react-dom: 19.2.4(react@19.2.4)

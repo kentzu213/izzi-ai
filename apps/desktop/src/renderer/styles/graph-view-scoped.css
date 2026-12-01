@@ -1,1274 +1,2830 @@
 /* AUTO-GENERATED from @kentzu213/graph-view/dist/graph.css — scoped under .graphview-scope, keyframes namespaced gv-*. Do not edit by hand. */
-/* AIBase graph shell — aligned to the Izzi cosmic design contract */
+/* @kentzu213/graph-view v0.3.0 — NEXORA Workstation UI aligned to Izzi AI */
 .graphview-scope {
-  --color-bg-app: #020406;
-  --color-bg-canvas: #03070a;
-  --color-bg-navbar: rgba(3, 7, 10, 0.72);
-  --color-bg-toolbar: rgba(4, 9, 13, 0.78);
-  --color-bg-control: rgba(8, 17, 24, 0.78);
-  --color-border-subtle: rgba(205, 241, 246, 0.105);
-  --color-border-active: rgba(35, 232, 255, 0.34);
-  --color-text-primary: #f6f2e8;
-  --color-text-secondary: rgba(246, 242, 232, 0.68);
-  --color-text-muted: rgba(246, 242, 232, 0.44);
-  --color-accent-cyan: #23e8ff;
-  --color-accent-teal: #22dcc2;
-  --color-accent-violet: #8b6cff;
-  --color-accent-amber: #ffc45c;
-  --color-node-default: #3a4655;
-  --color-node-active: #35f4ff;
-  --color-node-dimmed: rgba(58, 70, 85, 0.28);
-  --color-edge-default: rgba(75, 105, 118, 0.24);
-  --color-edge-active: rgba(35, 232, 255, 0.72);
-  --color-edge-dimmed: rgba(75, 105, 118, 0.06);
-  --color-glow-cyan: rgba(35, 232, 255, 0.22);
-  --color-glow-violet: rgba(139, 108, 255, 0.18);
-  --radius-navbar: 18px;
-  --radius-toolbar: 14px;
-  --radius-control: 10px;
-  --radius-node: 999px;
-  --shadow-navbar: 0 18px 60px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-toolbar: 0 18px 62px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.046);
-  --shadow-node-active: 0 0 0 1px rgba(226, 255, 255, 0.62), 0 0 24px rgba(35, 232, 255, 0.32);
+  --nx-top-inset: 72px;
+  --nx-bar-h: 44px;
+  --nx-desktop-dock-bottom: 0px;
+  --nx-bg-rail: #0a1222;
+  --nx-bg-card: rgba(11, 20, 38, 0.92);
+  --nx-hairline: rgba(148, 175, 220, 0.09);
 
-  --graph-bg: #05070b;
-  --graph-panel: rgba(5, 7, 11, 0.84);
-  --graph-panel-strong: rgba(5, 7, 11, 0.94);
-  --graph-line: rgba(246, 242, 232, 0.13);
-  --graph-line-strong: rgba(34, 220, 194, 0.32);
-  --graph-text: #f6f2e8;
-  --graph-muted: rgba(246, 242, 232, 0.58);
-  --graph-dim: rgba(246, 242, 232, 0.34);
-  --graph-cyan: #22dcc2;
-  --graph-blue: #7ecfff;
-  --graph-violet: #8e5cff;
-  --graph-amber: #ffcb53;
-  --graph-green: #45d982;
-  --graph-red: #ff6f7b;
-  --graph-radius: 10px;
-  --graph-shadow: var(--shadow-toolbar);
+  --nx-bg-app: #070d16;
+  --nx-bg-panel: rgba(10, 18, 30, 0.94);
+  --nx-bg-panel-solid: #0a121e;
+  --nx-bg-elevated: rgba(15, 26, 44, 0.92);
+  --nx-bg-control: rgba(19, 32, 52, 0.72);
+  --nx-bg-control-hover: rgba(28, 45, 72, 0.88);
+
+  --nx-border: rgba(148, 175, 220, 0.14);
+  --nx-border-strong: rgba(148, 175, 220, 0.24);
+  --nx-border-active: rgba(139, 92, 246, 0.62);
+
+  --nx-text: #f2f5fb;
+  --nx-text-secondary: #9aa9c2;
+  --nx-text-muted: #6e7f9b;
+
+  --nx-accent: #8b5cf6;
+  --nx-accent-soft: rgba(139, 92, 246, 0.18);
+  --nx-cyan: #22dcc2;
+  --nx-cyan-soft: rgba(34, 220, 194, 0.16);
+  --nx-emerald: #34d399;
+  --nx-amber: #f59e0b;
+  --nx-danger: #ef4444;
+
+  --nx-radius-sm: 6px;
+  --nx-radius-md: 8px;
+  --nx-radius-lg: 12px;
+  --nx-shadow-panel: 0 18px 48px rgba(0, 0, 0, 0.42);
+  --nx-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --nx-font-sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --nx-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Preserved legacy variable aliases for host compatibility */
+  --graph-bg: var(--nx-bg-app);
+  --graph-panel: var(--nx-bg-panel);
+  --graph-line: var(--nx-border);
+  --graph-text: var(--nx-text);
+  --graph-muted: var(--nx-text-secondary);
+  --graph-cyan: var(--nx-cyan);
+  --graph-violet: var(--nx-accent);
+  --graph-green: var(--nx-emerald);
+  --graph-red: var(--nx-danger);
 }
 
-/* ═══════════════════════════════════════════════════════ */
-/* MY-GRAPH PAGE — All styles extracted from \3c style jsx>  */
-/* Phase 6.1: CSS Module Migration                        */
-/* ═══════════════════════════════════════════════════════ */
+.graphview-scope.graph-view-detached {
+  --nx-top-inset: 0px;
+}
 
-/* ═══ SHIMMER LOADER ═══ */
+.graphview-scope .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ═══ LOADING & ERROR STATES ═══ */
+.graphview-scope .nx-loading-shell,
+.graphview-scope .graph-load-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  background: var(--nx-bg-app);
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+}
+
 .graphview-scope .shimmer-loader {
-  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
 }
+
 .graphview-scope .shimmer-circle {
-  width: 48px; height: 48px; border-radius: 50%;
-  background: linear-gradient(90deg, rgba(92,167,255,0.08) 25%, rgba(92,167,255,0.18) 50%, rgba(92,167,255,0.08) 75%);
-  background-size: 200% 100%; animation: gv-shimmer 1.5s infinite;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: linear-gradient(90deg, rgba(139, 92, 246, 0.1) 25%, rgba(139, 92, 246, 0.24) 50%, rgba(139, 92, 246, 0.1) 75%);
+  background-size: 200% 100%;
+  animation: gv-shimmer 1.5s infinite;
 }
+
 .graphview-scope .shimmer-line {
-  height: 10px; border-radius: 5px;
-  background: linear-gradient(90deg, rgba(255,255,255,0.04) 25%, rgba(255,255,255,0.1) 50%, rgba(255,255,255,0.04) 75%);
-  background-size: 200% 100%; animation: gv-shimmer 1.5s infinite;
+  height: 10px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 25%, rgba(255, 255, 255, 0.12) 50%, rgba(255, 255, 255, 0.04) 75%);
+  background-size: 200% 100%;
+  animation: gv-shimmer 1.5s infinite;
 }
+
 @keyframes gv-shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
 
-/* ═══ TOOLBAR ═══ */
-/* top offset clears the global fixed Navbar (measured ~88px tall) so the toolbar sits
-   ~16px below it. Dependent floating panels below are shifted to match. */
-.graphview-scope .graph-toolbar,
-.graphview-scope .graph-filter-panel,
-.graphview-scope .search-bar,
-.graphview-scope .graph-stale-banner {
-  box-sizing: border-box;
-}
-
-.graphview-scope .graph-toolbar {
-  position: absolute; top: 104px; left: 50%; transform: translateX(-50%);
-  display: flex; gap: 8px; align-items: center; z-index: 100;
-  background: var(--color-bg-toolbar); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.12); border-radius: 12px;
-  padding: 8px 16px; box-shadow: 0 8px 32px rgba(0,0,0,0.4);
-}
-.graphview-scope .toolbar-btn {
-  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08);
-  color: #c8ccd4; font-size: 12px; padding: 6px 12px; border-radius: 8px;
-  cursor: pointer; transition: all 0.2s; text-decoration: none; white-space: nowrap;
-}
-.graphview-scope .toolbar-btn:hover { background: rgba(92,167,255,0.12); color: #fff; }
-.graphview-scope .toolbar-btn.primary { background: rgba(92,167,255,0.15); color: #5ca7ff; border-color: rgba(92,167,255,0.3); }
-.graphview-scope .toolbar-btn.active { background: rgba(69,217,130,0.15); color: #45d982; border-color: rgba(69,217,130,0.3); }
-.graphview-scope .toolbar-btn.synth {
-  background: linear-gradient(135deg, rgba(124,77,255,0.22), rgba(92,167,255,0.16));
-  color: #c9a0ff; border-color: rgba(124,77,255,0.35);
-}
-.graphview-scope .toolbar-btn.synth:hover { background: linear-gradient(135deg, rgba(124,77,255,0.34), rgba(92,167,255,0.24)); color: #fff; }
-.graphview-scope .toolbar-btn.synth:disabled { opacity: 0.55; cursor: not-allowed; }
-.graphview-scope .toolbar-btn.detach-toggle {
-  background: linear-gradient(135deg, rgba(34, 220, 194, 0.16), rgba(35, 232, 255, 0.1));
-  border-color: rgba(34, 220, 194, 0.24);
-  color: rgba(218, 255, 250, 0.82);
-}
-.graphview-scope .toolbar-btn.detach-toggle:hover,
-.graphview-scope .toolbar-btn.detach-toggle.active {
-  background: linear-gradient(135deg, rgba(34, 220, 194, 0.26), rgba(139, 108, 255, 0.18));
-  border-color: rgba(35, 232, 255, 0.42);
-  color: #f6fffb;
-}
-.graphview-scope .toolbar-btn.tag-toggle {
-  font-size: 0 !important;
-}
-.graphview-scope .toolbar-btn.tag-toggle::after {
-  content: "Tags";
-  font-size: 12px;
-}
-.graphview-scope .toolbar-divider { width: 1px; height: 20px; background: rgba(255,255,255,0.08); }
-.graphview-scope .toolbar-stats { font-size: 11px; color: rgba(255,255,255,0.35); margin-left: 8px; }
-
-.graphview-scope .graph-stale-banner {
-  position: absolute;
-  top: 158px;
-  right: 18px;
-  z-index: 130;
+.graphview-scope .graph-load-state__card {
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 10px;
-  max-width: min(420px, calc(100vw - 36px));
-  padding: 8px 10px;
-  border: 1px solid rgba(255, 111, 123, 0.32);
-  border-radius: 10px;
-  color: rgba(255, 235, 237, 0.9);
-  background: rgba(42, 12, 18, 0.92);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.4);
-  font-size: 11px;
-}
-
-.graphview-scope .graph-stale-banner button {
-  flex: 0 0 auto;
-  padding: 4px 8px;
-  border: 1px solid rgba(255, 235, 237, 0.24);
-  border-radius: 7px;
-  color: #fff;
-  background: rgba(255, 255, 255, 0.08);
-  cursor: pointer;
-}
-
-/* Graph tag filter panel */
-.graphview-scope .graph-filter-panel {
-  position: absolute;
-  top: 158px;
-  left: 18px;
-  z-index: 125;
-  width: 236px;
-  max-height: calc(100vh - 188px);
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-  padding: 10px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  border: 1px solid rgba(205, 241, 246, 0.105);
-  border-radius: 14px;
-  background:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.012)),
-    rgba(7, 10, 17, 0.84);
-  box-shadow: 0 22px 72px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  backdrop-filter: blur(18px);
-}
-
-.graphview-scope .filter-state-card {
-  min-height: 56px;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid rgba(205, 241, 246, 0.075);
-  border-radius: 11px;
-  background: rgba(5, 8, 14, 0.72);
-}
-
-.graphview-scope .filter-state-card > small {
-  overflow: hidden;
-  color: rgba(246, 242, 232, 0.48);
-  font-size: 10px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.graphview-scope .filter-state-card > .filter-context-hint {
-  color: rgba(255, 203, 83, 0.74);
-  white-space: normal;
-}
-
-.graphview-scope .filter-depth-toggle {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.graphview-scope .filter-depth-toggle button {
-  min-height: 30px;
-  border: 1px solid rgba(205, 241, 246, 0.1);
-  border-radius: 8px;
-  color: rgba(246, 242, 232, 0.68);
-  background: rgba(246, 242, 232, 0.055);
-  font-size: 10px;
-  font-weight: 780;
-  cursor: pointer;
-}
-
-.graphview-scope .filter-depth-toggle button.active {
-  color: #031016;
-  border-color: rgba(35, 232, 255, 0.7);
-  background: rgba(35, 232, 255, 0.88);
-}
-
-.graphview-scope .filter-depth-toggle button:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
-}
-
-.graphview-scope .filter-state-label,
-.graphview-scope .filter-section-title {
-  color: rgba(246, 242, 232, 0.78);
-  font-size: 11px;
-  font-weight: 820;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-}
-
-.graphview-scope .filter-state-select,
-.graphview-scope .filter-state-add,
-.graphview-scope .filter-mode-toggle button,
-.graphview-scope .filter-clear {
-  min-height: 30px;
-  border: 1px solid rgba(205, 241, 246, 0.1);
-  border-radius: 8px;
-  color: rgba(246, 242, 232, 0.72);
-  background: rgba(246, 242, 232, 0.065);
-  cursor: pointer;
-}
-
-.graphview-scope .filter-state-select {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 9px;
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.graphview-scope .filter-state-add {
-  width: 30px;
-  color: #45d982;
-  font-size: 18px;
-}
-
-.graphview-scope .filter-section-title {
-  display: flex;
-  justify-content: center;
-  gap: 4px;
-  margin-top: 1px;
-  color: rgba(246, 242, 232, 0.66);
-}
-
-.graphview-scope .filter-mode-toggle {
-  display: flex;
-  justify-content: center;
-  gap: 6px;
-}
-
-.graphview-scope .filter-mode-toggle button {
-  padding: 0 11px;
-  font-size: 11px;
-  font-weight: 820;
-}
-
-.graphview-scope .filter-mode-toggle button.active {
-  color: #1b1010;
-  border-color: rgba(246, 242, 232, 0.5);
-  background: rgba(246, 242, 232, 0.9);
-}
-
-.graphview-scope .filter-visibility-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.graphview-scope .filter-visibility-row > span {
-  color: rgba(246, 242, 232, 0.54);
-  font-size: 10px;
-  font-weight: 720;
-  text-transform: uppercase;
-}
-
-.graphview-scope .filter-visibility-row .filter-mode-toggle button {
-  min-height: 26px;
-  padding: 0 9px;
-}
-
-.graphview-scope .filter-clear {
-  align-self: center;
-  width: 28px;
-  min-height: 28px;
-  color: rgba(246, 242, 232, 0.54);
-  font-size: 16px;
-}
-
-.graphview-scope .filter-tag-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  min-height: 0;
-  padding-right: 4px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.graphview-scope .filter-tag {
-  --tag-color: #22dcc2;
-  min-height: 27px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 0 8px 0 11px;
-  border: 1px solid color-mix(in srgb, var(--tag-color) 42%, transparent);
-  border-radius: 6px;
-  color: #fff;
-  background:
-    linear-gradient(90deg, color-mix(in srgb, var(--tag-color) 86%, #170000), color-mix(in srgb, var(--tag-color) 60%, #05070b));
-  box-shadow: 0 8px 18px color-mix(in srgb, var(--tag-color) 12%, transparent);
-  cursor: pointer;
-}
-
-.graphview-scope .filter-tag span {
-  overflow: hidden;
-  font-size: 11px;
-  font-weight: 780;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.graphview-scope .filter-tag small {
-  min-width: 18px;
-  color: rgba(255, 255, 255, 0.78);
-  font-size: 10px;
-  font-weight: 820;
-  text-align: right;
-}
-
-.graphview-scope .filter-tag.active {
-  outline: 2px solid rgba(255, 255, 255, 0.82);
-  outline-offset: 1px;
-  filter: saturate(1.25) brightness(1.08);
-}
-
-.graphview-scope .graph-canvas-shell {
-  isolation: isolate;
-  overflow: hidden;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background:
-    radial-gradient(circle at 62% 60%, rgba(35, 232, 255, 0.055), transparent 28rem),
-    radial-gradient(circle at 70% 48%, rgba(139, 108, 255, 0.035), transparent 32rem),
-    linear-gradient(145deg, var(--color-bg-app), var(--color-bg-canvas) 48%, #010306);
-}
-
-.graphview-scope .graph-canvas-shell button,
-.graphview-scope .graph-canvas-shell input,
-.graphview-scope .graph-canvas-shell select,
-.graphview-scope .graph-canvas-shell textarea {
-  font-family: inherit;
-}
-
-.graphview-scope .graph-canvas-shell::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: none;
-  background:
-    radial-gradient(circle at 56% 55%, transparent 0 36%, rgba(3, 7, 10, 0.22) 74%, rgba(0, 0, 0, 0.68)),
-    linear-gradient(180deg, rgba(3, 7, 10, 0.26), transparent 26%, rgba(3, 7, 10, 0.36));
-  mix-blend-mode: normal;
-}
-
-.graphview-scope .graph-canvas-shell canvas {
-  position: relative;
-  z-index: 0;
-}
-
-.graphview-scope.graph-view-detached {
-  overflow: hidden;
-  background: #010306;
-}
-
-.graphview-scope.graph-view-detached header,
-.graphview-scope.graph-view-detached footer {
-  display: none !important;
-}
-
-.graphview-scope .graph-detached-section,
-.graphview-scope .graph-canvas-shell--detached {
-  min-height: 100vh;
-}
-
-.graphview-scope.graph-view-detached .graph-toolbar {
-  top: 14px;
-  max-width: min(1360px, calc(100vw - 24px));
-}
-
-.graphview-scope.graph-view-detached .graph-filter-panel,
-.graphview-scope.graph-view-detached .search-bar {
-  top: 76px;
-}
-
-.graphview-scope.graph-view-detached .graph-stale-banner {
-  top: 76px;
-}
-
-.graphview-scope.graph-view-detached .link-mode-banner {
-  top: 74px;
-}
-
-.graphview-scope.graph-view-detached .node-panel,
-.graphview-scope.graph-view-detached .contrib-card {
-  top: 82px;
-}
-
-.graphview-scope.graph-view-detached .graph-canvas-shell::after {
-  background:
-    radial-gradient(circle at 52% 50%, transparent 0 42%, rgba(3, 7, 10, 0.2) 76%, rgba(0, 0, 0, 0.58)),
-    linear-gradient(180deg, rgba(3, 7, 10, 0.16), transparent 22%, rgba(3, 7, 10, 0.3));
-}
-
-/* ═══ CONTRIBUTION NAVIGATION ═══ */
-.graphview-scope .contrib-nav { position: relative; }
-.graphview-scope .contrib-badge {
-  position: absolute; top: -6px; right: -8px;
-  background: #ff5f70; color: #fff; font-size: 9px; font-weight: 700;
-  width: 16px; height: 16px; border-radius: 50%;
-  display: flex; align-items: center; justify-content: center;
-  animation: gv-badgePop 0.3s ease-out;
-}
-@keyframes gv-badgePop {
-  0% { transform: scale(0); }
-  70% { transform: scale(1.3); }
-  100% { transform: scale(1); }
-}
-.graphview-scope .contrib-toggle {
-  background: rgba(167,124,255,0.1) !important;
-  border-color: rgba(167,124,255,0.25) !important;
-  color: #a77cff !important;
-}
-.graphview-scope .contrib-toggle:hover {
-  background: rgba(167,124,255,0.18) !important;
-  color: #c9a0ff !important;
-}
-.graphview-scope .contrib-card {
-  position: absolute; top: 158px; right: 20px; width: 240px;
-  background: rgba(10,12,20,0.92); backdrop-filter: blur(24px);
-  border: 1px solid rgba(167,124,255,0.15); border-radius: 14px;
-  padding: 16px; z-index: 150;
-  box-shadow: 0 8px 40px rgba(0,0,0,0.5);
-  animation: gv-slideInRight 0.25s ease-out;
-}
-.graphview-scope .contrib-card-header {
-  display: flex; justify-content: space-between; align-items: center;
-  font-size: 13px; font-weight: 600; color: #e6e6e6;
-  margin-bottom: 12px; padding-bottom: 8px;
-  border-bottom: 1px solid rgba(255,255,255,0.06);
-}
-.graphview-scope .contrib-card-body { display: flex; flex-direction: column; gap: 8px; }
-.graphview-scope .contrib-stat {
-  display: flex; align-items: center; gap: 8px; font-size: 12px;
-}
-.graphview-scope .contrib-stat-dot {
-  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
-}
-.graphview-scope .contrib-stat-dot.pending { background: #ffb23f; }
-.graphview-scope .contrib-stat-dot.approved { background: #45d982; }
-.graphview-scope .contrib-stat-dot.rejected { background: #ff5f70; }
-.graphview-scope .contrib-stat-label { flex: 1; color: rgba(255,255,255,0.5); }
-.graphview-scope .contrib-stat-val { font-weight: 600; color: #e6e6e6; }
-.graphview-scope .contrib-card-link {
-  display: block; width: 100%; text-align: center; margin-top: 12px;
-  padding: 8px 0; border-radius: 8px; font-size: 12px;
-  background: rgba(167,124,255,0.1); color: #a77cff;
-  text-decoration: none; transition: all 0.2s;
-  border: 1px solid rgba(167,124,255,0.15);
-}
-.graphview-scope .contrib-card-link:hover {
-  background: rgba(167,124,255,0.18); color: #c9a0ff;
-}
-
-/* ═══ LINK MODE BANNER ═══ */
-.graphview-scope .link-mode-banner {
-  position: absolute; top: 144px; left: 50%; transform: translateX(-50%);
-  z-index: 99; display: flex; gap: 10px; align-items: center;
-  background: rgba(69,217,130,0.1); backdrop-filter: blur(16px);
-  border: 1px solid rgba(69,217,130,0.25); border-radius: 10px;
-  padding: 6px 16px; font-size: 12px; color: #45d982;
-}
-.graphview-scope .link-mode-dot {
-  width: 8px; height: 8px; border-radius: 50%; background: #45d982;
-  animation: gv-linkPulse 1.2s ease-in-out infinite;
-}
-@keyframes gv-linkPulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.7); }
-}
-.graphview-scope .link-mode-cancel {
-  background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);
-  color: #c8ccd4; font-size: 11px; padding: 3px 10px; border-radius: 6px;
-  cursor: pointer; margin-left: 4px;
-}
-.graphview-scope .link-mode-cancel:hover { background: rgba(255,95,112,0.15); color: #ff5f70; border-color: rgba(255,95,112,0.3); }
-
-/* ═══ CONTEXT MENU ═══ */
-.graphview-scope .ctx-menu {
-  position: absolute; z-index: 300;
-  background: rgba(10,12,20,0.95); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.15); border-radius: 10px;
-  min-width: 160px; overflow: hidden;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
-}
-.graphview-scope .ctx-item {
-  padding: 8px 14px; font-size: 12px; color: #c8ccd4; cursor: pointer;
-  display: flex; gap: 8px; align-items: center;
-  border-bottom: 1px solid rgba(255,255,255,0.04);
-}
-.graphview-scope .ctx-item:hover { background: rgba(92,167,255,0.08); color: #fff; }
-.graphview-scope .ctx-item:last-child { border-bottom: none; }
-.graphview-scope .ctx-item.danger { color: #ff5f70; }
-.graphview-scope .ctx-item.danger:hover { background: rgba(255,95,112,0.1); }
-
-/* ═══ LINK PANEL ═══ */
-.graphview-scope .link-panel {
-  position: absolute; bottom: 80px; left: 50%; transform: translateX(-50%);
-  z-index: 150; display: flex; gap: 10px; align-items: center;
-  background: rgba(10,12,20,0.92); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.12); border-radius: 12px;
-  padding: 10px 18px; box-shadow: 0 8px 32px rgba(0,0,0,0.4);
-}
-.graphview-scope .link-panel-label {
-  font-size: 12px; color: rgba(255,255,255,0.5);
-}
-.graphview-scope .link-panel-input {
-  background: rgba(255,255,255,0.04); border: 1px solid rgba(92,167,255,0.12);
-  border-radius: 6px; padding: 5px 10px; font-size: 12px; color: #e6e6e6;
-  font-family: "Inter", sans-serif; outline: none; width: 120px;
-}
-.graphview-scope .link-panel-btn {
-  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08);
-  color: #c8ccd4; font-size: 11px; padding: 5px 10px; border-radius: 6px;
-  cursor: pointer; transition: all 0.2s;
-}
-.graphview-scope .link-panel-btn:hover { background: rgba(92,167,255,0.12); color: #fff; }
-.graphview-scope .link-panel-btn.danger { color: #ff5f70; }
-.graphview-scope .link-panel-btn.danger:hover { background: rgba(255,95,112,0.1); }
-
-/* ═══ TOAST ═══ */
-.graphview-scope .graph-toast {
-  position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
-  background: rgba(10,12,20,0.9); backdrop-filter: blur(12px);
-  border: 1px solid rgba(92,167,255,0.2); border-radius: 10px;
-  padding: 10px 20px; color: #e6e6e6; font-size: 13px; z-index: 200;
-  cursor: pointer; box-shadow: 0 4px 20px rgba(0,0,0,0.4);
-  animation: gv-toastIn 0.3s ease-out;
-}
-@keyframes gv-toastIn {
-  from { opacity: 0; transform: translateX(-50%) translateY(12px); }
-  to { opacity: 1; transform: translateX(-50%) translateY(0); }
-}
-
-/* ═══ EMPTY STATE ═══ */
-.graphview-scope .empty-state {
-  position: absolute; inset: 0; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 16px;
-  animation: gv-fadeIn 0.5s ease-out;
-}
-.graphview-scope .empty-icon { font-size: 56px; filter: grayscale(0.3); }
-.graphview-scope .empty-title { color: #e6e6e6; font-size: 20px; margin: 0; font-weight: 600; }
-.graphview-scope .empty-desc { color: rgba(255,255,255,0.4); font-size: 14px; text-align: center; max-width: 340px; margin: 0; line-height: 1.6; }
-@keyframes gv-fadeIn { from { opacity: 0; } to { opacity: 1; } }
-
-/* ═══ NODE PANEL ═══ */
-.graphview-scope .node-panel {
-  position: absolute; top: 168px; right: 20px; width: 320px;
-  background: rgba(10,12,20,0.92); backdrop-filter: blur(24px);
-  border: 1px solid rgba(92,167,255,0.12); border-radius: 14px;
-  padding: 20px; z-index: 150; box-shadow: 0 8px 40px rgba(0,0,0,0.5);
-  display: flex; flex-direction: column; gap: 12px;
-  animation: gv-slideInRight 0.25s ease-out;
-}
-@keyframes gv-slideInRight {
-  from { opacity: 0; transform: translateX(20px); }
-  to { opacity: 1; transform: translateX(0); }
-}
-.graphview-scope .node-panel-header {
-  display: flex; justify-content: space-between; align-items: center;
-  font-weight: 600; color: #e6e6e6; font-size: 14px;
-}
-.graphview-scope .panel-close {
-  background: none; border: none; color: rgba(255,255,255,0.4);
-  font-size: 16px; cursor: pointer;
-}
-.graphview-scope .panel-close:hover { color: #fff; }
-.graphview-scope .panel-input {
-  background: rgba(255,255,255,0.04); border: 1px solid rgba(92,167,255,0.12);
-  border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #e6e6e6;
-  font-family: "Inter", sans-serif; outline: none; width: 100%; box-sizing: border-box;
-}
-.graphview-scope .panel-input option { background: #141622; color: #e6e6e6; }
-.graphview-scope .panel-textarea {
-  background: rgba(255,255,255,0.04); border: 1px solid rgba(92,167,255,0.08);
-  border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #c8ccd4;
-  font-family: "Inter", sans-serif; outline: none; resize: vertical; width: 100%; box-sizing: border-box;
-}
-.graphview-scope .panel-url {
-  font-size: 12px; color: #5ca7ff; text-decoration: none; word-break: break-all;
-}
-.graphview-scope .panel-url:hover { text-decoration: underline; }
-.graphview-scope .panel-color-row { display: flex; align-items: center; gap: 10px; font-size: 13px; color: rgba(255,255,255,0.5); }
-.graphview-scope .panel-color-row input[type="color"] { width: 32px; height: 28px; border: none; background: transparent; cursor: pointer; }
-.graphview-scope .panel-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: rgba(255,255,255,0.5); }
-.graphview-scope .panel-stats {
-  display: flex; gap: 14px; font-size: 11px; color: rgba(255,255,255,0.35);
-  padding: 6px 0; border-top: 1px solid rgba(255,255,255,0.05);
-}
-.graphview-scope .panel-actions { display: flex; gap: 8px; margin-top: 4px; }
-
-/* ═══ RICH INSPECTOR — tags, session, connections (graph-auto-connect Phase 3) ═══ */
-/* Desktop: cap panel height so a densely-connected node scrolls instead of overflowing. */
-.graphview-scope .node-panel { max-height: calc(100vh - 196px); overflow-y: auto; scrollbar-width: thin; }
-
-.graphview-scope .panel-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-.graphview-scope .panel-tag {
-  --tag-color: #22dcc2;
-  display: inline-flex; align-items: center;
-  padding: 3px 9px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 720; line-height: 1;
-  color: #f6fbff; cursor: pointer;
-  border: 1px solid color-mix(in srgb, var(--tag-color) 48%, transparent);
-  background: linear-gradient(135deg,
-    color-mix(in srgb, var(--tag-color) 32%, transparent),
-    color-mix(in srgb, var(--tag-color) 12%, transparent));
-  transition: filter 0.15s ease, transform 0.15s ease;
-}
-.graphview-scope .panel-tag:hover { filter: brightness(1.18) saturate(1.1); }
-.graphview-scope .panel-tag.active {
-  outline: 1.5px solid rgba(255, 255, 255, 0.82); outline-offset: 1px;
-  background: linear-gradient(135deg,
-    color-mix(in srgb, var(--tag-color) 62%, transparent),
-    color-mix(in srgb, var(--tag-color) 28%, transparent));
-}
-
-.graphview-scope .panel-session { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.graphview-scope .session-outcome {
-  display: inline-flex; align-items: center;
-  padding: 3px 10px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 780; letter-spacing: 0.02em;
-  border: 1px solid transparent;
-}
-.graphview-scope .session-outcome.outcome-success { color: #7dfabf; background: rgba(69, 217, 130, 0.14); border-color: rgba(69, 217, 130, 0.4); }
-.graphview-scope .session-outcome.outcome-partial { color: #ffe08a; background: rgba(255, 217, 61, 0.12); border-color: rgba(255, 217, 61, 0.38); }
-.graphview-scope .session-outcome.outcome-failed { color: #ff9ea6; background: rgba(255, 107, 107, 0.12); border-color: rgba(255, 107, 107, 0.4); }
-.graphview-scope .session-outcome.outcome-abandoned { color: #c2c7cd; background: rgba(154, 160, 166, 0.14); border-color: rgba(154, 160, 166, 0.36); }
-.graphview-scope .session-specs { display: flex; flex-wrap: wrap; gap: 6px; }
-.graphview-scope .session-spec {
-  font-size: 10.5px; color: rgba(246, 242, 232, 0.72);
-  padding: 2px 8px; border-radius: 6px;
-  background: rgba(92, 167, 255, 0.1); border: 1px solid rgba(92, 167, 255, 0.2);
-}
-
-.graphview-scope .panel-connections {
-  display: flex; flex-direction: column; gap: 8px;
-  padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.06);
-}
-.graphview-scope .panel-connections-title {
-  font-size: 11px; font-weight: 760; letter-spacing: 0.04em; text-transform: uppercase;
-  color: rgba(246, 242, 232, 0.6);
-}
-.graphview-scope .conn-group { display: flex; flex-direction: column; gap: 4px; }
-.graphview-scope .conn-label {
-  font-size: 10px; font-weight: 700; letter-spacing: 0.03em;
-  color: var(--color-accent-teal);
-}
-.graphview-scope .conn-items { display: flex; flex-direction: column; gap: 3px; }
-.graphview-scope .conn-item {
-  display: flex; align-items: center; gap: 7px;
-  width: 100%; text-align: left; cursor: pointer;
-  padding: 5px 8px; border-radius: 8px;
-  background: rgba(246, 242, 232, 0.035); border: 1px solid rgba(205, 241, 246, 0.08);
-  color: rgba(246, 242, 232, 0.86); font-size: 11.5px; font-family: "Inter", sans-serif;
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-.graphview-scope .conn-item:hover { background: rgba(35, 232, 255, 0.09); border-color: var(--color-border-active); }
-.graphview-scope .conn-item:focus-visible { outline: 2px solid rgba(35, 232, 255, 0.9); outline-offset: 2px; }
-.graphview-scope .conn-dir { color: rgba(246, 242, 232, 0.42); font-size: 11px; flex-shrink: 0; }
-.graphview-scope .conn-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.graphview-scope .conn-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-@media (prefers-reduced-motion: reduce) {
-  .graphview-scope .panel-tag, .graphview-scope .conn-item { transition: none; }
-}
-
-/* ═══ MODAL ═══ */
-.graphview-scope .modal-overlay {
-  position: absolute; inset: 0; background: rgba(0,0,0,0.6); z-index: 300;
-  display: flex; align-items: center; justify-content: center;
-  animation: gv-fadeIn 0.2s ease-out;
-}
-.graphview-scope .modal-content {
-  background: #141622; border: 1px solid rgba(92,167,255,0.15);
-  border-radius: 16px; padding: 28px; width: 440px; max-width: 90vw;
-  display: flex; flex-direction: column; gap: 14px;
-  box-shadow: 0 12px 48px rgba(0,0,0,0.6);
-  animation: gv-modalPop 0.25s ease-out;
-}
-@keyframes gv-modalPop {
-  from { opacity: 0; transform: scale(0.95) translateY(10px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
-}
-.graphview-scope .modal-content h3 { color: #fff; font-size: 18px; margin: 0; }
-.graphview-scope .modal-import { display: flex; gap: 8px; }
-.graphview-scope .modal-import .panel-input { flex: 1; }
-.graphview-scope .modal-divider {
-  text-align: center; font-size: 12px; color: rgba(255,255,255,0.25);
-  position: relative; margin: 4px 0;
-}
-.graphview-scope .modal-divider::before, .graphview-scope .modal-divider::after {
-  content: ""; position: absolute; top: 50%; width: 35%; height: 1px;
-  background: rgba(255,255,255,0.08);
-}
-.graphview-scope .modal-divider::before { left: 0; }
-.graphview-scope .modal-divider::after { right: 0; }
-.graphview-scope .modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; }
-
-/* ═══ SEARCH BAR ═══ */
-.graphview-scope .search-bar {
-  position: absolute; top: 158px; left: 50%; transform: translateX(-50%);
-  z-index: 100; display: flex; gap: 6px; align-items: center;
-  background: rgba(10,12,20,0.9); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.15); border-radius: 10px;
-  padding: 8px 14px; min-width: 320px;
-}
-.graphview-scope .search-input {
-  background: transparent; border: none; outline: none;
-  color: #e6e6e6; font-size: 13px; flex: 1; font-family: "Inter", sans-serif;
-}
-.graphview-scope .search-input::placeholder { color: rgba(255,255,255,0.25); }
-.graphview-scope .search-close {
-  background: none; border: none; color: rgba(255,255,255,0.3);
-  cursor: pointer; font-size: 14px; padding: 2px 6px;
-}
-.graphview-scope .search-close:hover { color: #fff; }
-.graphview-scope .search-results {
-  position: absolute; top: 100%; left: 0; right: 0; margin-top: 4px;
-  background: rgba(10,12,20,0.95); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.12); border-radius: 10px;
-  max-height: 200px; overflow-y: auto;
-}
-.graphview-scope .search-item {
-  width: 100%;
-  padding: 8px 14px; font-size: 12px; color: #c8ccd4; cursor: pointer;
-  border: 0; border-bottom: 1px solid rgba(255,255,255,0.04); display: flex; gap: 8px; align-items: center;
-  background: transparent; text-align: left;
-}
-.graphview-scope .search-item:hover,
-.graphview-scope .search-item.active { background: rgba(92,167,255,0.11); color: #fff; }
-.graphview-scope .search-item:focus-visible { outline: 2px solid rgba(35, 232, 255, 0.9); outline-offset: -2px; }
-.graphview-scope .search-empty { color: rgba(255,255,255,0.35); cursor: default; }
-.graphview-scope .search-item:last-child { border-bottom: none; }
-
-.graphview-scope .graph-load-state {
-  min-height: min(720px, 100dvh);
-  display: grid;
-  place-items: center;
-  background: var(--color-bg-canvas);
-}
-
-.graphview-scope .graph-load-state__card {
-  width: min(440px, calc(100% - 32px));
+  max-width: 380px;
   padding: 24px;
-  border: 1px solid rgba(255, 95, 112, 0.28);
-  border-radius: 14px;
-  color: #f6f2e8;
-  background: rgba(10, 12, 20, 0.94);
-  box-shadow: var(--shadow-toolbar);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel);
   text-align: center;
+  box-shadow: var(--nx-shadow-panel);
 }
 
 .graphview-scope .graph-load-state__card p {
-  margin: 10px 0 18px;
-  color: rgba(246, 242, 232, 0.64);
-  overflow-wrap: anywhere;
+  margin: 0;
+  font-size: 13px;
+  color: var(--nx-text-secondary);
 }
 
-/* ═══ ZOOM CONTROLS ═══ */
-.graphview-scope .zoom-controls {
-  position: absolute; bottom: 20px; right: 20px; z-index: 100;
-  display: flex; flex-direction: column; gap: 4px;
-}
-.graphview-scope .zoom-btn {
-  width: 36px; height: 36px; border-radius: 10px;
-  background: rgba(10,12,20,0.85); backdrop-filter: blur(16px);
-  border: 1px solid rgba(92,167,255,0.1); color: #b0b8c4;
-  font-size: 16px; cursor: pointer; display: flex; align-items: center;
-  justify-content: center; transition: all 0.2s;
-}
-.graphview-scope .zoom-btn:hover { background: rgba(92,167,255,0.12); color: #fff; }
-
-/* ═══ KEYBOARD HINTS ═══ */
-.graphview-scope .kbd-hint {
-  position: absolute; bottom: 20px; left: 20px; z-index: 100;
-  font-size: 10px; color: rgba(255,255,255,0.2);
-  display: flex; flex-direction: column; gap: 2px;
-}
-.graphview-scope .kbd {
-  display: inline-block; padding: 1px 5px; border-radius: 3px;
-  background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.08);
-  font-size: 10px; font-family: monospace;
+/* ═══ ROOT WORKSTATION GRID ═══ */
+.graphview-scope .nx-root {
+  box-sizing: border-box;
+  font-family: var(--nx-font-sans);
+  color: var(--nx-text);
+  background: var(--nx-bg-app);
 }
 
-/* ═══ ENHANCED IMPORT MODAL ═══ */
-.graphview-scope .modal-lg { width: 540px; max-height: 85vh; overflow-y: auto; }
-.graphview-scope .modal-header {
-  display: flex; justify-content: space-between; align-items: center;
-}
-.graphview-scope .modal-header h3 { color: #fff; font-size: 18px; margin: 0; }
-
-.graphview-scope .import-tabs {
-  display: flex; gap: 0; border-radius: 10px; overflow: hidden;
-  border: 1px solid rgba(92,167,255,0.12);
-}
-.graphview-scope .import-tab {
-  flex: 1; padding: 10px 0; text-align: center; font-size: 12px;
-  background: rgba(255,255,255,0.03); border: none; color: rgba(255,255,255,0.5);
-  cursor: pointer; transition: all 0.2s; font-family: "Inter", sans-serif;
-}
-.graphview-scope .import-tab:not(:last-child) { border-right: 1px solid rgba(92,167,255,0.08); }
-.graphview-scope .import-tab:hover { background: rgba(92,167,255,0.06); color: #c8ccd4; }
-.graphview-scope .import-tab.active {
-  background: rgba(92,167,255,0.12); color: #5ca7ff;
-  box-shadow: inset 0 -2px 0 #5ca7ff;
+.graphview-scope .nx-root *,
+.graphview-scope .nx-root *::before,
+.graphview-scope .nx-root *::after {
+  box-sizing: border-box;
 }
 
-.graphview-scope .import-tab-body {
-  display: flex; flex-direction: column; gap: 10px;
-  padding: 4px 0;
-}
-.graphview-scope .import-hint {
-  font-size: 12px; color: rgba(255,255,255,0.35); margin: 0;
-  line-height: 1.5;
-}
-.graphview-scope .import-or {
-  display: flex; justify-content: center; padding: 4px 0;
-}
-
-.graphview-scope .pdf-upload {
-  display: flex; align-items: center; justify-content: center;
-  padding: 20px; border: 2px dashed rgba(92,167,255,0.2);
-  border-radius: 12px; cursor: pointer; transition: all 0.2s;
-  background: rgba(92,167,255,0.03);
-}
-.graphview-scope .pdf-upload:hover {
-  border-color: rgba(92,167,255,0.4); background: rgba(92,167,255,0.06);
-}
-.graphview-scope .pdf-upload-text {
-  font-size: 13px; color: rgba(255,255,255,0.5);
+.graphview-scope .nx-workstation {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--nx-bg-app);
+  container: nx-shell / inline-size;
 }
 
-/* ═══ PREVIEW STEP ═══ */
-.graphview-scope .preview-container { display: flex; flex-direction: column; gap: 12px; }
-.graphview-scope .preview-summary {
-  display: flex; justify-content: space-between; align-items: center;
-  font-size: 13px; color: rgba(255,255,255,0.6);
+.graphview-scope .nx-workstation.nx-compact-controls {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
-.graphview-scope .preview-list {
-  max-height: 320px; overflow-y: auto; display: flex; flex-direction: column;
-  gap: 4px; padding-right: 4px;
+
+.graphview-scope .nx-workstation.nx-compact-inspector {
+  grid-template-columns: auto minmax(0, 1fr);
 }
-.graphview-scope .preview-list::-webkit-scrollbar { width: 4px; }
-.graphview-scope .preview-list::-webkit-scrollbar-thumb { background: rgba(92,167,255,0.2); border-radius: 2px; }
-.graphview-scope .preview-node {
-  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
-  border-radius: 8px; cursor: pointer; transition: all 0.15s;
-  border: 1px solid rgba(255,255,255,0.04);
+
+.graphview-scope .nx-workstation.nx-compact-controls.nx-compact-inspector {
+  grid-template-columns: minmax(0, 1fr);
 }
-.graphview-scope .preview-node.selected {
-  background: rgba(92,167,255,0.06);
-  border-color: rgba(92,167,255,0.15);
+
+/* ═══ CENTER STAGE (ALWAYS 100% SHELL HEIGHT) ═══ */
+.graphview-scope .nx-stage {
+  position: relative;
+  grid-column: auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--nx-bg-app);
+  container: nx-stage / inline-size;
 }
-.graphview-scope .preview-node.dimmed {
-  background: transparent; opacity: 0.4;
+
+.graphview-scope .nx-stage > div > canvas {
+  display: block;
+}
+
+/* ═══ LEFT COLUMN / DRAWER: GRAPH CONTROLS ═══ */
+.graphview-scope .nx-controls {
+  display: flex;
+  flex-direction: column;
+  width: 256px;
+  height: 100%;
+  min-height: 0;
+  padding-top: calc(var(--nx-top-inset) + var(--nx-bar-h));
+  background: var(--nx-bg-rail);
+  border-right: 1px solid var(--nx-hairline);
+  z-index: 40;
+}
+
+/* Drawers start BELOW the workstation bar so its toggles stay reachable. */
+.graphview-scope .nx-controls.nx-drawer-left {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h));
+  left: 0;
+  bottom: 0;
+  width: min(286px, calc(100% - 24px));
+  height: auto;
+  padding-top: 0;
+  box-shadow: var(--nx-shadow-panel);
+  z-index: 95;
+}
+
+.graphview-scope .nx-panel-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--nx-hairline);
+}
+
+.graphview-scope .nx-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nx-text);
+  letter-spacing: -0.01em;
+}
+
+.graphview-scope .nx-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--nx-accent-soft);
+  border: 1px solid var(--nx-border-active);
+  color: #ddd6fe;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .nx-controls-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 175, 220, 0.22) transparent;
+}
+
+.graphview-scope .nx-section {
+  border-bottom: 1px solid var(--nx-hairline);
+}
+
+.graphview-scope .nx-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 11px 14px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.graphview-scope .nx-section-head:hover {
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-section-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 14px 12px;
+}
+
+.graphview-scope .nx-helper-text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--nx-text-muted);
+}
+
+.graphview-scope .filter-context-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--nx-cyan);
+}
+
+.graphview-scope .nx-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.graphview-scope .nx-control-label {
+  font-size: 11.5px;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .filter-depth-toggle,
+.graphview-scope .filter-mode-toggle {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.85);
+  border: 1px solid var(--nx-border);
+}
+
+.graphview-scope .filter-depth-toggle {
+  width: 100%;
+}
+
+.graphview-scope .filter-depth-toggle button,
+.graphview-scope .filter-mode-toggle button {
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.graphview-scope .filter-depth-toggle button:hover:not(:disabled),
+.graphview-scope .filter-mode-toggle button:hover:not(:disabled) {
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.graphview-scope .filter-depth-toggle button.active,
+.graphview-scope .filter-mode-toggle button.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: #f3efff;
+}
+
+.graphview-scope .filter-depth-toggle button:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.graphview-scope .nx-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.graphview-scope .nx-reset-btn:hover:not(:disabled) {
+  border-color: var(--nx-border-strong);
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.graphview-scope .nx-reset-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Sleek NEXORA Tag / Node Type Rows (no loud neon bars) */
+.graphview-scope .filter-tag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 230px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 175, 220, 0.22) transparent;
+}
+
+/* Borderless tag rows: 14px rounded check + 7px jewel dot + label + count */
+.graphview-scope .filter-tag {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.graphview-scope .filter-tag:hover {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--nx-text);
+}
+
+.graphview-scope .filter-tag.active {
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-tag-check {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid rgba(148, 175, 220, 0.3);
+  background: rgba(6, 11, 20, 0.7);
+  position: relative;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.graphview-scope .filter-tag.active .nx-tag-check {
   border-color: transparent;
-}
-.graphview-scope .preview-node:hover { background: rgba(92,167,255,0.08); }
-.graphview-scope .preview-check { font-size: 14px; color: #5ca7ff; min-width: 18px; }
-.graphview-scope .preview-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.graphview-scope .preview-info { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.graphview-scope .preview-title {
-  font-size: 12px; color: #e6e6e6; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis;
-}
-.graphview-scope .preview-desc {
-  font-size: 10px; color: rgba(255,255,255,0.3); white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis;
-}
-.graphview-scope .preview-type { font-size: 14px; flex-shrink: 0; }
-.graphview-scope .preview-links-info {
-  font-size: 11px; color: rgba(255,255,255,0.3);
-  text-align: center; padding: 4px 0;
+  background: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%);
+  box-shadow: 0 0 8px rgba(99, 102, 241, 0.45);
 }
 
-/* ═══ EXPORT MENU ═══ */
-.graphview-scope .export-menu {
-  position: absolute; top: 100%; right: 0; margin-top: 6px;
-  background: rgba(10,12,20,0.95); backdrop-filter: blur(20px);
-  border: 1px solid rgba(92,167,255,0.15); border-radius: 10px;
-  min-width: 160px; overflow: hidden; z-index: 200;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
-  animation: gv-dropIn 0.2s ease-out;
-}
-@keyframes gv-dropIn {
-  from { opacity: 0; transform: translateY(-6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-.graphview-scope .export-item {
-  padding: 10px 14px; font-size: 12px; color: #c8ccd4; cursor: pointer;
-  border-bottom: 1px solid rgba(255,255,255,0.04);
-  transition: all 0.15s;
-}
-.graphview-scope .export-item:hover { background: rgba(92,167,255,0.08); color: #fff; }
-.graphview-scope .export-item:last-child { border-bottom: none; }
-
-/* ═══ RESPONSIVE ═══ */
-@media (max-width: 768px) {
-  .graphview-scope .graph-toolbar { padding: 6px 10px; gap: 4px; flex-wrap: nowrap; justify-content: flex-start; }
-  .graphview-scope .toolbar-btn { font-size: 11px; padding: 5px 8px; }
-  .graphview-scope .toolbar-stats { display: inline-flex; }
-  .graphview-scope .kbd-hint { display: flex; }
-  .graphview-scope .node-panel { width: calc(100vw - 32px); right: 16px; top: auto; bottom: 16px; max-height: 45vh; overflow-y: auto; }
-  .graphview-scope .search-bar { min-width: 260px; }
+.graphview-scope .filter-tag.active .nx-tag-check::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1.5px;
+  width: 3.5px;
+  height: 7px;
+  border: solid #fff;
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
 }
 
-/* Design-system overrides: keep legacy graph internals, normalize visible shell. */
-.graphview-scope .graph-toolbar,
-.graphview-scope .search-bar,
-.graphview-scope .node-panel,
-.graphview-scope .link-panel,
-.graphview-scope .ctx-menu,
-.graphview-scope .contrib-card,
-.graphview-scope .modal-content,
-.graphview-scope .export-menu {
-  background:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.052), rgba(255, 255, 255, 0.014)),
-    var(--graph-panel-strong);
-  border-color: var(--color-border-subtle);
-  border-radius: var(--radius-toolbar);
-  box-shadow: var(--graph-shadow);
-  color: var(--graph-text);
+.graphview-scope .nx-tag-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 
-.graphview-scope .graph-toolbar {
-  max-width: min(1280px, calc(100vw - 32px));
+.graphview-scope .nx-tag-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-tag-count {
+  flex: 0 0 auto;
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  color: var(--nx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .filter-tag.active .nx-tag-count {
+  color: #ddd6fe;
+}
+
+/* Display Toggles */
+.graphview-scope .nx-toggle-list {
+  gap: 8px;
+}
+
+.graphview-scope .nx-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--nx-text-secondary);
+  cursor: pointer;
+}
+
+.graphview-scope .nx-toggle-row:hover {
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-toggle-row input[type="checkbox"] {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1.5px solid var(--nx-border-strong);
+  background: rgba(6, 11, 20, 0.8);
+  cursor: pointer;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.graphview-scope .nx-toggle-row input[type="checkbox"]:checked {
+  border-color: var(--nx-accent);
+  background: var(--nx-accent);
+  box-shadow: 0 0 8px rgba(139, 92, 246, 0.45);
+}
+
+.graphview-scope .nx-toggle-row input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg);
+}
+
+/* Forces Sliders */
+.graphview-scope .nx-sliders {
+  gap: 10px;
+}
+
+.graphview-scope .nx-slider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.graphview-scope .nx-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .nx-slider-val {
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  font-style: italic;
+  color: #c4b5fd;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3px track; the violet fill length comes from --nx-fill set inline per slider. */
+.graphview-scope .nx-slider-field input[type="range"] {
+  --nx-fill: 50%;
+  width: 100%;
+  height: 3px;
+  margin: 6px 0;
+  appearance: none;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #7c3aed 0%,
+    #a78bfa var(--nx-fill),
+    rgba(148, 175, 220, 0.18) var(--nx-fill),
+    rgba(148, 175, 220, 0.18) 100%
+  );
+  outline: none;
+  cursor: pointer;
+}
+
+.graphview-scope .nx-slider-field input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #f5f3ff;
+  border: 2px solid var(--nx-accent);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22), 0 0 10px rgba(139, 92, 246, 0.7);
+  cursor: pointer;
+}
+
+.graphview-scope .nx-slider-field input[type="range"]::-moz-range-thumb {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f5f3ff;
+  border: 2px solid var(--nx-accent);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22), 0 0 10px rgba(139, 92, 246, 0.7);
+  cursor: pointer;
+}
+
+/* ═══ EDGE-TO-EDGE WORKSTATION BAR (shell-level overlay; canvas keeps 100% height behind) ═══ */
+.graphview-scope .nx-topbar {
+  position: absolute;
+  top: var(--nx-top-inset);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  height: var(--nx-bar-h);
+  background: rgba(8, 14, 26, 0.88);
+  border-bottom: 1px solid var(--nx-hairline);
+  backdrop-filter: blur(16px);
+}
+
+.graphview-scope .nx-topbar-scroll {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  -ms-overflow-style: none;
-  border-color: rgba(205, 241, 246, 0.13);
-  box-shadow:
-    0 22px 70px rgba(0, 0, 0, 0.46),
-    0 0 30px rgba(35, 232, 255, 0.035),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
-.graphview-scope .graph-toolbar::-webkit-scrollbar {
+.graphview-scope .nx-topbar-scroll::-webkit-scrollbar {
   display: none;
 }
 
-.graphview-scope .toolbar-btn,
-.graphview-scope .link-panel-btn,
-.graphview-scope .zoom-btn,
-.graphview-scope .import-tab {
+.graphview-scope .nx-topbar-spacer {
+  flex: 1 1 auto;
+  min-width: 8px;
+}
+
+.graphview-scope .nx-search-trigger {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 260px;
+  min-width: 132px;
+  height: 30px;
+  margin-left: 6px;
+  padding: 0 5px 0 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(5, 10, 19, 0.72);
+  color: var(--nx-text-muted);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.graphview-scope .nx-search-trigger:hover,
+.graphview-scope .nx-search-trigger.active {
+  border-color: var(--nx-border-active);
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .nx-search-trigger-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-kbd {
   flex: 0 0 auto;
-  background: var(--color-bg-control);
-  border-color: var(--color-border-subtle);
-  color: rgba(246, 242, 232, 0.62);
-  border-radius: var(--radius-control);
-  box-shadow: none;
+  padding: 2px 6px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-mono);
+  font-size: 10px;
+  line-height: 1.3;
 }
 
-.graphview-scope .toolbar-btn:hover,
-.graphview-scope .link-panel-btn:hover,
-.graphview-scope .zoom-btn:hover,
-.graphview-scope .import-tab:hover {
-  background: rgba(13, 30, 38, 0.86);
-  border-color: var(--color-border-active);
-  color: var(--graph-text);
-  box-shadow: 0 0 0 3px rgba(35, 232, 255, 0.055), 0 0 18px rgba(35, 232, 255, 0.08);
-}
-
-.graphview-scope .toolbar-btn.primary,
-.graphview-scope .import-tab.active {
-  background:
-    linear-gradient(135deg, rgba(35, 232, 255, 0.18), rgba(34, 220, 194, 0.24)),
-    rgba(8, 28, 35, 0.92);
-  border-color: rgba(35, 232, 255, 0.38);
-  color: rgba(232, 255, 255, 0.96);
-  box-shadow: 0 0 0 1px rgba(35, 232, 255, 0.06), 0 10px 26px rgba(34, 220, 194, 0.1);
-}
-
-.graphview-scope .toolbar-btn.active,
-.graphview-scope .btn-teal {
-  background:
-    radial-gradient(circle at 26% 0%, rgba(35, 232, 255, 0.16), transparent 42%),
-    rgba(9, 34, 46, 0.92);
-  border-color: var(--color-border-active);
-  color: #eaffff;
-  box-shadow: 0 0 0 1px rgba(35, 232, 255, 0.08), 0 0 22px rgba(35, 232, 255, 0.12);
-}
-
-.graphview-scope .toolbar-btn.synth {
-  background:
-    linear-gradient(135deg, rgba(35, 232, 255, 0.11), rgba(139, 108, 255, 0.2)),
-    rgba(17, 20, 38, 0.82);
-  border-color: rgba(139, 108, 255, 0.28);
-  color: rgba(238, 243, 255, 0.82);
-}
-
-.graphview-scope .toolbar-divider {
-  background: var(--graph-line);
-}
-
-.graphview-scope .toolbar-stats {
+.graphview-scope .toolbar-btn {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 1px solid rgba(205, 241, 246, 0.1);
-  border-radius: var(--radius-control);
-  background: rgba(3, 8, 12, 0.58);
-  color: var(--color-text-muted);
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-control);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.graphview-scope .toolbar-btn:hover {
+  background: var(--nx-bg-control-hover);
+  border-color: var(--nx-border-strong);
+  color: var(--nx-text);
+}
+
+.graphview-scope .toolbar-btn.primary {
+  background: var(--nx-accent);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.graphview-scope .toolbar-btn.primary:hover {
+  background: #7c3aed;
+  color: #ffffff;
+}
+
+.graphview-scope .toolbar-btn.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: #f3efff;
+}
+
+.graphview-scope .toolbar-btn.synth {
+  background: rgba(34, 220, 194, 0.12);
+  border-color: rgba(34, 220, 194, 0.34);
+  color: #a7f3e8;
+}
+
+.graphview-scope .toolbar-btn.synth:hover {
+  background: rgba(34, 220, 194, 0.2);
+  color: #ecfffc;
+}
+
+/* Compact ghost actions inside the workstation bar */
+.graphview-scope .toolbar-btn.ghost {
+  height: 30px;
+  padding: 0 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .toolbar-btn.ghost:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: transparent;
+  color: var(--nx-text);
+}
+
+.graphview-scope .toolbar-btn.ghost.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: #f3efff;
+}
+
+.graphview-scope .nx-topbar .toolbar-btn.primary {
+  padding: 0 13px;
+  background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
+  border-color: rgba(167, 139, 250, 0.55);
+  box-shadow: 0 0 16px rgba(139, 92, 246, 0.35);
+}
+
+.graphview-scope .toolbar-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 18px;
+  background: var(--nx-border);
+  margin: 0 2px;
+}
+
+.graphview-scope .nx-inline-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--nx-accent);
+  color: #fff;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .export-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 152px;
+  padding: 4px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.graphview-scope .export-item {
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.graphview-scope .export-item:hover {
+  background: var(--nx-accent-soft);
+  color: var(--nx-text);
+}
+
+/* ═══ CANVAS FLOATING OVERLAYS: HINT, LEGEND, VERTICAL TOOLBAR, MINIMAP, METRICS ═══ */
+.graphview-scope .nx-canvas-hint {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  left: 14px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+.graphview-scope .nx-hint-toggle {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: rgba(11, 20, 38, 0.86);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(14px);
+}
+
+.graphview-scope .nx-hint-toggle.active {
+  border-color: var(--nx-border-active);
+  background: var(--nx-accent-soft);
+  color: #f3efff;
+}
+
+.graphview-scope .nx-hint-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--nx-radius-sm);
+  background: rgba(7, 13, 22, 0.58);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  backdrop-filter: blur(12px);
+}
+
+.graphview-scope .nx-hint-copy i {
+  font-style: normal;
+  color: rgba(148, 175, 220, 0.32);
+}
+
+/* Legend Card */
+.graphview-scope .nx-legend {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  right: 14px;
+  z-index: 32;
+  width: 196px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-card);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--nx-shadow-float);
+  overflow: hidden;
+}
+
+.graphview-scope .nx-legend.is-collapsed {
+  width: auto;
+}
+
+.graphview-scope .nx-legend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+}
+
+.graphview-scope .nx-legend-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-legend-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.graphview-scope .nx-legend-toggle:hover {
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.graphview-scope .nx-legend-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+  scrollbar-width: thin;
+}
+
+.graphview-scope .nx-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.graphview-scope .nx-legend-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-legend-row.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: var(--nx-text);
+}
+
+.graphview-scope .nx-legend-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.graphview-scope .nx-legend-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-legend-pct {
+  flex: 0 0 auto;
+  font-family: var(--nx-font-mono);
+  font-size: 10.5px;
+  color: var(--nx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .nx-legend-more {
+  width: calc(100% - 14px);
+  margin: 0 7px 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.graphview-scope .nx-legend-more:hover {
+  color: var(--nx-text);
+  border-color: var(--nx-border-strong);
+}
+
+/* Right-edge standalone glass icon stack (always cleanly below Legend) */
+.graphview-scope .nx-vtoolbar {
+  position: absolute;
+  right: 14px;
+  bottom: 84px;
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.graphview-scope .zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(11, 20, 38, 0.82);
+  color: var(--nx-text-secondary);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.graphview-scope .zoom-btn:hover {
+  background: rgba(22, 36, 62, 0.92);
+  border-color: var(--nx-border-strong);
+  color: var(--nx-text);
+}
+
+.graphview-scope .zoom-btn.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: #f3efff;
+}
+
+/* Minimap (Bottom-Left) */
+.graphview-scope .nx-minimap {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--nx-shadow-float);
+  overflow: hidden;
+}
+
+.graphview-scope .nx-minimap-canvas {
+  display: block;
+  cursor: crosshair;
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.graphview-scope .nx-minimap-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  padding: 0 4px;
+  gap: 2px;
+}
+
+.graphview-scope .nx-minimap-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 14px;
+  background: var(--nx-hairline);
+}
+
+.graphview-scope .nx-minimap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  cursor: pointer;
+}
+
+.graphview-scope .nx-minimap-btn:hover {
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.graphview-scope .nx-minimap-zoom {
+  flex: 1 1 auto;
+  border: 0;
+  background: transparent;
+  color: var(--nx-text);
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.graphview-scope .nx-minimap-zoom:hover {
+  color: var(--nx-text);
+}
+
+/* Metrics Strip (Bottom-Center, sleek width so it always clears the Minimap) */
+.graphview-scope .nx-metrics {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 31;
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  max-width: calc(100% - 28px);
+  padding: 5px 10px 5px 7px;
+  border: 1px solid var(--nx-border);
+  border-radius: 999px;
+  background: var(--nx-bg-card);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--nx-shadow-float);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.graphview-scope .nx-metrics::-webkit-scrollbar {
+  display: none;
+}
+
+.graphview-scope .nx-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.graphview-scope .nx-metric-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(139, 92, 246, 0.32);
+  background: radial-gradient(circle at 35% 30%, rgba(167, 139, 250, 0.28), rgba(91, 33, 182, 0.14) 70%);
+  box-shadow: 0 0 12px rgba(139, 92, 246, 0.2);
+}
+
+.graphview-scope .nx-metric-icon {
+  color: #c4b5fd;
+}
+
+.graphview-scope .nx-live-tag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.1);
+  color: #6ee7b7;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.graphview-scope .nx-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--nx-emerald);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.8);
+}
+
+.graphview-scope .nx-metric-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.graphview-scope .nx-metric-label {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--nx-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.graphview-scope .nx-metric-value {
+  font-family: var(--nx-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--nx-text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+/* ═══ RIGHT COLUMN / DRAWER: NODE INSPECTOR ═══ */
+.graphview-scope .nx-inspector {
+  display: flex;
+  flex-direction: column;
+  width: 316px;
+  height: 100%;
+  min-height: 0;
+  padding-top: calc(var(--nx-top-inset) + var(--nx-bar-h));
+  padding-bottom: var(--nx-desktop-dock-bottom);
+  background: var(--nx-bg-rail);
+  border-left: 1px solid var(--nx-hairline);
+  z-index: 40;
+}
+
+.graphview-scope .nx-inspector.nx-drawer-right {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h));
+  right: 0;
+  bottom: 0;
+  width: min(332px, calc(100% - 16px));
+  height: auto;
+  padding-top: 0;
+  box-shadow: var(--nx-shadow-panel);
+  z-index: 96;
+}
+
+/* Active node editor inside inspector: flex column with sticky Save/Delete footer */
+.graphview-scope .node-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.graphview-scope .node-panel-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px;
+  border-bottom: 1px solid var(--nx-hairline);
+}
+
+.graphview-scope .node-panel-header .panel-close {
+  flex: 0 0 auto;
+}
+
+.graphview-scope .nx-inspector-node-head {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.graphview-scope .nx-inspector-orb {
+  --orb-color: #8b5cf6;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0) 38%),
+    linear-gradient(135deg, var(--orb-color) 0%, #7c3aed 100%);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--orb-color) 22%, transparent),
+    0 0 22px color-mix(in srgb, var(--orb-color) 55%, transparent);
+}
+
+.graphview-scope .nx-inspector-node-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.graphview-scope .nx-inspector-title {
+  overflow: hidden;
+  color: var(--nx-text);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-inspector-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-inspector-sub > span:first-child {
+  flex-shrink: 0;
+}
+
+.graphview-scope .nx-inspector-sub > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.graphview-scope .nx-inspector-sep {
+  color: var(--nx-text-muted);
+}
+
+/* Borderless metadata rows */
+.graphview-scope .nx-meta-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+}
+
+.graphview-scope .nx-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.graphview-scope .nx-meta-row dt {
+  color: var(--nx-text-muted);
+}
+
+.graphview-scope .nx-meta-row dd {
+  margin: 0;
+  overflow: hidden;
+  color: var(--nx-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-meta-row--bar dd {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.graphview-scope .nx-confidence-track {
+  flex: 0 1 120px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(148, 175, 220, 0.14);
+}
+
+.graphview-scope .nx-confidence-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #22d3ee 0%, #8b5cf6 55%, #ec4899 100%);
+  box-shadow: 0 0 8px rgba(139, 92, 246, 0.5);
+}
+
+.graphview-scope .nx-confidence-val {
+  min-width: 34px;
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  text-align: right;
+}
+
+/* Carded inspector sections */
+.graphview-scope .nx-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--nx-hairline);
+  border-radius: var(--nx-radius-lg);
+  background: rgba(13, 23, 42, 0.72);
+}
+
+.graphview-scope .nx-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--nx-text-secondary);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.graphview-scope .nx-card-count {
+  font-family: var(--nx-font-mono);
+  color: var(--nx-text);
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .node-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 175, 220, 0.22) transparent;
+}
+
+.graphview-scope .panel-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.graphview-scope .panel-close:hover {
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .graphview-scope .panel-input,
 .graphview-scope .panel-textarea,
-.graphview-scope .link-panel-input,
-.graphview-scope .search-input {
-  background: rgba(246, 242, 232, 0.04);
-  border-color: var(--graph-line);
-  color: var(--graph-text);
+.graphview-scope .link-panel-input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.72);
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.graphview-scope .panel-input.nx-title-input {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.graphview-scope .panel-input option {
+  background: #0a121e;
+  color: var(--nx-text);
+}
+
+.graphview-scope .panel-textarea {
+  resize: vertical;
+  min-height: 76px;
+  line-height: 1.5;
+  color: #d6e0f0;
 }
 
 .graphview-scope .panel-input:focus,
 .graphview-scope .panel-textarea:focus,
-.graphview-scope .link-panel-input:focus,
-.graphview-scope .search-bar:focus-within {
-  border-color: var(--color-border-active);
-  box-shadow: 0 0 0 3px rgba(35, 232, 255, 0.08);
+.graphview-scope .link-panel-input:focus {
+  border-color: var(--nx-border-active);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.14);
 }
 
-.graphview-scope .empty-state {
-  padding: 24px;
-  text-align: center;
-  background:
-    radial-gradient(circle at 50% 40%, rgba(34, 220, 194, 0.06), transparent 18rem),
-    linear-gradient(180deg, rgba(5, 7, 11, 0.1), rgba(5, 7, 11, 0.55));
+/* Flat quick-action strip */
+.graphview-scope .nx-node-quickbar {
+  display: flex;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--nx-hairline);
+  border-radius: var(--nx-radius-md);
 }
 
-.graphview-scope .empty-title {
-  color: var(--graph-text);
+.graphview-scope .nx-node-quickbar > .nx-chip-btn + .nx-chip-btn {
+  border-left: 1px solid var(--nx-hairline);
 }
 
-.graphview-scope .empty-desc,
-.graphview-scope .toolbar-stats,
-.graphview-scope .kbd-hint,
-.graphview-scope .panel-stats,
-.graphview-scope .import-hint,
-.graphview-scope .preview-links-info {
-  color: var(--graph-muted);
+.graphview-scope .nx-chip-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 6px;
+  border: 0;
+  border-radius: 0;
+  background: rgba(13, 23, 42, 0.6);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
 }
 
-.graphview-scope .zoom-controls {
-  bottom: 28px;
-  z-index: 120;
+.graphview-scope .nx-chip-btn:hover {
+  color: var(--nx-text);
+  background: rgba(22, 36, 62, 0.85);
 }
 
-.graphview-scope .zoom-btn {
-  background:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.012)),
-    rgba(5, 10, 15, 0.78);
-  backdrop-filter: blur(20px);
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.32);
+.graphview-scope .nx-chip-btn.active {
+  background: var(--nx-accent-soft);
+  color: #f3efff;
 }
 
-.graphview-scope .kbd-hint {
-  padding: 8px 10px;
-  border: 1px solid rgba(205, 241, 246, 0.08);
-  border-radius: 12px;
-  background: rgba(3, 8, 12, 0.42);
-  backdrop-filter: blur(12px);
-  z-index: 120;
+/* Rounded purple tag chips (tag hue shown by the leading dot tint) */
+.graphview-scope .panel-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.graphview-scope .panel-tag {
+  --tag-color: #8b5cf6;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(139, 92, 246, 0.36);
+  background: rgba(139, 92, 246, 0.14);
+  color: #ddd6fe;
+  font-family: var(--nx-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--tag-color) 70%, transparent);
+}
+
+.graphview-scope .panel-tag:hover {
+  background: rgba(139, 92, 246, 0.24);
+  color: #f5f3ff;
+}
+
+.graphview-scope .panel-tag.active {
+  border-color: rgba(196, 181, 253, 0.8);
+  background: rgba(139, 92, 246, 0.32);
+  color: #ffffff;
+}
+
+.graphview-scope .nx-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--nx-text-muted);
+}
+
+.graphview-scope .panel-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .panel-color-row input[type="color"] {
+  width: 34px;
+  height: 26px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.graphview-scope .panel-session {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.graphview-scope .session-outcome {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.graphview-scope .session-outcome.outcome-success { color: #6ee7b7; background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.35); }
+.graphview-scope .session-outcome.outcome-partial { color: #fcd34d; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
+.graphview-scope .session-outcome.outcome-failed { color: #fca5a5; background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.35); }
+.graphview-scope .session-outcome.outcome-abandoned { color: var(--nx-text-secondary); background: rgba(148, 175, 220, 0.1); border-color: var(--nx-border); }
+
+.graphview-scope .session-specs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.graphview-scope .session-spec,
+.graphview-scope .nx-meta-chip {
+  font-size: 11px;
+  color: var(--nx-text-secondary);
+  padding: 2px 7px;
+  border-radius: var(--nx-radius-sm);
+  background: rgba(139, 92, 246, 0.1);
+  border: 1px solid rgba(139, 92, 246, 0.22);
+}
+
+.graphview-scope .panel-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Relationships card */
+.graphview-scope .conn-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.graphview-scope .conn-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.graphview-scope .conn-group-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.graphview-scope .conn-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--nx-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .conn-group-count {
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--nx-text);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .conn-items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 15px;
+}
+
+.graphview-scope .conn-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: #93c5fd;
+  font-family: var(--nx-font-sans);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.graphview-scope .conn-item:hover {
+  color: #e0e7ff;
+  background: rgba(139, 92, 246, 0.12);
+}
+
+.graphview-scope .conn-item:hover .conn-name {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.graphview-scope .conn-dir {
+  flex: 0 0 auto;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.graphview-scope .conn-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.graphview-scope .conn-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Activity Timeline sparkline (16 buckets from real timestamps) */
+.graphview-scope .nx-timeline-count {
+  font-family: var(--nx-font-mono);
+  color: var(--nx-text);
+  letter-spacing: 0;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .nx-timeline-bars {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  align-items: end;
+  gap: 3px;
+  height: 46px;
+}
+
+.graphview-scope .nx-timeline-bar {
+  min-height: 3px;
+  border-radius: 2px 2px 1px 1px;
+  background: linear-gradient(180deg, #22d3ee 0%, #6366f1 55%, #8b5cf6 100%);
+  box-shadow: 0 0 6px rgba(99, 102, 241, 0.35);
+}
+
+.graphview-scope .nx-timeline-bar.is-empty {
+  background: rgba(148, 175, 220, 0.14);
+  box-shadow: none;
+}
+
+.graphview-scope .nx-timeline-axis {
+  display: flex;
+  justify-content: space-between;
+  color: var(--nx-text-muted);
+  font-family: var(--nx-font-mono);
+  font-size: 10px;
+}
+
+/* Sticky Inspector Actions Footer */
+.graphview-scope .panel-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--nx-hairline);
+  background: var(--nx-bg-rail);
+}
+
+.graphview-scope .nx-save-btn {
+  flex: 1 1 auto;
+}
+
+.graphview-scope .node-panel .panel-actions .nx-save-btn {
+  border-color: rgba(167, 139, 250, 0.55);
+  background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.3);
+}
+
+/* Inspector Empty Overview */
+.graphview-scope .nx-inspector-empty {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.graphview-scope .nx-inspector-empty-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px;
+}
+
+.graphview-scope .nx-empty-lead {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .nx-hub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.graphview-scope .nx-hub-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.5);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.graphview-scope .nx-hub-item:hover {
+  border-color: var(--nx-border-active);
+  color: var(--nx-text);
+  background: var(--nx-accent-soft);
+}
+
+.graphview-scope .nx-hub-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-hub-deg {
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  color: var(--nx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.graphview-scope .nx-shortcuts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--nx-border);
+}
+
+.graphview-scope .nx-shortcut-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  font-size: 11px;
+  color: var(--nx-text-muted);
 }
 
 .graphview-scope .kbd {
-  border-color: rgba(205, 241, 246, 0.12);
-  background: rgba(246, 242, 232, 0.055);
-  color: rgba(246, 242, 232, 0.62);
+  display: inline-block;
+  padding: 1px 5px;
+  margin-right: 4px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-mono);
+  font-size: 10px;
 }
 
-.graphview-scope .toolbar-btn:focus-visible,
-.graphview-scope .link-panel-btn:focus-visible,
-.graphview-scope .zoom-btn:focus-visible,
-.graphview-scope .import-tab:focus-visible,
-.graphview-scope .panel-close:focus-visible,
-.graphview-scope .search-close:focus-visible {
-  outline: 2px solid rgba(35, 232, 255, 0.9);
+/* ═══ BUTTONS ═══ */
+.graphview-scope .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-control);
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.graphview-scope .btn:hover:not(:disabled) {
+  background: var(--nx-bg-control-hover);
+}
+
+.graphview-scope .btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.graphview-scope .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.graphview-scope .btn-small {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.graphview-scope .btn-teal {
+  background: var(--nx-accent);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: #ffffff;
+}
+
+.graphview-scope .btn-teal:hover:not(:disabled) {
+  background: #7c3aed;
+}
+
+.graphview-scope .btn-red {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.graphview-scope .btn-red:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.24);
+  color: #ffffff;
+}
+
+/* ═══ SEARCH POPOVER ═══ */
+.graphview-scope .search-bar {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(440px, calc(100% - 28px));
+  padding: 8px 12px;
+  border: 1px solid var(--nx-border-active);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+}
+
+.graphview-scope .nx-search-icon {
+  color: var(--nx-text-muted);
+  flex-shrink: 0;
+}
+
+.graphview-scope .search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+  font-size: 13px;
+  outline: none;
+}
+
+.graphview-scope .search-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.graphview-scope .search-close:hover {
+  color: var(--nx-text);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.graphview-scope .search-results {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+}
+
+.graphview-scope .search-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--nx-radius-md);
+  background: transparent;
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.graphview-scope .search-item.active,
+.graphview-scope .search-item:hover {
+  background: var(--nx-accent-soft);
+}
+
+.graphview-scope .search-item.search-empty {
+  justify-content: center;
+  color: var(--nx-text-muted);
+  cursor: default;
+}
+
+.graphview-scope .nx-search-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.graphview-scope .nx-search-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.graphview-scope .nx-search-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-search-snippet {
+  font-size: 11px;
+  color: var(--nx-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graphview-scope .nx-search-score {
+  font-family: var(--nx-font-mono);
+  font-size: 10px;
+  color: var(--nx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ═══ TOAST, BANNERS, CONTRIB CARD, LINK PANEL, CONTEXT MENU ═══ */
+.graphview-scope .graph-stale-banner {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  right: 14px;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  border-radius: var(--nx-radius-md);
+  background: rgba(42, 12, 18, 0.94);
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.graphview-scope .graph-stale-banner button {
+  padding: 4px 10px;
+  border: 1px solid rgba(254, 202, 202, 0.4);
+  border-radius: var(--nx-radius-sm);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fff;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.graphview-scope .graph-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 95;
+  padding: 8px 14px;
+  border: 1px solid var(--nx-border-active);
+  border-radius: 999px;
+  background: var(--nx-bg-panel-solid);
+  color: var(--nx-text);
+  font-size: 12px;
+  box-shadow: var(--nx-shadow-float);
+  cursor: pointer;
+}
+
+.graphview-scope .link-mode-banner {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 85;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  border-radius: 999px;
+  background: rgba(9, 28, 24, 0.94);
+  color: #a7f3d0;
+  font-size: 12px;
+}
+
+.graphview-scope .link-mode-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--nx-emerald);
+}
+
+.graphview-scope .link-mode-cancel {
+  padding: 3px 8px;
+  border: 1px solid rgba(167, 243, 208, 0.35);
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: #ecfdf5;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.graphview-scope .contrib-card {
+  position: absolute;
+  top: calc(var(--nx-top-inset) + var(--nx-bar-h) + 12px);
+  right: 14px;
+  z-index: 88;
+  width: 224px;
+  padding: 12px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.graphview-scope .contrib-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.graphview-scope .contrib-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.graphview-scope .contrib-stat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .contrib-stat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.graphview-scope .contrib-stat-dot.pending { background: var(--nx-amber); }
+.graphview-scope .contrib-stat-dot.approved { background: var(--nx-emerald); }
+.graphview-scope .contrib-stat-dot.rejected { background: var(--nx-danger); }
+
+.graphview-scope .contrib-stat-label { flex: 1; }
+.graphview-scope .contrib-stat-val { font-family: var(--nx-font-mono); color: var(--nx-text); font-variant-numeric: tabular-nums; }
+
+.graphview-scope .contrib-card-link {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-control);
+  color: var(--nx-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.graphview-scope .link-panel {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 85;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+}
+
+.graphview-scope .link-panel-label {
+  font-size: 12px;
+  color: var(--nx-text-secondary);
+  white-space: nowrap;
+}
+
+.graphview-scope .link-panel-input {
+  width: 160px;
+  padding: 5px 8px;
+}
+
+.graphview-scope .link-panel-btn {
+  padding: 5px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-bg-control);
+  color: var(--nx-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.graphview-scope .link-panel-btn.danger {
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.graphview-scope .ctx-menu {
+  position: absolute;
+  z-index: 120;
+  min-width: 168px;
+  padding: 4px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.graphview-scope .ctx-item {
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.graphview-scope .ctx-item:hover {
+  background: var(--nx-accent-soft);
+  color: var(--nx-text);
+}
+
+.graphview-scope .ctx-item.danger {
+  color: #fca5a5;
+}
+
+.graphview-scope .ctx-item.danger:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fff;
+}
+
+/* ═══ EMPTY GRAPH STATE ═══ */
+.graphview-scope .empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  padding: 28px;
+  text-align: center;
+}
+
+.graphview-scope .nx-empty-orb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: var(--nx-accent-soft);
+  border: 1px solid var(--nx-border-active);
+  color: #ddd6fe;
+}
+
+.graphview-scope .empty-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--nx-text);
+}
+
+.graphview-scope .empty-desc {
+  margin: 0;
+  max-width: 420px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .nx-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ═══ MODALS (ADD / IMPORT / SYNTHESIS) ═══ */
+.graphview-scope .modal-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 8, 16, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.graphview-scope .modal-content {
+  width: min(460px, 100%);
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-bg-panel-solid);
+  box-shadow: var(--nx-shadow-panel);
+}
+
+.graphview-scope .modal-content.modal-lg {
+  width: min(560px, 100%);
+}
+
+.graphview-scope .modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.graphview-scope .modal-header h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--nx-text);
+}
+
+.graphview-scope .modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.graphview-scope .modal-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--nx-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.graphview-scope .modal-divider::before,
+.graphview-scope .modal-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--nx-border);
+}
+
+.graphview-scope .import-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.8);
+}
+
+.graphview-scope .import-tab {
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-secondary);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.graphview-scope .import-tab.active {
+  background: var(--nx-accent-soft);
+  border-color: var(--nx-border-active);
+  color: var(--nx-text);
+}
+
+.graphview-scope .import-tab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.graphview-scope .import-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .modal-import {
+  display: flex;
+  gap: 8px;
+}
+
+.graphview-scope .pdf-upload {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  border: 1px dashed var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.55);
+  color: var(--nx-text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.graphview-scope .preview-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.graphview-scope .preview-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--nx-text-secondary);
+}
+
+.graphview-scope .preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.graphview-scope .preview-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: rgba(6, 11, 20, 0.55);
+  cursor: pointer;
+}
+
+.graphview-scope .preview-node.selected {
+  border-color: var(--nx-border-active);
+  background: var(--nx-accent-soft);
+}
+
+.graphview-scope .preview-node.dimmed {
+  opacity: 0.45;
+}
+
+.graphview-scope .preview-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.graphview-scope .preview-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.graphview-scope .preview-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--nx-text);
+}
+
+.graphview-scope .preview-desc {
+  font-size: 11px;
+  color: var(--nx-text-muted);
+}
+
+.graphview-scope .preview-type,
+.graphview-scope .preview-links-info {
+  font-size: 11.5px;
+  color: var(--nx-text-muted);
+}
+
+/* ═══ ACCESSIBILITY FOCUS ═══ */
+.graphview-scope .nx-root button:focus-visible,
+.graphview-scope .nx-root input:focus-visible,
+.graphview-scope .nx-root textarea:focus-visible,
+.graphview-scope .nx-root select:focus-visible,
+.graphview-scope .nx-root a:focus-visible {
+  outline: 2px solid var(--nx-accent);
   outline-offset: 2px;
 }
 
-@media (max-width: 768px) {
-  .graphview-scope .graph-toolbar {
-    top: 92px;
-    left: 16px;
-    right: 16px;
+/* ═══ RESPONSIVE CONTAINER & VIEWPORT RULES ═══ */
+@container nx-shell (max-width: 1260px) {
+  .graphview-scope .nx-controls {
+    width: 232px;
+  }
+
+  .graphview-scope .nx-inspector {
+    width: 280px;
+  }
+}
+
+/* Workstation bar: ghost actions collapse to icons first, then the search pill shrinks. */
+@container nx-shell (max-width: 1180px) {
+  .graphview-scope .nx-topbar .toolbar-btn.ghost .nx-btn-label {
+    display: none;
+  }
+
+  .graphview-scope .nx-topbar .toolbar-btn.ghost {
+    padding: 0 8px;
+  }
+
+  .graphview-scope .nx-search-trigger {
+    width: 220px;
+  }
+}
+
+@container nx-shell (max-width: 600px) {
+  .graphview-scope .nx-topbar-scroll {
+    padding: 0 6px;
+    gap: 2px;
+  }
+
+  .graphview-scope .nx-topbar .tag-toggle .nx-btn-label,
+  .graphview-scope .nx-topbar .toolbar-btn.primary .nx-btn-label,
+  .graphview-scope .nx-search-trigger .nx-kbd {
+    display: none;
+  }
+
+  .graphview-scope .nx-topbar .toolbar-btn {
+    padding: 0 8px;
+  }
+
+  .graphview-scope .nx-search-trigger {
+    width: auto;
+    min-width: 96px;
+    margin-left: 2px;
+  }
+}
+
+@container nx-stage (max-width: 780px) {
+  .graphview-scope .nx-minimap {
+    left: 12px;
+    bottom: 12px;
+    width: 146px;
+  }
+
+  .graphview-scope .nx-minimap-canvas {
+    width: 146px;
+    height: 76px;
+  }
+
+  .graphview-scope .nx-metrics {
+    left: 168px;
+    right: 12px;
+    bottom: 12px;
     transform: none;
-    justify-content: flex-start;
-    flex-wrap: nowrap;
-    max-height: none;
-    overflow-x: auto;
-    overflow-y: hidden;
-  }
-
-  .graphview-scope .graph-filter-panel {
-    top: 146px;
-    left: 16px;
-    width: calc(100vw - 32px);
-    max-height: calc(100dvh - 162px);
-    overflow-y: auto;
-  }
-
-  .graphview-scope .filter-state-card {
-    min-height: 46px;
-  }
-
-  .graphview-scope .filter-tag-list {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-  }
-
-  .graphview-scope .search-bar {
-    top: 146px;
-    left: 16px;
-    right: 16px;
-    min-width: 0;
-    transform: none;
-  }
-
-  .graphview-scope .graph-stale-banner {
-    top: auto;
-    bottom: 16px;
-    left: 16px;
-    right: 16px;
+    width: auto;
     max-width: none;
     justify-content: space-between;
+    gap: 6px;
+    padding: 6px 12px;
   }
 
-  .graphview-scope.graph-view-detached .graph-stale-banner {
-    top: auto;
-    bottom: 16px;
-  }
-
-  .graphview-scope .link-mode-banner {
-    top: 188px;
-    left: 16px;
-    right: 16px;
-    transform: none;
-    justify-content: space-between;
-  }
-
-  .graphview-scope .zoom-controls {
-    bottom: 92px;
-  }
-
-  .graphview-scope .toolbar-stats {
-    min-height: 28px;
-    margin-left: 0;
-    font-size: 10.5px;
-  }
-
-  .graphview-scope .kbd-hint {
-    left: 12px;
-    bottom: 96px;
-    max-width: 152px;
-    padding: 6px 8px;
-    font-size: 9px;
-    gap: 1px;
-    color: rgba(246, 242, 232, 0.42);
-  }
-
-  .graphview-scope .kbd {
-    padding: 1px 4px;
-    font-size: 8.5px;
+  .graphview-scope .nx-metric-badge {
+    display: none;
   }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
-   FULL-SCREEN INSPECTOR — izzi-web opt-in via a `.izzi-fs-inspector` wrapper.
-   The personal-graph node inspector opens as a large centered sheet instead of the
-   small 320px right-corner panel. Scoped to the wrapper class so the desktop app
-   (which never adds the wrapper) keeps its existing corner panel unchanged.
-   (spec: aibase-node-fullscreen)
-   ═══════════════════════════════════════════════════════════════════════════ */
-.graphview-scope .izzi-fs-inspector .node-panel {
-  position: absolute;
-  top: 50%; left: 50%; right: auto; bottom: auto;
-  transform: translate(-50%, -50%);
-  width: min(1040px, 94vw);
-  max-width: none;
-  max-height: 90vh;
-  padding: 30px clamp(20px, 4vw, 48px);
-  border-radius: 18px;
-  gap: 16px;
-  box-shadow: 0 24px 90px rgba(0, 0, 0, 0.62);
-  animation: gv-fsInspectorIn 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+@container nx-stage (max-width: 520px) {
+  .graphview-scope .nx-metrics {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    max-width: calc(100% - 16px);
+    justify-content: center;
+    gap: 8px;
+    padding: 5px 10px;
+  }
 }
-@keyframes gv-fsInspectorIn {
-  from { opacity: 0; transform: translate(-50%, calc(-50% + 10px)); }
-  to   { opacity: 1; transform: translate(-50%, -50%); }
+
+@container nx-shell (max-width: 820px) {
+  .graphview-scope .nx-canvas-hint {
+    display: none;
+  }
+
+  .graphview-scope .nx-legend {
+    width: 168px;
+  }
+
+  .graphview-scope .nx-metrics {
+    gap: 10px;
+    padding: 6px 12px;
+  }
+
+  .graphview-scope .nx-live-tag {
+    display: none;
+  }
 }
-/* Larger, more readable controls in the full-screen sheet. */
-.graphview-scope .izzi-fs-inspector .node-panel-header { font-size: 16px; }
-.graphview-scope .izzi-fs-inspector .panel-input { font-size: 15px; padding: 12px 14px; }
-.graphview-scope .izzi-fs-inspector .panel-textarea { font-size: 14px; min-height: 180px; }
-.graphview-scope .izzi-fs-inspector .panel-connections { max-height: none; }
+
+@container nx-shell (max-width: 600px) {
+  .graphview-scope .nx-vtoolbar {
+    right: 8px;
+  }
+
+  .graphview-scope .nx-metrics {
+    bottom: 8px;
+    gap: 8px;
+    padding: 5px 10px;
+  }
+
+  .graphview-scope .nx-metric-badge {
+    display: none;
+  }
+}
+
+/* Compact landscape phones (e.g. 844x390) */
+@media (max-height: 460px) {
+  .graphview-scope .nx-workstation {
+    --nx-bar-h: 40px;
+  }
+
+  .graphview-scope .nx-panel-head,
+  .graphview-scope .node-panel-header {
+    padding: 8px 12px;
+  }
+
+  .graphview-scope .node-panel-body {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .graphview-scope .panel-textarea {
+    min-height: 54px;
+  }
+
+  .graphview-scope .panel-actions {
+    padding: 8px 12px;
+  }
+
+  .graphview-scope .nx-minimap,
+  .graphview-scope .nx-canvas-hint,
+  .graphview-scope .nx-legend {
+    display: none;
+  }
+
+  .graphview-scope .nx-vtoolbar {
+    bottom: 12px;
+    gap: 4px;
+  }
+
+  .graphview-scope .zoom-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .graphview-scope .nx-card {
+    padding: 9px 10px;
+    gap: 7px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .graphview-scope .izzi-fs-inspector .node-panel { animation: none; }
+  .graphview-scope .nx-root *,
+  .graphview-scope .nx-root *::before,
+  .graphview-scope .nx-root *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* Desktop host geometry: all overlay dimensions are relative to this island. */
-.graphview-scope { container: graphview / inline-size; }
-.graphview-scope .graph-toolbar { top: 16px; max-width: calc(100% - 32px); }
-.graphview-scope .graph-filter-panel { top: 70px; max-width: calc(100% - 32px); max-height: calc(100% - 86px); }
-.graphview-scope .search-bar { top: 70px; min-width: 0; max-width: calc(100% - 32px); }
-.graphview-scope .graph-stale-banner { top: 70px; max-width: calc(100% - 36px); }
-.graphview-scope .node-panel { top: 80px; width: min(320px, calc(100% - 32px)); max-height: calc(100% - 96px); }
-.graphview-scope .contrib-card { top: 70px; width: min(240px, calc(100% - 32px)); max-height: calc(100% - 86px); overflow-y: auto; }
-.graphview-scope .link-mode-banner { top: 70px; max-width: calc(100% - 32px); }
-@container graphview (max-width: 600px) {
-  .graphview-scope .graph-toolbar { left: 16px; right: 16px; transform: none; }
-  .graphview-scope .search-bar { left: 16px; right: 16px; transform: none; }
-  .graphview-scope .graph-filter-panel { width: min(236px, calc(100% - 32px)); }
-  .graphview-scope .node-panel { top: auto; bottom: 16px; right: 16px; max-height: 45%; }
+.graphview-scope {
+  container: graphview / inline-size;
+  --nx-top-inset: 0px;
+  --nx-desktop-dock-bottom: 50px;
+}
+.graphview-scope .nx-topbar {
+  top: 0;
+  left: 0;
+  right: 0;
+  max-width: none;
+}
+.graphview-scope .nx-canvas-hint {
+  top: 56px;
+}
+.graphview-scope .nx-legend {
+  top: 56px;
+}
+.graphview-scope .search-bar,
+.graphview-scope .graph-stale-banner,
+.graphview-scope .contrib-card,
+.graphview-scope .link-mode-banner {
+  top: 56px;
+}
+.graphview-scope .nx-vtoolbar {
+  top: auto;
+  bottom: 58px;
+  transform: none;
+  gap: 4px;
+}
+.graphview-scope .zoom-btn {
+  width: 28px;
+  height: 28px;
+}
+/* Re-assert NEXORA checkboxes and range tracks over Desktop legacy !important input rules. */
+.graphview-scope .nx-toggle-row input[type="checkbox"] {
+  border-radius: 4px !important;
+  border: 1.5px solid rgba(148, 175, 220, 0.3) !important;
+  background: rgba(6, 11, 20, 0.82) !important;
+  padding: 0 !important;
+}
+.graphview-scope .nx-toggle-row input[type="checkbox"]:checked {
+  border-color: #8b5cf6 !important;
+  background: #8b5cf6 !important;
+}
+.graphview-scope .nx-slider-field input[type="range"] {
+  border: 0 !important;
+  border-radius: 999px !important;
+  padding: 0 !important;
+  background: linear-gradient(
+    90deg,
+    #7c3aed 0%,
+    #a78bfa var(--nx-fill),
+    rgba(148, 175, 220, 0.18) var(--nx-fill),
+    rgba(148, 175, 220, 0.18) 100%
+  ) !important;
+}
+.graphview-scope .nx-slider-field input[type="range"]:focus {
+  box-shadow: none !important;
+}
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metrics {
+  left: 168px;
+  right: 236px;
+  bottom: 12px;
+  transform: none;
+  width: auto;
+  max-width: none;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metric-badge,
+.graphview-scope .nx-workstation.nx-compact-inspector .nx-metric-icon {
+  display: none;
+}
+.graphview-scope .nx-workstation.nx-tiny-host .nx-metrics {
+  left: 12px;
+  right: 236px;
+}
+@container graphview (max-width: 720px) {
+  .graphview-scope .nx-canvas-hint,
+  .graphview-scope .nx-minimap {
+    display: none;
+  }
+  .graphview-scope .nx-metrics,
+  .graphview-scope .nx-workstation.nx-compact-inspector .nx-metrics {
+    left: 12px;
+    right: 12px;
+    bottom: 52px;
+    transform: none;
+  }
 }
