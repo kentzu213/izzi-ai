@@ -967,7 +967,7 @@ packages:
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
   '@kentzu213/graph-view@file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz':
-    resolution: {integrity: sha512-bRKQNVxkS2o6UYJnkyhBzE9h7FliJWy8QWuxJ6cKSAVNMDSRyU7NK73TgXHiVYpikpldAxngVaPEOFd7762YuQ==, tarball: file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz}
+    resolution: {integrity: sha512-tRyN0Q2nSk1ehYQMu5+OKOCf1Pss5B7tyt6J4MWxk4yKwmpRgdKQimdyrzKW5TzMw/WHf5gx3JkrK2M5/KWjbA==, tarball: file:apps/desktop/vendor/kentzu213-graph-view-0.3.0.tgz}
     version: 0.3.0
     peerDependencies:
       react: '>=18'
