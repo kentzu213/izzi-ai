@@ -329,7 +329,16 @@ export class MarketingAdsOptimizerService {
   async saveConfig(input: unknown): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> {
     const g = await this.gate(CONFIG_MANAGE_ROLES);
     if (!g.ok) return g;
-    const validated = validateAdsOptimizerConfig(input);
+    // Strip any renderer-supplied Pancake POS fields before validation so malformed or stale
+    // client state can neither block KPI saves nor overwrite/inject server-side POS snapshots.
+    const sanitizedInput = isPlainRecord(input)
+      ? {
+        ...input,
+        pancakeSync: undefined,
+        pancakeSnapshotsByPreset: undefined,
+      }
+      : input;
+    const validated = validateAdsOptimizerConfig(sanitizedInput);
     if (!validated) {
       return {
         ok: false,
@@ -338,8 +347,6 @@ export class MarketingAdsOptimizerService {
       };
     }
     const existing = this.readWorkspaceConfig(g.authority.workspaceId);
-    // Server-side Pancake POS snapshots are authoritative; never allow renderer saveConfig payloads
-    // to overwrite, resurrect, or inject fabricated POS data.
     const stamped: AdsWorkspaceOptimizerConfig = {
       ...validated,
       pancakeSync: existing.pancakeSync ?? null,
@@ -483,6 +490,11 @@ export class MarketingAdsOptimizerService {
   async disconnectPancakePos(): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary; config: AdsWorkspaceOptimizerConfig } | AdsOptimizerFailure> {
     const g = await this.gate(CONFIG_MANAGE_ROLES);
     if (!g.ok) return g;
+    for (const key of Array.from(this.pancakeSyncInFlight.keys())) {
+      if (key.startsWith(`${g.authority.workspaceId}:`)) {
+        this.pancakeSyncInFlight.delete(key);
+      }
+    }
     this.pancakeStore.clearCredential(g.authority.workspaceId);
     const current = this.readWorkspaceConfig(g.authority.workspaceId);
     const updated: AdsWorkspaceOptimizerConfig = {
@@ -558,7 +570,8 @@ export class MarketingAdsOptimizerService {
       };
     }
 
-    // Re-check authority (both workspaceId and identityId) after network call before persisting snapshot.
+    // Re-check authority AND confirm the exact same Pancake connection is still active before persisting
+    // so an in-flight sync can never resurrect snapshots after disconnect or shop reconnection.
     const afterGate = await this.gate(applyToEconomics ? CONFIG_MANAGE_ROLES : ANALYZE_ROLES);
     if (
       !afterGate.ok
@@ -566,6 +579,14 @@ export class MarketingAdsOptimizerService {
       || afterGate.authority.identityId !== identityId
     ) {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi.' };
+    }
+    const liveCred = this.pancakeStore.readCredential(workspaceId);
+    if (!liveCred || liveCred.shopId !== cred.shopId || liveCred.connectedAt !== cred.connectedAt) {
+      return {
+        ok: false,
+        error: 'invalid_input',
+        message: 'Kết nối Pancake POS đã bị ngắt hoặc thay đổi trong lúc đồng bộ.',
+      };
     }
 
     const snapshot = res.value;
@@ -658,9 +679,22 @@ export class MarketingAdsOptimizerService {
       if (!selectedCampaignIds.includes(id)) selectedCampaignIds.push(id);
     }
 
-    const config = input.config !== undefined
-      ? (validateAdsOptimizerConfig(input.config) ?? this.readWorkspaceConfig(g.authority.workspaceId))
-      : this.readWorkspaceConfig(g.authority.workspaceId);
+    const storedConfig = this.readWorkspaceConfig(g.authority.workspaceId);
+    const sanitizedClientConfig = isPlainRecord(input.config)
+      ? {
+        ...input.config,
+        pancakeSync: undefined,
+        pancakeSnapshotsByPreset: undefined,
+      }
+      : input.config;
+    const baseConfig = sanitizedClientConfig !== undefined
+      ? (validateAdsOptimizerConfig(sanitizedClientConfig) ?? storedConfig)
+      : storedConfig;
+    const config: AdsWorkspaceOptimizerConfig = {
+      ...baseConfig,
+      pancakeSync: storedConfig.pancakeSync ?? null,
+      pancakeSnapshotsByPreset: storedConfig.pancakeSnapshotsByPreset ?? {},
+    };
 
     const safePrompt = redactSensitiveText(rawPrompt).text;
     const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config);

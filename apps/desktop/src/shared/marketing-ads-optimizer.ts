@@ -868,20 +868,19 @@ function vnCalendarDayKey(ms: number): string {
 }
 
 /**
- * Checks whether a synced Pancake POS snapshot is fresh relative to `referenceMs`:
- * must be within 24 hours AND taken on the same Asia/Ho_Chi_Minh (UTC+7) calendar day
- * so yesterday's `today` or week-old `last_7d` snapshots are never treated as current.
+ * Checks whether a synced Pancake POS snapshot is fresh relative to wall-clock `nowMs`:
+ * must be on the same Asia/Ho_Chi_Minh (UTC+7) calendar day, within 24 hours, and not >5 min in the future.
  */
 export function isPancakeSnapshotFresh(
   snapshot: AdsPancakePosSnapshot | null | undefined,
-  referenceMs: number,
+  nowMs: number,
 ): boolean {
   if (!snapshot) return false;
   const syncedMs = Date.parse(snapshot.syncedAt);
   if (!Number.isFinite(syncedMs)) return false;
-  const ageMs = referenceMs - syncedMs;
+  const ageMs = nowMs - syncedMs;
   if (ageMs < -5 * 60_000 || ageMs > PANCAKE_MAX_AGE_MS) return false;
-  return vnCalendarDayKey(syncedMs) === vnCalendarDayKey(referenceMs);
+  return vnCalendarDayKey(syncedMs) === vnCalendarDayKey(nowMs);
 }
 
 /**
@@ -913,13 +912,20 @@ export function computeAdsUnitEconomics(
   const spendVnd = fx.multiplier !== null ? rawSpend * fx.multiplier : null;
   const assumptions: string[] = [];
 
-  const parsedOverviewSync = overview.syncedAt ? Date.parse(overview.syncedAt) : Number.NaN;
-  const referenceMs = typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
+  const nowMs = typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
     ? referenceNowMs
-    : (Number.isFinite(parsedOverviewSync) ? parsedOverviewSync : Date.now());
+    : Date.now();
+  const parsedOverviewSync = overview.syncedAt ? Date.parse(overview.syncedAt) : Number.NaN;
+  const parsedPancakeSync = pancakeSync ? Date.parse(pancakeSync.syncedAt) : Number.NaN;
 
   const pancakeWindowMatches = Boolean(pancakeSync) && pancakeSync?.datePreset === overview.datePreset;
-  const pancakeIsFresh = pancakeWindowMatches && isPancakeSnapshotFresh(pancakeSync, referenceMs);
+  const pancakeIsFreshNow = pancakeWindowMatches && isPancakeSnapshotFresh(pancakeSync, nowMs);
+  // Allow snapshots synced either before OR after the overview on the same UTC+7 day,
+  // while refusing to pair today's POS sync with a stale cached overview from a different day.
+  const overviewSameDay =
+    !Number.isFinite(parsedOverviewSync)
+    || (Number.isFinite(parsedPancakeSync) && vnCalendarDayKey(parsedOverviewSync) === vnCalendarDayKey(parsedPancakeSync));
+  const pancakeIsFresh = pancakeIsFreshNow && overviewSameDay;
   const usablePancake = pancakeIsFresh && pancakeSync ? pancakeSync : null;
 
   // Net contribution margin % on delivered revenue (assumes returned COD items are restocked without COGS write-off,

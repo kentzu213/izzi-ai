@@ -1965,7 +1965,6 @@
   border: 1px solid var(--v2-border-default);
   border-radius: var(--v2-radius-control);
   background: var(--v2-bg-canvas);
-  cursor: pointer;
 }
 
 .izzi-v2 .v2-ads__birch-radio.is-active {

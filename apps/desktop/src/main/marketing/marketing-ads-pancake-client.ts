@@ -372,6 +372,7 @@ export class PancakePosClient {
     let grossRevenueVnd = 0;
     let deliveredRevenueVnd = 0;
     let totalCogsAccumulator = 0;
+    let cogsCoveredRevenueVnd = 0;
     let cogsCoveredOrders = 0;
 
     for (let page = 1; page <= this.maxPages; page += 1) {
@@ -412,6 +413,7 @@ export class PancakePosClient {
         grossRevenueVnd += orderRev;
         if (orderCogs > 0) {
           cogsCoveredOrders += 1;
+          cogsCoveredRevenueVnd += orderRev;
           totalCogsAccumulator += orderCogs;
         }
         if (bucket === 'delivered') {
@@ -442,12 +444,14 @@ export class PancakePosClient {
       ? Number(((returningOrReturnedOrders / maturedDenominator) * 100).toFixed(1))
       : null;
     const totalCogsVnd = cogsCoveredOrders > 0 ? Math.round(totalCogsAccumulator) : null;
+    // Divide total COGS strictly by the revenue of orders that have cost data so partial coverage
+    // (e.g. 80% of orders with COGS) never inflates observed gross margin.
     const observedGrossMarginPct =
       totalCogsVnd !== null
       && confirmedOrders > 0
       && cogsCoveredOrders / confirmedOrders >= 0.8
-      && grossRevenueVnd > 0
-        ? Number((Math.min(100, Math.max(-100, (1 - totalCogsVnd / grossRevenueVnd) * 100))).toFixed(1))
+      && cogsCoveredRevenueVnd > 0
+        ? Number((Math.min(100, Math.max(-100, (1 - totalCogsVnd / cogsCoveredRevenueVnd) * 100))).toFixed(1))
         : null;
 
     return {
@@ -518,7 +522,7 @@ export class PancakePosClient {
 
 /**
  * OS-encrypted (Electron `safeStorage`) Pancake POS credential store, strictly scoped per workspace.
- * Fails closed (`vaultState: 'locked'`) if OS encryption is unavailable — never persists plaintext API keys.
+ * Fails closed (`vaultState: 'locked'`) if OS encryption is unavailable; never persists plaintext API keys.
  */
 export class PancakePosCredentialStore {
   private readonly crypto: PancakeSafeStorage;
@@ -585,7 +589,7 @@ export class PancakePosCredentialStore {
     return { ok: true };
   }
 
-  readCredential(workspaceId: string): { apiKey: string; shopId: string; shopName: string } | null {
+  readCredential(workspaceId: string): { apiKey: string; shopId: string; shopName: string; connectedAt: string } | null {
     if (this.getVaultState() !== 'ready') return null;
     let wsHash: string;
     try {
@@ -605,6 +609,7 @@ export class PancakePosCredentialStore {
         apiKey: parsed.apiKey.trim(),
         shopId: parsed.shopId.trim(),
         shopName: sanitizeLabel(parsed.shopName, `Shop #${parsed.shopId}`),
+        connectedAt: typeof parsed.connectedAt === 'string' ? parsed.connectedAt : '',
       };
     } catch {
       return null;

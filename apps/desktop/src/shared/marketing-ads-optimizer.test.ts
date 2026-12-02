@@ -507,9 +507,10 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(usdCir.overallStatus).toBe('insufficient_data');
   });
 
-  it('computes whole-shop Blended MER and Blended POAS from fresh Pancake POS sync while rejecting stale, immature, or cross-window data', () => {
-    // Overview synced at 2026-12-01T09:15:00Z (= 16:15 UTC+7); Pancake synced same UTC+7 day (15:00 UTC+7).
+  it('computes whole-shop Blended MER and Blended POAS from fresh Pancake POS sync (synced before or after overview same UTC+7 day) while rejecting stale, immature, or cross-window data', () => {
+    // Overview synced at 2026-12-01T09:15:00Z (= 16:15 UTC+7); wall-clock now = 10:00Z (= 17:00 UTC+7).
     const overview = buildRealisticOverview(); // spend = 6,419,231 VND, datePreset = 'last_7d'
+    const refNowMs = Date.parse('2026-12-01T10:00:00.000Z');
     const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
     const freshSnap = {
       shopId: '6036602',
@@ -537,7 +538,7 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     });
     expect(syncedCfg).not.toBeNull();
 
-    const econ = computeAdsUnitEconomics(overview, syncedCfg!.economics, syncedCfg!.pancakeSync);
+    const econ = computeAdsUnitEconomics(overview, syncedCfg!.economics, syncedCfg!.pancakeSync, refNowMs);
     expect(econ.orderSource).toBe('pancake_pos');
     expect(econ.revenueScope).toBe('whole_shop_blended');
     expect(econ.dataCoverageStatus).toBe('complete'); // 10/10 matured (100% >= 85%) & last_7d >= 5d maturity
@@ -553,25 +554,35 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(econ.netRoas).toBeNull();
     expect(econ.poas).toBeNull();
 
+    // Pancake synced 30 minutes AFTER overview on the same UTC+7 day (09:45Z vs 09:15Z) MUST be accepted!
+    const newerThanOverviewEcon = computeAdsUnitEconomics(
+      overview,
+      syncedCfg!.economics,
+      { ...freshSnap, syncedAt: '2026-12-01T09:45:00.000Z' },
+      refNowMs,
+    );
+    expect(newerThanOverviewEcon.orderSource).toBe('pancake_pos');
+    expect(newerThanOverviewEcon.mer).toBeGreaterThan(7);
+
     // Immature COD orders (5 of 10 still in-transit -> 50% matured < 85%) MUST be marked partial
     const inTransitEcon = computeAdsUnitEconomics(overview, syncedCfg!.economics, {
       ...freshSnap,
       deliveredOrders: 4,
       deliveredRevenueVnd: 20_000_000,
       returningOrReturnedOrders: 1,
-    });
+    }, refNowMs);
     expect(inTransitEcon.dataCoverageStatus).toBe('partial');
 
     // Stale POS snapshot from previous UTC+7 day MUST be rejected
     const staleEcon = computeAdsUnitEconomics(overview, syncedCfg!.economics, {
       ...freshSnap,
-      syncedAt: '2026-11-29T08:00:00.000Z',
-    });
+      syncedAt: '2026-11-30T08:00:00.000Z',
+    }, refNowMs);
     expect(staleEcon.orderSource).toBe('none');
     expect(staleEcon.assumptions.some((a) => a.includes('đã cũ'))).toBe(true);
 
     // Cross-window mismatch (overview is last_30d while Pancake snapshot is last_7d) must NOT mix windows
-    const mismatched = computeAdsUnitEconomics({ ...overview, datePreset: 'last_30d' }, syncedCfg!.economics, syncedCfg!.pancakeSync);
+    const mismatched = computeAdsUnitEconomics({ ...overview, datePreset: 'last_30d' }, syncedCfg!.economics, syncedCfg!.pancakeSync, refNowMs);
     expect(mismatched.orderSource).toBe('none');
     expect(mismatched.assumptions.some((a) => a.includes('không khớp kỳ'))).toBe(true);
   });

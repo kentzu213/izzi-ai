@@ -908,6 +908,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setPancakeShops([]);
       if (res.config) setOptimizerConfig(res.config);
       setNotice(`Đã kết nối Pancake POS (${res.summary.shopName || res.summary.shopId}) ở chế độ chỉ đọc.`);
+      void loadData(false);
       return true;
     } catch {
       setPancakeError('Không kết nối được Pancake POS. Vui lòng thử lại.');
@@ -915,7 +916,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     } finally {
       setPancakeBusy(false);
     }
-  }, [canManage, datePreset]);
+  }, [canManage, datePreset, loadData]);
 
   const syncPancakePos = useCallback(async (applyToEconomics: boolean): Promise<void> => {
     const adsApi = getAdsApi();
@@ -936,12 +937,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           ? `Đã đồng bộ ${res.snapshot.confirmedOrders} đơn Pancake POS và cập nhật AOV/hoàn COD vào mục tiêu.`
           : `Đã đồng bộ ${res.snapshot.confirmedOrders} đơn chốt (${res.snapshot.deliveredOrders} đã giao) từ Pancake POS.`,
       );
+      void loadData(false);
     } catch {
       setPancakeError('Đồng bộ Pancake POS thất bại. Vui lòng thử lại.');
     } finally {
       setPancakeBusy(false);
     }
-  }, [canAnalyze, datePreset]);
+  }, [canAnalyze, datePreset, loadData]);
 
   const disconnectPancakePos = useCallback(async (): Promise<void> => {
     const adsApi = getAdsApi();

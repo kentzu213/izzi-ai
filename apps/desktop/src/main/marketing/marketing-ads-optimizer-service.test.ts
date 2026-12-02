@@ -430,6 +430,110 @@ describe('MarketingAdsOptimizerService', () => {
         expect(resurrectAttempt.config.pancakeSync).toBeNull();
         expect(resurrectAttempt.config.pancakeSnapshotsByPreset).toEqual({});
       }
+      // Malformed renderer pancakeSync field must not block saving valid KPI targets
+      const malformedRes = await service.saveConfig({
+        ...cfgBefore.config,
+        pancakeSync: { broken: true } as never,
+      });
+      expect(malformedRes.ok).toBe(true);
+    }
+  });
+
+  it('deduplicates concurrent Pancake syncs, prevents in-flight sync from resurrecting after disconnect, and fails closed on connect identity switch', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(`enc:${v}`, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8').replace(/^enc:/, ''),
+    };
+
+    let releaseOrders!: () => void;
+    let orderFetches = 0;
+    let activeIdentity = 'u1';
+    let switchIdentityOnShops = false;
+
+    const pancakeClient = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/api/v1/shops?')) {
+          if (switchIdentityOnShops) activeIdentity = 'u2';
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' }],
+            }),
+          };
+        }
+        orderFetches += 1;
+        await new Promise<void>((resolve) => {
+          releaseOrders = resolve;
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            total_pages: 1,
+            data: [{ status: 3, total_price: 5_000_000 }],
+          }),
+        };
+      }),
+    });
+
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: activeIdentity, workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => activeIdentity,
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-4' })) } as never,
+      chat: vi.fn(),
+      pancakeClient,
+      pancakeCrypto: fakeCrypto,
+    });
+
+    // Post-await identity change during connectPancakePos fails closed without saving credential
+    switchIdentityOnShops = true;
+    expect(await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef' })).toMatchObject({
+      ok: false,
+      error: 'auth',
+    });
+    expect(map.size).toBe(0);
+
+    // Connect cleanly, resolving the initial sync
+    switchIdentityOnShops = false;
+    activeIdentity = 'u1';
+    const connPromise = service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', datePreset: 'last_7d' });
+    await vi.waitFor(() => expect(orderFetches).toBe(1));
+    releaseOrders();
+    expect(await connPromise).toMatchObject({ ok: true, status: 'connected' });
+    expect(orderFetches).toBe(1);
+
+    // Concurrent syncPancakePos calls deduplicate to a SINGLE HTTP fetch
+    const syncA = service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false });
+    const syncB = service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false });
+    await vi.waitFor(() => expect(orderFetches).toBe(2));
+    expect(orderFetches).toBe(2);
+
+    // Disconnect while sync is still in flight -> in-flight sync MUST NOT resurrect snapshots
+    const discRes = await service.disconnectPancakePos();
+    expect(discRes.ok).toBe(true);
+    releaseOrders();
+    const [resA, resB] = await Promise.all([syncA, syncB]);
+    expect(resA.ok).toBe(false);
+    expect(resB.ok).toBe(false);
+
+    const afterCfg = await service.getConfig();
+    expect(afterCfg.ok).toBe(true);
+    if (afterCfg.ok) {
+      expect(afterCfg.config.pancakeSync).toBeNull();
+      expect(afterCfg.config.pancakeSnapshotsByPreset).toEqual({});
     }
   });
 });

@@ -229,7 +229,7 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
     expect(rawValues).not.toContain('pk_live_1234567890abcdef');
 
     // Tenant isolation: wsA reads its credential, wsB gets null
-    expect(readyStore.readCredential(wsA)).toEqual({
+    expect(readyStore.readCredential(wsA)).toMatchObject({
       apiKey: 'pk_live_1234567890abcdef',
       shopId: '6036602',
       shopName: 'Xưởng Đồng',
@@ -241,5 +241,41 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
     readyStore.clearCredential(wsA);
     expect(readyStore.readCredential(wsA)).toBeNull();
     expect(readyStore.getSummary(wsA).connected).toBe(false);
+  });
+
+  it('computes observedGrossMarginPct strictly over COGS-covered revenue so 80% coverage does not inflate margin', async () => {
+    const client = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          total_pages: 1,
+          data: [
+            // 4 orders with exact 40% margin (5M rev, 3M COGS) + 1 order missing COGS (5M rev, 0 COGS) = 80% coverage
+            { status: 3, total_price: 5_000_000, items: [{ quantity: 1, variation_info: { last_imported_price: 3_000_000 } }] },
+            { status: 3, total_price: 5_000_000, items: [{ quantity: 1, variation_info: { last_imported_price: 3_000_000 } }] },
+            { status: 3, total_price: 5_000_000, items: [{ quantity: 1, variation_info: { last_imported_price: 3_000_000 } }] },
+            { status: 3, total_price: 5_000_000, items: [{ quantity: 1, variation_info: { last_imported_price: 3_000_000 } }] },
+            { status: 3, total_price: 5_000_000, items: [{ quantity: 1, variation_info: {} }] },
+          ],
+        }),
+      })),
+    });
+
+    const res = await client.syncOrdersAggregate({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      datePreset: 'last_7d',
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.cogsCoveredOrders).toBe(4);
+      expect(res.value.confirmedOrders).toBe(5);
+      // True margin on covered revenue is (20M - 12M) / 20M = 40.0%, NOT inflated 52.0%
+      expect(res.value.observedGrossMarginPct).toBe(40);
+    }
   });
 });
