@@ -1379,7 +1379,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               <ul>
                 <li>Tổng chi tiêu quy đổi VND và tỷ trọng ngân sách đa kênh</li>
                 <li>SĐT / Form / Cuộc gọi đối soát từ CRM (không đếm trùng nền tảng)</li>
-                <li>Giá / SĐT đối chiếu Trần MKT {optimizerConfig.economics.targetMarketingCostPct}% và Doanh số cần đạt</li>
+                <li>Giá / SĐT đối chiếu Trần MKT {targetCirPct}% và Doanh số cần đạt</li>
               </ul>
             </article>
             <article className="v2-ads__blueprint-card">
@@ -1430,7 +1430,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               Xem báo cáo Facebook Ads
             </button>
             <button type="button" className="v2-button v2-button--ghost v2-ads__btn" onClick={() => setActiveSubView('goals')}>
-              Chỉnh mục tiêu {optimizerConfig.economics.targetMarketingCostPct}% dùng chung
+              Chỉnh mục tiêu {targetCirPct}% dùng chung
             </button>
           </div>
         </section>

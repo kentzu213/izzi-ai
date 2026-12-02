@@ -286,19 +286,21 @@ export function AdsAiCommandView({
           ? 'warn'
           : 'danger';
 
+  const targetCirPct = Math.max(1, Math.min(80, phoneCir.targetMarketingCostPct || 15));
+
   // Goal bar 3: Estimated MKT Cost % OR campaign KPI pass ratio
   const totalEvalCamps = summary.counts.good + summary.counts.met + summary.counts.not_met;
   const passingCamps = summary.counts.good + summary.counts.met;
   const hasEstimatedCir = phoneCir.estimatedMarketingCostPct !== null;
   const thirdBarFill = hasEstimatedCir
-    ? clampPct((phoneCir.estimatedMarketingCostPct! / phoneCir.targetMarketingCostPct) * 100)
+    ? clampPct((phoneCir.estimatedMarketingCostPct! / targetCirPct) * 100)
     : (totalEvalCamps > 0 ? clampPct((passingCamps / totalEvalCamps) * 100) : 0);
   const thirdBarTone = hasEstimatedCir
     ? (overallInsufficient
       ? 'neutral'
-      : phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct * 0.75
+      : phoneCir.estimatedMarketingCostPct! <= targetCirPct * 0.75
         ? 'good'
-        : phoneCir.estimatedMarketingCostPct! <= phoneCir.targetMarketingCostPct
+        : phoneCir.estimatedMarketingCostPct! <= targetCirPct
           ? 'warn'
           : 'danger')
     : (totalEvalCamps === 0
@@ -311,7 +313,6 @@ export function AdsAiCommandView({
 
   const connectedChannelsCount = overview.channels.filter((ch) => ch.status === 'connected').length;
   const totalChannelSpend = overview.channels.reduce((sum, ch) => sum + Math.max(0, ch.spend || 0), 0);
-  const targetCirPct = Math.max(1, Math.min(80, phoneCir.targetMarketingCostPct || 15));
   const otherChannelsHaveLeads = overview.channels.some(
     (other) => other.provider !== 'facebook_ads' && other.status === 'connected' && (other.crmPhoneLeads ?? 0) > 0,
   );
@@ -348,7 +349,7 @@ export function AdsAiCommandView({
         <span className="v2-ads__goal-note">
           {phoneCir.capSource === 'cir_formula'
             ? `Cách B: AOV ${formatCurrency(phoneCir.avgOrderValueVnd, 'VND')} x Chốt ${phoneCir.phoneCloseRatePct}% x ${targetCirPct}%`
-            : 'Chưa nhập AOV & % chốt SĐT · Bấm Chỉnh mục tiêu để tự tính trần 15%'}
+            : `Chưa nhập AOV & % chốt SĐT · Bấm Chỉnh mục tiêu để tự tính trần ${targetCirPct}%`}
         </span>
       </div>
 
@@ -605,7 +606,7 @@ export function AdsAiCommandView({
               }}
             />
 
-            <section className="v2-ads__panel v2-ads__budget-goals-card" aria-label="Phân bổ ngân sách đa kênh và mục tiêu 15%">
+            <section className="v2-ads__panel v2-ads__budget-goals-card" aria-label={`Phân bổ ngân sách đa kênh và mục tiêu ${targetCirPct}%`}>
               <div className="v2-ads__ai-card-head">
                 <span className="v2-ads__kpi-label">Phân bổ ngân sách &amp; Mục tiêu {targetCirPct}%</span>
                 <button
@@ -683,7 +684,7 @@ export function AdsAiCommandView({
                     }}
                   >
                     <SparkIcon className="v2-ads__btn-icon" />
-                    {analyzingAi ? 'AI đang tính...' : 'AI tối ưu ngân sách 15%'}
+                    {analyzingAi ? 'AI đang tính...' : `AI tối ưu ngân sách ${targetCirPct}%`}
                   </button>
                 </div>
               )}

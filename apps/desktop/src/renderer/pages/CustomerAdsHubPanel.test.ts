@@ -23,6 +23,7 @@ import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart'
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
+  diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
   type AdsPancakePosConnectionSummary,
@@ -66,7 +67,7 @@ describe('CustomerAdsHubPanel', () => {
         useCirPhoneCap: true,
       },
     };
-    const sampleOverview = {
+    const sampleOverview: AdsOverviewPayload = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       datePreset: 'last_7d' as const,
       platform: 'all' as const,
@@ -454,6 +455,9 @@ describe('CustomerAdsHubPanel', () => {
     expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-good');
     expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-warn');
     expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-danger');
+    expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-good");
+    expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-warn");
+    expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-danger");
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__chart-unpin:hover");
     for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, cssSource]) {
       expect(fileSrc).not.toContain('—');
@@ -551,8 +555,6 @@ describe('CustomerAdsHubPanel', () => {
     const baseOverview: AdsOverviewPayload = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       datePreset: 'last_7d' as const,
-      since: '2026-11-26',
-      until: '2026-12-02',
       platform: 'all' as const,
       accountId: null,
       pageId: null,
@@ -785,55 +787,15 @@ describe('CustomerAdsHubPanel', () => {
           mode: 'read_only_draft',
           generatedAt: todayIso,
           scopeLabel: 'Tất cả kênh · 7 ngày',
-          usedLlm: true,
-          modelUsed: 'izzi-test',
-          fallbackReason: null,
-          skillsApplied: [],
-          accountSummary: {
-            counts: { good: 1, met: 0, not_met: 0, insufficient_data: 1 },
-            attributedLeads: 50,
-            unattributedLeads: 30,
-            unattributedRatioPct: 37.5,
-            dataCoveragePct: 62.5,
-            evaluationsById: {},
-            economics: {
-              grossMarginPct: 45,
-              breakEvenRoas: 2.22,
-              grossRoas: null,
-              netRoas: null,
-              mer: null,
-              blendedNetMer: null,
-              poas: null,
-              blendedPoas: null,
-              contributionBeforeAdsVnd: null,
-              netProfitAfterAdsVnd: null,
-              trueRoiPct: null,
-              confirmedOrdersUsed: 0,
-              deliveredOrdersUsed: 0,
-              orderSource: 'none',
-              dataCoverageStatus: 'missing_sales_data',
-            },
-            phoneCir: {
-              targetMarketingCostPct: 15,
-              avgOrderValueVnd: 0,
-              phoneCloseRatePct: null,
-              expectedRevenuePerPhoneVnd: null,
-              derivedCostPerPhoneCapVnd: null,
-              effectiveCostPerPhoneCapVnd: 180_000,
-              failCostPerPhoneCapVnd: 225_000,
-              goodCostPerPhoneCapVnd: 126_000,
-              capSource: 'manual_kpi',
-              actualCostPerPhoneVnd: 200_000,
-              actualPhoneCaptureRatePct: 25,
-              requiredRevenueAtTargetCirVnd: 66_666_667,
-              estimatedRevenueFromPhonesVnd: null,
-              estimatedMarketingCostPct: null,
-              overallStatus: 'met',
-            },
-          },
+          selectedCampaignIds: [],
+          accountSummary: diagnoseAdsSnapshot(baseOverview, [], cfg).accountSummary,
           findings: [],
           draftActions: [],
+          skillsUsed: [],
+          scheduleTemplates: [],
           aiSynthesis: 'Khuyen nghi giam 15% ngan sach ban nhap cho nhom vuot tran.',
+          fallbackUsed: false,
+          fallbackReason: null,
         },
       }),
     );
@@ -973,6 +935,20 @@ describe('CustomerAdsHubPanel', () => {
     );
     expect(modeAFilteredPosHtml).toContain('Tạm ẩn MER do bộ lọc');
     expect(modeAFilteredPosHtml).toContain('Chưa chín COD');
+
+    // 6. Clamped targetCirPct interpolates uniformly into budget goal aria-label, button & note
+    const customCirHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        config: {
+          ...cfg,
+          economics: { ...cfg.economics, targetMarketingCostPct: 20, useCirPhoneCap: false },
+        },
+      }),
+    );
+    expect(customCirHtml).toContain('AI tối ưu ngân sách 20%');
+    expect(customCirHtml).toContain('mục tiêu 20%');
+    expect(customCirHtml).toContain('trần 20%');
 
     // Canonical helper consistency
     expect(isSpendingCampaign(baseOverview.campaigns[0])).toBe(true);
