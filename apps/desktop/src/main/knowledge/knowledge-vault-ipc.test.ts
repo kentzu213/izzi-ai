@@ -185,7 +185,7 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     expect(retractBatchSpy).toHaveBeenCalledWith(['kn-1'], 'user', 'dọn');
 
     await handlers.get('knowledge:pruneStaleCandidates')!(trusted, { maxAgeDays: 45 });
-    expect(pruneStaleSpy).toHaveBeenCalledWith(45, 'user');
+    expect(pruneStaleSpy).toHaveBeenCalledWith(45, 'system-prune');
 
     await handlers.get('knowledge:renewReview')!(trusted, {
       id: 'kn-1',

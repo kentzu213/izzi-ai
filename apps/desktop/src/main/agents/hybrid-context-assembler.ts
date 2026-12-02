@@ -24,6 +24,7 @@ export interface LocalKnowledgeRecallReader {
     agent?: string;
     query?: string;
     limit?: number;
+    recordUsage?: boolean;
   }): KnowledgeRecord[];
   recallProvisional?(opts?: {
     workspaceId?: string;

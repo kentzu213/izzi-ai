@@ -440,61 +440,91 @@ export class VaultSyncEngine {
     }));
   }
 
-  /** Sub-millisecond offline full-text search across cached MyGraph + KnowledgeStore. */
-  searchLocal(query: string, limit = 20): VaultSearchHit[] {
+  /**
+   * Sub-millisecond offline full-text search across cached MyGraph + KnowledgeStore.
+   * Supports `sources: 'graph'` (dedicated graph-only query so knowledge candidates never
+   * starve graph recall), `'knowledge'`, or `'all'` (balanced quota across both pools).
+   */
+  searchLocal(
+    query: string,
+    limit = 20,
+    opts?: { sources?: 'all' | 'graph' | 'knowledge' },
+  ): VaultSearchHit[] {
     const terms = tokenizeQuery(query);
     if (terms.length === 0) return [];
     const lim = Math.max(1, Math.min(Math.trunc(limit), 100));
+    const mode = opts?.sources ?? 'all';
     const matchExpr = terms.map((t) => `"${t.replace(/"/g, '')}"*`).join(' OR ');
 
-    const hits: VaultSearchHit[] = [];
+    const knowledgeHits: VaultSearchHit[] = [];
+    const graphHits: VaultSearchHit[] = [];
     const seen = new Set<string>();
 
-    // 1. Canonical selective knowledge hits first (highest signal).
-    for (const rec of this.knowledge.search(query, lim)) {
-      seen.add(rec.id);
-      hits.push({
-        id: rec.id,
-        title: rec.title,
-        nodeType: `knowledge:${rec.kind}`,
-        snippet: rec.summary.slice(0, 180),
-        source: 'knowledge',
-        relativePath: `knowledge/${rec.scope}/${rec.id}.md`,
-      });
-    }
-
-    // 2. Cached MyGraph full-body FTS5 hits.
-    try {
-      const rows = this.db.all<{
-        node_id: string;
-        title: string;
-        content: string | null;
-        node_type: string;
-      }>(
-        `SELECT node_id, title, content, node_type
-         FROM local_graph_fts
-         WHERE local_graph_fts MATCH ?
-         ORDER BY bm25(local_graph_fts) ASC
-         LIMIT ?`,
-        matchExpr,
-        lim,
-      );
-      for (const row of rows) {
-        if (seen.has(row.node_id)) continue;
-        seen.add(row.node_id);
-        hits.push({
-          id: row.node_id,
-          title: row.title,
-          nodeType: row.node_type,
-          snippet: String(row.content ?? row.title).replace(/\s+/g, ' ').trim().slice(0, 180),
-          source: 'graph',
+    // 1. Canonical selective knowledge hits (when requested).
+    if (mode === 'all' || mode === 'knowledge') {
+      for (const rec of this.knowledge.search(query, lim)) {
+        seen.add(rec.id);
+        knowledgeHits.push({
+          id: rec.id,
+          title: rec.title,
+          nodeType: `knowledge:${rec.kind}`,
+          snippet: rec.summary.slice(0, 180),
+          source: 'knowledge',
+          relativePath: `knowledge/${rec.scope}/${rec.id}.md`,
         });
       }
-    } catch {
-      // Malformed query syntax safely returns knowledge hits only.
     }
 
-    return hits.slice(0, lim);
+    // 2. Cached MyGraph full-body FTS5 hits (always gets its own independent SQL LIMIT).
+    if (mode === 'all' || mode === 'graph') {
+      try {
+        const rows = this.db.all<{
+          node_id: string;
+          title: string;
+          content: string | null;
+          node_type: string;
+        }>(
+          `SELECT node_id, title, content, node_type
+           FROM local_graph_fts
+           WHERE local_graph_fts MATCH ?
+           ORDER BY bm25(local_graph_fts) ASC
+           LIMIT ?`,
+          matchExpr,
+          lim,
+        );
+        for (const row of rows) {
+          if (seen.has(row.node_id)) continue;
+          seen.add(row.node_id);
+          graphHits.push({
+            id: row.node_id,
+            title: row.title,
+            nodeType: row.node_type,
+            snippet: String(row.content ?? row.title).replace(/\s+/g, ' ').trim().slice(0, 180),
+            source: 'graph',
+          });
+        }
+      } catch {
+        // Malformed query syntax safely returns knowledge hits only.
+      }
+    }
+
+    if (mode === 'graph') return graphHits.slice(0, lim);
+    if (mode === 'knowledge') return knowledgeHits.slice(0, lim);
+
+    // Balanced merge for `all`: reserve up to half the slots for each pool so neither starves the other.
+    const knQuota = Math.min(knowledgeHits.length, Math.max(1, Math.ceil(lim / 2)));
+    const grQuota = Math.min(graphHits.length, Math.max(0, lim - knQuota));
+    const merged: VaultSearchHit[] = [
+      ...knowledgeHits.slice(0, knQuota),
+      ...graphHits.slice(0, grQuota),
+    ];
+    if (merged.length < lim) {
+      merged.push(...knowledgeHits.slice(knQuota, knQuota + (lim - merged.length)));
+    }
+    if (merged.length < lim) {
+      merged.push(...graphHits.slice(grQuota, grQuota + (lim - merged.length)));
+    }
+    return merged.slice(0, lim);
   }
 
   /**
@@ -796,29 +826,49 @@ export class VaultSyncEngine {
       }
       if (!fs.existsSync(absFolder)) continue;
 
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(absFolder, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      // Bounded recursive walk (max depth 4, never follows symlinks or hidden/.obsidian/.trash folders).
+      const relFiles: Array<{ relPath: string; fileName: string }> = [];
+      const walk = (dirRel: string, depth: number): void => {
+        if (depth > 4 || relFiles.length >= 250) return;
+        let absDir: string;
+        try {
+          absDir = safeChild(vaultRoot, dirRel);
+        } catch {
+          return;
+        }
+        let dirEntries: fs.Dirent[];
+        try {
+          dirEntries = fs.readdirSync(absDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of dirEntries) {
+          if (relFiles.length >= 250) break;
+          if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+          const childRel = `${dirRel}/${entry.name}`;
+          if (entry.isDirectory()) {
+            walk(childRel, depth + 1);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          if (!entry.name.toLowerCase().endsWith('.md')) continue;
+          if (entry.name.includes('.conflict-')) continue;
+          relFiles.push({ relPath: childRel, fileName: entry.name });
+        }
+      };
+      walk(folder, 0);
 
-      for (const entry of entries) {
+      for (const { relPath, fileName } of relFiles) {
         if (attempts >= MAX_NEW_PER_SYNC || abortPush) break;
-        if (!entry.isFile() || entry.isSymbolicLink()) continue;
-        if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.md')) continue;
-        if (entry.name.includes('.conflict-')) continue;
-
-        const relPath = `${folder}/${entry.name}`;
         if (trackedPaths.has(relPath.toLowerCase())) continue;
 
         let absPath: string;
         let raw: string;
         try {
           absPath = safeChild(vaultRoot, relPath);
-          const stat = fs.statSync(absPath);
-          if (stat.size === 0 || stat.size > 256 * 1024) continue;
-          raw = fs.readFileSync(absPath, 'utf8');
+          const read = readRegularVaultFile(absPath);
+          if (read.kind !== 'ok' || read.content.length === 0) continue;
+          raw = read.content;
         } catch {
           continue;
         }
@@ -852,7 +902,7 @@ export class VaultSyncEngine {
           continue;
         }
 
-        const title = (parsed.title || entry.name.replace(/\.md$/i, '')).trim().slice(0, 160);
+        const title = (parsed.title || fileName.replace(/\.md$/i, '')).trim().slice(0, 160);
         if (!title) continue;
 
         attempts += 1;

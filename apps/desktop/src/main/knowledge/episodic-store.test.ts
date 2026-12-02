@@ -321,6 +321,33 @@ describe('EpisodicStore — search', () => {
     })[0];
     expect(store.search('khách sợ hàng vỡ khi ship').map((o) => o.id)).toContain(freshTurn.id);
   });
+
+  it('deduplicates identical turns within 24h, persists vectors at write time, and supports deleteById', () => {
+    const { store, db } = makeStore();
+    const first = store.recordTurn({
+      agentId: 'ops-agent',
+      workspaceId: 'ws-1',
+      request: 'Kiểm tra lịch giao hàng khu vực miền Bắc',
+      reply: 'Đã xác nhận tất cả kiện hàng gửi bưu cục trước 16h.',
+    });
+    const dup = store.recordTurn({
+      agentId: 'ops-agent',
+      workspaceId: 'ws-1',
+      request: 'Kiểm tra lịch giao hàng khu vực miền Bắc',
+      reply: 'Đã xác nhận tất cả kiện hàng gửi bưu cục trước 16h.',
+    });
+    expect(dup[0].id).toBe(first[0].id);
+    expect(store.count()).toBe(1);
+
+    const embRow = db
+      .prepare('SELECT COUNT(*) AS c FROM agent_observation_embeddings WHERE obs_id = ?')
+      .get(first[0].id) as { c: number };
+    expect(embRow.c).toBe(1);
+
+    expect(store.deleteById(first[0].id)).toBe(true);
+    expect(store.count()).toBe(0);
+    expect(store.search('bưu cục')).toEqual([]);
+  });
 });
 
 describe('EpisodicStore — recent / timeline / getByIds', () => {

@@ -165,7 +165,7 @@ export function registerKnowledgeIpc(
           typeof input?.maxAgeDays === 'number' && Number.isFinite(input.maxAgeDays)
             ? input.maxAgeDays
             : 30;
-        const result = store.pruneStaleCandidates(maxAgeDays, 'user');
+        const result = store.pruneStaleCandidates(maxAgeDays, 'system-prune');
         if (result.pruned > 0) onMutated?.();
         return { ok: true, ...result };
       } catch (err) {

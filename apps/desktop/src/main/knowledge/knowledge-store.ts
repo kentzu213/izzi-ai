@@ -331,29 +331,56 @@ function slugifyTopic(raw: string): string {
 const BATCH_MAX_IDS = 50;
 const PROVISIONAL_MAX_AGE_DAYS = 14;
 const PROVISIONAL_MIN_CONFIDENCE = 0.7;
-const EXTERNAL_STEP_TOKENS = new Set([
-  'web',
-  'fetch',
-  'http',
-  'https',
-  'browser',
-  'scrape',
-  'curl',
-  'wget',
-  'iwr',
-  'webrequest',
-  'tavily',
-  'firecrawl',
-  'url',
-  'navigate',
-  'download',
-  'crawl',
-  'puppeteer',
-  'playwright',
-  'exa',
-  'jina',
-  'serp',
+/**
+ * Strict allow-list of pure local workspace/code/test tool names whose outputs
+ * cannot carry untrusted web, CRM/inbox, or laundered episodic content.
+ * Turns with NO steps (direct user↔agent chat) or ONLY steps in this allow-list
+ * may emit `confidence: 0.75`; ANY other step (web, browser, MCP, inbox, shell,
+ * or `memory_get` to prevent episodic laundering) stays at `0.45` (Review Inbox only).
+ */
+const SAFE_LOCAL_ONLY_STEPS = new Set([
+  'read_file',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'delete_file',
+  'list_dir',
+  'list_files',
+  'find_files',
+  'find_by_name',
+  'grep',
+  'grep_search',
+  'ripgrep',
+  'rg',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'git_commit',
+  'vitest',
+  'jest',
+  'pytest',
+  'tsc',
+  'typecheck',
+  'build',
+  'lint',
+  'format',
+  'codegraph_context',
+  'codegraph_impact',
+  'gitnexus_query',
+  'gitnexus_impact',
+  'gitnexus_context',
+  'gitnexus_detect_changes',
 ]);
+
+function normalizeStepLabel(label: unknown): string {
+  return String(label ?? '')
+    .trim()
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
 
 export class KnowledgeStore implements SessionCandidateHook {
   private readonly fileHashCache = new Map<string, FileHashCacheEntry>();
@@ -520,20 +547,40 @@ export class KnowledgeStore implements SessionCandidateHook {
     return ok;
   }
 
-  private conflictsFor(row: KnowledgeRow, memo?: Map<string, boolean>): string[] {
+  private conflictsFor(
+    row: KnowledgeRow,
+    memo?: Map<string, boolean>,
+    extensions?: ReadonlyMap<string, string>,
+  ): string[] {
     if (row.state !== 'active' || !this.sourceCurrent(row, memo)) return [];
-    let sql = `SELECT * FROM knowledge_records
+    const nowMs = this.nowFn().getTime();
+    const extMap = extensions ?? this.getReviewExtensions();
+    const rowReview = this.effectiveReviewAfterIso(row, extMap.get(row.id) ?? null);
+    if (Date.parse(rowReview) <= nowMs) return [];
+
+    const sql = `SELECT * FROM knowledge_records
       WHERE id <> ? AND state = 'active' AND scope = ?
         AND ((workspace_id = ?) OR (workspace_id IS NULL AND ? IS NULL))
-        AND topic_key = ?`;
-    const params: unknown[] = [row.id, row.scope, row.workspace_id, row.workspace_id, row.topic_key];
-    if (row.scope === 'role') {
-      sql += ' AND agent = ?';
-      params.push(row.agent);
-    }
-    sql += ' ORDER BY id ASC';
-    const others = this.db.all<KnowledgeRow>(sql, ...params);
-    return others.filter((other) => this.sourceCurrent(other, memo)).map((other) => other.id);
+        AND topic_key = ?
+        AND ((agent = ?) OR (agent IS NULL AND ? IS NULL))
+      ORDER BY id ASC`;
+    const others = this.db.all<KnowledgeRow>(
+      sql,
+      row.id,
+      row.scope,
+      row.workspace_id,
+      row.workspace_id,
+      row.topic_key,
+      row.agent,
+      row.agent,
+    );
+    return others
+      .filter((other) => {
+        if (!this.sourceCurrent(other, memo)) return false;
+        const otherReview = this.effectiveReviewAfterIso(other, extMap.get(other.id) ?? null);
+        return Date.parse(otherReview) > nowMs;
+      })
+      .map((other) => other.id);
   }
 
   /** Batch conflict resolution in 1 SQLite query so `list()`/`recall()`/`search()` avoid N+1 scans. */
@@ -542,7 +589,14 @@ export class KnowledgeStore implements SessionCandidateHook {
     memo: Map<string, boolean> = new Map(),
   ): KnowledgeRecord[] {
     if (rows.length === 0) return [];
-    const activeTargets = rows.filter((r) => r.state === 'active' && this.sourceCurrent(r, memo));
+    const nowMs = this.nowFn().getTime();
+    const extensions = this.getReviewExtensions();
+    const isLiveActive = (r: KnowledgeRow): boolean => {
+      if (r.state !== 'active' || !this.sourceCurrent(r, memo)) return false;
+      const rev = this.effectiveReviewAfterIso(r, extensions.get(r.id) ?? null);
+      return Date.parse(rev) > nowMs;
+    };
+    const activeTargets = rows.filter(isLiveActive);
     const conflictIdsById = new Map<string, string[]>();
     if (activeTargets.length > 0) {
       const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
@@ -551,27 +605,21 @@ export class KnowledgeStore implements SessionCandidateHook {
       );
       const groups = new Map<string, string[]>();
       for (const peer of peers) {
-        if (!targetTopics.has(peer.topic_key) || !this.sourceCurrent(peer, memo)) continue;
-        const partitionKey =
-          peer.scope === 'role'
-            ? `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}\0${peer.agent ?? ''}`
-            : `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}`;
+        if (!targetTopics.has(peer.topic_key) || !isLiveActive(peer)) continue;
+        // Partition includes `agent` for project/task/role scopes so it matches `recall()` audience priority.
+        const partitionKey = `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}\0${peer.agent ?? ''}`;
         const list = groups.get(partitionKey);
         if (list) list.push(peer.id);
         else groups.set(partitionKey, [peer.id]);
       }
       for (const r of activeTargets) {
-        const partitionKey =
-          r.scope === 'role'
-            ? `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}\0${r.agent ?? ''}`
-            : `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}`;
+        const partitionKey = `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}\0${r.agent ?? ''}`;
         const allIds = groups.get(partitionKey) ?? [];
         conflictIdsById.set(r.id, allIds.filter((id) => id !== r.id));
       }
     }
-    const extensions = this.getReviewExtensions();
     return rows.map((row) =>
-      this.toRecord(row, conflictIdsById.get(row.id), memo, extensions.get(row.id) ?? null),
+      this.toRecord(row, conflictIdsById.get(row.id) ?? [], memo, extensions.get(row.id) ?? null),
     );
   }
 
@@ -909,6 +957,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         now,
         oldId,
       );
+      this.semanticIndex.deleteRecord(oldId);
       this.insertEvent('superseded', {
         actor: reviewer,
         recordId: oldId,
@@ -944,6 +993,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         now,
         id,
       );
+      this.semanticIndex.deleteRecord(id);
       this.insertEvent('retracted', {
         actor: cleanActor,
         recordId: id,
@@ -1219,12 +1269,14 @@ export class KnowledgeStore implements SessionCandidateHook {
       return 0;
     };
 
-    // Resolve per topic_key: exclude unresolved same-level conflicts (exact memory_store.py rule).
+    // Resolve per (workspace, topic_key): exclude unresolved same-level conflicts without
+    // cross-workspace mutual exclusion when `workspaceId` is omitted.
     const byTopic = new Map<string, KnowledgeRow[]>();
     for (const row of eligible) {
-      const list = byTopic.get(row.topic_key);
+      const topicBucket = `${row.workspace_id ?? ''}\0${row.topic_key}`;
+      const list = byTopic.get(topicBucket);
       if (list) list.push(row);
-      else byTopic.set(row.topic_key, [row]);
+      else byTopic.set(topicBucket, [row]);
     }
 
     const winners: KnowledgeRow[] = [];
@@ -1251,7 +1303,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       const lexById = new Map<string, number>();
       const lexEntries: Array<{ id: string; score: number }> = [];
       for (const row of winners) {
-        const ls = this.relevanceScore(row, queryTokens, nowMs);
+        const ls = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
         lexById.set(row.id, ls);
         if (ls > 0) lexEntries.push({ id: row.id, score: ls });
       }
@@ -1306,7 +1358,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       chars += sz;
       if (selectedRows.length >= limit) break;
     }
-    if (opts.recordUsage !== false && queryTokens.size > 0 && selectedRows.length > 0) {
+    if (opts.recordUsage === true && queryTokens.size > 0 && selectedRows.length > 0) {
       this.recordAccess(selectedRows.map((r) => r.id));
     }
     return this.toRecordsBatch(selectedRows, memo);
@@ -1316,7 +1368,7 @@ export class KnowledgeStore implements SessionCandidateHook {
    * Read-only local provisional recall: surfaces up to `limit` (default 2, max 3)
    * recent high-confidence (`>= 0.70`, `<= 14 days`), non-sensitive, local-only
    * (`sensitivity = 'local'`, `source_type IN ('inference', 'user')`) `candidate` items
-   * that match the query and do NOT conflict (by topicKey OR semantic similarity >= 0.72)
+   * that match the query and do NOT conflict (by topicKey OR semantic similarity >= 0.62)
    * with any active record in scope. NEVER marks items active, NEVER eligible for cloud push.
    */
   recallProvisional(opts: {
@@ -1378,22 +1430,22 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     const ordered = eligible
       .map((row) => {
-        const lex = this.relevanceScore(row, queryTokens, nowMs);
+        const lex = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
         const sem = semById.get(row.id) ?? 0;
-        const score = lex > 0 || sem >= 0.3 ? (lex + sem * 2.5) * 0.6 : 0;
+        const score = lex > 0 || sem >= 0.34 ? (lex + sem * 2.5) * 0.6 : 0;
         return { row, score };
       })
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || Date.parse(b.row.created_at) - Date.parse(a.row.created_at));
 
-    // Rank by query relevance first, then check semantic active-conflict (>= 0.72) only on top candidates.
+    // Rank by query relevance first, then check semantic active-conflict (>= 0.62 under 46/54 weights) only on top candidates.
     const winners: KnowledgeRow[] = [];
     for (const { row } of ordered) {
       if (activeDocs.length > 0) {
         const conflictHits = this.semanticIndex.rankCandidates(
           `${row.title}\n${row.summary}`,
           activeDocs,
-          { minCosine: 0.72 },
+          { minCosine: 0.62 },
         );
         if (conflictHits.length > 0) continue;
       }
@@ -1405,22 +1457,92 @@ export class KnowledgeStore implements SessionCandidateHook {
   }
 
   /**
-   * Diacritic-folded token relevance: title 2.5, topicKey 2.0, summary 1.0 per
-   * matching query token, scaled by confidence, mild recency decay, and a mild
-   * scope multiplier. Returns 0 when the query is empty or nothing matches.
+   * Diacritic-aware Vietnamese/English token relevance:
+   *  - When the query contains Vietnamese diacritics, requires exact NFC token matching
+   *    for accented tokens (preventing homograph noise like `họp`/`hộp`, `quý`/`quy`,
+   *    `bò`/`bộ`, `nhân`/`nhận`, `ban`/`bàn`, `đánh giá`/`giá`), while keeping ASCII
+   *    queries 100% diacritic-folded for accent-free Vietnamese typing.
+   *  - Enforces a minimum coverage gate on long sentences (`>= 4` tokens): a lone
+   *    incidental short token match cannot inject an unrelated record.
    */
-  private relevanceScore(row: KnowledgeRow, queryTokens: ReadonlySet<string>, nowMs: number): number {
+  private relevanceScore(
+    row: KnowledgeRow,
+    queryTokens: ReadonlySet<string>,
+    nowMs: number,
+    rawQuery = '',
+  ): number {
     if (queryTokens.size === 0) return 0;
-    const titleTokens = new Set(recallFoldedTokens(row.title));
-    const topicTokens = new Set(recallFoldedTokens(row.topic_key));
-    const summaryTokens = new Set(recallFoldedTokens(row.summary));
+    const rawNfc = rawQuery.normalize('NFC').toLowerCase();
+    const queryHasDiacritics = /[^\x00-\x7F]/.test(rawNfc);
+
+    let titleTokens: Set<string>;
+    let topicTokens: Set<string>;
+    let summaryTokens: Set<string>;
+    let activeQueryTokens: string[];
+
+    if (queryHasDiacritics) {
+      const nfcToks = (text: string): Set<string> =>
+        new Set(
+          (text.normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2),
+        );
+      titleTokens = nfcToks(row.title);
+      topicTokens = nfcToks(row.topic_key);
+      summaryTokens = nfcToks(row.summary);
+      // Map each meaningful folded query token back to its NFC form(s) from the raw query.
+      const rawNfcList = (rawNfc.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2);
+      const meaningfulNfc = Array.from(
+        new Set(rawNfcList.filter((t) => queryTokens.has(foldRecallText(t)))),
+      );
+      activeQueryTokens = meaningfulNfc.length > 0 ? meaningfulNfc : Array.from(queryTokens);
+      // Strip phrase-level homograph `đánh giá` from matching bare `giá` in pricing records.
+      if (rawNfc.includes('đánh giá')) {
+        activeQueryTokens = activeQueryTokens.filter((t) => t !== 'giá' && t !== 'đánh');
+      }
+      // Also allow ASCII folded topicKey tokens (e.g. `vault-sync`, `sqlite`) to match NFC query tokens.
+      for (const ft of recallFoldedTokens(row.topic_key)) topicTokens.add(ft);
+    } else {
+      titleTokens = new Set(recallFoldedTokens(row.title));
+      topicTokens = new Set(recallFoldedTokens(row.topic_key));
+      summaryTokens = new Set(recallFoldedTokens(row.summary));
+      activeQueryTokens = Array.from(queryTokens);
+    }
+
+    if (activeQueryTokens.length === 0) return 0;
+
     let raw = 0;
-    for (const t of queryTokens) {
-      if (titleTokens.has(t)) raw += 2.5;
-      if (topicTokens.has(t)) raw += 2.0;
-      if (summaryTokens.has(t)) raw += 1.0;
+    let matchedCount = 0;
+    let hasStrongSingleAnchor = false;
+    for (const t of activeQueryTokens) {
+      const ft = foldRecallText(t);
+      const inTitle = titleTokens.has(t);
+      const inTopic = topicTokens.has(t) || topicTokens.has(ft);
+      const inSummary = summaryTokens.has(t);
+      if (inTitle || inTopic || inSummary) {
+        matchedCount += 1;
+        if (inTitle) raw += 2.5;
+        if (inTopic) raw += 2.0;
+        if (inSummary) raw += 1.0;
+        // A long specific technical/ASCII identifier (e.g. "obsidian", "vietqr", "sqlite", "roas")
+        // matching directly in title/topic is a genuine anchor even inside a longer sentence.
+        if ((inTitle || inTopic) && /^[a-z0-9]{4,}$/i.test(t)) {
+          hasStrongSingleAnchor = true;
+        }
+      }
     }
     if (raw === 0) return 0;
+
+    // Minimum lexical coverage gate for multi-word sentences:
+    //  - 4+ tokens: blocks 1-word incidental overlaps ("tháng", "hai", "sáng", "nhà").
+    //  - 5+ tokens: requires >= 40% token coverage (unless anchored by a specific technical identifier)
+    //    so generic 2-syllable verb phrases ("chăm sóc vườn lan ban công") don't hijack CRM playbooks.
+    if (
+      !hasStrongSingleAnchor &&
+      ((activeQueryTokens.length >= 4 && matchedCount < 2) ||
+        (activeQueryTokens.length >= 5 && matchedCount / activeQueryTokens.length < 0.4))
+    ) {
+      return 0;
+    }
+
     const confidence = Math.max(0, Math.min(1, row.confidence));
     const createdMs = Date.parse(row.created_at);
     const ageDays = Number.isFinite(createdMs) ? Math.max(0, (nowMs - createdMs) / DAY_MS) : 0;
@@ -1499,7 +1621,14 @@ export class KnowledgeStore implements SessionCandidateHook {
       const rows = this.db.all<{ title: string; state: KnowledgeState; retracted_by: string | null }>(
         `SELECT title, state, retracted_by FROM knowledge_records
          WHERE workspace_id = ?
-           AND (state IN ('candidate', 'active') OR (state = 'retracted' AND retracted_by = 'user'))
+           AND (
+             state IN ('candidate', 'active')
+             OR (
+               state = 'retracted'
+               AND retracted_by = 'user'
+               AND (retracted_reason IS NULL OR retracted_reason NOT LIKE 'Auto-pruned stale inference candidate%')
+             )
+           )
          ORDER BY created_at DESC LIMIT 500`,
         workspaceId,
       );
@@ -1509,20 +1638,15 @@ export class KnowledgeStore implements SessionCandidateHook {
       return;
     }
 
-    // Security: turns that fetched untrusted external web/browser content stay below the
-    // provisional recall threshold (0.45 < 0.70) so indirect prompt injection cannot enter
-    // future agent prompts without explicit human approval in Review Inbox.
-    // Splits snake_case, kebab-case, dot-separated, and camelCase tool names cleanly.
-    const hadExternalContentStep = (raw.steps ?? []).some((s) => {
-      const combined = `${s.label ?? ''} ${s.detail ?? ''}`;
-      if (/invoke-webrequest/i.test(combined)) return true;
-      const tokens = combined
-        .replace(/([a-z])([A-Z])/g, '$1 $2')
-        .toLowerCase()
-        .split(/[^a-z0-9]+/);
-      return tokens.some((tok) => EXTERNAL_STEP_TOKENS.has(tok));
+    // Security (allow-list, fail-closed): only direct user↔agent turns (0 steps) or turns whose
+    // EVERY tool step is in `SAFE_LOCAL_ONLY_STEPS` can emit `confidence: 0.75`. Turns using ANY
+    // web/browser/MCP/CRM/inbox/shell OR `memory_*` tool (prevents episodic laundering) stay at 0.45.
+    const steps = Array.isArray(raw.steps) ? raw.steps : [];
+    const allStepsLocallySafe = steps.every((s) => {
+      const norm = normalizeStepLabel(s?.label);
+      return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
-    const derivedConfidence = block.outcome === 'success' && !hadExternalContentStep ? 0.75 : 0.45;
+    const derivedConfidence = block.outcome === 'success' && allStepsLocallySafe ? 0.75 : 0.45;
 
     for (const decision of block.decisions.slice(0, 3)) {
       const safeDecision = redactSensitiveText(decision).text.trim();
@@ -1537,7 +1661,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (liveTitles.some((existingTitle) => isLexicalNearDuplicate(title, existingTitle, 0.92))) {
         continue;
       }
-      const candidateTopicKey = `${topicBase}:${slugifyTopic(title).slice(0, 32)}`;
+      // Append 6-char title hash so distinct decisions sharing a long prefix never collide on topic_key.
+      const titleHash6 = crypto.createHash('sha256').update(titleKey, 'utf8').digest('hex').slice(0, 6);
+      const candidateTopicKey = `${topicBase}:${slugifyTopic(title).slice(0, 36)}-${titleHash6}`;
       try {
         this.capture({
           scope: 'project',

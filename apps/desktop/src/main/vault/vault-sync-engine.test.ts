@@ -708,4 +708,67 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
       fx.close();
     }
   });
+
+  it('never starves local graph search hits even when >=10 knowledge candidates match the same query (Slice 4 P1)', async () => {
+    const fx = makeFixture([
+      {
+        id: 'graph-pack-1',
+        title: 'Bản đồ quy chuẩn đóng gói đi tỉnh',
+        nodeType: 'note',
+        content: 'Sơ đồ đóng gói carton 5 lớp và bàn giao bưu cục.',
+        updatedAt: '2026-12-02T10:00:00.000Z',
+      },
+    ]);
+    try {
+      // Seed 10 matching knowledge candidates (exceeds limit=6).
+      for (let i = 1; i <= 10; i += 1) {
+        fx.knowledge.capture({
+          scope: 'project',
+          workspaceId: 'shop-1',
+          kind: 'decision',
+          title: `Ghi chú đóng gói mẫu số ${i}`,
+          summary: `Chi tiết quy chuẩn đóng gói carton chống sốc lần ${i}.`,
+          topicKey: `pack:cand-${i}`,
+          source: { type: 'inference', uri: `izzi://session/pack-${i}` },
+          author: 'orchestrator',
+          evidence: 'derived',
+          confidence: 0.75,
+        });
+      }
+      await fx.engine.syncNow();
+
+      // Dedicated `sources: 'graph'` query (used by AgentRecallContextProvider & memory_search) MUST return the graph node.
+      const graphOnly = fx.engine.searchLocal('đóng gói', 6, { sources: 'graph' });
+      expect(graphOnly.map((h) => h.id)).toContain('graph-pack-1');
+
+      // Balanced `sources: 'all'` query (used by UI offline search) MUST ALSO include BOTH knowledge and graph hits!
+      const balanced = fx.engine.searchLocal('đóng gói', 6);
+      expect(balanced.some((h) => h.source === 'knowledge')).toBe(true);
+      expect(balanced.some((h) => h.source === 'graph' && h.id === 'graph-pack-1')).toBe(true);
+    } finally {
+      fx.close();
+    }
+  });
+
+  it('ingests opt-in shareable Markdown notes inside nested Obsidian subfolders while skipping hidden/symlink dirs', async () => {
+    const fx = makeFixture([], { pushNewLocalNotes: true });
+    try {
+      const nestedDir = path.join(fx.dir, 'notes', 'operations', 'shipping');
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(nestedDir, 'carton-spec.md'),
+        '---\ntitle: "Nested Carton Spec"\nsensitivity: shareable\n---\n\nAlways reinforce corners.\n',
+        'utf8',
+      );
+      const hiddenDir = path.join(fx.dir, 'notes', '.obsidian');
+      fs.mkdirSync(hiddenDir, { recursive: true });
+      fs.writeFileSync(path.join(hiddenDir, 'workspace.md'), '# Hidden config\n', 'utf8');
+
+      await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(1);
+      expect(fx.createNode.mock.calls[0][0].title).toBe('Nested Carton Spec');
+    } finally {
+      fx.close();
+    }
+  });
 });

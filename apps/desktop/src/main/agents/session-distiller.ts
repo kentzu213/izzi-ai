@@ -210,6 +210,9 @@ export class AgentRecallContextProvider {
     const scopeKey = opts.scopeKey || 'default';
     const maxChars = opts.maxChars ?? 3200;
     const hasMemoryTools = Boolean(opts.hasMemoryTools);
+    const provisionalAllowed = this.extraSources?.provisionalEnabled
+      ? this.extraSources.provisionalEnabled()
+      : true;
     // Security: redact secrets & PII upfront so neither in-memory cache keys nor outbound recall params carry raw PII.
     const safeQueryText = opts.queryText ? redactSensitiveText(opts.queryText).text : opts.queryText;
     const key = JSON.stringify([
@@ -219,6 +222,7 @@ export class AgentRecallContextProvider {
       opts.agentId ?? '',
       opts.featureSpec ?? '',
       hasMemoryTools,
+      provisionalAllowed,
       maxChars,
       normalizedQueryKey(safeQueryText),
     ]);
@@ -235,6 +239,7 @@ export class AgentRecallContextProvider {
     const effectiveQuery = safeQueryText || opts.featureSpec || '';
 
     // 1. Local Selective Knowledge (sub-2ms Hybrid RRF, works 100% offline).
+    // Only genuine agent briefing recall increments `knowledge_usage` reinforcement counters.
     const localRecords = this.localKnowledge
       ? (() => {
           try {
@@ -243,6 +248,7 @@ export class AgentRecallContextProvider {
               agent: opts.agentId,
               query: effectiveQuery || undefined,
               limit: 6,
+              recordUsage: true,
             });
           } catch {
             return [];
@@ -251,9 +257,6 @@ export class AgentRecallContextProvider {
       : [];
 
     // 1a. High-confidence local-only provisional candidates (explicitly labeled, never shareable).
-    const provisionalAllowed = this.extraSources?.provisionalEnabled
-      ? this.extraSources.provisionalEnabled()
-      : true;
     const provisionalRecords =
       provisionalAllowed && this.localKnowledge?.recallProvisional && effectiveQuery
         ? (() => {
@@ -270,14 +273,14 @@ export class AgentRecallContextProvider {
           })()
         : [];
 
-    // 1b. Offline Local MyGraph FTS5 hints (unified local pool; drop knowledge mirrors so KnowledgeStore gate stays authoritative).
+    // 1b. Offline Local MyGraph FTS5 hints (dedicated graph-only query so knowledge items never starve graph hits).
     const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
       if (!effectiveQuery) return [];
       try {
         const searcher = this.extraSources?.graphSearcher?.();
         if (!searcher) return [];
         return searcher
-          .searchLocal(effectiveQuery, 6)
+          .searchLocal(effectiveQuery, 6, { sources: 'graph' })
           .filter((hit) => {
             if (!hit || hit.source !== 'graph') return false;
             const node = searcher.getLocalNode?.(hit.id);

@@ -16,9 +16,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import '../../styles/review-inbox-panel.css';
 import type { KnowledgeKind, KnowledgeRecord, KnowledgeStats } from '../../../shared/knowledge-types';
+import { foldRecallText } from '../../../shared/memory-loop-types';
 import type { VaultSearchHit, VaultSyncStatus } from '../../../shared/vault-sync-types';
 
-type TabKey = 'inbox' | 'search' | 'capture';
+type TabKey = 'inbox' | 'active' | 'search' | 'capture';
+
+function slugifyTopicInput(raw: string): string {
+  const folded = foldRecallText(raw)
+    .replace(/[^a-z0-9:-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return folded || 'general';
+}
 
 export interface ReviewInboxPanelProps {
   /** When true, renders expanded inline without the floating launcher button (used in Mini-Window). */
@@ -63,6 +73,7 @@ export function ReviewInboxPanel({
   const [status, setStatus] = useState<VaultSyncStatus | null>(null);
   const [stats, setStats] = useState<KnowledgeStats | null>(null);
   const [candidates, setCandidates] = useState<KnowledgeRecord[]>([]);
+  const [activeRecords, setActiveRecords] = useState<KnowledgeRecord[]>([]);
 
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<VaultSearchHit[]>([]);
@@ -76,14 +87,16 @@ export function ReviewInboxPanel({
   const refresh = useCallback(async () => {
     if (!knowledgeApi && !vaultApi) return;
     try {
-      const [st, ks, cands] = await Promise.all([
+      const [st, ks, cands, actives] = await Promise.all([
         vaultApi?.status ? vaultApi.status() : Promise.resolve(null),
         knowledgeApi?.stats ? knowledgeApi.stats() : Promise.resolve(null),
         knowledgeApi?.list ? knowledgeApi.list({ state: 'candidate', limit: 40 }) : Promise.resolve([]),
+        knowledgeApi?.list ? knowledgeApi.list({ state: 'active', limit: 60 }) : Promise.resolve([]),
       ]);
       if (st) setStatus(st);
       if (ks) setStats(ks);
       if (Array.isArray(cands)) setCandidates(cands);
+      if (Array.isArray(actives)) setActiveRecords(actives);
     } catch {
       // best-effort UI refresh
     }
@@ -236,6 +249,49 @@ export function ReviewInboxPanel({
     }
   }
 
+  async function handleRenew(id: string) {
+    if (!knowledgeApi?.renewReview) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const nextReviewAfter = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
+      const res = await knowledgeApi.renewReview({ id, nextReviewAfter });
+      if (!res.ok) {
+        setNotice({ text: res.error || 'Không gia hạn được bản ghi.', warn: true });
+      } else {
+        setNotice({ text: 'Đã gia hạn hiệu lực tri thức thêm 90 ngày.' });
+      }
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResolveConflicts(winner: KnowledgeRecord) {
+    if (!knowledgeApi?.supersede || winner.conflicts.length === 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      let resolved = 0;
+      for (const oldId of winner.conflicts) {
+        const res = await knowledgeApi.supersede({
+          oldId,
+          newId: winner.id,
+          reviewer: 'user',
+          reason: 'Resolved conflict in Review Inbox',
+        });
+        if (res.ok) resolved += 1;
+      }
+      setNotice({
+        text: resolved > 0 ? `Đã thay thế ${resolved} bản ghi xung đột cũ.` : 'Không thay thế được bản ghi xung đột.',
+        warn: resolved === 0,
+      });
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCapture(e: React.FormEvent) {
     e.preventDefault();
     if (!knowledgeApi?.capture || !capTitle.trim() || !capSummary.trim()) return;
@@ -248,7 +304,7 @@ export function ReviewInboxPanel({
         kind: capKind,
         title: capTitle.trim(),
         summary: capSummary.trim(),
-        topicKey: (capTopic.trim() || capTitle.trim()).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 64) || 'general',
+        topicKey: slugifyTopicInput(capTopic.trim() || capTitle.trim()),
         source: { type: 'user', uri: `user://quick-capture/${new Date().toISOString()}` },
         author: 'user',
         evidence: 'direct',
@@ -389,6 +445,15 @@ export function ReviewInboxPanel({
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'active'}
+          className={`ri-tab ${tab === 'active' ? 'is-active' : ''}`}
+          onClick={() => setTab('active')}
+        >
+          Đã duyệt ({stats?.active ?? activeRecords.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'search'}
           className={`ri-tab ${tab === 'search' ? 'is-active' : ''}`}
           onClick={() => setTab('search')}
@@ -475,6 +540,62 @@ export function ReviewInboxPanel({
                     onClick={() => void handleRetract(rec.id)}
                   >
                     Loại bỏ
+                  </button>
+                </div>
+              </article>
+            ))
+          )}
+        </div>
+      )}
+
+      {tab === 'active' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {activeRecords.length === 0 ? (
+            <div className="ri-empty">
+              Chưa có tri thức nào được duyệt. Hãy duyệt các mục trong Hộp duyệt hoặc dùng tab Ghi nhanh.
+            </div>
+          ) : (
+            activeRecords.map((rec) => (
+              <article key={rec.id} className="ri-card">
+                <div className="ri-card__meta">
+                  <span>{rec.kind}</span>
+                  <span>{rec.sensitivity === 'shareable' ? 'Cloud' : 'Cục bộ'}</span>
+                  {rec.topicKey && <span>topic: {rec.topicKey}</span>}
+                  {rec.expired && <span style={{ color: '#f59e0b' }}>Hết hạn</span>}
+                  {rec.conflicts.length > 0 && (
+                    <span style={{ color: '#f87171' }}>Xung đột ({rec.conflicts.length})</span>
+                  )}
+                </div>
+                <h3 className="ri-card__title">{rec.title}</h3>
+                <p className="ri-card__body">{rec.summary}</p>
+                <div className="ri-card__actions">
+                  {rec.expired && knowledgeApi?.renewReview && (
+                    <button
+                      type="button"
+                      className="ri-btn ri-btn--primary"
+                      disabled={busy}
+                      onClick={() => void handleRenew(rec.id)}
+                    >
+                      Gia hạn +90 ngày
+                    </button>
+                  )}
+                  {rec.conflicts.length > 0 && knowledgeApi?.supersede && (
+                    <button
+                      type="button"
+                      className="ri-btn ri-btn--accent"
+                      disabled={busy}
+                      onClick={() => void handleResolveConflicts(rec)}
+                    >
+                      Giữ bản này (Thay thế bản trùng)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ri-btn ri-btn--danger"
+                    disabled={busy}
+                    onClick={() => void handleRetract(rec.id)}
+                  >
+                    Thu hồi
                   </button>
                 </div>
               </article>

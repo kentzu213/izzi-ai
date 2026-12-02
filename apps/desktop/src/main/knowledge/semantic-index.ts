@@ -6,18 +6,17 @@
  *  - Tier A (always-on, <1ms, 100% offline, zero native deps): deterministic
  *    256-dim L2-normalized Float32 vector using two independently normalized
  *    orthogonal subspaces:
- *      1. `[0..63]`  : Orthogonal bilingual Vietnamese/English concept clusters.
- *         Ambiguous short Vietnamese words match strictly on diacritic-preserved
- *         NFC text (`vỡ`, `giá`, `lỗi`, `hỏng`, `chậm`) so `Trả lời:`
- *         never trips `lỗi` and `nhé` never trips `chậm`/performance; unambiguous
- *         multi-word compounds & English terms match on diacritic-folded text.
- *      2. `[64..255]`: Hashed diacritic-folded unigrams, bigrams & char 3-grams.
+ *      1. `[0..63]`  : Orthogonal bilingual Vietnamese/English concept clusters
+ *         (46% energy). Ambiguous short Vietnamese words & homographs match
+ *         strictly on diacritic-preserved NFC text (`vỡ`, `giá` excluding
+ *         `đánh giá`, `lỗi`, `hỏng`, `chậm`, `hộp cứng`, `bảo hành`, `đồ thị`).
+ *      2. `[64..255]`: Hashed diacritic-folded unigrams, bigrams & char 3-grams
+ *         (54% energy, so genuine lexical matches always beat coarse topic buckets).
  *  - Tier B (optional online upgrade): cached neural embeddings stored in
  *    `knowledge_embeddings` (`WorkDb` SQLite BLOB), keyed by `(record_id, model)`
  *    and validated by content SHA-256. Falls back to Tier A when offline.
  *  - Near-duplicate guard: `isLexicalNearDuplicate()` uses a lexical-only vector
- *    plus exact numeric-token & negation-polarity matching so updated rules
- *    ("12 tháng" vs "24 tháng") or negated rules never falsely collapse.
+ *    plus exact numeric-token & diacritic-safe negation-polarity matching.
  *
  * @module main/knowledge/semantic-index
  */
@@ -27,36 +26,42 @@ import type { WorkDb } from '../work/work-sqlite';
 import { foldRecallText, recallFoldedTokens, recallQueryTokens } from '../../shared/memory-loop-types';
 
 export const LOCAL_VECTOR_DIM = 256;
-export const LOCAL_VECTOR_MODEL = 'local-concept-v3';
+export const LOCAL_VECTOR_MODEL = 'local-concept-v4';
 /** Minimum cosine similarity for a purely semantic (zero lexical overlap) match. */
-export const MIN_SEMANTIC_COSINE = 0.28;
+export const MIN_SEMANTIC_COSINE = 0.34;
 /** RRF smoothing constant (standard Cormack et al. k = 60). */
 export const RRF_K = 60;
 
 const CONCEPT_SUBSPACE_DIM = 64;
 const LEXICAL_SUBSPACE_START = CONCEPT_SUBSPACE_DIM;
 const LEXICAL_SUBSPACE_LEN = LOCAL_VECTOR_DIM - CONCEPT_SUBSPACE_DIM;
-const CONCEPT_WEIGHT = Math.sqrt(0.62);
-const LEXICAL_WEIGHT = Math.sqrt(0.38);
+// 46% concept / 54% lexical: sharp enough for zero-overlap paraphrases (0.46 >= 0.34),
+// yet guarantees genuine lexical matches outrank coarse same-cluster matches.
+const CONCEPT_WEIGHT = Math.sqrt(0.46);
+const LEXICAL_WEIGHT = Math.sqrt(0.54);
 const SQL_IN_CHUNK_SIZE = 400;
 
 interface ConceptCluster {
-  /** Unambiguous multi-word diacritic-folded Vietnamese phrases & English terms. */
+  /** Unambiguous multi-word diacritic-folded Vietnamese phrases & specific English terms. */
   readonly folded: readonly string[];
-  /** Diacritic-sensitive NFC Vietnamese terms (prevents homograph collisions like lời/lỗi, nhé/nhẹ, gia/giá). */
+  /** Diacritic-sensitive NFC Vietnamese terms (prevents homograph collisions). */
   readonly nfc?: readonly string[];
+  /** Optional negative NFC lookbehind/phrase exclusions (e.g. `đánh giá` must not trigger `giá`). */
+  readonly excludeNfc?: readonly string[];
 }
 
 /**
- * Curated bilingual (Vietnamese NFC + folded compounds + English) semantic concept clusters.
- * Each cluster owns a dedicated orthogonal axis in `[0..63]` (zero cross-cluster collisions).
+ * Curated bilingual (Vietnamese NFC + unambiguous folded compounds + specific English)
+ * semantic concept clusters. Generic umbrella words (`desktop`, `model`, `tool`, `plan`,
+ * `test`, `note`, `index`, `query`, `order`, `product`, etc.) are deliberately excluded
+ * to prevent coarse topic-bucket false positives.
  */
 const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
   // Packaging, fragile handling, shipping & logistics
   {
     folded: [
-      'dong goi', 'hop cung', 'xop no', 'chong soc', 'vo hang', 'be vo', 'hang de vo',
-      'van chuyen', 'giao hang', 'ship', 'van don', 'buu cuc', 'carton', 'thung', 'boc hang',
+      'dong goi', 'xop no', 'chong soc', 'vo hang', 'be vo', 'hang de vo',
+      'van chuyen', 'giao hang', 'ship', 'van don', 'buu cuc', 'carton', 'boc hang',
       'packaging', 'fragile', 'bubble wrap', 'shipping', 'delivery', 'logistics', 'parcel',
     ],
     nfc: ['vỡ', 'vỡ hàng', 'bể vỡ', 'dễ vỡ', 'hộp cứng', 'xốp nổ', 'chống sốc'],
@@ -66,72 +71,74 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
     folded: [
       'bang gia', 'dinh gia', 'bao gia', 'chiet khau', 'uu dai', 'giam gia', 'khuyen mai',
       'loi nhuan', 'bien loi nhuan', 'gia von', 'cogs', 'chi phi', 'voucher', 'combo', 'gia ban',
-      'price', 'pricing', 'discount', 'margin', 'quote', 'cost', 'profit', 'promotion',
+      'price', 'pricing', 'discount', 'margin', 'quote', 'profit', 'promotion',
     ],
-    nfc: ['giá', 'giá bán', 'giá vốn', 'báo giá', 'giảm giá'],
+    nfc: ['giá bán', 'giá vốn', 'báo giá', 'giảm giá', 'bảng giá', 'định giá', 'chiết khấu'],
+    excludeNfc: ['đánh giá'],
   },
   // Customer care, CRM, lead follow-up & closing
   {
     folded: [
-      'khach hang', 'tu van', 'cham soc', 'chot don', 'lead', 'crm', 'inbox', 'tin nhan',
-      'phan hoi', 'ho tro', 'khieu nai', 'tu choi', 'chuyen doi', 'ban hang', 'saler',
-      'customer', 'care', 'support', 'sales', 'closing', 'conversion', 'follow up',
+      'khach hang', 'tu van khach', 'cham soc khach', 'chot don', 'lead', 'crm', 'tin nhan khach',
+      'khieu nai', 'chuyen doi', 'ban hang', 'saler',
+      'customer care', 'sales', 'closing', 'conversion', 'follow up',
     ],
   },
   // Marketing, paid ads, ROAS & audience targeting
   {
     folded: [
-      'quang cao', 'ads', 'facebook', 'meta', 'tiktok', 'chien dich', 'roas', 'cpm', 'ctr', 'cpc',
+      'quang cao', 'ads', 'facebook ads', 'meta ads', 'tiktok ads', 'chien dich', 'roas', 'cpm', 'ctr', 'cpc',
       'ngan sach', 'tiep thi', 'marketing', 'campaign', 'budget', 'targeting', 'pixel', 'funnel',
     ],
   },
   // Content, video, script, voice & copywriting
   {
     folded: [
-      'noi dung', 'content', 'kich ban', 'video', 'bai viet', 'livestream', 'voice', 'giong doc',
-      'tts', 'long tieng', 'hook', 'caption', 'tieu de', 'seo', 'copywriting', 'script',
+      'noi dung', 'kich ban', 'video', 'bai viet', 'livestream', 'giong doc',
+      'tts', 'long tieng', 'caption', 'copywriting', 'seo', 'storyboard',
     ],
   },
   // Auth, security, credentials & PII protection
   {
     folded: [
-      'bao mat', 'bi mat', 'mat khau', 'dang nhap', 'xac thuc', 'token', 'jwt', 'api key',
-      'secret', 'pii', 'auth', 'oauth', 'security', 'permission', 'redact', 'leak', 'lo thong tin',
+      'bao mat', 'bi mat', 'mat khau', 'dang nhap', 'xac thuc', 'jwt', 'api key',
+      'secret', 'pii', 'oauth', 'security', 'permission', 'redact', 'leak', 'lo thong tin',
     ],
   },
   // Obsidian vault, MyGraph, wikilinks & 2-way sync
   {
     folded: [
-      'dong bo', 'sync', 'vault', 'obsidian', 'mygraph', 'do thi', 'wikilink', 'markdown',
-      'manifest', 'xung dot', 'conflict', 'offline', 'local-first', 'graph', 'ghi chu', 'note',
+      'dong bo', 'vault', 'obsidian', 'mygraph', 'wikilink', 'markdown',
+      'manifest', 'xung dot', 'conflict', 'local-first', 'ghi chu',
     ],
+    nfc: ['đồ thị', 'đồng bộ', 'xung đột'],
   },
   // Memory, recall, context, insights & procedures
   {
     folded: [
       'bo nho', 'tri thuc', 'truy hoi', 'ngu canh', 'bai hoc', 'quy trinh', 'hop duyet',
-      'memory', 'recall', 'knowledge', 'context', 'insight', 'procedure', 'episodic', 'semantic', 'fts5',
+      'memory', 'recall', 'knowledge', 'insight', 'procedure', 'episodic', 'semantic', 'fts5',
     ],
   },
   // Database, SQLite, PostgreSQL, Supabase & migrations
   {
     folded: [
       'co so du lieu', 'sqlite', 'postgres', 'postgresql', 'supabase', 'database', 'schema',
-      'migration', 'index', 'wal', 'query', 'sql', 'table', 'trigger', 'transaction',
+      'migration', 'wal', 'sql', 'trigger', 'transaction',
     ],
   },
-  // Build, TypeScript, test, CI/CD & release
+  // Build, TypeScript, CI/CD & release
   {
     folded: [
-      'kiem thu', 'test', 'vitest', 'build', 'tsc', 'typescript', 'vite', 'release', 'deploy',
-      'github', 'installer', 'updater', 'beta', 'rollback', 'dong goi app', 'phat hanh',
+      'kiem thu', 'vitest', 'tsc', 'typescript', 'vite', 'release', 'deploy',
+      'installer', 'updater', 'rollback', 'dong goi app', 'phat hanh',
     ],
   },
   // Errors, bugs, debugging & incident recovery
   {
     folded: [
       'su co', 'khac phuc', 'sua loi', 'gap loi', 'bao loi', 'crash', 'timeout', 'retry', 'debug',
-      'error', 'bug', 'incident', 'fix', 'fallback', 'fail-closed', 'that bai', 'bi hong',
+      'incident', 'fallback', 'fail-closed', 'that bai', 'bi hong',
     ],
     nfc: ['lỗi', 'hỏng', 'sự cố', 'sửa lỗi'],
   },
@@ -139,7 +146,7 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
   {
     folded: [
       'hieu nang', 'toc do', 'cache', 'etag', 'egress', 'toi uu', 'chay cham', 'lag', 'latency',
-      'performance', 'optimize', 'lru', 'ttl', 'bang thong', 'nhe hon',
+      'performance', 'optimize', 'lru', 'ttl', 'bang thong',
     ],
     nfc: ['chậm', 'hiệu năng', 'tốc độ', 'tối ưu'],
   },
@@ -147,49 +154,53 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
   {
     folded: [
       'thanh toan', 'nap tien', 'goi cuoc', 'han muc', 'so du', 'hoa don', 'chuyen khoan', 'vietqr',
-      'billing', 'quota', 'payment', 'credit', 'plan', 'balance', 'subscription', 'invoice',
+      'billing', 'quota', 'payment', 'credit', 'balance', 'subscription', 'invoice',
     ],
   },
-  // UI, UX, design, layout, visual & accessibility
+  // UI, UX, layout, visual & accessibility
   {
     folded: [
-      'giao dien', 'thiet ke', 'mau sac', 'bo cuc', 'modal', 'drawer', 'mobile', 'desktop',
-      'design', 'css', 'layout', 'theme', 'responsive', 'accessibility', 'canvas',
+      'giao dien', 'thiet ke', 'mau sac', 'bo cuc', 'modal', 'drawer',
+      'css', 'layout', 'theme', 'responsive', 'accessibility', 'canvas',
     ],
   },
-  // AI Agents, tools, prompts, routing & orchestration
+  // AI Agents, prompts, routing & orchestration
   {
     folded: [
-      'agent', 'cong cu', 'tool', 'hermes', 'socrates', 'orchestrator', 'prompt', 'llm', 'model',
-      'streaming', 'routing', 'smartrouter', 'claude', 'codex', 'gemini', 'mcp',
+      'hermes', 'socrates', 'orchestrator', 'prompt', 'llm',
+      'streaming', 'smartrouter', 'claude', 'codex', 'gemini', 'mcp',
     ],
   },
   // Warranty, returns, refunds & store policies
   {
     folded: [
-      'bao hanh', 'doi tra', 'hoan tien', 'chinh sach', 'quy dinh', 'cam ket', 'boi thuong',
-      'warranty', 'refund', 'return', 'policy', 'terms', 'guarantee',
+      'doi tra', 'hoan tien', 'chinh sach', 'quy dinh', 'cam ket', 'boi thuong',
+      'warranty', 'refund', 'guarantee',
     ],
+    nfc: ['bảo hành', 'đổi trả', 'hoàn tiền', 'chính sách'],
   },
-  // Inventory, warehouse, SKU & order management
+  // Inventory, warehouse, SKU & POS management
   {
     folded: [
       'ton kho', 'kho hang', 'nhap hang', 'don hang', 'ma san pham', 'sku', 'pos', 'pancake',
-      'inventory', 'stock', 'order', 'warehouse', 'san pham', 'product',
+      'inventory', 'warehouse',
     ],
   },
   // Scheduling, cron, background automation & tray
   {
     folded: [
       'len lich', 'hen gio', 'tu dong', 'dinh ky', 'cron', 'schedule', 'automation', 'watchdog',
-      'background', 'tray', 'chay ngam', 'tu dong hoa',
+      'tray', 'chay ngam', 'tu dong hoa',
     ],
   },
 ];
 
-/** Negation tokens detected on raw NFC + folded text BEFORE stopword stripping. */
+/**
+ * Diacritic-safe negation detection for Vietnamese + English:
+ * Avoids ASCII homograph false positives (`cam kết`, `cạnh tranh`, `dùng`/`nội dung`, `chua ngọt`).
+ */
 const NEGATION_RE =
-  /(?:^|[^\p{L}\p{N}])(?:không|khong|chưa|chua|đừng|dung|cấm|cam|tránh|tranh|never|no|not|don't|dont|cannot|can't|avoid)(?=$|[^\p{L}\p{N}])/iu;
+  /(?:^|[^\p{L}\p{N}])(?:không|chưa|đừng|cấm|tránh|khong\s+duoc|khong\s+nen|khong\s+gui|khong\s+dung|never|not|don't|dont|cannot|can't|avoid|no)(?=$|[^\p{L}\p{N}])/iu;
 
 /** Deterministic 32-bit FNV-1a hash (fast, pure, zero external deps). */
 function fnv1a(str: string, seed = 0x811c9dc5): number {
@@ -261,8 +272,8 @@ function paddedNfcLower(raw: string): string {
 /**
  * Build a deterministic 256-dim L2-normalized semantic vector for Vietnamese/English text.
  * Uses two independently normalized orthogonal subspaces:
- *  - `[0..63]`  : orthogonal bilingual concept clusters (diacritic-safe NFC + folded compounds).
- *  - `[64..255]`: hashed Vietnamese/English unigrams, bigrams, and character 3-grams.
+ *  - `[0..63]`  : orthogonal bilingual concept clusters (46% energy, diacritic-safe NFC + folded compounds).
+ *  - `[64..255]`: hashed Vietnamese/English unigrams, bigrams, and character 3-grams (54% energy).
  * Pure, <0.2ms per call, 100% offline.
  */
 export function buildLocalConceptVector(raw: string): Float32Array {
@@ -280,15 +291,21 @@ export function buildLocalConceptVector(raw: string): Float32Array {
   let hasConcept = false;
   for (let cid = 0; cid < CONCEPT_CLUSTERS.length && cid < CONCEPT_SUBSPACE_DIM; cid += 1) {
     const cluster = CONCEPT_CLUSTERS[cid];
+    let nfcText = paddedNfc;
+    if (cluster.excludeNfc && nfcText) {
+      for (const ex of cluster.excludeNfc) {
+        nfcText = nfcText.split(` ${ex} `).join(' ');
+      }
+    }
     let hits = 0;
     for (const term of cluster.folded) {
       if (paddedFolded.includes(` ${term} `)) {
         hits += term.includes(' ') ? 2 : 1;
       }
     }
-    if (cluster.nfc && paddedNfc) {
+    if (cluster.nfc && nfcText) {
       for (const term of cluster.nfc) {
-        if (paddedNfc.includes(` ${term} `)) {
+        if (nfcText.includes(` ${term} `)) {
           hits += term.includes(' ') ? 2 : 1;
         }
       }
@@ -355,10 +372,10 @@ export function buildLexicalOnlyVector(raw: string): Float32Array {
 
 function extractNumericSignature(raw: string): string {
   const matches = String(raw ?? '').match(/\d+(?:[.,]\d+)?/g);
-  return matches ? matches.map((n) => n.replace(',', '.')).join('|') : '';
+  return matches ? matches.map((n) => n.replace(/,/g, '.')).join('|') : '';
 }
 
-function hasNegationCue(raw: string): boolean {
+export function hasNegationCue(raw: string): boolean {
   return NEGATION_RE.test(String(raw ?? '').normalize('NFC'));
 }
 
@@ -385,11 +402,11 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   return Math.max(-1, Math.min(1, dot));
 }
 
-function encodeVector(vec: Float32Array): Uint8Array {
+export function encodeVector(vec: Float32Array): Uint8Array {
   return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength).slice();
 }
 
-function decodeVector(blob: Uint8Array | Buffer | ArrayBuffer | null | undefined, dim: number): Float32Array | null {
+export function decodeVector(blob: Uint8Array | Buffer | ArrayBuffer | null | undefined, dim: number): Float32Array | null {
   if (!blob || dim <= 0) return null;
   const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
   if (bytes.byteLength !== dim * 4) return null;
@@ -462,7 +479,7 @@ export class SemanticIndex {
     ensureSemanticIndexSchema(this.db);
   }
 
-  /** Synchronously upsert the offline `local-concept-v3` vector for a record (skips if hash unchanged). */
+  /** Synchronously upsert the offline `local-concept-v4` vector for a record (skips if hash unchanged). */
   upsertLocal(recordId: string, text: string): Float32Array {
     const hash = contentSha256(text);
     const existing = this.db.get<EmbeddingRow>(
@@ -494,6 +511,11 @@ export class SemanticIndex {
       this.nowFn().toISOString(),
     );
     return vec;
+  }
+
+  /** Delete all stored embeddings for a retracted/superseded record (prevents orphaned BLOB growth). */
+  deleteRecord(recordId: string): void {
+    this.db.run(`DELETE FROM knowledge_embeddings WHERE record_id = ?`, recordId);
   }
 
   /** Optional online upgrade: persist a precomputed neural embedding vector (e.g. text-embedding-3-small). */
@@ -577,7 +599,7 @@ export class SemanticIndex {
 
   /**
    * Score a candidate set of records against `query` using cached vectors (auto-backfilling
-   * any unindexed candidate via `local-concept-v3` without overwriting neural embeddings).
+   * any unindexed candidate via `local-concept-v4` without overwriting neural embeddings).
    * Returns matches with `cosine >= minCosine` sorted descending by cosine similarity.
    */
   rankCandidates(

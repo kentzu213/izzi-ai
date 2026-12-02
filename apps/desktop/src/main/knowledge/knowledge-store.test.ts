@@ -423,12 +423,13 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       store.promote({ id: pricing.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
 
       // Paraphrased query with zero shared surface tokens hits packaging via semantic RRF.
-      const hits = store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship' });
+      const hits = store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship', recordUsage: true });
       expect(hits.length).toBeGreaterThanOrEqual(1);
       expect(hits[0].id).toBe(pack.id);
 
-      // Access counter in auxiliary `knowledge_usage` increments on recall while `knowledge_evidence_immutable` stays enforced.
+      // Access counter in auxiliary `knowledge_usage` increments ONLY when `recordUsage: true` (default false prevents rich-get-richer loops).
       store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship' });
+      store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship', recordUsage: true });
       const usageRow = db
         .prepare('SELECT access_count FROM knowledge_usage WHERE record_id = ?')
         .get(pack.id) as { access_count: number } | undefined;
@@ -920,6 +921,148 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         sensitivity: 'local',
       });
       expect(store.recallProvisional({ workspaceId: 'shop-1', query: 'đóng gói hộp cứng chống sốc' })).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it('keeps recall winners consistent with conflict computation across expiry, agent specificity, and multi-workspace scope (Slice 4 P2-high)', () => {
+    let nowIso = '2026-10-01T10:00:00.000Z';
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db), () => new Date(nowIso));
+      const oldExpired = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Chính sách đổi trả năm cũ',
+        summary: 'Đổi trả trong 3 ngày.',
+        topicKey: 'policy:return',
+        source: { type: 'user', uri: 'user://policy/old' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        reviewAfter: '2026-10-15T10:00:00.000Z',
+      });
+      store.promote({ id: oldExpired.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' });
+
+      // Advance clock so oldExpired is expired; capture & promote a fresh record on the SAME topicKey.
+      nowIso = '2026-11-20T10:00:00.000Z';
+      const fresh = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Chính sách đổi trả mới nhất 2026',
+        summary: 'Đổi trả miễn phí trong 14 ngày nếu sản phẩm nguyên tem.',
+        topicKey: 'policy:return',
+        source: { type: 'user', uri: 'user://policy/new' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        reviewAfter: '2027-03-01T10:00:00.000Z',
+      });
+      store.promote({ id: fresh.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' });
+
+      // Expired peer MUST NOT poison `fresh.conflicts`, `recall()`, or `listShareableActive()`.
+      expect(store.get(fresh.id)?.conflicts).toEqual([]);
+      expect(store.recall({ workspaceId: 'shop-1', query: 'đổi trả' }).map((r) => r.id)).toEqual([fresh.id]);
+      expect(store.listShareableActive().map((r) => r.id)).toEqual([fresh.id]);
+
+      // Agent-specific override (`agent: 'sales'`) coexists cleanly with workspace-wide (`agent: null`).
+      const salesOverride = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        agent: 'sales',
+        kind: 'decision',
+        title: 'Quy tắc đổi trả riêng cho đội sales',
+        summary: 'Sales được hỗ trợ đổi size trong 14 ngày.',
+        topicKey: 'policy:return',
+        source: { type: 'user', uri: 'user://policy/sales' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+      });
+      store.promote({ id: salesOverride.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+      expect(store.get(fresh.id)?.conflicts).toEqual([]);
+      expect(store.get(salesOverride.id)?.conflicts).toEqual([]);
+      expect(store.recall({ workspaceId: 'shop-1', agent: 'sales', query: 'đổi trả' }).map((r) => r.id)).toEqual([
+        salesOverride.id,
+      ]);
+
+      // Distinct workspaces sharing the same topicKey do NOT cancel each other when workspaceId is omitted.
+      const ws2 = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-2',
+        kind: 'decision',
+        title: 'Chính sách đổi trả cho chi nhánh shop 2',
+        summary: 'Chi nhánh shop 2 áp dụng đổi trả trong 7 ngày.',
+        topicKey: 'policy:return',
+        source: { type: 'user', uri: 'user://policy/ws2' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+      });
+      store.promote({ id: ws2.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+      const multi = store.recall({ query: 'đổi trả' }).map((r) => r.id);
+      expect(multi).toContain(fresh.id);
+      expect(multi).toContain(ws2.id);
+
+      // Retracting cleans up orphaned embeddings in `knowledge_embeddings`.
+      store.retract(ws2.id, 'user', 'cleanup');
+      const embCnt = db
+        .prepare('SELECT COUNT(*) AS c FROM knowledge_embeddings WHERE record_id = ?')
+        .get(ws2.id) as { c: number };
+      expect(embCnt.c).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
+  it('enforces strict safe-local allow-list on distilled candidates (blocks google_search, inbox readers, and memory_get laundering)', () => {
+    const { store, close } = makeStore();
+    try {
+      const baseBlock = {
+        summary: 'Tổng hợp phiên làm việc',
+        filesTouched: [],
+        specsTouched: ['ops'],
+        followUps: [],
+        outcome: 'success' as const,
+        featureSpec: 'ops',
+      };
+      const baseRaw = {
+        agentId: 'orchestrator',
+        agentName: 'Orchestrator',
+        workspaceId: 'shop-1',
+        request: 'r',
+        reply: 'x',
+        startedAt: '2026-11-26T10:00:00Z',
+        finishedAt: '2026-11-26T10:01:00Z',
+      };
+
+      // Pure local file/test tools → confidence 0.75 (provisional eligible).
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Luôn chạy vitest trước khi tạo bản phát hành mới'] },
+        { ...baseRaw, turnId: 't-safe', steps: [{ label: 'read_file', status: 'done' }, { label: 'vitest', status: 'done' }] },
+      );
+      // Unlisted search/inbox tools AND `memory_get` (episodic laundering vector!) → confidence 0.45.
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc từ google_search cần kiểm duyệt thủ công'] },
+        { ...baseRaw, turnId: 't-gsearch', steps: [{ label: 'google_search', status: 'done' }] },
+      );
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Thông tin đọc từ hộp thư khách hàng Facebook inbox'] },
+        { ...baseRaw, turnId: 't-fb', steps: [{ label: 'facebook_inbox_read', status: 'done' }] },
+      );
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Nội dung lặp lại qua memory_get để tránh rửa nguồn'] },
+        { ...baseRaw, turnId: 't-memget', steps: [{ label: 'memory_get', status: 'done' }] },
+      );
+
+      const cands = store.list({ state: 'candidate', workspaceId: 'shop-1' });
+      expect(cands.find((c) => c.title.includes('vitest'))?.confidence).toBe(0.75);
+      expect(cands.find((c) => c.title.includes('google_search'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('Facebook inbox'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('memory_get'))?.confidence).toBe(0.45);
     } finally {
       close();
     }

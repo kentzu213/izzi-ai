@@ -55,7 +55,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
     }
   });
 
-  it('persists local-concept-v3 BLOBs in SQLite and coexists cleanly with optional external neural embeddings', () => {
+  it('persists local-concept-v4 BLOBs in SQLite and coexists cleanly with optional external neural embeddings', () => {
     const { index, workDb, close } = makeIndex();
     try {
       const v1 = index.upsertLocal('rec-1', 'Đồng bộ Obsidian Vault hai chiều');
@@ -68,7 +68,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', new Array(32).fill(0), 'x')).toBe(false);
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', [Number.NaN, ...new Array(31).fill(1)], 'x')).toBe(false);
 
-      // Valid external neural embedding coexists alongside local-concept-v3 under composite PK(record_id, model).
+      // Valid external neural embedding coexists alongside local-concept-v4 under composite PK(record_id, model).
       const extVec1 = Array.from({ length: 32 }, (_, i) => (i === 0 ? 10 : 0.01));
       const extVec2 = Array.from({ length: 32 }, (_, i) => (i === 1 ? 10 : 0.01));
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', extVec1, 'alpha text')).toBe(true);

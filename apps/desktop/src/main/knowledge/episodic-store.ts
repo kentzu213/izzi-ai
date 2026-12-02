@@ -27,7 +27,14 @@ import {
   recallQueryTokens,
   type SessionOutcome,
 } from '../../shared/memory-loop-types';
-import { buildLocalConceptVector, cosineSimilarity } from './semantic-index';
+import {
+  buildLocalConceptVector,
+  cosineSimilarity,
+  decodeVector,
+  encodeVector,
+  LOCAL_VECTOR_DIM,
+  LOCAL_VECTOR_MODEL,
+} from './semantic-index';
 
 export type EpisodicKind = 'turn' | 'tool' | 'error';
 
@@ -126,6 +133,13 @@ export function ensureEpisodicSchema(db: WorkDb): void {
       detail,
       agent_id,
       kind
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_observation_embeddings (
+      obs_id TEXT PRIMARY KEY,
+      model TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      vector_blob BLOB NOT NULL
     );
   `);
 }
@@ -320,6 +334,29 @@ export class EpisodicStore {
       });
     }
 
+    // Desktop L1 24h content-fingerprint dedup: skip identical (agent, workspace, title, detail)
+    // turn observations captured within the past 24h unless a distinct turnId carries changed content.
+    const turnDraft = drafts[0];
+    const dedupCutoffMs = this.nowFn().getTime() - 24 * 60 * 60 * 1000;
+    const recentSameScope = this.db.all<ObservationRow>(
+      `SELECT * FROM agent_observations
+       WHERE kind = 'turn' AND agent_id = ?
+         AND ((workspace_id = ?) OR (workspace_id IS NULL AND ? IS NULL))
+       ORDER BY seq DESC LIMIT 25`,
+      agentId,
+      workspaceId,
+      workspaceId,
+    );
+    const dupRow = recentSameScope.find((existing) => {
+      if (turnId && existing.turn_id === turnId) return false;
+      const ms = Date.parse(existing.created_at);
+      if (!Number.isFinite(ms) || ms < dedupCutoffMs) return false;
+      return existing.title === turnDraft.title && existing.detail === turnDraft.detail;
+    });
+    if (dupRow && drafts.length === 1) {
+      return [toObservation(dupRow)];
+    }
+
     return this.db.transaction(() => {
       const maxRow = this.db.get<{ m: number }>(
         'SELECT COALESCE(MAX(seq), 0) AS m FROM agent_observations',
@@ -329,6 +366,7 @@ export class EpisodicStore {
       for (const draft of drafts) {
         seq += 1;
         const id = `obs-${crypto.randomUUID().slice(0, 12)}`;
+        const cleanDetailForIndex = stripTurnTemplateLabels(draft.detail);
         this.db.run(
           `INSERT INTO agent_observations(
              id, seq, turn_id, session_id, workspace_id, agent_id, kind, title, detail, outcome, created_at
@@ -349,9 +387,18 @@ export class EpisodicStore {
           `INSERT INTO agent_observations_fts(obs_id, title, detail, agent_id, kind) VALUES (?, ?, ?, ?, ?)`,
           id,
           draft.title,
-          stripTurnTemplateLabels(draft.detail),
+          cleanDetailForIndex,
           agentId,
           draft.kind,
+        );
+        const obsVec = buildLocalConceptVector(`${draft.title}\n${cleanDetailForIndex}`);
+        this.db.run(
+          `INSERT OR REPLACE INTO agent_observation_embeddings(obs_id, model, dim, vector_blob)
+           VALUES (?, ?, ?, ?)`,
+          id,
+          LOCAL_VECTOR_MODEL,
+          obsVec.length,
+          encodeVector(obsVec),
         );
         inserted.push({
           id,
@@ -372,7 +419,7 @@ export class EpisodicStore {
     });
   }
 
-  /** Delete oldest rows (and their FTS entries) down to `MAX_OBSERVATIONS` once over `PRUNE_TRIGGER`. Must be called inside an active transaction. */
+  /** Delete oldest rows (and their FTS + embedding entries) down to `MAX_OBSERVATIONS` once over `PRUNE_TRIGGER`. Must be called inside an active transaction. */
   private pruneIfNeeded(): void {
     const total = Number(this.db.get<{ c: number }>('SELECT COUNT(*) AS c FROM agent_observations')?.c ?? 0);
     if (total <= PRUNE_TRIGGER) return;
@@ -386,7 +433,25 @@ export class EpisodicStore {
        WHERE obs_id IN (SELECT id FROM agent_observations WHERE seq < ?)`,
       cutoff.seq,
     );
+    this.db.run(
+      `DELETE FROM agent_observation_embeddings
+       WHERE obs_id IN (SELECT id FROM agent_observations WHERE seq < ?)`,
+      cutoff.seq,
+    );
     this.db.run('DELETE FROM agent_observations WHERE seq < ?', cutoff.seq);
+  }
+
+  /** Permanently forget an observation by id (cleans up main table, FTS5, and cached embedding). */
+  deleteById(id: string): boolean {
+    if (typeof id !== 'string' || !id.trim()) return false;
+    return this.db.transaction(() => {
+      const existing = this.db.get<{ id: string }>('SELECT id FROM agent_observations WHERE id = ?', id);
+      if (!existing) return false;
+      this.db.run('DELETE FROM agent_observations_fts WHERE obs_id = ?', id);
+      this.db.run('DELETE FROM agent_observation_embeddings WHERE obs_id = ?', id);
+      this.db.run('DELETE FROM agent_observations WHERE id = ?', id);
+      return true;
+    });
   }
 
   /**
@@ -437,8 +502,30 @@ export class EpisodicStore {
 
     const queryVec = buildLocalConceptVector(query);
     const hasSemanticSignal = queryVec.some((v) => v !== 0);
-    // Bound semantic fallback to FTS hits + the 200 most recent rows so search stays sub-15ms.
+    // Bound semantic fallback to FTS hits + the 200 most recent rows and load pre-persisted vectors.
     const semanticEligibleIds = new Set<string>(recentRows.slice(0, 200).map((r) => r.id));
+    const cachedVecById = new Map<string, Float32Array>();
+    if (hasSemanticSignal) {
+      const idsToLoad = Array.from(candidates.entries())
+        .filter(([id, entry]) => entry.ftsHit || semanticEligibleIds.has(id))
+        .map(([id]) => id);
+      for (let i = 0; i < idsToLoad.length; i += 400) {
+        const chunk = idsToLoad.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const vecRows = this.db.all<{ obs_id: string; dim: number; vector_blob: Uint8Array }>(
+          `SELECT obs_id, dim, vector_blob FROM agent_observation_embeddings
+           WHERE model = ? AND obs_id IN (${placeholders})`,
+          LOCAL_VECTOR_MODEL,
+          ...chunk,
+        );
+        for (const vr of vecRows) {
+          const decoded = decodeVector(vr.vector_blob, vr.dim);
+          if (decoded && decoded.length === LOCAL_VECTOR_DIM) {
+            cachedVecById.set(vr.obs_id, decoded);
+          }
+        }
+      }
+    }
 
     return [...candidates.values()]
       .map(({ row, ftsHit }) => {
@@ -447,10 +534,11 @@ export class EpisodicStore {
           hasSemanticSignal && (ftsHit || semanticEligibleIds.has(row.id))
             ? cosineSimilarity(
                 queryVec,
-                buildLocalConceptVector(`${row.title}\n${stripTurnTemplateLabels(row.detail)}`),
+                cachedVecById.get(row.id) ??
+                  buildLocalConceptVector(`${row.title}\n${stripTurnTemplateLabels(row.detail)}`),
               )
             : 0;
-        const semHit = sem >= 0.34;
+        const semHit = sem >= 0.36;
         const semBonus = semHit ? sem * 3.2 : 0;
         return {
           row,

@@ -704,7 +704,7 @@ function setupIPC() {
     knowledgeStore,
     episodicStore,
     graphSearcher: {
-      searchLocal: (query, limit) => vaultSyncEngine?.searchLocal(query, limit) ?? [],
+      searchLocal: (query, limit, opts) => vaultSyncEngine?.searchLocal(query, limit, opts) ?? [],
       getLocalNode: (id) => vaultSyncEngine?.getLocalNode(id) ?? null,
     },
     agentMemoryReader: dbManager,
