@@ -909,6 +909,28 @@
   gap: 5px;
 }
 
+.izzi-v2 .v2-ads__modal-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__modal-connect-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px;
+  border: 1px dashed var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+}
+
+.izzi-v2 .v2-ads__modal-connect-box strong {
+  color: var(--v2-text-primary);
+  font-size: 14px;
+}
+
 .izzi-v2 .v2-ads__modal-controls {
   display: flex;
   flex-wrap: wrap;

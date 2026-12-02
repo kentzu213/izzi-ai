@@ -21,6 +21,7 @@ import type {
 import type { AgentProfileActionInput, AgentProfilesResult } from '../../shared/agent-profile-types';
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../../shared/customer-care-types';
 import type {
+  AdsDatePreset,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
   MarketingAdsOAuthEvent,
@@ -28,6 +29,8 @@ import type {
   MarketingAdsOverviewResult,
   MarketingAdsSaveMetaAccountsInput,
   MarketingAdsSaveMetaAccountsResult,
+  MarketingAdsSaveProviderAccountsInput,
+  MarketingAdsSaveProviderAccountsResult,
   MarketingAdsStatusResult,
 } from '../../shared/marketing-ads-types';
 import type {
@@ -35,7 +38,17 @@ import type {
   AdsOptimizerConfigResult,
   AdsOptimizerFailure,
   AdsOptimizerSkillSummary,
+  AdsPancakePosConnectInput,
+  AdsPancakePosConnectionSummary,
+  AdsPancakePosConnectResult,
+  AdsPancakePosSyncInput,
+  AdsPancakePosSyncResult,
   AdsPromptAnalysisInput,
+  AdsScheduleTemplateId,
+  AdsWatchEvent,
+  AdsWatchRunRecord,
+  AdsWatchSaveScheduleInput,
+  AdsWatchSchedulerSnapshot,
   AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
 import type {
@@ -817,6 +830,12 @@ declare global {
       connectMetaAds(): Promise<MarketingAdsConnectResult>;
       saveMetaAccounts(input: MarketingAdsSaveMetaAccountsInput): Promise<MarketingAdsSaveMetaAccountsResult>;
       disconnectMetaAds(): Promise<MarketingAdsDisconnectResult>;
+      connectGoogleAds?(): Promise<MarketingAdsConnectResult>;
+      saveGoogleAccounts?(input: MarketingAdsSaveProviderAccountsInput): Promise<MarketingAdsSaveProviderAccountsResult>;
+      disconnectGoogleAds?(): Promise<MarketingAdsDisconnectResult>;
+      connectTikTokAds?(): Promise<MarketingAdsConnectResult>;
+      saveTikTokAccounts?(input: MarketingAdsSaveProviderAccountsInput): Promise<MarketingAdsSaveProviderAccountsResult>;
+      disconnectTikTokAds?(): Promise<MarketingAdsDisconnectResult>;
       getOverview(input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
@@ -830,6 +849,21 @@ declare global {
         topicKey?: string;
         kind?: 'lesson' | 'procedure' | 'pitfall';
       }): Promise<{ ok: true; recordId: string } | AdsOptimizerFailure>;
+      getPancakePosStatus?(): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary } | AdsOptimizerFailure>;
+      connectPancakePos?(input: AdsPancakePosConnectInput): Promise<AdsPancakePosConnectResult>;
+      syncPancakePos?(input: AdsPancakePosSyncInput): Promise<AdsPancakePosSyncResult>;
+      disconnectPancakePos?(): Promise<
+        { ok: true; summary: AdsPancakePosConnectionSummary; config: AdsWorkspaceOptimizerConfig } | AdsOptimizerFailure
+      >;
+      getWatchSchedules?(): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot } | AdsOptimizerFailure>;
+      saveWatchSchedule?(
+        input: AdsWatchSaveScheduleInput,
+      ): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot } | AdsOptimizerFailure>;
+      runWatchScheduleNow?(input: {
+        id: AdsScheduleTemplateId;
+        datePreset?: AdsDatePreset;
+      }): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot; run: AdsWatchRunRecord } | AdsOptimizerFailure>;
+      onWatchEvent?(listener: (event: AdsWatchEvent) => void): () => void;
     };
     agentProfiles?: {
       get(): Promise<AgentProfilesResult>;

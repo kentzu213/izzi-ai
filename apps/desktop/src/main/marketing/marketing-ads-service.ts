@@ -10,6 +10,9 @@ import {
   AD_ACCOUNT_ID_PATTERN,
   ADS_DATE_PRESETS,
   ADS_PROVIDERS,
+  GOOGLE_AD_ACCOUNT_ID_PATTERN,
+  META_AD_ACCOUNT_ID_PATTERN,
+  TIKTOK_AD_ACCOUNT_ID_PATTERN,
   type AdsDatePreset,
   type AdsProvider,
   type MarketingAdsConnectResult,
@@ -20,6 +23,8 @@ import {
   type MarketingAdsOverviewResult,
   type MarketingAdsSaveMetaAccountsInput,
   type MarketingAdsSaveMetaAccountsResult,
+  type MarketingAdsSaveProviderAccountsInput,
+  type MarketingAdsSaveProviderAccountsResult,
   type MarketingAdsStatusResult,
 } from '../../shared/marketing-ads-types';
 import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN } from './native-marketing-client';
@@ -43,7 +48,20 @@ export interface MarketingAdsServiceOptions {
   client: Pick<
     MarketingAdsClient,
     'getStatus' | 'startMetaConnect' | 'completeMetaCallback' | 'saveMetaAccounts' | 'disconnectMetaAds' | 'getOverview'
-  >;
+  > &
+    Partial<
+      Pick<
+        MarketingAdsClient,
+        | 'startGoogleConnect'
+        | 'completeGoogleCallback'
+        | 'saveGoogleAccounts'
+        | 'disconnectGoogleAds'
+        | 'startTikTokConnect'
+        | 'completeTikTokCallback'
+        | 'saveTikTokAccounts'
+        | 'disconnectTikTokAds'
+      >
+    >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
   currentIdentityId: () => string | null;
 }
@@ -111,7 +129,7 @@ function parseSaveMetaAccountsInput(raw: unknown): MarketingAdsSaveMetaAccountsI
       if (itemKeys.length !== 3 || !('id' in item) || !('enabled' in item) || !('defaultPageId' in item)) {
         return null;
       }
-      if (typeof item.id !== 'string' || !AD_ACCOUNT_ID_PATTERN.test(item.id)) return null;
+      if (typeof item.id !== 'string' || !META_AD_ACCOUNT_ID_PATTERN.test(item.id)) return null;
       if (seen.has(item.id) || typeof item.enabled !== 'boolean') return null;
       if (
         item.defaultPageId !== null
@@ -143,6 +161,28 @@ function parseSaveMetaAccountsInput(raw: unknown): MarketingAdsSaveMetaAccountsI
     out.campaignPageMap = map;
   }
   return out;
+}
+
+function parseSaveProviderAccountsInput(
+  raw: unknown,
+  idPattern: RegExp,
+): MarketingAdsSaveProviderAccountsInput | null {
+  if (!isPlainRecord(raw)) return null;
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || !('accounts' in raw)) return null;
+  if (!Array.isArray(raw.accounts) || raw.accounts.length > 100) return null;
+  const seen = new Set<string>();
+  const accounts = [];
+  for (const item of raw.accounts) {
+    if (!isPlainRecord(item)) return null;
+    const itemKeys = Object.keys(item);
+    if (itemKeys.length !== 2 || !('id' in item) || !('enabled' in item)) return null;
+    if (typeof item.id !== 'string' || !idPattern.test(item.id)) return null;
+    if (seen.has(item.id) || typeof item.enabled !== 'boolean') return null;
+    seen.add(item.id);
+    accounts.push({ id: item.id, enabled: item.enabled });
+  }
+  return { accounts };
 }
 
 export class MarketingAdsService {
@@ -254,6 +294,146 @@ export class MarketingAdsService {
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
     const res = await this.runCall(g.authority, () => this.options.client.disconnectMetaAds(g.authority.workspaceId));
+    if (!res.ok) return res;
+    return res.value ? { ok: true, status: res.value } : { ok: true };
+  }
+
+  async beginGoogleConnect(): Promise<MarketingAdsBeginConnectResult | MarketingAdsFailure> {
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.startGoogleConnect) return { ok: false, error: 'unsupported' };
+    const start = this.options.client.startGoogleConnect.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => start(g.authority.workspaceId));
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      workspaceId: g.authority.workspaceId,
+      identityId: g.authority.identityId,
+      state: res.value.state,
+      expiresAt: res.value.expiresAt,
+      authorizeUrl: res.value.authorizeUrl,
+    };
+  }
+
+  async completeGoogleConnect(
+    state: string,
+    code: string,
+    pending: { workspaceId: string; identityId: string },
+  ): Promise<MarketingAdsOAuthEvent> {
+    if (
+      typeof state !== 'string' || !OAUTH_STATE_PATTERN.test(state)
+      || typeof code !== 'string' || !OAUTH_CODE_PATTERN.test(code)
+    ) {
+      return { ok: false, error: 'invalid_input', provider: 'youtube_ads' };
+    }
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return { ...g, provider: 'youtube_ads' };
+    if (g.authority.workspaceId !== pending.workspaceId || g.authority.identityId !== pending.identityId) {
+      return { ok: false, error: 'access_changed', provider: 'youtube_ads' };
+    }
+    if (!this.options.client.completeGoogleCallback) {
+      return { ok: false, error: 'unsupported', provider: 'youtube_ads' };
+    }
+    const complete = this.options.client.completeGoogleCallback.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => complete(g.authority.workspaceId, state, code));
+    if (!res.ok) return { ...res, provider: 'youtube_ads' };
+    return {
+      ok: true,
+      provider: 'youtube_ads',
+      workspaceId: res.value.workspaceId,
+      adAccounts: res.value.adAccounts,
+      scopes: res.value.scopes,
+    };
+  }
+
+  async saveGoogleAccounts(input: unknown): Promise<MarketingAdsSaveProviderAccountsResult> {
+    const parsed = parseSaveProviderAccountsInput(input, GOOGLE_AD_ACCOUNT_ID_PATTERN);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.saveGoogleAccounts) return { ok: false, error: 'unsupported' };
+    const save = this.options.client.saveGoogleAccounts.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => save(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, status: res.value };
+  }
+
+  async disconnectGoogleAds(): Promise<MarketingAdsDisconnectResult> {
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.disconnectGoogleAds) return { ok: false, error: 'unsupported' };
+    const disconnect = this.options.client.disconnectGoogleAds.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => disconnect(g.authority.workspaceId));
+    if (!res.ok) return res;
+    return res.value ? { ok: true, status: res.value } : { ok: true };
+  }
+
+  async beginTikTokConnect(): Promise<MarketingAdsBeginConnectResult | MarketingAdsFailure> {
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.startTikTokConnect) return { ok: false, error: 'unsupported' };
+    const start = this.options.client.startTikTokConnect.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => start(g.authority.workspaceId));
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      workspaceId: g.authority.workspaceId,
+      identityId: g.authority.identityId,
+      state: res.value.state,
+      expiresAt: res.value.expiresAt,
+      authorizeUrl: res.value.authorizeUrl,
+    };
+  }
+
+  async completeTikTokConnect(
+    state: string,
+    code: string,
+    pending: { workspaceId: string; identityId: string },
+  ): Promise<MarketingAdsOAuthEvent> {
+    if (
+      typeof state !== 'string' || !OAUTH_STATE_PATTERN.test(state)
+      || typeof code !== 'string' || !OAUTH_CODE_PATTERN.test(code)
+    ) {
+      return { ok: false, error: 'invalid_input', provider: 'tiktok_ads' };
+    }
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return { ...g, provider: 'tiktok_ads' };
+    if (g.authority.workspaceId !== pending.workspaceId || g.authority.identityId !== pending.identityId) {
+      return { ok: false, error: 'access_changed', provider: 'tiktok_ads' };
+    }
+    if (!this.options.client.completeTikTokCallback) {
+      return { ok: false, error: 'unsupported', provider: 'tiktok_ads' };
+    }
+    const complete = this.options.client.completeTikTokCallback.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => complete(g.authority.workspaceId, state, code));
+    if (!res.ok) return { ...res, provider: 'tiktok_ads' };
+    return {
+      ok: true,
+      provider: 'tiktok_ads',
+      workspaceId: res.value.workspaceId,
+      adAccounts: res.value.adAccounts,
+      scopes: res.value.scopes,
+    };
+  }
+
+  async saveTikTokAccounts(input: unknown): Promise<MarketingAdsSaveProviderAccountsResult> {
+    const parsed = parseSaveProviderAccountsInput(input, TIKTOK_AD_ACCOUNT_ID_PATTERN);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.saveTikTokAccounts) return { ok: false, error: 'unsupported' };
+    const save = this.options.client.saveTikTokAccounts.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => save(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, status: res.value };
+  }
+
+  async disconnectTikTokAds(): Promise<MarketingAdsDisconnectResult> {
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.disconnectTikTokAds) return { ok: false, error: 'unsupported' };
+    const disconnect = this.options.client.disconnectTikTokAds.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => disconnect(g.authority.workspaceId));
     if (!res.ok) return res;
     return res.value ? { ok: true, status: res.value } : { ok: true };
   }

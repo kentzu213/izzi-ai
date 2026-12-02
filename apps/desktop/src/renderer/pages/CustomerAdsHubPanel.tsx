@@ -220,7 +220,32 @@ function formatFxBadge(fxRates: Record<string, number> | undefined, reportingCur
   return entries.map(([code, rate]) => `1 ${code} = ${Math.round(rate).toLocaleString('vi-VN')} đ`).join(' · ');
 }
 
-function formatAdsErrorMessage(error: string, reason?: string): string {
+const PROVIDER_DISPLAY_LABEL: Record<AdsProvider, string> = {
+  facebook_ads: 'Facebook Ads',
+  youtube_ads: 'Google & YouTube Ads',
+  tiktok_ads: 'TikTok Ads',
+};
+
+function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsProvider): string {
+  const label = provider ? PROVIDER_DISPLAY_LABEL[provider] : 'Quảng cáo Ads';
+  if (reason === 'permission_missing') {
+    if (provider === 'youtube_ads') {
+      return 'Tài khoản Google chưa cấp quyền đọc Google Ads (adwords). Vui lòng kết nối lại và đồng ý quyền truy cập.';
+    }
+    if (provider === 'tiktok_ads') {
+      return 'Tài khoản TikTok chưa cấp quyền đọc báo cáo quảng cáo. Vui lòng kết nối lại.';
+    }
+    return 'Tài khoản Meta chưa cấp quyền đọc quảng cáo (ads_read). Vui lòng kết nối lại.';
+  }
+  if (error === 'not_configured') {
+    if (provider === 'youtube_ads') {
+      return 'Máy chủ chưa cấu hình Google Ads OAuth (cần MARKETING_ADS_GOOGLE_CLIENT_ID, MARKETING_ADS_GOOGLE_CLIENT_SECRET, MARKETING_ADS_GOOGLE_DEVELOPER_TOKEN, MARKETING_ADS_GOOGLE_REDIRECT_URI).';
+    }
+    if (provider === 'tiktok_ads') {
+      return 'Máy chủ chưa cấu hình TikTok Ads OAuth (cần MARKETING_ADS_TIKTOK_APP_ID, MARKETING_ADS_TIKTOK_APP_SECRET, MARKETING_ADS_TIKTOK_REDIRECT_URI).';
+    }
+    return 'Máy chủ chưa bật cấu hình Meta Ads OAuth.';
+  }
   if (reason && reason.trim().length > 0) return reason.trim();
   switch (error) {
     case 'auth':
@@ -228,11 +253,11 @@ function formatAdsErrorMessage(error: string, reason?: string): string {
     case 'forbidden':
       return 'Vai trò hiện tại chỉ được xem số liệu, không có quyền cấu hình TKQC.';
     case 'declined':
-      return 'Bạn đã đóng hoặc từ chối cấp quyền đọc Meta Ads.';
+      return `Bạn đã đóng hoặc từ chối cấp quyền đọc ${label}.`;
     case 'expired':
-      return 'Phiên kết nối Meta Ads đã hết hạn, vui lòng kết nối lại.';
-    case 'not_configured':
-      return 'Server chưa bật cấu hình Meta Ads OAuth.';
+      return `Phiên kết nối ${label} đã hết hạn, vui lòng kết nối lại.`;
+    case 'unsupported':
+      return `Máy chủ hiện tại chưa kích hoạt API kết nối ${label}.`;
     case 'unavailable':
       return 'Chưa kết nối được tới máy chủ Marketing API.';
     default:
@@ -290,13 +315,14 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [pageOptions, setPageOptions] = useState<PageOption[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [connecting, setConnecting] = useState<boolean>(false);
+  const [connectingProvider, setConnectingProvider] = useState<AdsProvider | null>(null);
   const [savingAccounts, setSavingAccounts] = useState<boolean>(false);
   const [savingCampaignId, setSavingCampaignId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [modalOpen, setModalOpen] = useState<boolean>(false);
+  const [modalProvider, setModalProvider] = useState<AdsProvider>('facebook_ads');
   const [draftAccounts, setDraftAccounts] = useState<UnifiedAdAccount[]>([]);
   const [modalSearch, setModalSearch] = useState<string>('');
   const [modalFilter, setModalFilter] = useState<ModalAccountFilter>('all');
@@ -463,15 +489,27 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     void loadData(false);
   }, [loadData, workspaceId]);
 
-  const handleOAuthEvent = useCallback((event: { ok: boolean; error?: string; reason?: string; adAccounts?: UnifiedAdAccount[] }) => {
-    setConnecting(false);
+  const handleOAuthEvent = useCallback((event: {
+    ok: boolean;
+    provider?: AdsProvider;
+    error?: string;
+    reason?: string;
+    adAccounts?: UnifiedAdAccount[];
+  }) => {
+    const targetProvider: AdsProvider = event.provider ?? 'facebook_ads';
+    setConnectingProvider(null);
     if (!event.ok) {
-      setError(formatAdsErrorMessage(event.error ?? 'unavailable', event.reason));
+      setError(formatAdsErrorMessage(event.error ?? 'unavailable', event.reason, targetProvider));
       return;
     }
     setError(null);
-    setNotice('Đã kết nối Meta Ads (chế độ chỉ đọc ads_read). Hãy chọn các TKQC muốn theo dõi.');
+    setNotice(
+      targetProvider === 'facebook_ads'
+        ? 'Đã kết nối Meta Ads (chế độ chỉ đọc ads_read). Hãy chọn các TKQC muốn theo dõi.'
+        : `Đã kết nối ${PROVIDER_DISPLAY_LABEL[targetProvider]} (chế độ chỉ đọc). Hãy chọn các TKQC muốn theo dõi.`,
+    );
     if (Array.isArray(event.adAccounts)) {
+      setModalProvider(targetProvider);
       setDraftAccounts(sortAdAccountsForModal(event.adAccounts));
       setModalSearch('');
       setModalFilter('all');
@@ -516,67 +554,120 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     modalTriggerRef.current?.focus();
   }, []);
 
-  const connectMetaAds = useCallback(async () => {
+  const connectProviderAds = useCallback(async (target: AdsProvider) => {
     const adsApi = getAdsApi();
     if (!adsApi || !canManage) return;
-    setConnecting(true);
+    setConnectingProvider(target);
     setError(null);
     setNotice(null);
-    const res = await adsApi.connectMetaAds();
+    const res =
+      target === 'facebook_ads'
+        ? await adsApi.connectMetaAds()
+        : target === 'youtube_ads'
+          ? (adsApi.connectGoogleAds
+            ? await adsApi.connectGoogleAds()
+            : { ok: false as const, error: 'unsupported' as const })
+          : (adsApi.connectTikTokAds
+            ? await adsApi.connectTikTokAds()
+            : { ok: false as const, error: 'unsupported' as const });
     if (!res.ok) {
-      setConnecting(false);
-      setError(formatAdsErrorMessage(res.error, res.reason));
+      setConnectingProvider(null);
+      setError(formatAdsErrorMessage(res.error, res.reason, target));
       return;
     }
-    setNotice('Đã mở trình duyệt Facebook để cấp quyền đọc Quảng cáo (ads_read). Hoàn tất trong trình duyệt rồi quay đây.');
+    const browserLabel =
+      target === 'facebook_ads'
+        ? 'Facebook (ads_read)'
+        : target === 'youtube_ads'
+          ? 'Google Ads (chỉ đọc)'
+          : 'TikTok for Business (chỉ đọc)';
+    setNotice(`Đã mở trình duyệt ${browserLabel} để cấp quyền đọc Quảng cáo. Hoàn tất trong trình duyệt rồi quay đây.`);
   }, [canManage]);
 
-  const openManageModal = useCallback(() => {
-    const accounts = status?.providers.facebook_ads.adAccounts ?? overview?.accounts ?? [];
-    setDraftAccounts(sortAdAccountsForModal(accounts));
+  const getProviderAccountsForModal = useCallback((target: AdsProvider): UnifiedAdAccount[] => {
+    const fromStatus = status?.providers[target]?.adAccounts;
+    if (fromStatus && fromStatus.length > 0) return sortAdAccountsForModal(fromStatus);
+    const fromOverview = (overview?.accounts ?? []).filter((a) => a.provider === target);
+    return sortAdAccountsForModal(fromOverview);
+  }, [overview?.accounts, status]);
+
+  const openManageModal = useCallback((initialProvider?: AdsProvider) => {
+    const target: AdsProvider = initialProvider ?? (platform !== 'all' ? platform : 'facebook_ads');
+    setModalProvider(target);
+    setDraftAccounts(getProviderAccountsForModal(target));
     setModalSearch('');
     setModalFilter('all');
     setModalOpen(true);
-  }, [overview?.accounts, status]);
+  }, [getProviderAccountsForModal, platform]);
+
+  const switchModalProvider = useCallback((target: AdsProvider) => {
+    setModalProvider(target);
+    setDraftAccounts(getProviderAccountsForModal(target));
+    setModalSearch('');
+    setModalFilter('all');
+  }, [getProviderAccountsForModal]);
 
   const saveAccountsModal = useCallback(async () => {
     const adsApi = getAdsApi();
     if (!adsApi || !canManage) return;
     setSavingAccounts(true);
     setError(null);
-    const res = await adsApi.saveMetaAccounts({
-      accounts: draftAccounts.map((acc) => ({
-        id: acc.id,
-        enabled: acc.enabled,
-        defaultPageId: acc.defaultPageId,
-      })),
-    });
+    const res =
+      modalProvider === 'facebook_ads'
+        ? await adsApi.saveMetaAccounts({
+          accounts: draftAccounts.map((acc) => ({
+            id: acc.id,
+            enabled: acc.enabled,
+            defaultPageId: acc.defaultPageId,
+          })),
+        })
+        : modalProvider === 'youtube_ads'
+          ? (adsApi.saveGoogleAccounts
+            ? await adsApi.saveGoogleAccounts({
+              accounts: draftAccounts.map((acc) => ({ id: acc.id, enabled: acc.enabled })),
+            })
+            : { ok: false as const, error: 'unsupported' as const })
+          : (adsApi.saveTikTokAccounts
+            ? await adsApi.saveTikTokAccounts({
+              accounts: draftAccounts.map((acc) => ({ id: acc.id, enabled: acc.enabled })),
+            })
+            : { ok: false as const, error: 'unsupported' as const });
     setSavingAccounts(false);
     if (!res.ok) {
-      setError(formatAdsErrorMessage(res.error, res.reason));
+      setError(formatAdsErrorMessage(res.error, res.reason, modalProvider));
       return;
     }
     setStatus(res.status);
     setModalOpen(false);
     modalTriggerRef.current?.focus();
-    setNotice('Đã lưu danh sách tài khoản quảng cáo và Page mặc định.');
+    setNotice(`Đã lưu danh sách TKQC ${PROVIDER_DISPLAY_LABEL[modalProvider]}.`);
     void loadData(true);
-  }, [canManage, draftAccounts, loadData]);
+  }, [canManage, draftAccounts, loadData, modalProvider]);
 
-  const disconnectMeta = useCallback(async () => {
+  const disconnectProvider = useCallback(async (target: AdsProvider) => {
     const adsApi = getAdsApi();
     if (!adsApi || !canManage) return;
-    const confirmed = window.confirm('Ngắt kết nối Meta Ads khỏi workspace này? Số liệu CRM vẫn được giữ nguyên.');
+    const label = PROVIDER_DISPLAY_LABEL[target];
+    const confirmed = window.confirm(`Ngắt kết nối ${label} khỏi workspace này? Số liệu CRM và các kênh còn lại vẫn được giữ nguyên.`);
     if (!confirmed) return;
     setSavingAccounts(true);
-    const res = await adsApi.disconnectMetaAds();
+    const res =
+      target === 'facebook_ads'
+        ? await adsApi.disconnectMetaAds()
+        : target === 'youtube_ads'
+          ? (adsApi.disconnectGoogleAds
+            ? await adsApi.disconnectGoogleAds()
+            : { ok: false as const, error: 'unsupported' as const })
+          : (adsApi.disconnectTikTokAds
+            ? await adsApi.disconnectTikTokAds()
+            : { ok: false as const, error: 'unsupported' as const });
     setSavingAccounts(false);
     if (!res.ok) {
-      setError(formatAdsErrorMessage(res.error, res.reason));
+      setError(formatAdsErrorMessage(res.error, res.reason, target));
       return;
     }
     setModalOpen(false);
-    setNotice('Đã ngắt kết nối Meta Ads.');
+    setNotice(`Đã ngắt kết nối ${label}.`);
     void loadData(true);
   }, [canManage, loadData]);
 
@@ -618,16 +709,26 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   }, [invalidateInlineAnalysis]);
 
   const metaStatus = status?.providers.facebook_ads;
+  const googleStatus = status?.providers.youtube_ads;
+  const tiktokStatus = status?.providers.tiktok_ads;
   const isMetaConnected = Boolean(metaStatus?.connected || overview?.connectedProviders.includes('facebook_ads'));
-  const allAccounts = useMemo(
-    () => overview?.accounts ?? metaStatus?.adAccounts ?? [],
-    [metaStatus?.adAccounts, overview?.accounts],
-  );
+  const isGoogleConnected = Boolean(googleStatus?.connected || overview?.connectedProviders.includes('youtube_ads'));
+  const isTikTokConnected = Boolean(tiktokStatus?.connected || overview?.connectedProviders.includes('tiktok_ads'));
+  const allAccounts = useMemo(() => {
+    if (overview?.accounts && overview.accounts.length > 0) return overview.accounts;
+    return [
+      ...(metaStatus?.adAccounts ?? []),
+      ...(googleStatus?.adAccounts ?? []),
+      ...(tiktokStatus?.adAccounts ?? []),
+    ];
+  }, [googleStatus?.adAccounts, metaStatus?.adAccounts, overview?.accounts, tiktokStatus?.adAccounts]);
   const enabledAccounts = useMemo(() => allAccounts.filter((a) => a.enabled), [allAccounts]);
   const accountOptions = useMemo(() => {
-    const pool = enabledAccounts.length > 0 ? enabledAccounts : allAccounts;
+    const scoped = platform === 'all' ? allAccounts : allAccounts.filter((a) => a.provider === platform);
+    const scopedEnabled = scoped.filter((a) => a.enabled);
+    const pool = scopedEnabled.length > 0 ? scopedEnabled : scoped;
     return [...pool].sort((a, b) => a.name.localeCompare(b.name, 'vi'));
-  }, [allAccounts, enabledAccounts]);
+  }, [allAccounts, platform]);
 
   const accountCurrencyById = useMemo(
     () => new Map<string, string>(allAccounts.map((a) => [a.id, a.currency])),
@@ -1087,26 +1188,37 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             {refreshing ? 'Đang tải...' : 'Làm mới'}
           </button>
           {canManage && (
-            isMetaConnected ? (
+            connectedChannelsCount > 0 ? (
               <button
                 ref={modalTriggerRef}
                 type="button"
                 className="v2-button v2-button--ghost v2-ads__btn"
-                onClick={openManageModal}
+                onClick={() => openManageModal()}
               >
                 <SettingsIcon className="v2-ads__btn-icon" />
                 Kênh &amp; TKQC ({enabledAccounts.length}/{allAccounts.length})
               </button>
             ) : (
-              <button
-                type="button"
-                className="v2-button v2-button--primary v2-ads__btn"
-                disabled={connecting}
-                onClick={() => { void connectMetaAds(); }}
-              >
-                <SetupIcon className="v2-ads__btn-icon" />
-                {connecting ? 'Đang chờ trình duyệt...' : 'Kết nối Facebook Ads'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="v2-button v2-button--primary v2-ads__btn"
+                  disabled={connectingProvider !== null}
+                  onClick={() => { void connectProviderAds('facebook_ads'); }}
+                >
+                  <SetupIcon className="v2-ads__btn-icon" />
+                  {connectingProvider === 'facebook_ads' ? 'Đang chờ trình duyệt...' : 'Kết nối Facebook Ads'}
+                </button>
+                <button
+                  ref={modalTriggerRef}
+                  type="button"
+                  className="v2-button v2-button--ghost v2-ads__btn"
+                  onClick={() => openManageModal()}
+                >
+                  <SettingsIcon className="v2-ads__btn-icon" />
+                  Kênh &amp; TKQC
+                </button>
+              </>
             )
           )}
           {canAnalyze && overview && !showFutureBlueprint && (
@@ -1359,7 +1471,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             <TrendUpIcon className="v2-ads__future-icon" />
             <div>
               <div className="v2-ads__title-row">
-                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Khung chuẩn hóa đa kênh (Chờ OAuth máy chủ)</h3>
+                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Kết nối OAuth chỉ đọc đa kênh</h3>
                 <span className="v2-ads__meta-chip">
                   <StatusIcon className="v2-ads__chip-icon" />
                   Đa kênh mốc MKT {targetCirPct}%
@@ -1367,8 +1479,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </div>
               <p>
                 {platform === 'youtube_ads'
-                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. Kết nối đọc số liệu trực tiếp sẽ kích hoạt sau khi cấu hình OAuth máy chủ.'
-                  : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. Kết nối đọc số liệu trực tiếp sẽ kích hoạt sau khi cấu hình OAuth máy chủ.'}
+                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. Kết nối OAuth chỉ đọc không bao giờ sửa ngân sách hay tắt chiến dịch.'
+                  : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. Kết nối OAuth chỉ đọc không bao giờ sửa ngân sách hay tắt chiến dịch.'}
               </p>
             </div>
           </div>
@@ -1398,7 +1510,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         : 'Skill AI chỉ đọc: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset.'}
                     </li>
                     <li>
-                      Trạng thái kết nối trực tiếp: chờ cấu hình Google Ads OAuth Client và Developer Token trên máy chủ Izzi API (chỉ đọc).
+                      Chế độ an toàn: chỉ đọc báo cáo GAQL SELECT (Google Ads API v19), token mã hóa AES-256-GCM trên máy chủ.
                     </li>
                   </ul>
                 );
@@ -1414,7 +1526,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         : 'Skill AI chỉ đọc: phát hiện creative tụt hook sớm và gợi ý 3 hook mở đầu mới.'}
                     </li>
                     <li>
-                      Trạng thái kết nối trực tiếp: chờ cấu hình TikTok Marketing API App ID và Secret trên máy chủ Izzi API (chỉ đọc).
+                      Chế độ an toàn: chỉ đọc báo cáo TikTok Marketing API v1.3, token mã hóa AES-256-GCM trên máy chủ.
                     </li>
                   </ul>
                 );
@@ -1423,7 +1535,20 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           </div>
 
           <div className="v2-ads__header-actions">
-            <button type="button" className="v2-button v2-button--primary v2-ads__btn" onClick={() => selectPlatform('all')}>
+            {canManage && (platform === 'youtube_ads' || platform === 'tiktok_ads') && (
+              <button
+                type="button"
+                className="v2-button v2-button--primary v2-ads__btn"
+                disabled={connectingProvider !== null}
+                onClick={() => { void connectProviderAds(platform); }}
+              >
+                <SetupIcon className="v2-ads__btn-icon" />
+                {connectingProvider === platform
+                  ? 'Đang chờ trình duyệt...'
+                  : `Kết nối ${PROVIDER_DISPLAY_LABEL[platform]} (Chỉ đọc)`}
+              </button>
+            )}
+            <button type="button" className="v2-button v2-button--ghost v2-ads__btn" onClick={() => selectPlatform('all')}>
               Quay về Ma trận Tất cả kênh
             </button>
             <button type="button" className="v2-button v2-button--ghost v2-ads__btn" onClick={() => selectPlatform('facebook_ads')}>
@@ -1444,6 +1569,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           vndMultiplier={vndFx.multiplier}
           reportingCurrency={reportingCurrency}
           canAnalyze={canAnalyze}
+          canManage={canManage}
+          connectingProvider={connectingProvider}
           skills={optimizerSkills}
           analyzingAi={analyzingAi}
           analysisResult={analysisResult}
@@ -1454,6 +1581,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           formatMetricCost={formatAdsMetricCost}
           formatCompactCurrency={formatCompactCurrency}
           onSelectPlatform={selectPlatform}
+          onConnectProvider={(target) => { void connectProviderAds(target); }}
           onRunInlinePrompt={(prompt) => runOptimizerPrompt(prompt, [])}
           onOpenDrawerForCampaigns={openOptimizerFor}
           onOpenDrawerFullAnalysis={openDrawerWithCurrentResult}
@@ -2107,7 +2235,17 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </div>
       )}
 
-      {modalOpen && (
+      {modalOpen && (() => {
+        const modalProviderStatus = status?.providers[modalProvider];
+        const isModalProviderConnected =
+          modalProvider === 'facebook_ads'
+            ? isMetaConnected
+            : modalProvider === 'youtube_ads'
+              ? isGoogleConnected
+              : isTikTokConnected;
+        const needsModalReauth = modalProviderStatus?.status === 'needs_reauth';
+
+        return (
         <div
           className="v2-ads__modal-backdrop"
           role="dialog"
@@ -2120,9 +2258,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           <div className="v2-ads__modal">
             <div className="v2-ads__modal-head">
               <div>
-                <h3 id="v2-ads-modal-title">Chọn Tài khoản quảng cáo Meta (ads_read)</h3>
+                <h3 id="v2-ads-modal-title">Quản lý Kênh &amp; Tài khoản Quảng cáo (Chỉ đọc)</h3>
                 <p className="v2-ads__subtitle">
-                  Tích chọn các TKQC muốn theo dõi và gắn Page mặc định để đối soát SĐT từ CRM.
+                  Kết nối Facebook, Google &amp; YouTube, TikTok Ads và tích chọn các TKQC muốn theo dõi.
                 </p>
               </div>
               <button
@@ -2136,130 +2274,199 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </button>
             </div>
 
-            <div className="v2-ads__modal-controls">
-              <label className="v2-ads__search-box" htmlFor="v2-ads-modal-search">
-                <ResearchIcon className="v2-ads__search-icon" />
-                <input
-                  id="v2-ads-modal-search"
-                  type="search"
-                  placeholder="Tìm tên TKQC, act_ID, Business..."
-                  value={modalSearch}
-                  onChange={(e) => setModalSearch(e.currentTarget.value)}
-                />
-              </label>
-
-              <div className="v2-ads__health-filters" role="group" aria-label="Lọc tài khoản trong hộp thoại">
-                <button
-                  type="button"
-                  className={`v2-ads__filter-chip${modalFilter === 'all' ? ' is-active' : ''}`}
-                  aria-pressed={modalFilter === 'all'}
-                  onClick={() => setModalFilter('all')}
-                >
-                  Tất cả ({draftAccounts.length})
-                </button>
-                <button
-                  type="button"
-                  className={`v2-ads__filter-chip${modalFilter === 'enabled' ? ' is-active' : ''}`}
-                  aria-pressed={modalFilter === 'enabled'}
-                  onClick={() => setModalFilter('enabled')}
-                >
-                  Đang bật ({draftAccounts.filter((a) => a.enabled).length})
-                </button>
-                <button
-                  type="button"
-                  className={`v2-ads__filter-chip${modalFilter === 'active' ? ' is-active' : ''}`}
-                  aria-pressed={modalFilter === 'active'}
-                  onClick={() => setModalFilter('active')}
-                >
-                  Hoạt động ({draftAccounts.filter((a) => a.accountStatus === 1).length})
-                </button>
-              </div>
+            <div className="v2-ads__modal-channels" role="tablist" aria-label="Chọn kênh quản lý TKQC">
+              {(['facebook_ads', 'youtube_ads', 'tiktok_ads'] as const).map((prov) => {
+                const provConnected =
+                  prov === 'facebook_ads'
+                    ? isMetaConnected
+                    : prov === 'youtube_ads'
+                      ? isGoogleConnected
+                      : isTikTokConnected;
+                const provAccounts = status?.providers[prov]?.adAccounts ?? [];
+                const active = modalProvider === prov;
+                return (
+                  <button
+                    key={prov}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`v2-ads__channel-pill${active ? ' is-active' : ''}${provConnected ? ' is-connected' : ' is-standby'}`}
+                    onClick={() => switchModalProvider(prov)}
+                  >
+                    <span
+                      className={`v2-ads__status-dot ${provConnected ? 'is-connected' : 'is-standby'}`}
+                      aria-hidden="true"
+                    />
+                    <span>{PROVIDER_DISPLAY_LABEL[prov]}</span>
+                    <span className="v2-ads__channel-meta">
+                      {provConnected ? `${provAccounts.filter((a) => a.enabled).length}/${provAccounts.length}` : 'Chưa nối'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
-            <ul className="v2-ads__modal-list">
-              {filteredModalAccounts.length === 0 ? (
-                <li className="v2-ads__modal-item v2-ads__modal-item--empty">
-                  Không tìm thấy tài khoản quảng cáo phù hợp.
-                </li>
-              ) : (
-                filteredModalAccounts.map((acc) => {
-                  const statusInfo = formatMetaAccountStatus(acc.accountStatus);
-                  return (
-                    <li key={acc.id} className={`v2-ads__modal-item${acc.enabled ? ' is-enabled' : ''}`}>
-                      <label className="v2-ads__modal-check">
-                        <input
-                          type="checkbox"
-                          checked={acc.enabled}
-                          onChange={(e) => {
-                            const enabled = e.currentTarget.checked;
-                            setDraftAccounts((prev) =>
-                              prev.map((item) => (item.id === acc.id ? { ...item, enabled } : item)),
-                            );
-                          }}
-                        />
-                        <div className="v2-ads__modal-acc-info">
-                          <div className="v2-ads__modal-acc-title">
-                            <strong>{acc.name}</strong>
-                            <span className="v2-ads__pill">{acc.currency}</span>
-                            <span className={`v2-ads__pill v2-ads__pill--${statusInfo.tone}`}>{statusInfo.label}</span>
-                          </div>
-                          <small>
-                            {acc.id}
-                            {acc.businessName ? ` · ${acc.businessName}` : ''}
-                            {acc.amountSpent > 0 ? ` · Lũy kế ${formatAdsCurrency(acc.amountSpent, acc.currency)}` : ''}
-                          </small>
-                        </div>
-                      </label>
-                      <select
-                        className="v2-ads__modal-select"
-                        aria-label={`Page mặc định cho ${acc.name}`}
-                        value={acc.defaultPageId ?? ''}
-                        onChange={(e) => {
-                          const defaultPageId = e.currentTarget.value || null;
-                          setDraftAccounts((prev) =>
-                            prev.map((item) => (item.id === acc.id ? { ...item, defaultPageId } : item)),
-                          );
-                        }}
-                      >
-                        <option value="">Chọn Page mặc định</option>
-                        {pageOptions.map((p) => (
-                          <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
-                        ))}
-                      </select>
+            {!isModalProviderConnected || needsModalReauth ? (
+              <div className="v2-ads__modal-connect-box">
+                <strong>
+                  {needsModalReauth
+                    ? `Phiên ${PROVIDER_DISPLAY_LABEL[modalProvider]} cần cấp quyền lại`
+                    : `${PROVIDER_DISPLAY_LABEL[modalProvider]} chưa kết nối`}
+                </strong>
+                <p className="v2-ads__subtitle">
+                  {modalProvider === 'facebook_ads'
+                    ? 'Kết nối Meta Ads ở chế độ chỉ đọc (ads_read) để lấy chi tiêu, tin nhắn và đối soát SĐT CRM theo từng Page.'
+                    : modalProvider === 'youtube_ads'
+                      ? 'Kết nối Google & YouTube Ads API v19 (chỉ đọc GAQL SELECT) để tổng hợp chi tiêu, click, CPC và ngân sách đa kênh.'
+                      : 'Kết nối TikTok Marketing API v1.3 (chỉ đọc) để theo dõi chi tiêu, lượt hiển thị, click, tần suất và độ mỏi video.'}
+                </p>
+                {canManage && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--primary v2-ads__btn"
+                    disabled={connectingProvider !== null}
+                    onClick={() => { void connectProviderAds(modalProvider); }}
+                  >
+                    <SetupIcon className="v2-ads__btn-icon" />
+                    {connectingProvider === modalProvider
+                      ? 'Đang chờ trình duyệt...'
+                      : `Kết nối ${PROVIDER_DISPLAY_LABEL[modalProvider]} (Chỉ đọc)`}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="v2-ads__modal-controls">
+                  <label className="v2-ads__search-box" htmlFor="v2-ads-modal-search">
+                    <ResearchIcon className="v2-ads__search-icon" />
+                    <input
+                      id="v2-ads-modal-search"
+                      type="search"
+                      placeholder="Tìm tên TKQC, ID, Business..."
+                      value={modalSearch}
+                      onChange={(e) => setModalSearch(e.currentTarget.value)}
+                    />
+                  </label>
+
+                  <div className="v2-ads__health-filters" role="group" aria-label="Lọc tài khoản trong hộp thoại">
+                    <button
+                      type="button"
+                      className={`v2-ads__filter-chip${modalFilter === 'all' ? ' is-active' : ''}`}
+                      aria-pressed={modalFilter === 'all'}
+                      onClick={() => setModalFilter('all')}
+                    >
+                      Tất cả ({draftAccounts.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`v2-ads__filter-chip${modalFilter === 'enabled' ? ' is-active' : ''}`}
+                      aria-pressed={modalFilter === 'enabled'}
+                      onClick={() => setModalFilter('enabled')}
+                    >
+                      Đang bật ({draftAccounts.filter((a) => a.enabled).length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`v2-ads__filter-chip${modalFilter === 'active' ? ' is-active' : ''}`}
+                      aria-pressed={modalFilter === 'active'}
+                      onClick={() => setModalFilter('active')}
+                    >
+                      Hoạt động ({draftAccounts.filter((a) => a.accountStatus === 1).length})
+                    </button>
+                  </div>
+                </div>
+
+                <ul className="v2-ads__modal-list">
+                  {filteredModalAccounts.length === 0 ? (
+                    <li className="v2-ads__modal-item v2-ads__modal-item--empty">
+                      Không tìm thấy tài khoản quảng cáo phù hợp.
                     </li>
-                  );
-                })
-              )}
-            </ul>
+                  ) : (
+                    filteredModalAccounts.map((acc) => {
+                      const statusInfo = formatMetaAccountStatus(acc.accountStatus);
+                      return (
+                        <li key={acc.id} className={`v2-ads__modal-item${acc.enabled ? ' is-enabled' : ''}`}>
+                          <label className="v2-ads__modal-check">
+                            <input
+                              type="checkbox"
+                              checked={acc.enabled}
+                              onChange={(e) => {
+                                const enabled = e.currentTarget.checked;
+                                setDraftAccounts((prev) =>
+                                  prev.map((item) => (item.id === acc.id ? { ...item, enabled } : item)),
+                                );
+                              }}
+                            />
+                            <div className="v2-ads__modal-acc-info">
+                              <div className="v2-ads__modal-acc-title">
+                                <strong>{acc.name}</strong>
+                                <span className="v2-ads__pill">{acc.currency}</span>
+                                <span className={`v2-ads__pill v2-ads__pill--${statusInfo.tone}`}>{statusInfo.label}</span>
+                              </div>
+                              <small>
+                                {acc.id}
+                                {acc.businessName ? ` · ${acc.businessName}` : ''}
+                                {acc.amountSpent > 0 ? ` · Lũy kế ${formatAdsCurrency(acc.amountSpent, acc.currency)}` : ''}
+                              </small>
+                            </div>
+                          </label>
+                          {modalProvider === 'facebook_ads' && (
+                            <select
+                              className="v2-ads__modal-select"
+                              aria-label={`Page mặc định cho ${acc.name}`}
+                              value={acc.defaultPageId ?? ''}
+                              onChange={(e) => {
+                                const defaultPageId = e.currentTarget.value || null;
+                                setDraftAccounts((prev) =>
+                                  prev.map((item) => (item.id === acc.id ? { ...item, defaultPageId } : item)),
+                                );
+                              }}
+                            >
+                              <option value="">Chọn Page mặc định</option>
+                              {pageOptions.map((p) => (
+                                <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
+                              ))}
+                            </select>
+                          )}
+                        </li>
+                      );
+                    })
+                  )}
+                </ul>
+              </>
+            )}
 
             <div className="v2-ads__modal-actions">
-              {isMetaConnected && canManage ? (
+              {isModalProviderConnected && canManage ? (
                 <button
                   type="button"
                   className="v2-button v2-button--ghost"
                   disabled={savingAccounts}
-                  onClick={() => { void disconnectMeta(); }}
+                  onClick={() => { void disconnectProvider(modalProvider); }}
                 >
-                  Ngắt kết nối Meta Ads
+                  Ngắt kết nối {PROVIDER_DISPLAY_LABEL[modalProvider]}
                 </button>
               ) : <span />}
               <div className="v2-ads__header-actions">
                 <button type="button" className="v2-button v2-button--ghost" onClick={closeModal}>
                   Huỷ
                 </button>
-                <button
-                  type="button"
-                  className="v2-button v2-button--primary"
-                  disabled={savingAccounts || !canManage}
-                  onClick={() => { void saveAccountsModal(); }}
-                >
-                  {savingAccounts ? 'Đang lưu...' : 'Lưu cấu hình TKQC'}
-                </button>
+                {isModalProviderConnected && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--primary"
+                    disabled={savingAccounts || !canManage}
+                    onClick={() => { void saveAccountsModal(); }}
+                  >
+                    {savingAccounts ? 'Đang lưu...' : 'Lưu cấu hình TKQC'}
+                  </button>
+                )}
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
       <AdsKpiConfigModal
         open={kpiModalOpen}
         canManage={canManage}

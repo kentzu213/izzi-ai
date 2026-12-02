@@ -12,6 +12,12 @@ const METHODS = [
   'connectMetaAds',
   'saveMetaAccounts',
   'disconnectMetaAds',
+  'connectGoogleAds',
+  'saveGoogleAccounts',
+  'disconnectGoogleAds',
+  'connectTikTokAds',
+  'saveTikTokAccounts',
+  'disconnectTikTokAds',
   'getOverview',
   'takeOAuthEvent',
 ] as const;
@@ -35,7 +41,17 @@ const WATCHDOG_METHODS = [
 ] as const;
 
 export function registerMarketingAdsIpc(
-  service: Pick<MarketingAdsService, 'getStatus' | 'saveMetaAccounts' | 'disconnectMetaAds' | 'getOverview'>,
+  service: Pick<
+    MarketingAdsService,
+    | 'getStatus'
+    | 'saveMetaAccounts'
+    | 'disconnectMetaAds'
+    | 'saveGoogleAccounts'
+    | 'disconnectGoogleAds'
+    | 'saveTikTokAccounts'
+    | 'disconnectTikTokAds'
+    | 'getOverview'
+  >,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
   optimizer?: Pick<
     MarketingAdsOptimizerService,
@@ -59,9 +75,15 @@ export function registerMarketingAdsIpc(
       if (!isTrustedMarketingSender(event)) throw new Error(PUBLIC_ERROR);
       try {
         if (method === 'getStatus') return await service.getStatus();
-        if (method === 'connectMetaAds') return await oauth.connect();
+        if (method === 'connectMetaAds') return await oauth.connect('facebook_ads');
         if (method === 'saveMetaAccounts') return await service.saveMetaAccounts(input);
         if (method === 'disconnectMetaAds') return await service.disconnectMetaAds();
+        if (method === 'connectGoogleAds') return await oauth.connect('youtube_ads');
+        if (method === 'saveGoogleAccounts') return await service.saveGoogleAccounts(input);
+        if (method === 'disconnectGoogleAds') return await service.disconnectGoogleAds();
+        if (method === 'connectTikTokAds') return await oauth.connect('tiktok_ads');
+        if (method === 'saveTikTokAccounts') return await service.saveTikTokAccounts(input);
+        if (method === 'disconnectTikTokAds') return await service.disconnectTikTokAds();
         if (method === 'getOverview') return await service.getOverview(input);
         return oauth.takeOAuthEvent();
       } catch {

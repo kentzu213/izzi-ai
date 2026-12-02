@@ -34,6 +34,8 @@ export interface AdsAiCommandViewProps {
   vndMultiplier: number | null;
   reportingCurrency: string;
   canAnalyze: boolean;
+  canManage?: boolean;
+  connectingProvider?: AdsProvider | null;
   skills: AdsOptimizerSkillSummary[];
   analyzingAi: boolean;
   analysisResult: AdsOptimizationAnalysisResult | null;
@@ -44,6 +46,7 @@ export interface AdsAiCommandViewProps {
   formatMetricCost: (amount: number | null, currency: string) => string;
   formatCompactCurrency?: (amount: number, currency: string) => string;
   onSelectPlatform: (next: AdsProvider | 'all') => void;
+  onConnectProvider?: (provider: AdsProvider) => void;
   onRunInlinePrompt: (prompt: string) => Promise<boolean>;
   onOpenDrawerForCampaigns: (campaignIds: string[]) => void;
   onOpenDrawerFullAnalysis: () => void;
@@ -148,6 +151,8 @@ export function AdsAiCommandView({
   vndMultiplier,
   reportingCurrency,
   canAnalyze,
+  canManage = false,
+  connectingProvider = null,
   skills,
   analyzingAi,
   analysisResult,
@@ -158,6 +163,7 @@ export function AdsAiCommandView({
   formatMetricCost,
   formatCompactCurrency = defaultCompactCurrency,
   onSelectPlatform,
+  onConnectProvider,
   onRunInlinePrompt,
   onOpenDrawerForCampaigns,
   onOpenDrawerFullAnalysis,
@@ -791,7 +797,9 @@ export function AdsAiCommandView({
                                 <span className="v2-ads__cell-sub">
                                   {isConnected
                                     ? `${enabledAccCount} TKQC bật · ${spendingCampCount} CD có chi`
-                                    : 'Chưa cấu hình OAuth máy chủ'}
+                                    : ch.status === 'error'
+                                      ? 'Lỗi đồng bộ token / API'
+                                      : 'Sẵn sàng kết nối chỉ đọc'}
                                 </span>
                               </div>
                             </div>
@@ -841,6 +849,17 @@ export function AdsAiCommandView({
                           </td>
                           <td className="is-num">
                             <div className="v2-ads__row-actions">
+                              {!isConnected && canManage && onConnectProvider && (
+                                <button
+                                  type="button"
+                                  className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+                                  disabled={connectingProvider !== null}
+                                  aria-label={`Kết nối ${CHANNEL_DISPLAY_LABEL[ch.provider]}`}
+                                  onClick={() => onConnectProvider(ch.provider)}
+                                >
+                                  {connectingProvider === ch.provider ? 'Đang mở...' : 'Kết nối'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"

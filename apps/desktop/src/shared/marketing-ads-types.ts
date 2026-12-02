@@ -4,7 +4,10 @@
  * ad-delivery mutations (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
  */
 
-export const AD_ACCOUNT_ID_PATTERN = /^act_[0-9]{5,30}$/;
+export const META_AD_ACCOUNT_ID_PATTERN = /^act_[0-9]{5,30}$/;
+export const GOOGLE_AD_ACCOUNT_ID_PATTERN = /^gads_[0-9]{7,20}$/;
+export const TIKTOK_AD_ACCOUNT_ID_PATTERN = /^tt_[0-9]{5,30}$/;
+export const AD_ACCOUNT_ID_PATTERN = /^(?:act_[0-9]{5,30}|gads_[0-9]{7,20}|tt_[0-9]{5,30})$/;
 
 export const ADS_DATE_PRESETS = [
   'today',
@@ -38,7 +41,7 @@ export type AdsProvider = (typeof ADS_PROVIDERS)[number];
 
 export const ADS_PROVIDER_LABELS: Record<AdsProvider, string> = {
   facebook_ads: 'Facebook Ads',
-  youtube_ads: 'YouTube Ads',
+  youtube_ads: 'Google & YouTube Ads',
   tiktok_ads: 'TikTok Ads',
 };
 
@@ -230,11 +233,12 @@ export type MarketingAdsConnectResult =
 export type MarketingAdsOAuthEvent =
   | {
     ok: true;
+    provider?: AdsProvider;
     workspaceId: string;
     adAccounts: UnifiedAdAccount[];
     scopes: string[];
   }
-  | MarketingAdsFailure;
+  | (MarketingAdsFailure & { provider?: AdsProvider });
 
 export interface MarketingAdsSaveMetaAccountInput {
   id: string;
@@ -248,6 +252,19 @@ export interface MarketingAdsSaveMetaAccountsInput {
 }
 
 export type MarketingAdsSaveMetaAccountsResult =
+  | { ok: true; status: AdsStatusPayload }
+  | MarketingAdsFailure;
+
+export interface MarketingAdsSaveProviderAccountInput {
+  id: string;
+  enabled: boolean;
+}
+
+export interface MarketingAdsSaveProviderAccountsInput {
+  accounts: MarketingAdsSaveProviderAccountInput[];
+}
+
+export type MarketingAdsSaveProviderAccountsResult =
   | { ok: true; status: AdsStatusPayload }
   | MarketingAdsFailure;
 

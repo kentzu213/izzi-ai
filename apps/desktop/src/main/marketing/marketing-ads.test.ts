@@ -250,4 +250,193 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     expect(res.value.campaigns[0]?.originalSpend).toBe(92.84);
     expect(res.value.pages[0]?.originalSpendByCurrency).toEqual({ USD: 92.84 });
   });
+
+  it('supports Google & YouTube Ads and TikTok Ads connect, callback, account validation, provider-prefixed coexistence, and OAuth routing', async () => {
+    const gState = 'ads-google-state-1234567890abcd';
+    const tState = 'ads-tiktok-state-1234567890abcd';
+    const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/google/connect')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          state: gState,
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          authorizeUrl: `https://accounts.google.com/o/oauth2/v2/auth?client_id=cid&state=${gState}`,
+        });
+      }
+      if (url.endsWith('/tiktok/connect')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          state: tState,
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          authorizeUrl: `https://business-api.tiktok.com/portal/auth?app_id=aid&state=${tState}`,
+        });
+      }
+      if (url.endsWith('/google/callback')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          scopes: ['adwords'],
+          adAccounts: [{
+            id: 'gads_1234567890',
+            accountId: '1234567890',
+            provider: 'youtube_ads',
+            name: 'Google Search VN',
+            accountStatus: 1,
+            currency: 'USD',
+            amountSpent: 0,
+            timezoneName: 'Asia/Ho_Chi_Minh',
+            businessName: 'MCC 999',
+            enabled: true,
+            defaultPageId: null,
+            refreshToken: '1//SHOULD-NOT-LEAK',
+          }],
+        });
+      }
+      if (url.endsWith('/tiktok/callback')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          scopes: ['tiktok_ads_read'],
+          adAccounts: [{
+            id: 'tt_1234567890',
+            accountId: '1234567890',
+            provider: 'tiktok_ads',
+            name: 'TikTok Shop VN',
+            accountStatus: 1,
+            currency: 'VND',
+            amountSpent: 0,
+            timezoneName: 'Asia/Ho_Chi_Minh',
+            businessName: 'Shop Co',
+            enabled: true,
+            defaultPageId: null,
+            accessToken: 'TT-SHOULD-NOT-LEAK',
+          }],
+        });
+      }
+      if (url.includes('/overview')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          platform: 'all',
+          accountId: null,
+          pageId: null,
+          syncedAt: '2026-12-02T08:00:00.000Z',
+          cached: false,
+          connectedProviders: ['facebook_ads', 'youtube_ads', 'tiktok_ads'],
+          blended: {
+            spend: 1_000_000, impressions: 10_000, clicks: 200, reach: 5_000, ctr: 2, cpc: 5000, cpm: 100_000,
+            messagingConversations: 10, costPerMessagingConversation: 100_000, crmPhoneLeads: 2,
+            costPerPhoneLead: 500_000, phoneCaptureRate: 20, crmDeposits: 1, costPerDeposit: 1_000_000,
+          },
+          channels: [],
+          // Same numeric accountId across 3 providers must NOT falsely collide (dedup by `id`, not bare `accountId`)
+          accounts: [
+            { id: 'act_1234567890', accountId: '1234567890', provider: 'facebook_ads', name: 'FB', accountStatus: 1, currency: 'VND', amountSpent: 0, timezoneName: null, businessName: null, enabled: true, defaultPageId: null },
+            { id: 'gads_1234567890', accountId: '1234567890', provider: 'youtube_ads', name: 'GG', accountStatus: 1, currency: 'USD', amountSpent: 0, timezoneName: null, businessName: null, enabled: true, defaultPageId: null },
+            { id: 'tt_1234567890', accountId: '1234567890', provider: 'tiktok_ads', name: 'TT', accountStatus: 1, currency: 'VND', amountSpent: 0, timezoneName: null, businessName: null, enabled: true, defaultPageId: null },
+          ],
+          pages: [],
+          campaigns: [],
+          daily: [],
+        });
+      }
+      if (url.endsWith('/google/accounts') || url.endsWith('/tiktok/accounts')) {
+        return json({ success: true, workspaceId: WORKSPACE });
+      }
+      if (url.includes('/status')) {
+        return json({ success: true, workspaceId: WORKSPACE, providers: {}, campaignPageMap: {} });
+      }
+      if ((url.includes('/google?') || url.includes('/tiktok?')) && init?.method === 'DELETE') {
+        return json({ success: true, workspaceId: WORKSPACE, connected: false });
+      }
+      return json({ success: false }, 404);
+    });
+
+    const client = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    // Reject hostile Google authorize URL
+    const evilClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          state: gState,
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          authorizeUrl: `https://evil.example/o/oauth2/v2/auth?state=${gState}`,
+        })) as unknown as typeof fetch,
+      },
+    );
+    expect(await evilClient.startGoogleConnect(WORKSPACE)).toEqual({ ok: false, error: 'invalid-response' });
+
+    // Multi-provider overview preserves same numeric accountId across act_/gads_/tt_
+    const ovRes = await client.getOverview(WORKSPACE, {});
+    expect(ovRes.ok).toBe(true);
+    if (ovRes.ok) {
+      expect(ovRes.value.accounts.map((a) => a.id)).toEqual(['act_1234567890', 'gads_1234567890', 'tt_1234567890']);
+    }
+
+    // Service RBAC + provider-prefixed account ID validation
+    const ownerService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+    });
+    const editorService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'editor' }),
+      currentIdentityId: () => 'u1',
+    });
+
+    expect(await editorService.beginGoogleConnect()).toEqual({ ok: false, error: 'forbidden' });
+    expect(await editorService.beginTikTokConnect()).toEqual({ ok: false, error: 'forbidden' });
+    expect(await ownerService.saveGoogleAccounts({ accounts: [{ id: 'act_1234567890', enabled: true }] }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+    expect(await ownerService.saveTikTokAccounts({ accounts: [{ id: 'gads_1234567890', enabled: true }] }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+    expect((await ownerService.saveGoogleAccounts({ accounts: [{ id: 'gads_1234567890', enabled: false }] })).ok).toBe(true);
+    expect((await ownerService.saveTikTokAccounts({ accounts: [{ id: 'tt_1234567890', enabled: false }] })).ok).toBe(true);
+    expect((await ownerService.disconnectGoogleAds()).ok).toBe(true);
+    expect((await ownerService.disconnectTikTokAds()).ok).toBe(true);
+
+    // OAuth Coordinator routes Google (youtube) & TikTok (auth_code) callbacks with provider tags and blocks cross-provider mismatch
+    const events: unknown[] = [];
+    const coordinator = new MarketingAdsOAuthCoordinator({
+      service: ownerService,
+      openExternal: async () => undefined,
+      notify: (ev) => { events.push(ev); },
+      currentIdentityId: () => 'u1',
+    });
+
+    expect(await coordinator.connect('youtube_ads')).toEqual({ ok: true });
+    expect(
+      coordinator.handleCallbackUrl(`openclaw://marketing/oauth/callback?platform=youtube&state=${gState}&code=google_code_123456`),
+    ).toBe(true);
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]).toMatchObject({ ok: true, provider: 'youtube_ads', scopes: ['adwords'] });
+    expect(JSON.stringify(events[0])).not.toContain('SHOULD-NOT-LEAK');
+
+    expect(await coordinator.connect('tiktok_ads')).toEqual({ ok: true });
+    expect(
+      coordinator.handleCallbackUrl(`openclaw://marketing/oauth/callback?platform=tiktok&state=${tState}&auth_code=tiktok_code_123456`),
+    ).toBe(true);
+    await vi.waitFor(() => expect(events).toHaveLength(2));
+    expect(events[1]).toMatchObject({ ok: true, provider: 'tiktok_ads', scopes: ['tiktok_ads_read'] });
+    expect(JSON.stringify(events[1])).not.toContain('SHOULD-NOT-LEAK');
+
+    // Cross-provider callback mismatch rejected cleanly
+    expect(await coordinator.connect('youtube_ads')).toEqual({ ok: true });
+    expect(
+      coordinator.handleCallbackUrl(`openclaw://marketing/oauth/callback?platform=tiktok&state=${gState}&code=wrong_platform_123`),
+    ).toBe(true);
+    await vi.waitFor(() => expect(events).toHaveLength(3));
+    expect(events[2]).toEqual({ ok: false, error: 'rejected', provider: 'youtube_ads' });
+  });
 });

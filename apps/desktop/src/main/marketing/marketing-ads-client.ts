@@ -25,6 +25,9 @@ import {
   ADS_HEALTH_STATUSES,
   ADS_PROVIDERS,
   ADS_PROVIDER_LABELS,
+  GOOGLE_AD_ACCOUNT_ID_PATTERN,
+  META_AD_ACCOUNT_ID_PATTERN,
+  TIKTOK_AD_ACCOUNT_ID_PATTERN,
   type AdsBlendedKpis,
   type AdsDailyPoint,
   type AdsDatePreset,
@@ -38,6 +41,8 @@ import {
   type MarketingAdsOverviewInput,
   type MarketingAdsSaveMetaAccountInput,
   type MarketingAdsSaveMetaAccountsInput,
+  type MarketingAdsSaveProviderAccountInput,
+  type MarketingAdsSaveProviderAccountsInput,
   type UnifiedAdAccount,
   type UnifiedAdCampaign,
   type UnifiedChannelRollup,
@@ -49,6 +54,8 @@ export const MARKETING_ADS_TIMEOUT_MS = 15_000;
 export const MARKETING_ADS_SYNC_TIMEOUT_MS = 30_000;
 const MAX_AUTHORIZE_URL = 4_096;
 const FACEBOOK_DIALOG_PATH = /^\/(?:v\d{1,3}\.\d{1,2}\/)?dialog\/oauth\/?$/;
+const GOOGLE_DIALOG_PATH = /^\/o\/oauth2\/v2\/auth\/?$/;
+const TIKTOK_DIALOG_PATH = /^\/portal\/auth\/?$/;
 const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 const MAX_ACCOUNTS = 100;
 const MAX_CAMPAIGNS = 2000;
@@ -143,7 +150,7 @@ function parseHealthStatus(value: unknown): AdsHealthStatus | null {
     : null;
 }
 
-function parseAuthorizeUrl(value: unknown, state: string): string | null {
+function parseAuthorizeUrl(provider: AdsProvider, value: unknown, state: string): string | null {
   if (typeof value !== 'string' || value.length > MAX_AUTHORIZE_URL) return null;
   let url: URL;
   try {
@@ -152,8 +159,22 @@ function parseAuthorizeUrl(value: unknown, state: string): string | null {
     return null;
   }
   if (url.protocol !== 'https:' || url.username || url.password) return null;
-  if (url.hostname !== 'www.facebook.com' || !FACEBOOK_DIALOG_PATH.test(url.pathname)) return null;
+  if (provider === 'facebook_ads') {
+    if (url.hostname !== 'www.facebook.com' || !FACEBOOK_DIALOG_PATH.test(url.pathname)) return null;
+  } else if (provider === 'youtube_ads') {
+    if (url.hostname !== 'accounts.google.com' || !GOOGLE_DIALOG_PATH.test(url.pathname)) return null;
+  } else if (provider === 'tiktok_ads') {
+    if (url.hostname !== 'business-api.tiktok.com' || !TIKTOK_DIALOG_PATH.test(url.pathname)) return null;
+  } else {
+    return null;
+  }
   return url.searchParams.get('state') === state ? url.toString() : null;
+}
+
+function matchesProviderAccountId(provider: AdsProvider, id: string): boolean {
+  if (provider === 'facebook_ads') return META_AD_ACCOUNT_ID_PATTERN.test(id);
+  if (provider === 'youtube_ads') return GOOGLE_AD_ACCOUNT_ID_PATTERN.test(id);
+  return TIKTOK_AD_ACCOUNT_ID_PATTERN.test(id);
 }
 
 function parseAdAccount(raw: unknown): UnifiedAdAccount | null {
@@ -176,7 +197,7 @@ function parseAdAccount(raw: unknown): UnifiedAdAccount | null {
       ? item.defaultPageId
       : undefined);
   if (
-    !id || !accountId || !provider || !name || !currency
+    !id || !accountId || !provider || !matchesProviderAccountId(provider, id) || !name || !currency
     || !isFiniteNumber(item.accountStatus) || !isFiniteNumber(item.amountSpent)
     || typeof item.enabled !== 'boolean'
     || timezoneName === undefined || businessName === undefined || defaultPageId === undefined
@@ -204,8 +225,8 @@ function parseAdAccounts(value: unknown): UnifiedAdAccount[] | null {
   const seen = new Set<string>();
   for (const raw of value) {
     const account = parseAdAccount(raw);
-    if (!account || seen.has(account.accountId)) return null;
-    seen.add(account.accountId);
+    if (!account || seen.has(account.id)) return null;
+    seen.add(account.id);
     out.push(account);
   }
   return out;
@@ -668,8 +689,71 @@ export class MarketingAdsClient {
   }
 
   async startMetaConnect(workspaceId: string): Promise<MarketingAdsClientResult<MarketingAdsConnectStart>> {
+    return this.startProviderConnect('facebook_ads', 'meta-connect', '/meta/connect', workspaceId);
+  }
+
+  async completeMetaCallback(
+    workspaceId: string,
+    state: string,
+    code: string,
+  ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
+    return this.completeProviderCallback('meta-callback', '/meta/callback', workspaceId, state, code);
+  }
+
+  async startGoogleConnect(workspaceId: string): Promise<MarketingAdsClientResult<MarketingAdsConnectStart>> {
+    return this.startProviderConnect('youtube_ads', 'google-connect', '/google/connect', workspaceId);
+  }
+
+  async completeGoogleCallback(
+    workspaceId: string,
+    state: string,
+    code: string,
+  ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
+    return this.completeProviderCallback('google-callback', '/google/callback', workspaceId, state, code);
+  }
+
+  async saveGoogleAccounts(
+    workspaceId: string,
+    input: MarketingAdsSaveProviderAccountsInput,
+  ): Promise<MarketingAdsClientResult<AdsStatusPayload>> {
+    return this.saveProviderAccounts('google-accounts', '/google/accounts', workspaceId, input);
+  }
+
+  async disconnectGoogleAds(workspaceId: string): Promise<MarketingAdsClientResult<AdsStatusPayload | null>> {
+    return this.disconnectProviderAds('google-disconnect', '/google', workspaceId);
+  }
+
+  async startTikTokConnect(workspaceId: string): Promise<MarketingAdsClientResult<MarketingAdsConnectStart>> {
+    return this.startProviderConnect('tiktok_ads', 'tiktok-connect', '/tiktok/connect', workspaceId);
+  }
+
+  async completeTikTokCallback(
+    workspaceId: string,
+    state: string,
+    code: string,
+  ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
+    return this.completeProviderCallback('tiktok-callback', '/tiktok/callback', workspaceId, state, code);
+  }
+
+  async saveTikTokAccounts(
+    workspaceId: string,
+    input: MarketingAdsSaveProviderAccountsInput,
+  ): Promise<MarketingAdsClientResult<AdsStatusPayload>> {
+    return this.saveProviderAccounts('tiktok-accounts', '/tiktok/accounts', workspaceId, input);
+  }
+
+  async disconnectTikTokAds(workspaceId: string): Promise<MarketingAdsClientResult<AdsStatusPayload | null>> {
+    return this.disconnectProviderAds('tiktok-disconnect', '/tiktok', workspaceId);
+  }
+
+  private async startProviderConnect(
+    provider: AdsProvider,
+    label: string,
+    path: string,
+    workspaceId: string,
+  ): Promise<MarketingAdsClientResult<MarketingAdsConnectStart>> {
     if (!UUID_PATTERN.test(workspaceId)) return INVALID_REQUEST;
-    const res = await this.request('meta-connect', '/meta/connect', {
+    const res = await this.request(label, path, {
       method: 'POST',
       body: JSON.stringify({ workspaceId }),
     });
@@ -685,7 +769,7 @@ export class MarketingAdsClient {
     ) {
       return INVALID_RESPONSE;
     }
-    const authorizeUrl = parseAuthorizeUrl(envelope.authorizeUrl, envelope.state);
+    const authorizeUrl = parseAuthorizeUrl(provider, envelope.authorizeUrl, envelope.state);
     if (!authorizeUrl) return INVALID_RESPONSE;
     return {
       ok: true,
@@ -698,7 +782,9 @@ export class MarketingAdsClient {
     };
   }
 
-  async completeMetaCallback(
+  private async completeProviderCallback(
+    label: string,
+    path: string,
     workspaceId: string,
     state: string,
     code: string,
@@ -707,8 +793,8 @@ export class MarketingAdsClient {
       return INVALID_REQUEST;
     }
     const res = await this.request(
-      'meta-callback',
-      '/meta/callback',
+      label,
+      path,
       { method: 'POST', body: JSON.stringify({ workspaceId, state, code }) },
       Math.max(this.timeoutMs, MARKETING_ADS_SYNC_TIMEOUT_MS),
     );
@@ -720,6 +806,50 @@ export class MarketingAdsClient {
     const scopes = envelope.scopes === undefined ? [] : parseScopes(envelope.scopes);
     if (!adAccounts || !scopes) return INVALID_RESPONSE;
     return { ok: true, value: { workspaceId, adAccounts, scopes } };
+  }
+
+  private async saveProviderAccounts(
+    label: string,
+    path: string,
+    workspaceId: string,
+    input: MarketingAdsSaveProviderAccountsInput,
+  ): Promise<MarketingAdsClientResult<AdsStatusPayload>> {
+    if (!UUID_PATTERN.test(workspaceId)) return INVALID_REQUEST;
+    const accounts: MarketingAdsSaveProviderAccountInput[] = input.accounts.map((acc) => ({
+      id: acc.id,
+      enabled: acc.enabled,
+    }));
+    const res = await this.request(label, path, {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, accounts }),
+    });
+    if (!res.ok) return res;
+    const parsed = parseStatusPayload(res.body, workspaceId);
+    if (parsed) return { ok: true, value: parsed };
+    const raw = asRecord(res.body);
+    if (raw && raw.success === true && raw.workspaceId === workspaceId) {
+      return this.getStatus(workspaceId);
+    }
+    return INVALID_RESPONSE;
+  }
+
+  private async disconnectProviderAds(
+    label: string,
+    path: string,
+    workspaceId: string,
+  ): Promise<MarketingAdsClientResult<AdsStatusPayload | null>> {
+    if (!UUID_PATTERN.test(workspaceId)) return INVALID_REQUEST;
+    const res = await this.request(label, `${path}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) return res;
+    const parsed = parseStatusPayload(res.body, workspaceId);
+    if (parsed) return { ok: true, value: parsed };
+    const raw = asRecord(res.body);
+    if (raw && raw.success === true && (raw.workspaceId === undefined || raw.workspaceId === workspaceId)) {
+      return { ok: true, value: null };
+    }
+    return INVALID_RESPONSE;
   }
 
   async saveMetaAccounts(

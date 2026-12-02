@@ -1,21 +1,39 @@
 /**
- * Main-process Meta Ads OAuth coordinator. Mirrors `CareFacebookOAuthCoordinator`:
- * keeps pending OAuth states in main only, opens the Facebook dialog, claims matching
+ * Main-process Multi-Platform Ads OAuth coordinator (Meta, Google & YouTube, TikTok).
+ * Mirrors `CareFacebookOAuthCoordinator`: keeps pending OAuth states in main only,
+ * validates per-provider authorize origins, claims matching
  * `openclaw://marketing/oauth/callback` deep links, and buffers/pushes the outcome once.
  *
  * @module main/marketing/marketing-ads-oauth
  */
 import type {
+  AdsProvider,
   MarketingAdsConnectResult,
   MarketingAdsOAuthEvent,
 } from '../../shared/marketing-ads-types';
 import type { MarketingAdsService } from './marketing-ads-service';
 
 export const MARKETING_ADS_PENDING_MAX_MS = 15 * 60_000;
-export const MARKETING_ADS_PENDING_LIMIT = 4;
-const FACEBOOK_DIALOG_ORIGIN = 'https://www.facebook.com/';
+export const MARKETING_ADS_PENDING_LIMIT = 6;
+
+const PROVIDER_DIALOG_ORIGINS: Record<AdsProvider, string> = {
+  facebook_ads: 'https://www.facebook.com/',
+  youtube_ads: 'https://accounts.google.com/',
+  tiktok_ads: 'https://business-api.tiktok.com/',
+};
+
+function matchesCallbackPlatform(provider: AdsProvider, platform: string | null): boolean {
+  if (provider === 'facebook_ads') {
+    return platform === null || platform === 'facebook' || platform === 'meta_ads';
+  }
+  if (provider === 'youtube_ads') {
+    return platform === 'youtube' || platform === 'google_ads' || platform === 'youtube_ads';
+  }
+  return platform === 'tiktok' || platform === 'tiktok_ads';
+}
 
 interface PendingAdsConnect {
+  provider: AdsProvider;
   workspaceId: string;
   identityId: string;
   expiresAtMs: number;
@@ -28,7 +46,13 @@ interface BufferedAdsOutcome {
 }
 
 export interface MarketingAdsOAuthCoordinatorOptions {
-  service: Pick<MarketingAdsService, 'beginMetaConnect' | 'completeMetaConnect'>;
+  service: Pick<MarketingAdsService, 'beginMetaConnect' | 'completeMetaConnect'> &
+    Partial<
+      Pick<
+        MarketingAdsService,
+        'beginGoogleConnect' | 'completeGoogleConnect' | 'beginTikTokConnect' | 'completeTikTokConnect'
+      >
+    >;
   openExternal: (url: string) => Promise<void>;
   notify: (event: MarketingAdsOAuthEvent) => void;
   currentIdentityId: () => string | null;
@@ -44,10 +68,21 @@ export class MarketingAdsOAuthCoordinator {
     this.now = options.now ?? (() => Date.now());
   }
 
-  async connect(): Promise<MarketingAdsConnectResult> {
-    const result = await this.options.service.beginMetaConnect();
+  async connect(provider: AdsProvider = 'facebook_ads'): Promise<MarketingAdsConnectResult> {
+    const result =
+      provider === 'facebook_ads'
+        ? await this.options.service.beginMetaConnect()
+        : provider === 'youtube_ads'
+          ? (this.options.service.beginGoogleConnect
+            ? await this.options.service.beginGoogleConnect()
+            : { ok: false as const, error: 'unsupported' as const })
+          : (this.options.service.beginTikTokConnect
+            ? await this.options.service.beginTikTokConnect()
+            : { ok: false as const, error: 'unsupported' as const });
+
     if (!result.ok) return result;
-    if (!result.authorizeUrl.startsWith(FACEBOOK_DIALOG_ORIGIN)) return { ok: false, error: 'invalid-response' };
+    const expectedOrigin = PROVIDER_DIALOG_ORIGINS[provider];
+    if (!result.authorizeUrl.startsWith(expectedOrigin)) return { ok: false, error: 'invalid-response' };
     this.buffered = null;
 
     const now = this.now();
@@ -55,6 +90,7 @@ export class MarketingAdsOAuthCoordinator {
     const ceiling = now + MARKETING_ADS_PENDING_MAX_MS;
     this.prune(now);
     this.pending.set(result.state, {
+      provider,
       workspaceId: result.workspaceId,
       identityId: result.identityId,
       expiresAtMs: Number.isFinite(backendExpiry) ? Math.min(backendExpiry, ceiling) : ceiling,
@@ -100,7 +136,11 @@ export class MarketingAdsOAuthCoordinator {
     if (!pending) return false;
     this.pending.delete(state);
 
-    const emit = (event: MarketingAdsOAuthEvent) => this.emit(event, pending.identityId);
+    const withProvider = (event: MarketingAdsOAuthEvent): MarketingAdsOAuthEvent =>
+      pending.provider === 'facebook_ads' || event.provider
+        ? event
+        : { ...event, provider: pending.provider };
+    const emit = (event: MarketingAdsOAuthEvent) => this.emit(withProvider(event), pending.identityId);
     if (this.now() >= pending.expiresAtMs) {
       emit({ ok: false, error: 'expired' });
       return true;
@@ -110,14 +150,27 @@ export class MarketingAdsOAuthCoordinator {
       return true;
     }
     const platform = parsed.searchParams.get('platform');
-    if (platform !== null && platform !== 'facebook' && platform !== 'meta_ads') {
+    if (!matchesCallbackPlatform(pending.provider, platform)) {
       emit({ ok: false, error: 'rejected' });
       return true;
     }
-    const code = parsed.searchParams.get('code') ?? '';
-    void this.options.service
-      .completeMetaConnect(state, code, { workspaceId: pending.workspaceId, identityId: pending.identityId })
-      .then(emit, () => emit({ ok: false, error: 'unavailable' }));
+    const code =
+      parsed.searchParams.get('code')
+      ?? (pending.provider === 'tiktok_ads' ? parsed.searchParams.get('auth_code') : null)
+      ?? '';
+    const ctx = { workspaceId: pending.workspaceId, identityId: pending.identityId };
+    const completePromise =
+      pending.provider === 'facebook_ads'
+        ? this.options.service.completeMetaConnect(state, code, ctx)
+        : pending.provider === 'youtube_ads'
+          ? (this.options.service.completeGoogleConnect
+            ? this.options.service.completeGoogleConnect(state, code, ctx)
+            : Promise.resolve({ ok: false as const, error: 'unsupported' as const, provider: 'youtube_ads' as const }))
+          : (this.options.service.completeTikTokConnect
+            ? this.options.service.completeTikTokConnect(state, code, ctx)
+            : Promise.resolve({ ok: false as const, error: 'unsupported' as const, provider: 'tiktok_ads' as const }));
+
+    void completePromise.then(emit, () => emit({ ok: false, error: 'unavailable' }));
     return true;
   }
 

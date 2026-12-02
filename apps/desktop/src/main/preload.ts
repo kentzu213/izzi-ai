@@ -10,6 +10,8 @@ import type {
   MarketingAdsOverviewResult,
   MarketingAdsSaveMetaAccountsInput,
   MarketingAdsSaveMetaAccountsResult,
+  MarketingAdsSaveProviderAccountsInput,
+  MarketingAdsSaveProviderAccountsResult,
   MarketingAdsStatusResult,
 } from '../shared/marketing-ads-types';
 import type {
@@ -823,6 +825,18 @@ const electronAPI = {
       ipcRenderer.invoke('marketingAds:saveMetaAccounts', input),
     disconnectMetaAds: (): Promise<MarketingAdsDisconnectResult> =>
       ipcRenderer.invoke('marketingAds:disconnectMetaAds'),
+    connectGoogleAds: (): Promise<MarketingAdsConnectResult> =>
+      ipcRenderer.invoke('marketingAds:connectGoogleAds'),
+    saveGoogleAccounts: (input: MarketingAdsSaveProviderAccountsInput): Promise<MarketingAdsSaveProviderAccountsResult> =>
+      ipcRenderer.invoke('marketingAds:saveGoogleAccounts', input),
+    disconnectGoogleAds: (): Promise<MarketingAdsDisconnectResult> =>
+      ipcRenderer.invoke('marketingAds:disconnectGoogleAds'),
+    connectTikTokAds: (): Promise<MarketingAdsConnectResult> =>
+      ipcRenderer.invoke('marketingAds:connectTikTokAds'),
+    saveTikTokAccounts: (input: MarketingAdsSaveProviderAccountsInput): Promise<MarketingAdsSaveProviderAccountsResult> =>
+      ipcRenderer.invoke('marketingAds:saveTikTokAccounts', input),
+    disconnectTikTokAds: (): Promise<MarketingAdsDisconnectResult> =>
+      ipcRenderer.invoke('marketingAds:disconnectTikTokAds'),
     getOverview: (input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult> =>
       ipcRenderer.invoke('marketingAds:getOverview', input),
     takeOAuthEvent: (): Promise<MarketingAdsOAuthEvent | null> =>
