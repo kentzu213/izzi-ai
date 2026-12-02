@@ -5,6 +5,7 @@ import {
   buildLocalConceptVector,
   computeRrfScores,
   cosineSimilarity,
+  isLexicalNearDuplicate,
   LOCAL_VECTOR_DIM,
   LOCAL_VECTOR_MODEL,
   SemanticIndex,
@@ -118,6 +119,25 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
       );
       expect(dup?.id).toBe('r1');
       expect(dup!.cosine).toBeGreaterThan(0.9);
+
+      // Numeric changes and negation flips are NEVER collapsed as near-duplicates.
+      expect(isLexicalNearDuplicate('Bảo hành kết cấu gỗ 12 tháng', 'Bảo hành kết cấu gỗ 24 tháng')).toBe(false);
+      expect(isLexicalNearDuplicate('Luôn bọc 3 lớp xốp nổ', 'Luôn bọc 5 lớp xốp nổ')).toBe(false);
+      expect(isLexicalNearDuplicate('Luôn gửi báo giá công khai', 'Không gửi báo giá công khai')).toBe(false);
+    } finally {
+      close();
+    }
+  });
+
+  it('prevents Vietnamese diacritic homograph false positives (nhé/nhẹ, lời/lỗi, tham gia/giá)', () => {
+    const { index, close } = makeIndex();
+    try {
+      const unrelatedDocs = [
+        { id: 'd1', text: 'Trả lời khách về lịch tham gia sự kiện mùa thu' },
+        { id: 'd2', text: 'Ghi chú chăm sóc cây cảnh buổi sáng' },
+      ];
+      expect(index.rankCandidates('giúp mình nhé', unrelatedDocs)).toEqual([]);
+      expect(index.rankCandidates('sửa lỗi crash', unrelatedDocs)).toEqual([]);
     } finally {
       close();
     }

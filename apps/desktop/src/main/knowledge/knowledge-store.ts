@@ -62,6 +62,7 @@ import {
   MIN_SEMANTIC_COSINE,
   SemanticIndex,
   computeRrfScores,
+  isLexicalNearDuplicate,
 } from './semantic-index';
 
 const SCOPE_SET = new Set<string>(KNOWLEDGE_SCOPES);
@@ -943,8 +944,10 @@ export class KnowledgeStore implements SessionCandidateHook {
   }
 
   /**
-   * Batch-promote multiple candidate records inside one transaction, enforcing
+   * Batch-promote multiple `candidate` records inside one transaction, enforcing
    * the exact same authority & secret/PII gates per item. Bounded to 50 IDs.
+   * Skips already-active or non-candidate records (`not-candidate`) so stale UI
+   * lists can never silently downgrade an active record's sensitivity.
    */
   promoteBatch(
     ids: readonly string[],
@@ -958,6 +961,18 @@ export class KnowledgeStore implements SessionCandidateHook {
     const skipped: Array<{ id: string; reason: string }> = [];
     this.db.transaction(() => {
       for (const id of uniqueIds) {
+        const current = this.db.get<{ state: KnowledgeState }>(
+          'SELECT state FROM knowledge_records WHERE id = ?',
+          id,
+        );
+        if (!current) {
+          skipped.push({ id, reason: 'knowledge record not found' });
+          continue;
+        }
+        if (current.state !== 'candidate') {
+          skipped.push({ id, reason: 'not-candidate' });
+          continue;
+        }
         try {
           promoted.push(this.promote({ ...input, id }));
         } catch (err) {
@@ -993,17 +1008,29 @@ export class KnowledgeStore implements SessionCandidateHook {
   }
 
   /**
-   * Auto-retract stale unreviewed `candidate` records older than `maxAgeDays` (default 30d)
-   * with full audit events so the Review Inbox stays clean without deleting history.
+   * Auto-retract stale unreviewed `inference` candidates older than `maxAgeDays` (default 30d)
+   * with full audit events. Preserves user/artifact/test candidates and bails out safely
+   * if any candidate timestamp lies in the future (protects against skewed system clocks).
    */
   pruneStaleCandidates(maxAgeDays = 30, actor = 'system'): { pruned: number; ids: string[] } {
     const days = Math.max(1, Math.min(365, Math.trunc(maxAgeDays)));
-    const cutoffMs = this.nowFn().getTime() - days * DAY_MS;
+    const nowMs = this.nowFn().getTime();
+    const cutoffMs = nowMs - days * DAY_MS;
     const candidates = this.db.all<KnowledgeRow>(
       `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at ASC`,
     );
+    // Clock-skew safety: if any record appears >5 minutes in the future, skip auto-pruning.
+    const futureSkewThreshold = nowMs + 5 * 60 * 1000;
+    if (candidates.some((row) => {
+      const ms = Date.parse(row.created_at);
+      return Number.isFinite(ms) && ms > futureSkewThreshold;
+    })) {
+      return { pruned: 0, ids: [] };
+    }
+
     const staleIds = candidates
       .filter((row) => {
+        if (row.source_type !== 'inference') return false;
         const createdMs = Date.parse(row.created_at);
         return Number.isFinite(createdMs) && createdMs <= cutoffMs;
       })
@@ -1014,7 +1041,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     this.db.transaction(() => {
       for (const id of staleIds) {
         try {
-          this.retract(id, actor, `Auto-pruned stale candidate (> ${days} days unreviewed)`);
+          this.retract(id, actor, `Auto-pruned stale inference candidate (> ${days} days unreviewed)`);
           prunedIds.push(id);
         } catch {
           // Skip individual failures safely.
@@ -1131,6 +1158,8 @@ export class KnowledgeStore implements SessionCandidateHook {
     query?: string;
     limit?: number;
     includeShared?: boolean;
+    /** Increment `knowledge_usage` reinforcement counters (default `true`; renderer previews pass `false`). */
+    recordUsage?: boolean;
   } = {}): KnowledgeRecord[] {
     const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 5), 20));
     const includeShared = opts.includeShared !== false;
@@ -1254,7 +1283,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       chars += sz;
       if (selectedRows.length >= limit) break;
     }
-    if (queryTokens.size > 0 && selectedRows.length > 0) {
+    if (opts.recordUsage !== false && queryTokens.size > 0 && selectedRows.length > 0) {
       this.recordAccess(selectedRows.map((r) => r.id));
     }
     return this.toRecordsBatch(selectedRows, memo);
@@ -1262,9 +1291,10 @@ export class KnowledgeStore implements SessionCandidateHook {
 
   /**
    * Read-only local provisional recall: surfaces up to `limit` (default 2, max 3)
-   * recent high-confidence (`>= 0.70`, `<= 14 days`) non-sensitive `candidate` items
-   * that match the query and do NOT conflict with any active record on the same topic.
-   * Strictly local-only: NEVER marks items active, NEVER eligible for cloud push.
+   * recent high-confidence (`>= 0.70`, `<= 14 days`), non-sensitive, local-only
+   * (`sensitivity = 'local'`, `source_type IN ('inference', 'user')`) `candidate` items
+   * that match the query and do NOT conflict (by topicKey OR semantic similarity >= 0.55)
+   * with any active record in scope. NEVER marks items active, NEVER eligible for cloud push.
    */
   recallProvisional(opts: {
     workspaceId?: string;
@@ -1279,18 +1309,24 @@ export class KnowledgeStore implements SessionCandidateHook {
     const nowMs = this.nowFn().getTime();
     const maxAgeMs = PROVISIONAL_MAX_AGE_DAYS * DAY_MS;
 
-    const activeTopicRows = opts.workspaceId
-      ? this.db.all<{ topic_key: string }>(
-          `SELECT DISTINCT topic_key FROM knowledge_records
+    const activeRows = opts.workspaceId
+      ? this.db.all<KnowledgeRow>(
+          `SELECT * FROM knowledge_records
            WHERE state = 'active' AND (workspace_id = ? OR workspace_id IS NULL)`,
           opts.workspaceId,
         )
-      : this.db.all<{ topic_key: string }>(
-          `SELECT DISTINCT topic_key FROM knowledge_records WHERE state = 'active'`,
+      : this.db.all<KnowledgeRow>(
+          `SELECT * FROM knowledge_records WHERE state = 'active'`,
         );
-    const activeTopics = new Set(activeTopicRows.map((r) => r.topic_key));
+    const activeTopics = new Set(activeRows.map((r) => r.topic_key));
+    const activeDocs = activeRows.map((r) => ({
+      id: r.id,
+      text: `${r.title}\n${r.topic_key}\n${r.summary}`,
+    }));
     const candidates = this.db.all<KnowledgeRow>(
-      `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at DESC, id ASC LIMIT 200`,
+      `SELECT * FROM knowledge_records
+       WHERE state = 'candidate' AND sensitivity = 'local' AND source_type IN ('inference', 'user')
+       ORDER BY created_at DESC, id ASC LIMIT 200`,
     );
 
     const eligible = candidates.filter((row) => {
@@ -1300,13 +1336,28 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (!Number.isFinite(createdMs) || nowMs - createdMs > maxAgeMs) return false;
       if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) return false;
       if (row.scope === 'project' || row.scope === 'task') {
-        return (
-          (!opts.workspaceId || row.workspace_id === opts.workspaceId) &&
-          (row.agent === null || (opts.agent !== undefined && row.agent === opts.agent))
-        );
+        if (
+          (opts.workspaceId && row.workspace_id !== opts.workspaceId) ||
+          (row.agent !== null && (opts.agent === undefined || row.agent !== opts.agent))
+        ) {
+          return false;
+        }
+      } else if (row.scope === 'role') {
+        if (opts.agent === undefined || row.agent !== opts.agent) return false;
+      } else if (row.scope !== 'user' && row.scope !== 'policy-reference') {
+        return false;
       }
-      if (row.scope === 'role') return opts.agent !== undefined && row.agent === opts.agent;
-      return row.scope === 'user' || row.scope === 'policy-reference';
+      // Semantic active-conflict suppression: if an active record already governs this subject
+      // (cosine >= 0.55), do not inject an unreviewed candidate beside it.
+      if (activeDocs.length > 0) {
+        const conflictHits = this.semanticIndex.rankCandidates(
+          `${row.title}\n${row.summary}`,
+          activeDocs,
+          { minCosine: 0.55 },
+        );
+        if (conflictHits.length > 0) return false;
+      }
+      return true;
     });
     if (eligible.length === 0) return [];
 
@@ -1415,22 +1466,37 @@ export class KnowledgeStore implements SessionCandidateHook {
     if (!block.decisions || block.decisions.length === 0) return;
     const topicBase = slugifyTopic(block.featureSpec || block.specsTouched[0] || raw.agentId);
     const workspaceId = raw.workspaceId?.trim() || 'default';
-    // Near-duplicate guard: skip decisions whose folded title OR semantic vector already exists
-    // (including retracted, so an explicitly retracted decision does not reappear as a zombie candidate).
+    // Near-duplicate guard:
+    //  1. Exact folded-title dedupe over `candidate`, `active`, and USER-retracted rows
+    //     (system-pruned rows never permanently block future re-capture).
+    //  2. Title-only lexical near-duplicate guard (numeric + negation sensitive) ONLY over
+    //     `candidate` and `active` rows so distinct decisions in the same turn, updated rules
+    //     ("12 tháng" vs "24 tháng"), or revised rules after retraction are NEVER silently dropped.
     let knownTitles: Set<string>;
-    let existingDocs: Array<{ id: string; text: string }>;
+    let liveTitles: string[];
     try {
-      const rows = this.db.all<{ id: string; title: string; topic_key: string; summary: string }>(
-        `SELECT id, title, topic_key, summary FROM knowledge_records
-         WHERE workspace_id = ? AND state IN ('candidate', 'active', 'retracted')
-         ORDER BY created_at DESC LIMIT 200`,
+      const rows = this.db.all<{ title: string; state: KnowledgeState; retracted_by: string | null }>(
+        `SELECT title, state, retracted_by FROM knowledge_records
+         WHERE workspace_id = ?
+           AND (state IN ('candidate', 'active') OR (state = 'retracted' AND retracted_by = 'user'))
+         ORDER BY created_at DESC LIMIT 500`,
         workspaceId,
       );
       knownTitles = new Set(rows.map((r) => normalizedTitleKey(r.title)));
-      existingDocs = rows.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` }));
+      liveTitles = rows.filter((r) => r.state !== 'retracted').map((r) => r.title);
     } catch {
       return;
     }
+
+    // Security: turns that fetched untrusted external web/browser content stay below the
+    // provisional recall threshold (0.45 < 0.70) so indirect prompt injection cannot enter
+    // future agent prompts without explicit human approval in Review Inbox.
+    const hadExternalContentStep = (raw.steps ?? []).some((s) =>
+      /\b(?:web|fetch|http|https|browser|scrape|curl|search_web|tavily|firecrawl)\b/i.test(
+        `${s.label ?? ''} ${s.detail ?? ''}`,
+      ),
+    );
+    const derivedConfidence = block.outcome === 'success' && !hadExternalContentStep ? 0.75 : 0.45;
 
     for (const decision of block.decisions.slice(0, 3)) {
       const safeDecision = redactSensitiveText(decision).text.trim();
@@ -1438,19 +1504,16 @@ export class KnowledgeStore implements SessionCandidateHook {
       // Skip pure tool-execution log lines; keep genuine decisions/lessons.
       if (/^Tool\s+[A-Za-z0-9._-]+$/i.test(safeDecision)) continue;
 
-      const safeSummary = redactSensitiveText(`${block.summary}\n${safeDecision}`).text.slice(0, 1100);
-      const title = safeDecision.slice(0, 150);
+      const safeSummary = redactSensitiveText(`${block.summary}\n${safeDecision}`).text.slice(0, 1100).trim();
+      const title = safeDecision.slice(0, 150).trim();
       const titleKey = normalizedTitleKey(title);
       if (!titleKey || knownTitles.has(titleKey)) continue;
-      const candidateTopicKey = `${topicBase}:${slugifyTopic(title).slice(0, 32)}`;
-      if (
-        existingDocs.length > 0 &&
-        this.semanticIndex.findNearDuplicate(`${title}\n${candidateTopicKey}\n${safeSummary}`, existingDocs, 0.92)
-      ) {
+      if (liveTitles.some((existingTitle) => isLexicalNearDuplicate(title, existingTitle, 0.92))) {
         continue;
       }
+      const candidateTopicKey = `${topicBase}:${slugifyTopic(title).slice(0, 32)}`;
       try {
-        const created = this.capture({
+        this.capture({
           scope: 'project',
           workspaceId,
           agent: raw.agentId && AGENT_RE.test(raw.agentId) ? raw.agentId : null,
@@ -1464,11 +1527,11 @@ export class KnowledgeStore implements SessionCandidateHook {
           },
           author: raw.agentId || 'desktop-agent',
           evidence: 'derived',
-          confidence: block.outcome === 'success' ? 0.75 : 0.45,
+          confidence: derivedConfidence,
           sensitivity: 'local',
         });
         knownTitles.add(titleKey);
-        existingDocs.push({ id: created.id, text: `${title}\n${candidateTopicKey}\n${safeSummary}` });
+        liveTitles.push(title);
       } catch {
         // Best-effort — validation rejection (e.g. residual PII) safely skips capture.
       }

@@ -647,4 +647,255 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       close();
     }
   });
+
+  it('captures distinct decisions sharing a long summary, updated numeric rules, and post-retraction revisions (P1 repro)', () => {
+    const { store, close } = makeStore();
+    try {
+      const longSummary =
+        'Phiên rà soát toàn bộ quy trình đóng gói, vận chuyển, giao hàng, bảo hành và kiểm soát chất lượng hộp cứng chống sốc cho các đơn hàng đi tỉnh xa trong dịp cao điểm cuối năm, bao gồm đối chiếu biên bản giao nhận với bưu cục, kiểm tra độ dày thùng carton nhiều lớp, hướng dẫn nhân viên kho kiểm tra góc cạnh và ghi nhận phản hồi của khách hàng sau khi nhận kiện hàng thành công.';
+      const raw = {
+        agentId: 'orchestrator',
+        agentName: 'Orchestrator',
+        request: 'r',
+        reply: 'x',
+        startedAt: '2026-11-26T10:00:00Z',
+        finishedAt: '2026-11-26T10:01:00Z',
+        turnId: 'turn-p1-1',
+      };
+
+      // 1. Two distinct decisions in the SAME turn with a >400-char shared summary must BOTH be captured.
+      store.onWorkBlockDistilled(
+        {
+          summary: longSummary,
+          filesTouched: [],
+          specsTouched: ['shipping'],
+          decisions: [
+            'Quy chuẩn đóng gói hộp cứng carton 5 lớp cho đơn đi tỉnh',
+            'Luôn chụp ảnh kiện hàng và mã vận đơn trước khi bàn giao bưu cục',
+          ],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'shipping',
+        },
+        raw,
+      );
+      expect(store.list({ state: 'candidate' })).toHaveLength(2);
+
+      // 2. Updated numeric rule ("12 tháng" vs "24 tháng") must BOTH be captured.
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Cập nhật chính sách bảo hành gỗ',
+          filesTouched: [],
+          specsTouched: ['warranty'],
+          decisions: ['Chính sách bảo hành kết cấu gỗ trong 12 tháng'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'warranty',
+        },
+        { ...raw, turnId: 'turn-p1-2' },
+      );
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Nâng thời hạn bảo hành gỗ mới',
+          filesTouched: [],
+          specsTouched: ['warranty'],
+          decisions: ['Chính sách bảo hành kết cấu gỗ trong 24 tháng'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'warranty',
+        },
+        { ...raw, turnId: 'turn-p1-3' },
+      );
+      expect(
+        store.list({ state: 'candidate' }).filter((r) => r.title.includes('bảo hành kết cấu gỗ')),
+      ).toHaveLength(2);
+
+      // 3. Retracting "bọc 3 lớp" must NOT block later "bọc 5 lớp".
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Đóng gói mẫu cũ',
+          filesTouched: [],
+          specsTouched: ['shipping'],
+          decisions: ['Luôn bọc 3 lớp xốp nổ chống sốc cho bàn thờ'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'shipping',
+        },
+        { ...raw, turnId: 'turn-p1-4' },
+      );
+      const threeLayer = store.list({ state: 'candidate' }).find((r) => r.title.includes('bọc 3 lớp'))!;
+      store.retract(threeLayer.id, 'user', 'quá mỏng');
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Đóng gói mẫu mới',
+          filesTouched: [],
+          specsTouched: ['shipping'],
+          decisions: ['Luôn bọc 5 lớp xốp nổ chống sốc cho bàn thờ'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'shipping',
+        },
+        { ...raw, turnId: 'turn-p1-5' },
+      );
+      expect(store.list({ state: 'candidate' }).some((r) => r.title.includes('bọc 5 lớp'))).toBe(true);
+    } finally {
+      close();
+    }
+  });
+
+  it('hardens provisional recall, startup prune, and promoteBatch against poisoning, clock skew, and sensitivity downgrade (P2-2/3/4/5)', () => {
+    let nowIso = '2026-10-01T10:00:00.000Z';
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db), () => new Date(nowIso));
+
+      // User candidate older than 30d must NEVER be auto-pruned; inference candidate IS pruned.
+      const oldUserCand = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Ghi chú tay của chủ shop',
+        summary: 'Không được tự động xóa ghi chú do người dùng tạo.',
+        topicKey: 'user:manual-note',
+        source: { type: 'user', uri: 'user://manual/1' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+      });
+      const oldInfCand = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Ghi chú suy luận cũ cần dọn',
+        summary: 'Mục suy luận quá 30 ngày.',
+        topicKey: 'inf:old-1',
+        source: { type: 'inference', uri: 'izzi://session/old-inf' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.75,
+      });
+
+      // Clock-skew protection: if a future candidate exists, pruneStaleCandidates bails out.
+      nowIso = '2026-12-01T10:00:00.000Z';
+      const futureCand = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Bản ghi mốc thời gian tương lai',
+        summary: 'Kiểm thử lệch thời gian hệ thống.',
+        topicKey: 'inf:future',
+        source: { type: 'inference', uri: 'izzi://session/future' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.75,
+      });
+      nowIso = '2026-11-20T10:00:00.000Z';
+      expect(store.pruneStaleCandidates(30, 'system').pruned).toBe(0);
+
+      // Once clock is valid, only old inference candidate is pruned (user candidate preserved!).
+      nowIso = '2026-12-02T10:00:00.000Z';
+      const pruned = store.pruneStaleCandidates(30, 'system');
+      expect(pruned.ids).toEqual([oldInfCand.id]);
+      expect(store.get(oldUserCand.id)?.state).toBe('candidate');
+      expect(store.get(futureCand.id)?.state).toBe('candidate');
+
+      // System-pruned decision does NOT block future re-capture of the same decision.
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Lặp lại quyết định sau khi hệ thống dọn bản cũ',
+          filesTouched: [],
+          specsTouched: ['ops'],
+          decisions: ['Ghi chú suy luận cũ cần dọn'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'ops',
+        },
+        {
+          agentId: 'orchestrator',
+          agentName: 'Orchestrator',
+          request: 'r',
+          reply: 'x',
+          startedAt: nowIso,
+          finishedAt: nowIso,
+          turnId: 'turn-recapture',
+        },
+      );
+      expect(store.list({ state: 'candidate' }).some((r) => r.title === 'Ghi chú suy luận cũ cần dọn')).toBe(true);
+
+      // P2-5: promoteBatch must NOT silently downgrade an already-active shareable record.
+      const shareRec = store.promote({
+        id: oldUserCand.id,
+        reviewer: 'user',
+        basis: 'user_approval',
+        sensitivity: 'shareable',
+      });
+      expect(shareRec.sensitivity).toBe('shareable');
+      const batchRes = store.promoteBatch([shareRec.id], {
+        reviewer: 'user',
+        basis: 'user_approval',
+        sensitivity: 'local',
+      });
+      expect(batchRes.promoted).toHaveLength(0);
+      expect(batchRes.skipped).toEqual([{ id: shareRec.id, reason: 'not-candidate' }]);
+      expect(store.get(shareRec.id)?.sensitivity).toBe('shareable');
+
+      // P2-2: turn with external web_fetch step gets confidence 0.45 (< 0.70) so never enters provisional recall.
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Tra cứu web về đóng gói hộp cứng',
+          filesTouched: [],
+          specsTouched: ['shipping'],
+          decisions: ['Quy tắc lấy từ trang web ngoài về đóng gói hộp cứng'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'shipping',
+        },
+        {
+          agentId: 'orchestrator',
+          agentName: 'Orchestrator',
+          request: 'r',
+          reply: 'x',
+          steps: [{ label: 'web_fetch', status: 'done', detail: 'https://example.com' }],
+          startedAt: nowIso,
+          finishedAt: nowIso,
+          turnId: 'turn-web',
+        },
+      );
+      const webCand = store.list({ state: 'candidate' }).find((r) => r.title.includes('trang web ngoài'))!;
+      expect(webCand.confidence).toBe(0.45);
+      expect(store.recallProvisional({ workspaceId: 'shop-1', query: 'đóng gói hộp cứng' })).toEqual([]);
+
+      // P2-3: provisional candidate semantically colliding with an active record on a DIFFERENT topicKey is suppressed.
+      const activePack = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'procedure',
+        title: 'Quy chuẩn đóng gói hộp cứng chống sốc đi tỉnh',
+        summary: 'Luôn dùng carton 5 lớp và xốp nổ khi giao hàng.',
+        topicKey: 'ops:packaging-v1',
+        source: { type: 'user', uri: 'user://ops/pack-v1' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'local',
+      });
+      store.promote({ id: activePack.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+      store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Quy chuẩn đóng gói hộp cứng chống sốc mới đề xuất',
+        summary: 'Chỉ cần carton 2 lớp mỏng hơn để tiết kiệm khi giao hàng.',
+        topicKey: 'shipping:different-distilled-slug',
+        source: { type: 'inference', uri: 'izzi://session/conflict-cand' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.85,
+        sensitivity: 'local',
+      });
+      expect(store.recallProvisional({ workspaceId: 'shop-1', query: 'đóng gói hộp cứng chống sốc' })).toEqual([]);
+    } finally {
+      close();
+    }
+  });
 });

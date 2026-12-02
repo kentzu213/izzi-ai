@@ -167,8 +167,11 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     expect(pruneStaleSpy).not.toHaveBeenCalled();
     expect(renewReviewSpy).not.toHaveBeenCalled();
 
-    // Trusted renderer batch-promote defaults to local and forces reviewer: 'user'.
-    const promoted = await handlers.get('knowledge:promoteBatch')!(trusted, { ids: ['kn-1'] });
+    // Trusted renderer batch-promote ALWAYS enforces local-only and forces reviewer: 'user' (even if 'shareable' requested).
+    const promoted = await handlers.get('knowledge:promoteBatch')!(trusted, {
+      ids: ['kn-1'],
+      sensitivity: 'shareable',
+    });
     expect(promoted).toMatchObject({ ok: true });
     expect(promoteBatchSpy).toHaveBeenCalledWith(['kn-1'], {
       reviewer: 'user',

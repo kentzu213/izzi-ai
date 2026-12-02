@@ -278,6 +278,9 @@ describe('EpisodicStore — search', () => {
     expect(semanticHits).toHaveLength(1);
     expect(semanticHits[0].title).toContain('đóng gói hộp cứng');
     expect(store.search('công thức nấu phở bò')).toEqual([]);
+    // Diacritic-safe NFC concept check: "nhé" != "nhẹ", and "Trả lời:" template must NOT trigger "lỗi" (errors).
+    expect(store.search('giúp mình nhé')).toEqual([]);
+    expect(store.search('sửa lỗi')).toEqual([]);
   });
 });
 

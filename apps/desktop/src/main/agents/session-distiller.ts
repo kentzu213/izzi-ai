@@ -173,6 +173,8 @@ interface RecallCacheEntry {
 export interface RecallExtraSources {
   graphSearcher?: () => GraphSearcher | null | undefined;
   agentMemoryReader?: () => AgentMemoryReader | null | undefined;
+  /** Optional opt-out switch for local provisional candidate recall (defaults to enabled). */
+  provisionalEnabled?: () => boolean;
 }
 
 /**
@@ -249,8 +251,11 @@ export class AgentRecallContextProvider {
       : [];
 
     // 1a. High-confidence local-only provisional candidates (explicitly labeled, never shareable).
+    const provisionalAllowed = this.extraSources?.provisionalEnabled
+      ? this.extraSources.provisionalEnabled()
+      : true;
     const provisionalRecords =
-      this.localKnowledge?.recallProvisional && effectiveQuery
+      provisionalAllowed && this.localKnowledge?.recallProvisional && effectiveQuery
         ? (() => {
             try {
               return this.localKnowledge.recallProvisional!({

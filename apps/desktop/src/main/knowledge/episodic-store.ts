@@ -216,10 +216,15 @@ function tokenMatches(tokens: ReadonlySet<string>, queryToken: string): boolean 
   return false;
 }
 
+/** Strip turn-formatting labels (`Yêu cầu:` / `Trả lời:`) before indexing/scoring so `Trả lời:` never folds into `lỗi`. */
+function stripTurnTemplateLabels(text: string): string {
+  return String(text ?? '').replace(/^\s*(?:Yêu cầu|Trả lời)\s*:\s*/gmu, '');
+}
+
 /** Diacritic-folded overlap score: title 2.0, detail 1.0, agent/kind 0.5 per query token. */
 function foldedScore(row: ObservationRow, queryTokens: readonly string[]): number {
   const title = new Set(recallFoldedTokens(row.title));
-  const detail = new Set(recallFoldedTokens(row.detail));
+  const detail = new Set(recallFoldedTokens(stripTurnTemplateLabels(row.detail)));
   const meta = new Set(recallFoldedTokens(`${row.agent_id} ${row.kind}`));
   let score = 0;
   for (const qt of queryTokens) {
@@ -344,7 +349,7 @@ export class EpisodicStore {
           `INSERT INTO agent_observations_fts(obs_id, title, detail, agent_id, kind) VALUES (?, ?, ?, ?, ?)`,
           id,
           draft.title,
-          draft.detail,
+          stripTurnTemplateLabels(draft.detail),
           agentId,
           draft.kind,
         );
@@ -432,13 +437,19 @@ export class EpisodicStore {
 
     const queryVec = buildLocalConceptVector(query);
     const hasSemanticSignal = queryVec.some((v) => v !== 0);
+    // Bound semantic fallback to FTS hits + the 200 most recent rows so search stays sub-15ms.
+    const semanticEligibleIds = new Set<string>(recentRows.slice(0, 200).map((r) => r.id));
 
     return [...candidates.values()]
       .map(({ row, ftsHit }) => {
         const folded = foldedScore(row, queryTokens);
-        const sem = hasSemanticSignal
-          ? cosineSimilarity(queryVec, buildLocalConceptVector(`${row.title}\n${row.detail}`))
-          : 0;
+        const sem =
+          hasSemanticSignal && (ftsHit || semanticEligibleIds.has(row.id))
+            ? cosineSimilarity(
+                queryVec,
+                buildLocalConceptVector(`${row.title}\n${stripTurnTemplateLabels(row.detail)}`),
+              )
+            : 0;
         const semHit = sem >= 0.34;
         const semBonus = semHit ? sem * 3.2 : 0;
         return {

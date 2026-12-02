@@ -3,18 +3,21 @@
  * & Reciprocal Rank Fusion (RRF) for `KnowledgeStore` and `EpisodicStore`.
  *
  * Architecture:
- *  - Tier A (always-on, 0ms, 100% offline, zero native deps): deterministic
- *    256-dim L2-normalized Float32 vector combining:
- *      1. Bilingual Vietnamese/English semantic concept clusters (bridges
- *         paraphrased queries with zero exact token overlap, e.g.
- *         "khách sợ hàng vỡ khi ship" ↔ "Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc").
- *      2. Vietnamese diacritic-folded word unigrams + bigrams.
- *      3. Character 3-grams for morphological/typo resilience.
+ *  - Tier A (always-on, <1ms, 100% offline, zero native deps): deterministic
+ *    256-dim L2-normalized Float32 vector using two independently normalized
+ *    orthogonal subspaces:
+ *      1. `[0..63]`  : Orthogonal bilingual Vietnamese/English concept clusters.
+ *         Ambiguous short Vietnamese words match strictly on diacritic-preserved
+ *         NFC text (`vỡ`, `giá`, `lỗi`, `hỏng`, `chậm`, `nhẹ`) so `Trả lời:`
+ *         never trips `lỗi` and `nhé` never trips `nhẹ`; unambiguous multi-word
+ *         compounds & English terms match on diacritic-folded text.
+ *      2. `[64..255]`: Hashed diacritic-folded unigrams, bigrams & char 3-grams.
  *  - Tier B (optional online upgrade): cached neural embeddings stored in
- *    `knowledge_embeddings` (`WorkDb` SQLite BLOB), keyed by content SHA-256 so
- *    unchanged records are never re-embedded. Automatically falls back to Tier A
- *    whenever offline or unconfigured.
- *  - Security: never embeds raw secrets/PII; callers pass redacted/gated text only.
+ *    `knowledge_embeddings` (`WorkDb` SQLite BLOB), keyed by `(record_id, model)`
+ *    and validated by content SHA-256. Falls back to Tier A when offline.
+ *  - Near-duplicate guard: `isLexicalNearDuplicate()` uses a lexical-only vector
+ *    plus exact numeric-token & negation-polarity matching so updated rules
+ *    ("12 tháng" vs "24 tháng") or negated rules never falsely collapse.
  *
  * @module main/knowledge/semantic-index
  */
@@ -24,117 +27,169 @@ import type { WorkDb } from '../work/work-sqlite';
 import { foldRecallText, recallFoldedTokens, recallQueryTokens } from '../../shared/memory-loop-types';
 
 export const LOCAL_VECTOR_DIM = 256;
-export const LOCAL_VECTOR_MODEL = 'local-concept-v2';
+export const LOCAL_VECTOR_MODEL = 'local-concept-v3';
 /** Minimum cosine similarity for a purely semantic (zero lexical overlap) match. */
 export const MIN_SEMANTIC_COSINE = 0.28;
 /** RRF smoothing constant (standard Cormack et al. k = 60). */
 export const RRF_K = 60;
+
 const CONCEPT_SUBSPACE_DIM = 64;
 const LEXICAL_SUBSPACE_START = CONCEPT_SUBSPACE_DIM;
 const LEXICAL_SUBSPACE_LEN = LOCAL_VECTOR_DIM - CONCEPT_SUBSPACE_DIM;
 const CONCEPT_WEIGHT = Math.sqrt(0.62);
 const LEXICAL_WEIGHT = Math.sqrt(0.38);
+const SQL_IN_CHUNK_SIZE = 400;
+
+interface ConceptCluster {
+  /** Unambiguous multi-word diacritic-folded Vietnamese phrases & English terms. */
+  readonly folded: readonly string[];
+  /** Diacritic-sensitive NFC Vietnamese terms (prevents homograph collisions like lời/lỗi, nhé/nhẹ, gia/giá). */
+  readonly nfc?: readonly string[];
+}
 
 /**
- * Curated bilingual (Vietnamese diacritic-folded + English) semantic concept clusters.
- * Phrases/terms within the same cluster project onto shared concept axes so paraphrased
- * domain queries retrieve relevant knowledge even with zero shared surface words.
+ * Curated bilingual (Vietnamese NFC + folded compounds + English) semantic concept clusters.
+ * Each cluster owns a dedicated orthogonal axis in `[0..63]` (zero cross-cluster collisions).
  */
-const CONCEPT_CLUSTERS: ReadonlyArray<readonly string[]> = [
+const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
   // Packaging, fragile handling, shipping & logistics
-  [
-    'dong goi', 'hop cung', 'xop no', 'chong soc', 'vo hang', 'be vo', 'hang de vo', 'vo',
-    'van chuyen', 'giao hang', 'ship', 'van don', 'buu cuc', 'carton', 'thung', 'boc hang',
-    'packaging', 'fragile', 'bubble wrap', 'shipping', 'delivery', 'logistics', 'parcel',
-  ],
+  {
+    folded: [
+      'dong goi', 'hop cung', 'xop no', 'chong soc', 'vo hang', 'be vo', 'hang de vo',
+      'van chuyen', 'giao hang', 'ship', 'van don', 'buu cuc', 'carton', 'thung', 'boc hang',
+      'packaging', 'fragile', 'bubble wrap', 'shipping', 'delivery', 'logistics', 'parcel',
+    ],
+    nfc: ['vỡ', 'vỡ hàng', 'bể vỡ', 'dễ vỡ', 'hộp cứng', 'xốp nổ', 'chống sốc'],
+  },
   // Pricing, discount, margin & quoting
-  [
-    'gia', 'bang gia', 'dinh gia', 'bao gia', 'chiet khau', 'uu dai', 'giam gia', 'khuyen mai',
-    'loi nhuan', 'bien loi nhuan', 'gia von', 'cogs', 'chi phi', 'voucher', 'combo',
-    'price', 'pricing', 'discount', 'margin', 'quote', 'cost', 'profit', 'promotion',
-  ],
+  {
+    folded: [
+      'bang gia', 'dinh gia', 'bao gia', 'chiet khau', 'uu dai', 'giam gia', 'khuyen mai',
+      'loi nhuan', 'bien loi nhuan', 'gia von', 'cogs', 'chi phi', 'voucher', 'combo', 'gia ban',
+      'price', 'pricing', 'discount', 'margin', 'quote', 'cost', 'profit', 'promotion',
+    ],
+    nfc: ['giá', 'giá bán', 'giá vốn', 'báo giá', 'giảm giá'],
+  },
   // Customer care, CRM, lead follow-up & closing
-  [
-    'khach', 'khach hang', 'tu van', 'cham soc', 'chot don', 'lead', 'crm', 'inbox', 'tin nhan',
-    'phan hoi', 'ho tro', 'khieu nai', 'tu choi', 'chuyen doi', 'ban hang', 'saler',
-    'customer', 'care', 'support', 'sales', 'closing', 'conversion', 'follow up',
-  ],
+  {
+    folded: [
+      'khach hang', 'tu van', 'cham soc', 'chot don', 'lead', 'crm', 'inbox', 'tin nhan',
+      'phan hoi', 'ho tro', 'khieu nai', 'tu choi', 'chuyen doi', 'ban hang', 'saler',
+      'customer', 'care', 'support', 'sales', 'closing', 'conversion', 'follow up',
+    ],
+  },
   // Marketing, paid ads, ROAS & audience targeting
-  [
-    'quang cao', 'ads', 'facebook', 'meta', 'tiktok', 'chien dich', 'roas', 'cpm', 'ctr', 'cpc',
-    'ngan sach', 'tiep thi', 'marketing', 'campaign', 'budget', 'targeting', 'pixel', 'funnel',
-  ],
+  {
+    folded: [
+      'quang cao', 'ads', 'facebook', 'meta', 'tiktok', 'chien dich', 'roas', 'cpm', 'ctr', 'cpc',
+      'ngan sach', 'tiep thi', 'marketing', 'campaign', 'budget', 'targeting', 'pixel', 'funnel',
+    ],
+  },
   // Content, video, script, voice & copywriting
-  [
-    'noi dung', 'content', 'kich ban', 'video', 'bai viet', 'livestream', 'voice', 'giong doc',
-    'tts', 'long tieng', 'hook', 'caption', 'tieu de', 'seo', 'copywriting', 'script',
-  ],
+  {
+    folded: [
+      'noi dung', 'content', 'kich ban', 'video', 'bai viet', 'livestream', 'voice', 'giong doc',
+      'tts', 'long tieng', 'hook', 'caption', 'tieu de', 'seo', 'copywriting', 'script',
+    ],
+  },
   // Auth, security, credentials & PII protection
-  [
-    'bao mat', 'bi mat', 'mat khau', 'dang nhap', 'quyen', 'xac thuc', 'token', 'jwt', 'api key',
-    'secret', 'pii', 'auth', 'oauth', 'security', 'permission', 'redact', 'leak', 'lo thong tin',
-  ],
+  {
+    folded: [
+      'bao mat', 'bi mat', 'mat khau', 'dang nhap', 'xac thuc', 'token', 'jwt', 'api key',
+      'secret', 'pii', 'auth', 'oauth', 'security', 'permission', 'redact', 'leak', 'lo thong tin',
+    ],
+  },
   // Obsidian vault, MyGraph, wikilinks & 2-way sync
-  [
-    'dong bo', 'sync', 'vault', 'obsidian', 'mygraph', 'do thi', 'wikilink', 'markdown',
-    'manifest', 'xung dot', 'conflict', 'offline', 'local-first', 'graph', 'ghi chu', 'note',
-  ],
+  {
+    folded: [
+      'dong bo', 'sync', 'vault', 'obsidian', 'mygraph', 'do thi', 'wikilink', 'markdown',
+      'manifest', 'xung dot', 'conflict', 'offline', 'local-first', 'graph', 'ghi chu', 'note',
+    ],
+  },
   // Memory, recall, context, insights & procedures
-  [
-    'bo nho', 'tri thuc', 'truy hoi', 'ngu canh', 'bai hoc', 'quy trinh', 'duyet', 'hop duyet',
-    'memory', 'recall', 'knowledge', 'context', 'insight', 'procedure', 'episodic', 'semantic', 'fts5',
-  ],
+  {
+    folded: [
+      'bo nho', 'tri thuc', 'truy hoi', 'ngu canh', 'bai hoc', 'quy trinh', 'hop duyet',
+      'memory', 'recall', 'knowledge', 'context', 'insight', 'procedure', 'episodic', 'semantic', 'fts5',
+    ],
+  },
   // Database, SQLite, PostgreSQL, Supabase & migrations
-  [
-    'co so du lieu', 'sqlite', 'postgres', 'postgresql', 'supabase', 'database', 'schema',
-    'migration', 'index', 'wal', 'query', 'sql', 'table', 'trigger', 'transaction',
-  ],
+  {
+    folded: [
+      'co so du lieu', 'sqlite', 'postgres', 'postgresql', 'supabase', 'database', 'schema',
+      'migration', 'index', 'wal', 'query', 'sql', 'table', 'trigger', 'transaction',
+    ],
+  },
   // Build, TypeScript, test, CI/CD & release
-  [
-    'kiem thu', 'test', 'vitest', 'build', 'tsc', 'typescript', 'vite', 'release', 'deploy',
-    'ci', 'github', 'installer', 'updater', 'beta', 'rollback', 'dong goi app', 'phat hanh',
-  ],
+  {
+    folded: [
+      'kiem thu', 'test', 'vitest', 'build', 'tsc', 'typescript', 'vite', 'release', 'deploy',
+      'github', 'installer', 'updater', 'beta', 'rollback', 'dong goi app', 'phat hanh',
+    ],
+  },
   // Errors, bugs, debugging & incident recovery
-  [
-    'loi', 'su co', 'khac phuc', 'sua loi', 'crash', 'timeout', 'retry', 'debug', 'error',
-    'bug', 'incident', 'fix', 'fallback', 'fail-closed', 'hong', 'that bai',
-  ],
+  {
+    folded: [
+      'su co', 'khac phuc', 'sua loi', 'gap loi', 'bao loi', 'crash', 'timeout', 'retry', 'debug',
+      'error', 'bug', 'incident', 'fix', 'fallback', 'fail-closed', 'that bai', 'bi hong',
+    ],
+    nfc: ['lỗi', 'hỏng', 'sự cố', 'sửa lỗi'],
+  },
   // Performance, caching, latency & egress optimization
-  [
-    'hieu nang', 'toc do', 'cache', 'etag', 'egress', 'toi uu', 'cham', 'lag', 'latency',
-    'performance', 'optimize', 'lru', 'ttl', 'nhanh', 'nhe', 'bang thong',
-  ],
+  {
+    folded: [
+      'hieu nang', 'toc do', 'cache', 'etag', 'egress', 'toi uu', 'chay cham', 'lag', 'latency',
+      'performance', 'optimize', 'lru', 'ttl', 'bang thong', 'nhe hon',
+    ],
+    nfc: ['chậm', 'hiệu năng', 'tốc độ', 'tối ưu'],
+  },
   // Billing, payment, quota, credits & plans
-  [
-    'thanh toan', 'nap tien', 'goi cuoc', 'han muc', 'so du', 'hoa don', 'chuyen khoan', 'vietqr',
-    'billing', 'quota', 'payment', 'credit', 'plan', 'balance', 'subscription', 'invoice',
-  ],
+  {
+    folded: [
+      'thanh toan', 'nap tien', 'goi cuoc', 'han muc', 'so du', 'hoa don', 'chuyen khoan', 'vietqr',
+      'billing', 'quota', 'payment', 'credit', 'plan', 'balance', 'subscription', 'invoice',
+    ],
+  },
   // UI, UX, design, layout, visual & accessibility
-  [
-    'giao dien', 'thiet ke', 'mau sac', 'bo cuc', 'nut', 'modal', 'drawer', 'mobile', 'desktop',
-    'ui', 'ux', 'design', 'css', 'layout', 'theme', 'responsive', 'accessibility', 'canvas',
-  ],
+  {
+    folded: [
+      'giao dien', 'thiet ke', 'mau sac', 'bo cuc', 'modal', 'drawer', 'mobile', 'desktop',
+      'design', 'css', 'layout', 'theme', 'responsive', 'accessibility', 'canvas',
+    ],
+  },
   // AI Agents, tools, prompts, routing & orchestration
-  [
-    'agent', 'cong cu', 'tool', 'hermes', 'socrates', 'orchestrator', 'prompt', 'llm', 'model',
-    'streaming', 'routing', 'smartrouter', 'claude', 'codex', 'gemini', 'mcp',
-  ],
+  {
+    folded: [
+      'agent', 'cong cu', 'tool', 'hermes', 'socrates', 'orchestrator', 'prompt', 'llm', 'model',
+      'streaming', 'routing', 'smartrouter', 'claude', 'codex', 'gemini', 'mcp',
+    ],
+  },
   // Warranty, returns, refunds & store policies
-  [
-    'bao hanh', 'doi tra', 'hoan tien', 'chinh sach', 'quy dinh', 'cam ket', 'boi thuong',
-    'warranty', 'refund', 'return', 'policy', 'terms', 'guarantee',
-  ],
+  {
+    folded: [
+      'bao hanh', 'doi tra', 'hoan tien', 'chinh sach', 'quy dinh', 'cam ket', 'boi thuong',
+      'warranty', 'refund', 'return', 'policy', 'terms', 'guarantee',
+    ],
+  },
   // Inventory, warehouse, SKU & order management
-  [
-    'ton kho', 'kho hang', 'nhap hang', 'don hang', 'ma san pham', 'sku', 'pos', 'pancake',
-    'inventory', 'stock', 'order', 'warehouse', 'san pham', 'product',
-  ],
+  {
+    folded: [
+      'ton kho', 'kho hang', 'nhap hang', 'don hang', 'ma san pham', 'sku', 'pos', 'pancake',
+      'inventory', 'stock', 'order', 'warehouse', 'san pham', 'product',
+    ],
+  },
   // Scheduling, cron, background automation & tray
-  [
-    'lich', 'hen gio', 'tu dong', 'dinh ky', 'cron', 'schedule', 'automation', 'watchdog',
-    'background', 'tray', 'chay ngam', 'tu dong hoa',
-  ],
+  {
+    folded: [
+      'len lich', 'hen gio', 'tu dong', 'dinh ky', 'cron', 'schedule', 'automation', 'watchdog',
+      'background', 'tray', 'chay ngam', 'tu dong hoa',
+    ],
+  },
 ];
+
+/** Negation tokens detected on raw NFC + folded text BEFORE stopword stripping. */
+const NEGATION_RE =
+  /(?:^|[^\p{L}\p{N}])(?:không|khong|chưa|chua|đừng|dung|cấm|cam|tránh|tranh|never|no|not|don't|dont|cannot|can't|avoid)(?=$|[^\p{L}\p{N}])/iu;
 
 /** Deterministic 32-bit FNV-1a hash (fast, pure, zero external deps). */
 function fnv1a(str: string, seed = 0x811c9dc5): number {
@@ -192,32 +247,50 @@ export function l2Normalize(vec: Float32Array): Float32Array {
   return vec;
 }
 
+/** Normalize NFC lowercase text padded with spaces so Unicode token boundaries stay exact. */
+function paddedNfcLower(raw: string): string {
+  const cleaned = String(raw ?? '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? ` ${cleaned} ` : '';
+}
+
 /**
  * Build a deterministic 256-dim L2-normalized semantic vector for Vietnamese/English text.
  * Uses two independently normalized orthogonal subspaces:
- *  - `[0..63]`  : orthogonal bilingual concept clusters (invariant to document length, zero cross-cluster collision).
+ *  - `[0..63]`  : orthogonal bilingual concept clusters (diacritic-safe NFC + folded compounds).
  *  - `[64..255]`: hashed Vietnamese/English unigrams, bigrams, and character 3-grams.
  * Pure, <0.2ms per call, 100% offline.
  */
 export function buildLocalConceptVector(raw: string): Float32Array {
   const vec = new Float32Array(LOCAL_VECTOR_DIM);
-  const folded = foldRecallText(String(raw ?? '')).replace(/[^a-z0-9\s_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const rawStr = String(raw ?? '');
+  const folded = foldRecallText(rawStr).replace(/[^a-z0-9\s_-]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!folded) return vec;
 
-  const padded = ` ${folded} `;
+  const paddedFolded = ` ${folded} `;
+  const paddedNfc = paddedNfcLower(rawStr);
   const tokens = recallQueryTokens(folded);
   const fallbackTokens = tokens.length > 0 ? tokens : recallFoldedTokens(folded);
 
   // 1. Orthogonal bilingual concept subspace [0..63] (captures paraphrases with zero shared words).
   let hasConcept = false;
   for (let cid = 0; cid < CONCEPT_CLUSTERS.length && cid < CONCEPT_SUBSPACE_DIM; cid += 1) {
-    const terms = CONCEPT_CLUSTERS[cid];
+    const cluster = CONCEPT_CLUSTERS[cid];
     let hits = 0;
-    for (const term of terms) {
-      if (term.includes(' ')) {
-        if (padded.includes(` ${term} `)) hits += 2;
-      } else if (padded.includes(` ${term} `)) {
-        hits += 1;
+    for (const term of cluster.folded) {
+      if (paddedFolded.includes(` ${term} `)) {
+        hits += term.includes(' ') ? 2 : 1;
+      }
+    }
+    if (cluster.nfc && paddedNfc) {
+      for (const term of cluster.nfc) {
+        if (paddedNfc.includes(` ${term} `)) {
+          hits += term.includes(' ') ? 2 : 1;
+        }
       }
     }
     if (hits > 0) {
@@ -254,6 +327,52 @@ export function buildLocalConceptVector(raw: string): Float32Array {
   }
 
   return vec;
+}
+
+/**
+ * Lexical-only vector (zero concept subspace) for high-precision duplicate detection.
+ * Includes ALL folded tokens (including digits/negation) so "12 tháng" vs "24 tháng"
+ * or distinct rules in the same concept cluster are never conflated.
+ */
+export function buildLexicalOnlyVector(raw: string): Float32Array {
+  const vec = new Float32Array(LEXICAL_SUBSPACE_LEN);
+  const folded = foldRecallText(String(raw ?? '')).replace(/[^a-z0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!folded) return vec;
+  const tokens = folded.split(' ').filter((t) => t.length > 0).slice(0, 80);
+  for (const tok of tokens) {
+    projectFeatureInSlice(vec, 0, LEXICAL_SUBSPACE_LEN, `tok:${tok}`, 1.4);
+    if (tok.length >= 4 && tok.length <= 24) {
+      for (let i = 0; i <= tok.length - 3; i += 1) {
+        projectFeatureInSlice(vec, 0, LEXICAL_SUBSPACE_LEN, `tri:${tok.slice(i, i + 3)}`, 0.2);
+      }
+    }
+  }
+  for (let i = 0; i + 1 < tokens.length && i < 64; i += 1) {
+    projectFeatureInSlice(vec, 0, LEXICAL_SUBSPACE_LEN, `bi:${tokens[i]}_${tokens[i + 1]}`, 1.6);
+  }
+  return l2Normalize(vec);
+}
+
+function extractNumericSignature(raw: string): string {
+  const matches = String(raw ?? '').match(/\d+(?:[.,]\d+)?/g);
+  return matches ? matches.map((n) => n.replace(',', '.')).join('|') : '';
+}
+
+function hasNegationCue(raw: string): boolean {
+  return NEGATION_RE.test(String(raw ?? '').normalize('NFC'));
+}
+
+/**
+ * High-precision near-duplicate check for short decision titles:
+ * requires lexical-only cosine >= `threshold`, identical numeric tokens,
+ * and identical negation polarity.
+ */
+export function isLexicalNearDuplicate(textA: string, textB: string, threshold = 0.92): boolean {
+  if (extractNumericSignature(textA) !== extractNumericSignature(textB)) return false;
+  if (hasNegationCue(textA) !== hasNegationCue(textB)) return false;
+  const vecA = buildLexicalOnlyVector(textA);
+  const vecB = buildLexicalOnlyVector(textB);
+  return cosineSimilarity(vecA, vecB) >= threshold;
 }
 
 /** Cosine similarity between two unit-normalized Float32Arrays (clamped to [-1, 1]). */
@@ -343,7 +462,7 @@ export class SemanticIndex {
     ensureSemanticIndexSchema(this.db);
   }
 
-  /** Synchronously upsert the offline `local-concept-v1` vector for a record (skips if hash unchanged). */
+  /** Synchronously upsert the offline `local-concept-v3` vector for a record (skips if hash unchanged). */
   upsertLocal(recordId: string, text: string): Float32Array {
     const hash = contentSha256(text);
     const existing = this.db.get<EmbeddingRow>(
@@ -379,7 +498,13 @@ export class SemanticIndex {
 
   /** Optional online upgrade: persist a precomputed neural embedding vector (e.g. text-embedding-3-small). */
   upsertExternal(recordId: string, model: string, rawVector: readonly number[], text: string): boolean {
-    if (!model || model === LOCAL_VECTOR_MODEL || !Array.isArray(rawVector) || rawVector.length < 16 || rawVector.length > 4096) {
+    if (
+      !model ||
+      model === LOCAL_VECTOR_MODEL ||
+      !Array.isArray(rawVector) ||
+      rawVector.length < 16 ||
+      rawVector.length > 4096
+    ) {
       return false;
     }
     const vec = new Float32Array(rawVector.length);
@@ -410,9 +535,49 @@ export class SemanticIndex {
     return true;
   }
 
+  /** Fetch cached vectors strictly for the requested `ids` (chunked `IN (...)`, bounded read). */
+  private loadEmbeddingsForIds(
+    ids: readonly string[],
+    extModel?: string,
+  ): {
+    localById: Map<string, { vec: Float32Array; hash: string }>;
+    extById: Map<string, { vec: Float32Array; hash: string }>;
+  } {
+    const localById = new Map<string, { vec: Float32Array; hash: string }>();
+    const extById = new Map<string, { vec: Float32Array; hash: string }>();
+    const uniqueIds = Array.from(new Set(ids));
+    for (let i = 0; i < uniqueIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = extModel
+        ? this.db.all<EmbeddingRow>(
+            `SELECT record_id, model, dim, vector_blob, content_hash
+             FROM knowledge_embeddings
+             WHERE model IN (?, ?) AND record_id IN (${placeholders})`,
+            LOCAL_VECTOR_MODEL,
+            extModel,
+            ...chunk,
+          )
+        : this.db.all<EmbeddingRow>(
+            `SELECT record_id, model, dim, vector_blob, content_hash
+             FROM knowledge_embeddings
+             WHERE model = ? AND record_id IN (${placeholders})`,
+            LOCAL_VECTOR_MODEL,
+            ...chunk,
+          );
+      for (const row of rows) {
+        const vec = decodeVector(row.vector_blob, row.dim);
+        if (!vec) continue;
+        if (row.model === LOCAL_VECTOR_MODEL) localById.set(row.record_id, { vec, hash: row.content_hash });
+        else if (extModel && row.model === extModel) extById.set(row.record_id, { vec, hash: row.content_hash });
+      }
+    }
+    return { localById, extById };
+  }
+
   /**
    * Score a candidate set of records against `query` using cached vectors (auto-backfilling
-   * any unindexed candidate via `local-concept-v1` without overwriting neural embeddings).
+   * any unindexed candidate via `local-concept-v3` without overwriting neural embeddings).
    * Returns matches with `cosine >= minCosine` sorted descending by cosine similarity.
    */
   rankCandidates(
@@ -435,30 +600,10 @@ export class SemanticIndex {
     }
     if (!hasLocalSignal && !normalizedExtQuery) return [];
 
-    const localById = new Map<string, { vec: Float32Array; hash: string }>();
-    const extById = new Map<string, { vec: Float32Array; hash: string }>();
-    const rows = normalizedExtQuery
-      ? this.db.all<EmbeddingRow>(
-          `SELECT record_id, model, dim, vector_blob, content_hash
-           FROM knowledge_embeddings
-           WHERE model IN (?, ?)`,
-          LOCAL_VECTOR_MODEL,
-          opts.queryVector!.model,
-        )
-      : this.db.all<EmbeddingRow>(
-          `SELECT record_id, model, dim, vector_blob, content_hash
-           FROM knowledge_embeddings
-           WHERE model = ?`,
-          LOCAL_VECTOR_MODEL,
-        );
-    for (const row of rows) {
-      const vec = decodeVector(row.vector_blob, row.dim);
-      if (!vec) continue;
-      if (row.model === LOCAL_VECTOR_MODEL) localById.set(row.record_id, { vec, hash: row.content_hash });
-      else if (normalizedExtQuery && row.model === opts.queryVector!.model) {
-        extById.set(row.record_id, { vec, hash: row.content_hash });
-      }
-    }
+    const { localById, extById } = this.loadEmbeddingsForIds(
+      candidates.map((c) => c.id),
+      normalizedExtQuery ? opts.queryVector!.model : undefined,
+    );
 
     const hits: Array<{ id: string; cosine: number }> = [];
     for (const c of candidates) {
@@ -489,13 +634,28 @@ export class SemanticIndex {
     return hits;
   }
 
-  /** Find whether any existing text in `candidates` is a near-duplicate (`cosine >= threshold`). */
+  /**
+   * Find whether any existing short title in `candidates` is a high-precision
+   * lexical near-duplicate (identical numerics & negation polarity, lexical cosine >= threshold).
+   */
   findNearDuplicate(
-    text: string,
+    title: string,
     candidates: ReadonlyArray<{ id: string; text: string }>,
-    threshold = 0.9,
+    threshold = 0.92,
   ): { id: string; cosine: number } | null {
-    const ranked = this.rankCandidates(text, candidates, { minCosine: threshold });
-    return ranked[0] ?? null;
+    const queryVec = buildLexicalOnlyVector(title);
+    if (!queryVec.some((v) => v !== 0)) return null;
+    const numSig = extractNumericSignature(title);
+    const negCue = hasNegationCue(title);
+    let best: { id: string; cosine: number } | null = null;
+    for (const c of candidates) {
+      if (extractNumericSignature(c.text) !== numSig) continue;
+      if (hasNegationCue(c.text) !== negCue) continue;
+      const cosine = cosineSimilarity(queryVec, buildLexicalOnlyVector(c.text));
+      if (cosine >= threshold && (!best || cosine > best.cosine)) {
+        best = { id: c.id, cosine };
+      }
+    }
+    return best;
   }
 }

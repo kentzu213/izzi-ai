@@ -99,7 +99,7 @@ export function registerKnowledgeIpc(
     (
       e,
       opts?: { workspaceId?: string; agent?: string; query?: string; limit?: number },
-    ) => (isTrustedRendererSender(e) ? store.recall(opts) : []),
+    ) => (isTrustedRendererSender(e) ? store.recall({ ...(opts ?? {}), recordUsage: false }) : []),
   );
 
   ipcMain.handle('knowledge:search', (e, query: string, limit?: number) =>
@@ -120,12 +120,12 @@ export function registerKnowledgeIpc(
         return { ok: false, error: 'invalid ids' };
       }
       try {
-        const sensitivity: KnowledgeSensitivity =
-          input.sensitivity === 'shareable' ? 'shareable' : 'local';
+        // Security invariant: batch approve is strictly local-only; promoting to Cloud
+        // (`shareable`) requires deliberate per-item review via `knowledge:promote`.
         const result = store.promoteBatch(input.ids, {
           reviewer: 'user',
           basis: 'user_approval',
-          sensitivity,
+          sensitivity: 'local',
         });
         if (result.promoted.length > 0) onMutated?.();
         return { ok: true, ...result };

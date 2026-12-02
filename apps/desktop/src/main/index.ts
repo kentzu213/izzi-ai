@@ -697,6 +697,7 @@ function setupIPC() {
     {
       graphSearcher: () => vaultSyncEngine,
       agentMemoryReader: () => dbManager,
+      provisionalEnabled: () => dbManager.getSetting('memory.provisionalRecallEnabled') !== 'false',
     },
   );
   const memoryToolDeps: MemoryToolDeps = {
