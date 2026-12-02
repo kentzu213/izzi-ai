@@ -1039,27 +1039,37 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         finishedAt: '2026-11-26T10:01:00Z',
       };
 
-      // Pure local build/test tools → confidence 0.75 (provisional eligible).
+      // Pure local build/test tools + explicitly clean briefing (`briefingHadExternalContext: false`) → 0.75.
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Luôn chạy vitest trước khi tạo bản phát hành mới'] },
-        { ...baseRaw, turnId: 't-safe', steps: [{ label: 'tsc', status: 'done' }, { label: 'vitest', status: 'done' }] },
+        {
+          ...baseRaw,
+          turnId: 't-safe',
+          briefingHadExternalContext: false,
+          steps: [{ label: 'tsc', status: 'done' }, { label: 'vitest', status: 'done' }],
+        },
+      );
+      // Missing taint attestation (`undefined`) FAILS CLOSED to 0.45.
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc từ nguồn chưa xác thực briefing taint'] },
+        { ...baseRaw, turnId: 't-undef-taint', steps: [] },
       );
       // Unlisted search/inbox/read_file tools, `memory_get` (episodic laundering), AND tainted briefing → confidence 0.45.
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Quy tắc từ google_search cần kiểm duyệt thủ công'] },
-        { ...baseRaw, turnId: 't-gsearch', steps: [{ label: 'google_search', status: 'done' }] },
+        { ...baseRaw, turnId: 't-gsearch', briefingHadExternalContext: false, steps: [{ label: 'google_search', status: 'done' }] },
       );
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Thông tin đọc từ hộp thư khách hàng Facebook inbox'] },
-        { ...baseRaw, turnId: 't-fb', steps: [{ label: 'facebook_inbox_read', status: 'done' }] },
+        { ...baseRaw, turnId: 't-fb', briefingHadExternalContext: false, steps: [{ label: 'facebook_inbox_read', status: 'done' }] },
       );
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Nội dung lặp lại qua memory_get để tránh rửa nguồn'] },
-        { ...baseRaw, turnId: 't-memget', steps: [{ label: 'memory_get', status: 'done' }] },
+        { ...baseRaw, turnId: 't-memget', briefingHadExternalContext: false, steps: [{ label: 'memory_get', status: 'done' }] },
       );
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Quy tắc trích từ tệp README bằng read_file ngoài'] },
-        { ...baseRaw, turnId: 't-readfile', steps: [{ label: 'read_file', status: 'done' }] },
+        { ...baseRaw, turnId: 't-readfile', briefingHadExternalContext: false, steps: [{ label: 'read_file', status: 'done' }] },
       );
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Quy tắc lặp lại từ lượt có cloud briefing gắn cờ ngoài'] },
@@ -1068,11 +1078,56 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
 
       const cands = store.list({ state: 'candidate', workspaceId: 'shop-1' });
       expect(cands.find((c) => c.title.includes('vitest'))?.confidence).toBe(0.75);
+      expect(cands.find((c) => c.title.includes('chưa xác thực briefing taint'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('google_search'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('Facebook inbox'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('memory_get'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('read_file'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('cloud briefing'))?.confidence).toBe(0.45);
+    } finally {
+      close();
+    }
+  });
+
+  it('never marks user-entered numbered series as stem conflicts (P1 regression guard)', () => {
+    const { store, close } = makeStore();
+    try {
+      const s1 = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'fact',
+        title: 'Mẫu tủ thờ gỗ gụ cổ điển số 1',
+        summary: 'Kích thước 1m53 chạm khắc sen truyền thống.',
+        topicKey: 'catalog:tu-tho-1',
+        source: { type: 'user', uri: 'user://catalog/1' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'shareable',
+      });
+      const s2 = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'fact',
+        title: 'Mẫu tủ thờ gỗ gụ cổ điển số 2',
+        summary: 'Kích thước 1m75 chạm khắc tứ linh.',
+        topicKey: 'catalog:tu-tho-2',
+        source: { type: 'user', uri: 'user://catalog/2' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'shareable',
+      });
+      store.promote({ id: s1.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' });
+      store.promote({ id: s2.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' });
+
+      expect(store.get(s1.id)?.conflicts).toEqual([]);
+      expect(store.get(s2.id)?.conflicts).toEqual([]);
+      expect(store.getStats().conflicts).toBe(0);
+      const hits = store.recall({ workspaceId: 'shop-1', query: 'mẫu tủ thờ gỗ gụ cổ điển', limit: 5 }).map((r) => r.id);
+      expect(hits).toContain(s1.id);
+      expect(hits).toContain(s2.id);
+      expect(store.listShareableActive().map((r) => r.id)).toEqual(expect.arrayContaining([s1.id, s2.id]));
     } finally {
       close();
     }

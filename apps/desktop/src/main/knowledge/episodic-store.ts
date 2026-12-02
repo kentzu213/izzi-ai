@@ -353,7 +353,7 @@ export class EpisodicStore {
       if (!Number.isFinite(ms) || ms < dedupCutoffMs) return false;
       return existing.title === turnDraft.title && existing.detail === turnDraft.detail;
     });
-    if (dupRow && drafts.length === 1) {
+    if (dupRow && (drafts.length === 1 || (turnId !== null && dupRow.turn_id === turnId))) {
       return [toObservation(dupRow)];
     }
 

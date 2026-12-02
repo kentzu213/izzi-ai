@@ -207,7 +207,26 @@ export class AgentRecallContextProvider {
     hasMemoryTools?: boolean;
     maxChars?: number;
   }): Promise<string> {
-    if (!this.isRecallEnabled()) return '';
+    const res = await this.getBriefingWithMeta(opts);
+    return res.briefing;
+  }
+
+  /**
+   * Race-free briefing retrieval returning both the prompt text and whether any
+   * non-canonical / external source (cloud insights/procedures/sessions, graph hints,
+   * provisional candidates, or pinned memories) contributed to the briefing.
+   */
+  async getBriefingWithMeta(opts: {
+    scopeKey: string;
+    queryText?: string;
+    featureSpec?: string;
+    workspaceId?: string;
+    agentId?: string;
+    sessionId?: string;
+    hasMemoryTools?: boolean;
+    maxChars?: number;
+  }): Promise<{ briefing: string; hadExternalContext: boolean }> {
+    if (!this.isRecallEnabled()) return { briefing: '', hadExternalContext: false };
 
     const scopeKey = opts.scopeKey || 'default';
     const maxChars = opts.maxChars ?? 3200;
@@ -235,7 +254,7 @@ export class AgentRecallContextProvider {
       this.cache.delete(key);
       this.cache.set(key, cached);
       this.lastExternalByScope.set(scopeKey, cached.hadExternalContext);
-      return cached.briefing;
+      return { briefing: cached.briefing, hadExternalContext: cached.hadExternalContext };
     }
     if (cached) this.cache.delete(key);
 
@@ -373,6 +392,8 @@ export class AgentRecallContextProvider {
       cloudRecall.status === 'unauthorized';
     const hadExternalContext =
       graphHints.length > 0 ||
+      provisionalRecords.length > 0 ||
+      pinnedMemories.length > 0 ||
       (cloudRecall?.status === 'ok' &&
         (cloudRecall.insights.length > 0 ||
           cloudRecall.procedures.length > 0 ||
@@ -384,7 +405,7 @@ export class AgentRecallContextProvider {
       hadExternalContext,
       expiresAt: now + (briefing && !degradedCloud ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
-    return briefing;
+    return { briefing, hadExternalContext };
   }
 
   /** Whether the most recent briefing for `scopeKey` carried cloud insights/sessions or graph hints. */

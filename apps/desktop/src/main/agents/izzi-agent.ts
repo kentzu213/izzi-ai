@@ -391,19 +391,28 @@ export class IzziAgent {
     );
     if (this.recallProvider && allowRecall) {
       try {
-        const briefing = await this.recallProvider.getBriefing({
+        const recallOpts = {
           scopeKey: payload.agentId || 'izzi-agent',
           queryText: message,
           agentId: payload.agentId,
           workspaceId: payload.workspaceId,
           ...(canUseMemoryTools ? { hasMemoryTools: true } : {}),
-        });
-        if (briefing) {
-          system = baseSystem ? `${baseSystem}\n\n${briefing}` : briefing;
+        };
+        const recallMeta = this.recallProvider.getBriefingWithMeta
+          ? await this.recallProvider.getBriefingWithMeta(recallOpts)
+          : { briefing: await this.recallProvider.getBriefing(recallOpts), hadExternalContext: true };
+        if (payload.turnId) {
+          this.rememberTurnExternalTaint(payload.turnId, recallMeta.hadExternalContext);
+        }
+        if (recallMeta.briefing) {
+          system = baseSystem ? `${baseSystem}\n\n${recallMeta.briefing}` : recallMeta.briefing;
         }
       } catch {
         // Recall is strictly best-effort and must never fail a chat turn.
+        if (payload.turnId) this.rememberTurnExternalTaint(payload.turnId, true);
       }
+    } else if (payload.turnId) {
+      this.rememberTurnExternalTaint(payload.turnId, false);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
     if (
@@ -573,9 +582,26 @@ export class IzziAgent {
     }
   }
 
-  /** Whether the latest recall briefing for `scopeKey` carried cloud or graph hints (anti-laundering taint flag). */
-  didBriefingReceiveExternalContext(scopeKey: string): boolean {
-    return this.recallProvider?.didScopeReceiveExternalContext(scopeKey) ?? false;
+  private turnExternalTaint = new Map<string, boolean>();
+
+  private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
+    this.turnExternalTaint.delete(turnId);
+    if (this.turnExternalTaint.size >= 256) {
+      const oldest = this.turnExternalTaint.keys().next().value;
+      if (oldest !== undefined) this.turnExternalTaint.delete(oldest);
+    }
+    this.turnExternalTaint.set(turnId, hadExternal);
+  }
+
+  /**
+   * Race-free per-turn lookup of whether the briefing for `turnId` carried non-canonical/external
+   * context (cloud, graph, provisional, pinned). Defaults fail-closed (`true`) if unknown.
+   */
+  consumeTurnBriefingExternalTaint(turnId: string): boolean {
+    if (!turnId || !this.turnExternalTaint.has(turnId)) return true;
+    const val = this.turnExternalTaint.get(turnId)!;
+    this.turnExternalTaint.delete(turnId);
+    return val;
   }
 }
 
@@ -627,8 +653,8 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
         steps,
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
         ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
-        ...(agent.didBriefingReceiveExternalContext(payload.agentId || 'izzi-agent')
-          ? { briefingHadExternalContext: true }
+        ...(typeof agent.consumeTurnBriefingExternalTaint === 'function'
+          ? { briefingHadExternalContext: agent.consumeTurnBriefingExternalTaint(turnId) }
           : {}),
         startedAt,
         finishedAt: new Date().toISOString(),

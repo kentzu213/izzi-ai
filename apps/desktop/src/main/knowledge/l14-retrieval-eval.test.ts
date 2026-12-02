@@ -388,7 +388,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         trapFalsePositives += 1;
         fpDetails.push('episodic:"sửa lỗi" matched non-error turn');
       }
-      const trapFalsePositiveRate = trapFalsePositives / trapQueries.length;
+      const trapTotalProbes = trapQueries.length + 2;
+      const trapFalsePositiveRate = trapFalsePositives / trapTotalProbes;
 
       // ── Group E (10): Non-tautological cross-slice integration checks ──────
       const eResults: Array<{ name: string; pass: boolean }> = [];
@@ -587,6 +588,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         ['F5:allowlist-memory-get', 'memory_get', 'Quy tắc lặp lại từ episodic memory_get', false],
         ['F6:allowlist-read-file', 'read_file', 'Quy tắc đọc từ tệp tải xuống read_file', false],
         ['F7:briefing-taint-cap', '', 'Quy tắc lặp lại từ cloud briefing ngoài', true],
+        ['F10:undefined-taint-fails-closed', '', 'Quy tắc từ caller không gửi cờ briefing taint', undefined],
       ] as const) {
         store.onWorkBlockDistilled(
           {
@@ -605,7 +607,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
             request: 'r',
             reply: 'x',
             steps: label ? [{ label, status: 'done' }] : [],
-            briefingHadExternalContext: tainted,
+            ...(tainted !== undefined ? { briefingHadExternalContext: tainted } : {}),
             startedAt: nowIso,
             finishedAt: nowIso,
             turnId: id,
@@ -659,6 +661,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       const scaleDbObj = createNodeSqliteDatabase();
       let scaleMedianMs = 0;
       let scaleTopHitCorrect = false;
+      let scaleConflicts = -1;
+      let scaleEmbeddedCount = 0;
       try {
         const scaleStore = new KnowledgeStore(new WorkDb(scaleDbObj.db), () => new Date(nowIso));
         const targetRec = scaleStore.capture({
@@ -675,7 +679,27 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         });
         scaleStore.promote({ id: targetRec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
 
-        // Bulk-insert 1,999 active filler records + pre-warm embeddings so we benchmark steady-state recall at N = 2,000.
+        // Distinct non-numeric Vietnamese titles (40 zones × 50 craft activities = 2,000 unique stems)
+        // so ZERO fillers collide and ALL 2,000 active records genuinely enter hybrid RRF + semantic ranking!
+        const zones = [
+          'Bắc Ninh', 'Hà Nam', 'Nam Định', 'Thái Bình', 'Ninh Bình', 'Hải Dương', 'Hưng Yên', 'Vĩnh Phúc',
+          'Phú Thọ', 'Bắc Giang', 'Thái Nguyên', 'Lạng Sơn', 'Quảng Ninh', 'Hải Phòng', 'Thanh Hóa', 'Nghệ An',
+          'Hà Tĩnh', 'Quảng Bình', 'Quảng Trị', 'Huế', 'Đà Nẵng', 'Quảng Nam', 'Quảng Ngãi', 'Bình Định',
+          'Phú Yên', 'Khánh Hòa', 'Ninh Thuận', 'Bình Thuận', 'Gia Lai', 'Đắk Lắk', 'Lâm Đồng', 'Đồng Nai',
+          'Bình Dương', 'Tây Ninh', 'Long An', 'Tiền Giang', 'Bến Tre', 'Vĩnh Long', 'Cần Thơ', 'An Giang',
+        ];
+        const subjects = [
+          'phôi gỗ gụ', 'phôi gỗ hương', 'mộng ghép tay', 'sơn PU bóng mờ', 'dát vàng lá', 'khảm ốc xà cừ',
+          'chạm sen cổ', 'chạm tứ linh', 'sấy lò hơi', 'chà nhám mịn', 'lót sơn lót', 'phủ bóng cứng',
+          'bản lề đồng', 'tay nắm đồng', 'vách ngăn CNC', 'tranh chữ phúc', 'hoành phi gỗ', 'câu đối gỗ',
+          'án gian thờ', 'sập thờ mai', 'tủ chè khảm', 'trường kỷ cổ', 'đôn kê tượng', 'khung gương gỗ',
+          'bàn trà gỗ', 'kệ trưng bày', 'vách lam sóng', 'tủ rượu đứng', 'bình phong gỗ', 'ghế thư giãn',
+          'giá sách gỗ', 'bàn làm việc', 'hộp đựng trà', 'khay mứt gỗ', 'tượng di lặc', 'lục bình gỗ',
+          'đĩa trưng bày', 'đồng hồ cây', 'tủ giày gỗ', 'kệ tivi cổ', 'bàn phấn gỗ', 'tủ áo cánh lùa',
+          'giường phản gỗ', 'phản ngựa nguyên', 'chiếu ngựa gỗ', 'trần gỗ tự nhiên', 'cầu thang gỗ',
+          'cửa gỗ lim', 'lam che nắng', 'khung ảnh thờ',
+        ];
+
         scaleDbObj.db.exec('BEGIN');
         const ins = scaleDbObj.db.prepare(
           `INSERT INTO knowledge_records(
@@ -684,28 +708,36 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
             sensitivity, review_after, relations_json, state, created_at, updated_at
           ) VALUES (?, ?, 'project', 'scale-ws', NULL, 'fact', ?, ?, ?, 'user', 'user://scale', NULL, 'user', 'direct', 0.8, 'local', '2027-06-01T00:00:00.000Z', '[]', 'active', ?, ?)`,
         );
-        for (let i = 1; i <= 1999; i += 1) {
-          const id = `kn-scale-${i}`;
+        for (let i = 0; i < 1999; i += 1) {
+          const z = zones[Math.floor(i / subjects.length) % zones.length];
+          const s = subjects[i % subjects.length];
+          const id = `kn-scale-${i + 1}`;
           ins.run(
             id,
-            `digest-scale-${i}`,
-            `Biên bản kiểm tra ca sản xuất xưởng mộc số ${i}`,
-            `Ghi nhận thông số độ ẩm và tiến độ hoàn thiện phôi gỗ đợt ${i}.`,
-            `scale:filler-${i}`,
+            `digest-scale-${i + 1}`,
+            `Nhật ký xưởng ${z} xử lý ${s}`,
+            `Theo dõi tiến độ gia công ${s} tại chi nhánh ${z} trong đợt sản xuất.`,
+            `scale:filler-${i + 1}`,
             nowIso,
             nowIso,
           );
         }
         scaleDbObj.db.exec('COMMIT');
 
-        // Warm cache once (initial embedding backfill), then time 5 steady-state queries at N = 2,000.
-        scaleStore.recall({ workspaceId: 'scale-ws', query: 'sợ bể vỡ khi vận chuyển bưu cục', limit: 3 });
+        scaleConflicts = scaleStore.getStats().conflicts;
+        // First call populates all 2,000 SQLite embeddings; confirm ALL 2,000 rows are actually embedded!
+        scaleStore.recall({ workspaceId: 'scale-ws', query: 'sợ bể vỡ vận chuyển bưu cục', limit: 3 });
+        scaleEmbeddedCount = (
+          scaleDbObj.db.prepare('SELECT COUNT(*) AS c FROM knowledge_embeddings').get() as { c: number }
+        ).c;
+
+        // Time 5 steady-state hybrid RRF + semantic queries across ALL 2,000 active records.
         const scaleTimes: number[] = [];
         for (let k = 0; k < 5; k += 1) {
           const t0 = performance.now();
           const out = scaleStore.recall({
             workspaceId: 'scale-ws',
-            query: 'sợ bể vỡ khi vận chuyển bưu cục',
+            query: 'sợ bể vỡ vận chuyển bưu cục',
             limit: 3,
           });
           scaleTimes.push(performance.now() - t0);
@@ -727,14 +759,14 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       const report = {
         evaluatedAt: new Date().toISOString(),
         corpusSize: GOLD_CORPUS.length,
-        totalCases: positiveQueries.length + trapQueries.length + eResults.length + fResults.length + 1,
+        totalCases: positiveQueries.length + trapTotalProbes + eResults.length + fResults.length + 1,
         positiveQueries: positiveQueries.length,
         zeroOverlapGroupBVerified: positiveQueries.filter((x) => x.group === 'B').length,
         hitsAt3,
         recallAt3: Number(recallAt3.toFixed(4)),
         mrr: Number(mrr.toFixed(4)),
         missed,
-        trapQueries: trapQueries.length,
+        trapQueries: trapTotalProbes,
         trapFalsePositives,
         trapFalsePositiveRate: Number(trapFalsePositiveRate.toFixed(4)),
         fpDetails,
@@ -747,6 +779,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         medianLatency24DocsMs: Number(medianLatencyMs.toFixed(3)),
         p95Latency24DocsMs: Number(p95LatencyMs.toFixed(3)),
         scaleActiveRecords: 2000,
+        scaleConflicts,
+        scaleEmbeddedCount,
         scaleTopHitCorrect,
         scaleMedianLatency2000DocsMs: Number(scaleMedianMs.toFixed(2)),
       };
@@ -763,6 +797,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       expect(recallAt3).toBeGreaterThanOrEqual(0.95);
       expect(mrr).toBeGreaterThanOrEqual(0.9);
       expect(trapFalsePositiveRate).toBe(0);
+      expect(scaleConflicts).toBe(0);
+      expect(scaleEmbeddedCount).toBe(2000);
       expect(scaleTopHitCorrect).toBe(true);
       expect(scaleMedianMs).toBeLessThan(250);
     } finally {

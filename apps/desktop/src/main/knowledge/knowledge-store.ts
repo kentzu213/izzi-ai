@@ -372,43 +372,43 @@ const SAFE_LOCAL_ONLY_STEPS = new Set([
 ]);
 
 /**
- * Normalize a title into a numeric- and negation-stripped stem so contradictory
- * distilled rules on distinct hashed `topic_key`s (e.g. "bọc 3 lớp" vs "bọc 5 lớp",
- * "bảo hành 12 tháng" vs "bảo hành 24 tháng", "luôn gửi" vs "không gửi") still
- * surface as active conflicts and can supersede each other cleanly.
+ * Vietnamese structural document prefixes & pure prepositions (both NFC and folded forms)
+ * that appear across unrelated documents ("hướng dẫn ...", "quy trình ...", "... tại ...")
+ * and must not satisfy the multi-word content-coverage gate on their own.
+ */
+const LOW_SIGNAL_VI_TOKENS = new Set([
+  'hướng', 'huong',
+  'dẫn', 'dan',
+  'quy',
+  'trình', 'trinh',
+  'tại', 'tai',
+  'thế', 'the',
+  'mỗi', 'moi',
+  'cùng', 'cung',
+  'cuối', 'cuoi',
+  'tuần', 'tuan',
+  'ngày', 'ngay',
+  'tháng', 'thang',
+  'năm', 'nam',
+]);
+
+/**
+ * Normalize a distilled `inference` title into a numeric- and negation-stripped stem so
+ * contradictory distilled rules on distinct hashed `topic_key`s (e.g. "bọc 3 lớp" vs
+ * "bọc 5 lớp", "bảo hành 12 tháng" vs "bảo hành 24 tháng") still surface as active conflicts
+ * and can supersede each other cleanly — NEVER applied to user/artifact/test numbered series.
  */
 function normalizedConflictStem(title: string): string {
   const withoutNumbers = String(title ?? '')
     .normalize('NFC')
     .replace(/\d+(?:[.,]\d+)?/g, ' ')
     .replace(
-      /(?:^|[^\p{L}\p{N}])(?:không|chưa|đừng|cấm|tránh|never|not|don't|dont|cannot|can't|avoid)(?=$|[^\p{L}\p{N}])/giu,
+      /(?:^|[^\p{L}\p{N}])(?:không|khong(?=\s+[\p{L}\p{N}])|chưa|đừng|cấm|tránh|luôn|never|not|don't|dont|cannot|can't|avoid)(?=$|[^\p{L}\p{N}])/giu,
       ' ',
     );
   const tokens = recallFoldedTokens(withoutNumbers);
   return tokens.length >= 4 ? tokens.join(' ') : '';
 }
-
-/**
- * Vietnamese structural document prefixes & pure prepositions that appear across unrelated
- * documents ("hướng dẫn ...", "quy trình ...", "... tại ...") and must not satisfy the
- * multi-word content-coverage gate on their own.
- */
-const LOW_SIGNAL_VI_NFC_TOKENS = new Set([
-  'hướng',
-  'dẫn',
-  'quy',
-  'trình',
-  'tại',
-  'thế',
-  'mỗi',
-  'cùng',
-  'cuối',
-  'tuần',
-  'ngày',
-  'tháng',
-  'năm',
-]);
 
 /**
  * Identify true technical/ASCII identifiers (e.g. `sqlite`, `vietqr`, `obsidian`, `roas`,
@@ -616,7 +616,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     const rowReview = this.effectiveReviewAfterIso(row, extMap.get(row.id) ?? null);
     if (Date.parse(rowReview) <= nowMs) return [];
 
-    const rowStem = normalizedConflictStem(row.title);
+    const rowStem = row.source_type === 'inference' ? normalizedConflictStem(row.title) : '';
     const sql = `SELECT * FROM knowledge_records
       WHERE id <> ? AND state = 'active' AND scope = ?
         AND ((workspace_id = ?) OR (workspace_id IS NULL AND ? IS NULL))
@@ -637,7 +637,12 @@ export class KnowledgeStore implements SessionCandidateHook {
         const otherReview = this.effectiveReviewAfterIso(other, extMap.get(other.id) ?? null);
         if (Date.parse(otherReview) <= nowMs) return false;
         if (other.topic_key === row.topic_key) return true;
-        return rowStem.length > 0 && normalizedConflictStem(other.title) === rowStem;
+        return (
+          row.source_type === 'inference' &&
+          other.source_type === 'inference' &&
+          rowStem.length > 0 &&
+          normalizedConflictStem(other.title) === rowStem
+        );
       })
       .map((other) => other.id);
   }
@@ -659,8 +664,12 @@ export class KnowledgeStore implements SessionCandidateHook {
     const conflictIdsById = new Map<string, string[]>();
     if (activeTargets.length > 0) {
       const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
+      // Stem conflict detection applies strictly to distilled `inference` records (never user numbered series).
       const targetStems = new Set(
-        activeTargets.map((r) => normalizedConflictStem(r.title)).filter((s) => s.length > 0),
+        activeTargets
+          .filter((r) => r.source_type === 'inference')
+          .map((r) => normalizedConflictStem(r.title))
+          .filter((s) => s.length > 0),
       );
       const peers = this.db.all<KnowledgeRow>(
         `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY id ASC`,
@@ -676,7 +685,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           if (list) list.push(peer.id);
           else topicGroups.set(pk, [peer.id]);
         }
-        if (targetStems.size > 0) {
+        if (targetStems.size > 0 && peer.source_type === 'inference') {
           const stem = normalizedConflictStem(peer.title);
           if (stem && targetStems.has(stem)) {
             const sk = `${basePartition}\0${stem}`;
@@ -689,7 +698,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       for (const r of activeTargets) {
         const basePartition = `${r.scope}\0${r.workspace_id ?? ''}\0${r.agent ?? ''}`;
         const topicPeers = topicGroups.get(`${basePartition}\0${r.topic_key}`) ?? [];
-        const stem = normalizedConflictStem(r.title);
+        const stem = r.source_type === 'inference' ? normalizedConflictStem(r.title) : '';
         const stemPeers = stem ? (stemGroups.get(`${basePartition}\0${stem}`) ?? []) : [];
         const merged = new Set<string>();
         for (const id of topicPeers) if (id !== r.id) merged.add(id);
@@ -1020,8 +1029,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (oldRow.state !== 'active' || newRow.state !== 'active') {
         throw new KnowledgeValidationError('supersession requires active records');
       }
-      const oldStem = normalizedConflictStem(oldRow.title);
-      const newStem = normalizedConflictStem(newRow.title);
+      const bothInference = oldRow.source_type === 'inference' && newRow.source_type === 'inference';
+      const oldStem = bothInference ? normalizedConflictStem(oldRow.title) : '';
+      const newStem = bothInference ? normalizedConflictStem(newRow.title) : '';
       const sameTopicOrStem =
         oldRow.topic_key === newRow.topic_key || (oldStem.length > 0 && oldStem === newStem);
       const samePartition =
@@ -1041,6 +1051,8 @@ export class KnowledgeStore implements SessionCandidateHook {
         oldId,
       );
       this.semanticIndex.deleteRecord(oldId);
+      this.db.run(`DELETE FROM knowledge_usage WHERE record_id = ?`, oldId);
+      this.db.run(`DELETE FROM knowledge_review_extensions WHERE record_id = ?`, oldId);
       this.insertEvent('superseded', {
         actor: reviewer,
         recordId: oldId,
@@ -1373,16 +1385,18 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (top.length === 1) winners.push(top[0]);
     }
 
-    // Exclude active-vs-active numeric/negation stem conflicts across distinct hashed topic_keys
-    // (consistent with `conflictsFor` / `toRecordsBatch`).
+    // Exclude active-vs-active numeric/negation stem conflicts strictly among distilled
+    // `inference` records (never user/artifact/test numbered series; consistent with `conflictsFor`).
     const stemCounts = new Map<string, number>();
     for (const w of winners) {
+      if (w.source_type !== 'inference') continue;
       const stem = normalizedConflictStem(w.title);
       if (!stem) continue;
       const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
       stemCounts.set(sk, (stemCounts.get(sk) ?? 0) + 1);
     }
     const conflictFreeWinners = winners.filter((w) => {
+      if (w.source_type !== 'inference') return true;
       const stem = normalizedConflictStem(w.title);
       if (!stem) return true;
       const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
@@ -1610,6 +1624,13 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     if (activeQueryTokens.length === 0) return 0;
 
+    // Preserve original casing from `rawQuery` so ALL-CAPS acronyms (`ROAS`, `ETag`, `JWT`)
+    // are recognized by `isTechnicalAnchor` before lowercasing.
+    const rawCaseByLower = new Map<string, string>();
+    for (const tok of rawQuery.normalize('NFC').match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+      rawCaseByLower.set(tok.toLowerCase(), tok);
+    }
+
     let raw = 0;
     let matchedCount = 0;
     let contentMatchedCount = 0;
@@ -1621,13 +1642,14 @@ export class KnowledgeStore implements SessionCandidateHook {
       const inSummary = summaryTokens.has(t);
       if (inTitle || inTopic || inSummary) {
         matchedCount += 1;
-        if (!LOW_SIGNAL_VI_NFC_TOKENS.has(t)) contentMatchedCount += 1;
+        if (!LOW_SIGNAL_VI_TOKENS.has(t) && !LOW_SIGNAL_VI_TOKENS.has(ft)) contentMatchedCount += 1;
         if (inTitle) raw += 2.5;
         if (inTopic) raw += 2.0;
         if (inSummary) raw += 1.0;
-        // True technical/ASCII anchor (digits, ALL-CAPS acronym, or non-Vietnamese consonant cluster)
+        // True technical/ASCII anchor (digits, ALL-CAPS acronym, camelCase, or non-Vietnamese cluster)
         // — never ordinary Vietnamese syllables like `thanh`, `trong`, `nhanh`.
-        if ((inTitle || inTopic) && isTechnicalAnchor(t)) {
+        const originalCase = rawCaseByLower.get(t) ?? t;
+        if ((inTitle || inTopic) && isTechnicalAnchor(originalCase)) {
           hasStrongSingleAnchor = true;
         }
       }
@@ -1740,17 +1762,19 @@ export class KnowledgeStore implements SessionCandidateHook {
       return;
     }
 
-    // Security (allow-list + briefing taint check, fail-closed): only direct user↔agent turns
-    // (0 steps) or turns whose EVERY tool step is in `SAFE_LOCAL_ONLY_STEPS` AND whose briefing
-    // did NOT carry cloud insights/sessions or graph hints can emit `confidence: 0.75`.
-    // Prevents indirect prompt injection from web/browser/MCP/CRM/files AND cloud-briefing laundering.
+    // Security (allow-list + FAIL-CLOSED briefing taint check): only turns whose EVERY tool step
+    // is in `SAFE_LOCAL_ONLY_STEPS` AND whose caller explicitly attested `briefingHadExternalContext === false`
+    // (no cloud/graph/provisional/pinned briefing taint) can emit `confidence: 0.75`.
+    // Missing (`undefined`) or tainted (`true`) callers fail closed to `0.45` (Review Inbox only).
     const steps = Array.isArray(raw.steps) ? raw.steps : [];
     const allStepsLocallySafe = steps.every((s) => {
       const norm = normalizeStepLabel(s?.label);
       return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
     const derivedConfidence =
-      block.outcome === 'success' && allStepsLocallySafe && !raw.briefingHadExternalContext ? 0.75 : 0.45;
+      block.outcome === 'success' && allStepsLocallySafe && raw.briefingHadExternalContext === false
+        ? 0.75
+        : 0.45;
 
     for (const decision of block.decisions.slice(0, 3)) {
       const safeDecision = redactSensitiveText(decision).text.trim();
