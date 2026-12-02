@@ -182,6 +182,27 @@ function remoteContentHash(node: GraphNode, linkedTitles: string[]): string {
   );
 }
 
+/** Deterministic sorted outgoing-link title map (`sourceId -> sorted unique target titles`). */
+function buildOutgoingTitleMap(
+  nodes: readonly GraphNode[],
+  links: readonly GraphLink[],
+): Map<string, string[]> {
+  const titleById = new Map<string, string>();
+  for (const n of nodes) titleById.set(n.id, n.title);
+  const outgoing = new Map<string, string[]>();
+  for (const l of links) {
+    const targetTitle = titleById.get(l.targetId);
+    if (!targetTitle) continue;
+    const arr = outgoing.get(l.sourceId) ?? [];
+    if (!arr.includes(targetTitle)) arr.push(targetTitle);
+    outgoing.set(l.sourceId, arr);
+  }
+  for (const arr of outgoing.values()) {
+    arr.sort((a, b) => a.localeCompare(b));
+  }
+  return outgoing;
+}
+
 function isLiveProfileOrPrivateNode(node: Pick<GraphNode, 'nodeType' | 'metadata'>): boolean {
   if (node.nodeType === 'live-profile' || node.nodeType === 'live-section') return true;
   const m = node.metadata;
@@ -493,20 +514,8 @@ export class VaultSyncEngine {
         ),
       ]);
 
-      // Build deterministic, sorted link title map for Obsidian backlinks & stable content hashing.
-      const titleById = new Map<string, string>();
-      for (const n of cloudNodes) titleById.set(n.id, n.title);
-      const outgoingTitles = new Map<string, string[]>();
-      for (const l of cloudLinks) {
-        const targetTitle = titleById.get(l.targetId);
-        if (!targetTitle) continue;
-        const arr = outgoingTitles.get(l.sourceId) ?? [];
-        if (!arr.includes(targetTitle)) arr.push(targetTitle);
-        outgoingTitles.set(l.sourceId, arr);
-      }
-      for (const arr of outgoingTitles.values()) {
-        arr.sort((a, b) => a.localeCompare(b));
-      }
+      // Build deterministic, sorted outgoing-link title map for Obsidian backlinks & stable content hashing.
+      const outgoingTitles = buildOutgoingTitleMap(cloudNodes, cloudLinks);
 
       // Step 3: Reconcile each cloud node against local `.md` using 3-way SHA-256 manifest.
       const reconciledNodes: GraphNode[] = [];
@@ -517,7 +526,13 @@ export class VaultSyncEngine {
 
         const prevEntry = Object.hasOwn(manifest.entries, node.id) ? manifest.entries[node.id] : undefined;
         const relPath = prevEntry?.relativePath || relativePathForNode(node);
-        const absPath = safeChild(syncVaultDir, relPath);
+        let absPath: string;
+        try {
+          absPath = safeChild(syncVaultDir, relPath);
+        } catch {
+          reconciledNodes.push(node);
+          continue;
+        }
         const linkedTitles = outgoingTitles.get(node.id) ?? [];
         const rendered = renderGraphNodeMarkdown(node, {
           sensitivity: 'shareable',
@@ -538,13 +553,22 @@ export class VaultSyncEngine {
             : (node.updatedAt || '') !== prevEntry.remoteUpdatedAt && renderedHash !== prevEntry.localSha256;
 
           if (localChanged && !remoteChanged) {
+            const parsed = parseVaultMarkdown(localDisk);
+            const sensitivityRaw =
+              typeof parsed.frontmatter.sensitivity === 'string'
+                ? parsed.frontmatter.sensitivity.trim().toLowerCase()
+                : '';
+            if (sensitivityRaw === 'local') {
+              // Respect user marking a tracked note `sensitivity: local` — keep edits local.
+              reconciledNodes.push(node);
+              continue;
+            }
             // Only local changed → strict fail-closed secret/PII gate (blocks BOTH warn and block findings).
             if (containsSensitiveMaterial(localDisk)) {
               this.blockedSecrets.push(relPath);
               reconciledNodes.push(node);
               continue;
             }
-            const parsed = parseVaultMarkdown(localDisk);
             const nextTitle = parsed.title || node.title;
             const nextMetadata = {
               ...(node.metadata ?? {}),
@@ -640,23 +664,16 @@ export class VaultSyncEngine {
 
       if (pendingWikilinks.length > 0 && typeof this.cloud.createLink === 'function') {
         const linkedSourceIds = await this.syncLocalWikilinks(pendingWikilinks, reconciledNodes, reconciledLinks);
-        // Recompute remoteContentSha256 after link creation so the next sync does not see a spurious remote edit.
+        // Recompute outgoing-only remoteContentSha256 using the exact same helper as Step 3
+        // so neither link sources nor targets trigger a spurious remote edit on the next sync.
         if (linkedSourceIds.size > 0) {
-          const updatedTitleById = new Map<string, string>(reconciledNodes.map((n) => [n.id, n.title]));
+          const updatedOutgoing = buildOutgoingTitleMap(reconciledNodes, reconciledLinks);
           const updatedNodeById = new Map<string, GraphNode>(reconciledNodes.map((n) => [n.id, n]));
           for (const sourceId of linkedSourceIds) {
             const entry = manifest.entries[sourceId];
             const sourceNode = updatedNodeById.get(sourceId);
             if (!entry || !sourceNode) continue;
-            const nextLinkedTitles = Array.from(
-              new Set(
-                reconciledLinks
-                  .filter((l) => l.sourceId === sourceId || l.targetId === sourceId)
-                  .map((l) => updatedTitleById.get(l.sourceId === sourceId ? l.targetId : l.sourceId))
-                  .filter((t): t is string => Boolean(t)),
-              ),
-            ).sort((a, b) => a.localeCompare(b));
-            entry.remoteContentSha256 = remoteContentHash(sourceNode, nextLinkedTitles);
+            entry.remoteContentSha256 = remoteContentHash(sourceNode, updatedOutgoing.get(sourceId) ?? []);
             manifestDirty = true;
           }
         }
@@ -887,7 +904,6 @@ export class VaultSyncEngine {
             links.push(created);
             existingPairs.add(pair);
             updatedSources.add(item.sourceId);
-            updatedSources.add(targetId);
           }
         } catch {
           // Best-effort link sync; never abort vault sync on edge failure.

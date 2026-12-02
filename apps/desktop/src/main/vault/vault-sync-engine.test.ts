@@ -430,6 +430,35 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
+  it('does not raise spurious conflicts or rewrite either note A or target note B on sync #2 when A links to [[B]]', async () => {
+    const fx = makeFixture();
+    fx.engine.setPushNewLocalNotes(true);
+    try {
+      await fx.engine.syncNow();
+      fs.mkdirSync(path.join(fx.dir, 'notes'), { recursive: true });
+      const pathA = path.join(fx.dir, 'notes', 'note-a.md');
+      const pathB = path.join(fx.dir, 'notes', 'note-b.md');
+      const rawA = '---\naliases: ["Alpha"]\n---\n# Ghi chú A\n\nTrỏ tới [[Ghi chú B]].\n';
+      const rawB = '---\naliases: ["Beta"]\n---\n# Ghi chú B\n\nNội dung đích của người dùng.\n';
+      fs.writeFileSync(pathA, rawA, 'utf8');
+      fs.writeFileSync(pathB, rawB, 'utf8');
+
+      const s1 = await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(2);
+      expect(fx.createLink).toHaveBeenCalledTimes(1);
+      expect(s1.conflicts).toEqual([]);
+
+      // Second sync MUST produce zero conflicts and leave BOTH user-authored A and B byte-identical!
+      const s2 = await fx.engine.syncNow();
+      expect(s2.conflicts).toEqual([]);
+      expect(fs.readFileSync(pathA, 'utf8')).toBe(rawA);
+      expect(fs.readFileSync(pathB, 'utf8')).toBe(rawB);
+      expect(fs.readdirSync(path.join(fx.dir, 'notes')).filter((f) => f.includes('.conflict-'))).toEqual([]);
+    } finally {
+      fx.close();
+    }
+  });
+
   it('aborts new-note cloud push loop immediately on 401/quota failure instead of storming requests', async () => {
     const fx = makeFixture();
     fx.engine.setPushNewLocalNotes(true);

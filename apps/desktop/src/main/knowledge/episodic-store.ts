@@ -285,9 +285,9 @@ export class EpisodicStore {
     const workspaceId = optionalId(input.workspaceId);
     const createdAt = this.nowFn().toISOString();
 
-    // Redact full request/reply BEFORE slicing so boundary cuts can never leave partial PII/secrets.
-    const safeRequest = redactSensitiveText(request).text;
-    const safeReply = redactSensitiveText(reply).text;
+    // Redact bounded request/reply BEFORE slicing so boundary cuts can never leave partial PII/secrets.
+    const safeRequest = redactSensitiveText(request.length > PRE_REDACT_CAP ? request.slice(0, PRE_REDACT_CAP) : request).text;
+    const safeReply = redactSensitiveText(reply.length > PRE_REDACT_CAP ? reply.slice(0, PRE_REDACT_CAP) : reply).text;
     const drafts: Array<{ kind: EpisodicKind; title: string; detail: string; outcome: SessionOutcome }> = [
       {
         kind: 'turn',
