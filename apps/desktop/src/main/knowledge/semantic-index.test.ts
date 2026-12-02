@@ -142,4 +142,26 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
       close();
     }
   });
+
+  it('loads cached embeddings across multiple SQL IN chunks when candidates exceed 400 rows (P2-8)', () => {
+    const { index, close } = makeIndex();
+    try {
+      const candidates = Array.from({ length: 450 }, (_, i) => ({
+        id: `rec-${i}`,
+        text:
+          i === 449
+            ? 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc cho kiện hàng đi tỉnh'
+            : `Ghi chú nhật ký vận hành nội bộ mã số ${i}`,
+      }));
+      // Pre-populate embeddings for all 450 rows so rankCandidates hits chunked SQL IN (>400).
+      for (const c of candidates) {
+        index.upsertLocal(c.id, c.text);
+      }
+      const hits = index.rankCandidates('khách sợ hàng vỡ khi ship', candidates);
+      expect(hits.length).toBeGreaterThanOrEqual(1);
+      expect(hits[0].id).toBe('rec-449');
+    } finally {
+      close();
+    }
+  });
 });

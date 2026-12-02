@@ -839,7 +839,7 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       expect(batchRes.skipped).toEqual([{ id: shareRec.id, reason: 'not-candidate' }]);
       expect(store.get(shareRec.id)?.sensitivity).toBe('shareable');
 
-      // P2-2: turn with external web_fetch step gets confidence 0.45 (< 0.70) so never enters provisional recall.
+      // P2-2: turn with external web_fetch / WebFetch / wget step (label-only, NO detail) gets confidence 0.45 (< 0.70).
       store.onWorkBlockDistilled(
         {
           summary: 'Tra cứu web về đóng gói hộp cứng',
@@ -855,14 +855,37 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
           agentName: 'Orchestrator',
           request: 'r',
           reply: 'x',
-          steps: [{ label: 'web_fetch', status: 'done', detail: 'https://example.com' }],
+          steps: [{ label: 'web_fetch', status: 'done' }],
           startedAt: nowIso,
           finishedAt: nowIso,
           turnId: 'turn-web',
         },
       );
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Tra cứu bằng WebFetch',
+          filesTouched: [],
+          specsTouched: ['shipping'],
+          decisions: ['Quy tắc thứ hai từ WebFetch về bảo hành sản phẩm'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'shipping',
+        },
+        {
+          agentId: 'orchestrator',
+          agentName: 'Orchestrator',
+          request: 'r',
+          reply: 'x',
+          steps: [{ label: 'WebFetch', status: 'done' }],
+          startedAt: nowIso,
+          finishedAt: nowIso,
+          turnId: 'turn-webfetch',
+        },
+      );
       const webCand = store.list({ state: 'candidate' }).find((r) => r.title.includes('trang web ngoài'))!;
+      const camelCand = store.list({ state: 'candidate' }).find((r) => r.title.includes('WebFetch'))!;
       expect(webCand.confidence).toBe(0.45);
+      expect(camelCand.confidence).toBe(0.45);
       expect(store.recallProvisional({ workspaceId: 'shop-1', query: 'đóng gói hộp cứng' })).toEqual([]);
 
       // P2-3: provisional candidate semantically colliding with an active record on a DIFFERENT topicKey is suppressed.

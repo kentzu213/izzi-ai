@@ -41,6 +41,7 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
   const pruneStaleSpy = vi.fn(() => ({ pruned: 1, ids: ['kn-old'] }));
   const renewReviewSpy = vi.fn(() => ({ id: 'kn-1', reviewAfter: '2027-01-01T00:00:00.000Z' }));
   const listSpy = vi.fn(() => []);
+  const recallSpy = vi.fn(() => []);
   const syncSpy = vi.fn();
   const importMdSpy = vi.fn();
 
@@ -52,6 +53,7 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     pruneStaleSpy.mockReset().mockReturnValue({ pruned: 1, ids: ['kn-old'] });
     renewReviewSpy.mockReset().mockReturnValue({ id: 'kn-1', reviewAfter: '2027-01-01T00:00:00.000Z' });
     listSpy.mockReset().mockReturnValue([]);
+    recallSpy.mockReset().mockReturnValue([]);
     syncSpy.mockReset();
     importMdSpy.mockReset();
 
@@ -65,7 +67,7 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
       pruneStaleCandidates: pruneStaleSpy,
       renewReview: renewReviewSpy,
       list: listSpy,
-      recall: vi.fn(() => []),
+      recall: recallSpy,
       search: vi.fn(() => []),
       getStats: vi.fn(() => ({
         total: 0,
@@ -190,5 +192,9 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
       nextReviewAfter: '2027-01-01T00:00:00.000Z',
     });
     expect(renewReviewSpy).toHaveBeenCalledWith('kn-1', '2027-01-01T00:00:00.000Z', 'user');
+
+    // Renderer knowledge:recall ALWAYS forces recordUsage: false (even if caller passes recordUsage: true).
+    await handlers.get('knowledge:recall')!(trusted, { query: 'test', recordUsage: true });
+    expect(recallSpy).toHaveBeenCalledWith({ query: 'test', recordUsage: false });
   });
 });

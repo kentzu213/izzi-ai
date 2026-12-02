@@ -270,6 +270,21 @@ describe('HybridContextAssembler (Slice A)', () => {
       expect(store.list({ state: 'active' })).toHaveLength(0);
       expect(store.list({ state: 'candidate' })).toHaveLength(1);
 
+      // P2-2 opt-out switch: when provisionalEnabled returns false, candidates are never injected.
+      const optedOutProvider = new AgentRecallContextProvider(
+        { recallMemory: vi.fn().mockRejectedValue(new Error('offline')) },
+        () => true,
+        60_000,
+        store,
+        { provisionalEnabled: () => false },
+      );
+      const optedOutBriefing = await optedOutProvider.getBriefing({
+        scopeKey: 'ads-opt-out',
+        workspaceId: 'shop-1',
+        queryText: 'tồn kho quảng cáo',
+      });
+      expect(optedOutBriefing).toBe('');
+
       // Direct assembler call also rejects low-confidence and PII-bearing provisional candidates.
       const filtered = assembleHybridAgentBriefing({
         provisionalRecords: [

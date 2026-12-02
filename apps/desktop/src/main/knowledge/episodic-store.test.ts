@@ -282,6 +282,45 @@ describe('EpisodicStore — search', () => {
     expect(store.search('giúp mình nhé')).toEqual([]);
     expect(store.search('sửa lỗi')).toEqual([]);
   });
+
+  it('bounds semantic fallback scanning to the 200 most recent observations (P2-7)', () => {
+    const { store, db } = makeStore();
+    // Seed 1 old packaging observation at seq=1, then 205 unrelated observations (seq 2..206).
+    const oldTurn = store.recordTurn({
+      agentId: 'ops-agent',
+      request: 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc',
+      reply: 'Đã lưu hướng dẫn lót carton 5 lớp cho bưu cục.',
+    })[0];
+    db.transaction(() => {
+      for (let seq = 2; seq <= 206; seq += 1) {
+        const id = `obs-pad-${seq}`;
+        db.run(
+          `INSERT INTO agent_observations(id, seq, turn_id, session_id, workspace_id, agent_id, kind, title, detail, outcome, created_at)
+           VALUES (?, ?, NULL, NULL, NULL, 'ops-agent', 'turn', ?, 'Ghi chú nhật ký vận hành định kỳ', 'success', ?)`,
+          id,
+          seq,
+          `Nhật ký ca ${seq}`,
+          NOW,
+        );
+        db.run(
+          `INSERT INTO agent_observations_fts(obs_id, title, detail, agent_id, kind) VALUES (?, ?, 'Ghi chú nhật ký vận hành định kỳ', 'ops-agent', 'turn')`,
+          id,
+          `Nhật ký ca ${seq}`,
+        );
+      }
+    });
+
+    // Old seq=1 row sits outside the 200-row semantic window and has zero lexical overlap with query.
+    expect(store.search('khách sợ hàng vỡ khi ship').map((o) => o.id)).not.toContain(oldTurn.id);
+
+    // A fresh packaging turn inside the recent-200 window IS retrieved semantically.
+    const freshTurn = store.recordTurn({
+      agentId: 'ops-agent',
+      request: 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc bản mới',
+      reply: 'Lót carton 5 lớp chắc chắn.',
+    })[0];
+    expect(store.search('khách sợ hàng vỡ khi ship').map((o) => o.id)).toContain(freshTurn.id);
+  });
 });
 
 describe('EpisodicStore — recent / timeline / getByIds', () => {

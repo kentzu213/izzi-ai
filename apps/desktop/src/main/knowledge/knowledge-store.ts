@@ -402,7 +402,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     }
   }
 
-  /** Optional online neural embedding hook (stores alongside offline local-concept-v1 vector). */
+  /** Optional online neural embedding hook (stores alongside offline local-concept-v3 vector). */
   setExternalEmbedding(recordId: string, model: string, vector: readonly number[]): boolean {
     const row = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', recordId);
     if (!row || row.state !== 'active') return false;
@@ -1348,12 +1348,13 @@ export class KnowledgeStore implements SessionCandidateHook {
         return false;
       }
       // Semantic active-conflict suppression: if an active record already governs this subject
-      // (cosine >= 0.55), do not inject an unreviewed candidate beside it.
+      // (cosine >= 0.72, requiring both concept + lexical overlap rather than same-domain alone),
+      // do not inject an unreviewed candidate beside it.
       if (activeDocs.length > 0) {
         const conflictHits = this.semanticIndex.rankCandidates(
           `${row.title}\n${row.summary}`,
           activeDocs,
-          { minCosine: 0.55 },
+          { minCosine: 0.72 },
         );
         if (conflictHits.length > 0) return false;
       }
@@ -1491,11 +1492,30 @@ export class KnowledgeStore implements SessionCandidateHook {
     // Security: turns that fetched untrusted external web/browser content stay below the
     // provisional recall threshold (0.45 < 0.70) so indirect prompt injection cannot enter
     // future agent prompts without explicit human approval in Review Inbox.
-    const hadExternalContentStep = (raw.steps ?? []).some((s) =>
-      /\b(?:web|fetch|http|https|browser|scrape|curl|search_web|tavily|firecrawl)\b/i.test(
-        `${s.label ?? ''} ${s.detail ?? ''}`,
-      ),
-    );
+    // Splits snake_case, kebab-case, dot-separated, and camelCase tool names cleanly.
+    const EXTERNAL_STEP_TOKENS = new Set([
+      'web',
+      'fetch',
+      'http',
+      'https',
+      'browser',
+      'scrape',
+      'curl',
+      'wget',
+      'iwr',
+      'webrequest',
+      'tavily',
+      'firecrawl',
+    ]);
+    const hadExternalContentStep = (raw.steps ?? []).some((s) => {
+      const combined = `${s.label ?? ''} ${s.detail ?? ''}`;
+      if (/invoke-webrequest/i.test(combined)) return true;
+      const tokens = combined
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/);
+      return tokens.some((tok) => EXTERNAL_STEP_TOKENS.has(tok));
+    });
     const derivedConfidence = block.outcome === 'success' && !hadExternalContentStep ? 0.75 : 0.45;
 
     for (const decision of block.decisions.slice(0, 3)) {

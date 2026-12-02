@@ -8,9 +8,9 @@
  *    orthogonal subspaces:
  *      1. `[0..63]`  : Orthogonal bilingual Vietnamese/English concept clusters.
  *         Ambiguous short Vietnamese words match strictly on diacritic-preserved
- *         NFC text (`vỡ`, `giá`, `lỗi`, `hỏng`, `chậm`, `nhẹ`) so `Trả lời:`
- *         never trips `lỗi` and `nhé` never trips `nhẹ`; unambiguous multi-word
- *         compounds & English terms match on diacritic-folded text.
+ *         NFC text (`vỡ`, `giá`, `lỗi`, `hỏng`, `chậm`) so `Trả lời:`
+ *         never trips `lỗi` and `nhé` never trips `chậm`/performance; unambiguous
+ *         multi-word compounds & English terms match on diacritic-folded text.
  *      2. `[64..255]`: Hashed diacritic-folded unigrams, bigrams & char 3-grams.
  *  - Tier B (optional online upgrade): cached neural embeddings stored in
  *    `knowledge_embeddings` (`WorkDb` SQLite BLOB), keyed by `(record_id, model)`
