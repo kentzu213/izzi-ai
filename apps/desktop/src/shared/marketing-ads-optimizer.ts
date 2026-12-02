@@ -213,6 +213,7 @@ export interface AdsWorkspaceOptimizerConfig {
   kpi: AdsKpiConfig;
   economics: AdsEconomicsConfig;
   pancakeSync?: AdsPancakePosSnapshot | null;
+  pancakeSnapshotsByPreset?: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>>;
   updatedAt: string | null;
 }
 
@@ -230,6 +231,7 @@ export interface AdsUnitEconomicsReport {
   netContributionMarginPct: number | null;
   breakEvenRoas: number | null;
   orderSource: 'pancake_pos' | 'crm_deposits' | 'manual_input' | 'none';
+  revenueScope: 'whole_shop_blended' | 'manual_declared' | 'crm_attributed' | 'none';
   confirmedOrdersUsed: number;
   deliveredOrdersUsed: number;
   estimatedGrossRevenueVnd: number | null;
@@ -239,6 +241,8 @@ export interface AdsUnitEconomicsReport {
   grossRoas: number | null;
   netRoas: number | null;
   mer: number | null;
+  blendedNetMer: number | null;
+  blendedPoas: number | null;
   poas: number | null;
   trueRoiPct: number | null;
   dataCoverageStatus: 'complete' | 'partial' | 'missing_sales_data';
@@ -600,7 +604,7 @@ export function validatePancakePosSnapshot(raw: unknown): AdsPancakePosSnapshot 
     : boundedNum(raw.observedReturnRatePct, 0, 100);
   const observedGrossMarginPct = raw.observedGrossMarginPct === null || raw.observedGrossMarginPct === undefined
     ? null
-    : boundedNum(raw.observedGrossMarginPct, 0, 100);
+    : boundedNum(raw.observedGrossMarginPct, -100, 100);
 
   if (
     !shopId
@@ -738,6 +742,19 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
     if (!validatedPancake) return null;
     pancakeSync = validatedPancake;
   }
+  let pancakeSnapshotsByPreset: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> | undefined;
+  if (raw.pancakeSnapshotsByPreset !== undefined) {
+    if (!isPlainRecord(raw.pancakeSnapshotsByPreset)) return null;
+    const map: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> = {};
+    for (const [key, val] of Object.entries(raw.pancakeSnapshotsByPreset)) {
+      if (!(ADS_DATE_PRESETS as readonly string[]).includes(key)) return null;
+      if (val === null || val === undefined) continue;
+      const validSnap = validatePancakePosSnapshot(val);
+      if (!validSnap || validSnap.datePreset !== key) return null;
+      map[key as AdsDatePreset] = validSnap;
+    }
+    pancakeSnapshotsByPreset = map;
+  }
 
   return {
     schemaVersion: 1,
@@ -772,6 +789,7 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
       manualShopTotalRevenueVnd,
     },
     ...(pancakeSync !== undefined ? { pancakeSync } : {}),
+    ...(pancakeSnapshotsByPreset !== undefined ? { pancakeSnapshotsByPreset } : {}),
     updatedAt,
   };
 }
@@ -828,44 +846,102 @@ export function resolveVndMultiplier(
   return { multiplier: null, currency };
 }
 
+const VN_TZ_OFFSET_MS = 7 * 60 * 60 * 1_000;
+const PANCAKE_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
+
+const DATE_PRESET_MIN_DAYS: Readonly<Record<AdsDatePreset, number>> = {
+  today: 1,
+  yesterday: 1,
+  last_7d: 7,
+  last_14d: 14,
+  last_30d: 30,
+  this_month: 7,
+  last_90d: 90,
+};
+
+function vnCalendarDayKey(ms: number): string {
+  const vn = new Date(ms + VN_TZ_OFFSET_MS);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vn.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Checks whether a synced Pancake POS snapshot is fresh relative to `referenceMs`:
+ * must be within 24 hours AND taken on the same Asia/Ho_Chi_Minh (UTC+7) calendar day
+ * so yesterday's `today` or week-old `last_7d` snapshots are never treated as current.
+ */
+export function isPancakeSnapshotFresh(
+  snapshot: AdsPancakePosSnapshot | null | undefined,
+  referenceMs: number,
+): boolean {
+  if (!snapshot) return false;
+  const syncedMs = Date.parse(snapshot.syncedAt);
+  if (!Number.isFinite(syncedMs)) return false;
+  const ageMs = referenceMs - syncedMs;
+  if (ageMs < -5 * 60_000 || ageMs > PANCAKE_MAX_AGE_MS) return false;
+  return vnCalendarDayKey(syncedMs) === vnCalendarDayKey(referenceMs);
+}
+
+/**
+ * Looks up the Pancake POS snapshot for an exact `datePreset` (preferring preset-keyed map
+ * so a background `today` watchdog run never clobbers the user's `last_7d` snapshot).
+ */
+export function resolvePancakeSnapshotForPreset(
+  config: Pick<AdsWorkspaceOptimizerConfig, 'pancakeSync' | 'pancakeSnapshotsByPreset'>,
+  datePreset: AdsDatePreset,
+): AdsPancakePosSnapshot | null {
+  const keyed = config.pancakeSnapshotsByPreset?.[datePreset];
+  if (keyed && keyed.datePreset === datePreset) return keyed;
+  if (config.pancakeSync && config.pancakeSync.datePreset === datePreset) return config.pancakeSync;
+  return null;
+}
+
 /**
  * Deterministic Unit Economics, ROAS, MER, POAS, and True ROI calculator.
- * Never fabricates profit, never hides division-by-zero, never mixes currencies or date windows.
+ * Never fabricates profit, never hides division-by-zero, never mixes currencies, stale POS data, or date windows.
  */
 export function computeAdsUnitEconomics(
-  overview: Pick<AdsOverviewPayload, 'blended' | 'datePreset' | 'reportingCurrency' | 'fxRates'>,
+  overview: Pick<AdsOverviewPayload, 'blended' | 'datePreset' | 'reportingCurrency' | 'fxRates'> & { syncedAt?: string },
   economics: AdsEconomicsConfig,
   pancakeSync?: AdsPancakePosSnapshot | null,
+  referenceNowMs?: number,
 ): AdsUnitEconomicsReport {
   const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
   const rawSpend = Math.max(0, overview.blended.spend || 0);
   const spendVnd = fx.multiplier !== null ? rawSpend * fx.multiplier : null;
   const assumptions: string[] = [];
 
+  const parsedOverviewSync = overview.syncedAt ? Date.parse(overview.syncedAt) : Number.NaN;
+  const referenceMs = typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
+    ? referenceNowMs
+    : (Number.isFinite(parsedOverviewSync) ? parsedOverviewSync : Date.now());
+
+  const pancakeWindowMatches = Boolean(pancakeSync) && pancakeSync?.datePreset === overview.datePreset;
+  const pancakeIsFresh = pancakeWindowMatches && isPancakeSnapshotFresh(pancakeSync, referenceMs);
+  const usablePancake = pancakeIsFresh && pancakeSync ? pancakeSync : null;
+
   // Net contribution margin % on delivered revenue (assumes returned COD items are restocked without COGS write-off,
   // incurring outbound ship + returnCostPerOrderVnd per returned unit).
   const variablePctDeductions = economics.salesCommissionPct + economics.taxAndPaymentFeePct;
   const effectiveGrossMarginPct =
-    pancakeSync
-    && pancakeSync.datePreset === overview.datePreset
-    && pancakeSync.confirmedOrders > 0
-    && pancakeSync.observedGrossMarginPct !== null
-    && pancakeSync.cogsCoveredOrders / pancakeSync.confirmedOrders >= 0.8
-      ? pancakeSync.observedGrossMarginPct
+    usablePancake
+    && usablePancake.confirmedOrders > 0
+    && usablePancake.observedGrossMarginPct !== null
+    && usablePancake.cogsCoveredOrders / usablePancake.confirmedOrders >= 0.8
+      ? usablePancake.observedGrossMarginPct
       : economics.grossMarginPct;
   const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
   const effectiveReturnRateForMargin =
-    pancakeSync
-    && pancakeSync.datePreset === overview.datePreset
-    && pancakeSync.observedReturnRatePct !== null
-      ? pancakeSync.observedReturnRatePct
+    usablePancake && usablePancake.observedReturnRatePct !== null
+      ? usablePancake.observedReturnRatePct
       : economics.returnRatePct;
   const aov =
-    pancakeSync
-    && pancakeSync.datePreset === overview.datePreset
-    && pancakeSync.avgOrderValueVnd !== null
-    && pancakeSync.avgOrderValueVnd > 0
-      ? pancakeSync.avgOrderValueVnd
+    usablePancake
+    && usablePancake.avgOrderValueVnd !== null
+    && usablePancake.avgOrderValueVnd > 0
+      ? usablePancake.avgOrderValueVnd
       : economics.avgOrderValueVnd;
   let perOrderFulfillmentPct = 0;
   if (aov > 0) {
@@ -896,6 +972,7 @@ export function computeAdsUnitEconomics(
       netContributionMarginPct,
       breakEvenRoas,
       orderSource: 'none',
+      revenueScope: 'none',
       confirmedOrdersUsed: 0,
       deliveredOrdersUsed: 0,
       estimatedGrossRevenueVnd: null,
@@ -905,6 +982,8 @@ export function computeAdsUnitEconomics(
       grossRoas: null,
       netRoas: null,
       mer: null,
+      blendedNetMer: null,
+      blendedPoas: null,
       poas: null,
       trueRoiPct: null,
       dataCoverageStatus: 'missing_sales_data',
@@ -912,9 +991,8 @@ export function computeAdsUnitEconomics(
     };
   }
 
-  const hasPancakeOrders =
-    Boolean(pancakeSync) && (pancakeSync?.confirmedOrders ?? 0) > 0 && (pancakeSync?.grossRevenueVnd ?? 0) > 0;
-  const pancakeWindowMatches = Boolean(pancakeSync) && pancakeSync?.datePreset === overview.datePreset;
+  const hasFreshPancakeOrders =
+    Boolean(usablePancake) && (usablePancake?.confirmedOrders ?? 0) > 0 && (usablePancake?.grossRevenueVnd ?? 0) > 0;
 
   const hasManualOrders =
     (economics.manualConfirmedOrders !== null && economics.manualConfirmedOrders > 0)
@@ -926,50 +1004,74 @@ export function computeAdsUnitEconomics(
   const crmDeposits = Math.max(0, overview.blended.crmDeposits || 0);
 
   let orderSource: AdsUnitEconomicsReport['orderSource'] = 'none';
+  let revenueScope: AdsUnitEconomicsReport['revenueScope'] = 'none';
   let confirmedOrdersUsed = 0;
   let deliveredOrdersUsed = 0;
+  let shippingOrdersCharged = 0;
   let explicitGrossRevenueVnd: number | null = null;
   let explicitNetRevenueVnd: number | null = null;
   let explicitReturnedOrders: number | null = null;
   let pancakePartial = false;
 
-  if (hasPancakeOrders && pancakeWindowMatches && pancakeSync) {
+  if (hasFreshPancakeOrders && usablePancake) {
     orderSource = 'pancake_pos';
-    confirmedOrdersUsed = pancakeSync.confirmedOrders;
-    explicitGrossRevenueVnd = pancakeSync.grossRevenueVnd;
-    if (pancakeSync.deliveredOrders > 0 && pancakeSync.deliveredRevenueVnd > 0) {
-      deliveredOrdersUsed = pancakeSync.deliveredOrders;
-      explicitNetRevenueVnd = pancakeSync.deliveredRevenueVnd;
-      explicitReturnedOrders = pancakeSync.returningOrReturnedOrders;
-      pancakePartial = pancakeSync.truncated;
+    revenueScope = 'whole_shop_blended';
+    confirmedOrdersUsed = usablePancake.confirmedOrders;
+    explicitGrossRevenueVnd = usablePancake.grossRevenueVnd;
+
+    const maturedOrders = usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders;
+    const inTransitOrders = Math.max(0, confirmedOrdersUsed - maturedOrders);
+    const maturedRatio = confirmedOrdersUsed > 0 ? maturedOrders / confirmedOrdersUsed : 0;
+    const windowMeetsCodMaturity = DATE_PRESET_MIN_DAYS[overview.datePreset] >= economics.codMaturityDays;
+
+    if (usablePancake.deliveredOrders > 0 && usablePancake.deliveredRevenueVnd > 0) {
+      deliveredOrdersUsed = usablePancake.deliveredOrders;
+      explicitNetRevenueVnd = usablePancake.deliveredRevenueVnd;
+      explicitReturnedOrders = usablePancake.returningOrReturnedOrders;
+      // Charge outbound shipping strictly on matured orders (delivered + returned) so in-transit orders
+      // whose revenue has not settled yet do not distort realized contribution margin.
+      shippingOrdersCharged = maturedOrders;
+      pancakePartial = usablePancake.truncated || maturedRatio < 0.85 || !windowMeetsCodMaturity;
       assumptions.push(
-        `Đồng bộ trực tiếp từ Pancake POS (${pancakeSync.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn chốt, ${deliveredOrdersUsed} đơn giao thành công, ${pancakeSync.returningOrReturnedOrders} đơn hoàn.`,
+        `Đồng bộ trực tiếp toàn shop từ Pancake POS (${usablePancake.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn đã xác nhận, ${deliveredOrdersUsed} đơn giao thành công, ${usablePancake.returningOrReturnedOrders} đơn hoàn${inTransitOrders > 0 ? `, ${inTransitOrders} đơn đang giao (chưa tính vào doanh thu thực & phí ship đã chín)` : ''}. Chỉ số phản ánh toàn shop (Blended MER / Blended POAS), không tách riêng đơn Ads.`,
       );
+      if (!windowMeetsCodMaturity || maturedRatio < 0.85) {
+        assumptions.push(
+          `Độ chín đơn COD đạt ${Math.round(maturedRatio * 100)}% (cửa sổ độ trễ ${economics.codMaturityDays} ngày) nên dữ liệu lợi nhuận đang ở mức một phần.`,
+        );
+      }
     } else {
       deliveredOrdersUsed = Math.round(confirmedOrdersUsed * (1 - effectiveReturnRateForMargin / 100));
-      explicitNetRevenueVnd = Math.round(pancakeSync.grossRevenueVnd * (1 - effectiveReturnRateForMargin / 100));
+      explicitNetRevenueVnd = Math.round(usablePancake.grossRevenueVnd * (1 - effectiveReturnRateForMargin / 100));
       explicitReturnedOrders = Math.max(0, confirmedOrdersUsed - deliveredOrdersUsed);
+      shippingOrdersCharged = confirmedOrdersUsed;
       pancakePartial = true;
       assumptions.push(
-        `Đồng bộ Pancake POS (${pancakeSync.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn chốt đang chờ/đang giao (0 đơn đã giao xong), tạm ước tính doanh thu ròng theo tỷ lệ hoàn ${effectiveReturnRateForMargin}%.`,
+        `Đồng bộ toàn shop Pancake POS (${usablePancake.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn đã xác nhận đang chờ/đang giao (0 đơn đã giao xong), tạm ước tính doanh thu ròng toàn shop theo tỷ lệ hoàn ${effectiveReturnRateForMargin}%.`,
       );
     }
-    if (pancakeSync.truncated) {
+    if (usablePancake.truncated) {
       assumptions.push(
-        `Pancake POS đạt giới hạn ${pancakeSync.totalOrdersFetched} đơn cho một lần đồng bộ nên số liệu ở trạng thái một phần.`,
+        `Pancake POS đạt giới hạn ${usablePancake.totalOrdersFetched} đơn cho một lần đồng bộ nên số liệu ở trạng thái một phần.`,
       );
     }
   } else {
-    if (pancakeSync && !pancakeWindowMatches) {
+    if (pancakeSync && pancakeWindowMatches && !pancakeIsFresh) {
+      assumptions.push(
+        `Dữ liệu Pancake POS kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" đã cũ (đồng bộ trước hôm nay). Bấm Đồng bộ Pancake POS để làm mới số liệu.`,
+      );
+    } else if (pancakeSync && !pancakeWindowMatches) {
       assumptions.push(
         `Dữ liệu Pancake POS gần nhất thuộc kỳ "${ADS_DATE_PRESET_LABELS[pancakeSync.datePreset]}", không khớp kỳ đang xem "${ADS_DATE_PRESET_LABELS[overview.datePreset]}". Bấm Đồng bộ Pancake POS để khớp kỳ hiện tại.`,
       );
     }
     if (hasManualOrders && manualWindowMatches) {
       orderSource = 'manual_input';
+      revenueScope = 'manual_declared';
       confirmedOrdersUsed = economics.manualConfirmedOrders ?? economics.manualDeliveredOrders ?? 0;
       deliveredOrdersUsed = economics.manualDeliveredOrders
         ?? Math.round(confirmedOrdersUsed * (1 - economics.returnRatePct / 100));
+      shippingOrdersCharged = confirmedOrdersUsed;
       assumptions.push(
         `Số đơn lấy từ cấu hình nhập tay khớp kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]} (${confirmedOrdersUsed} đơn chốt, ${deliveredOrdersUsed} đơn giao thành công).`,
       );
@@ -984,8 +1086,10 @@ export function computeAdsUnitEconomics(
       }
       if (crmDeposits > 0) {
         orderSource = 'crm_deposits';
+        revenueScope = 'crm_attributed';
         confirmedOrdersUsed = crmDeposits;
         deliveredOrdersUsed = Math.round(crmDeposits * (1 - economics.returnRatePct / 100));
+        shippingOrdersCharged = confirmedOrdersUsed;
         assumptions.push(
           `Ước tính từ ${crmDeposits} đơn cọc CRM với tỷ lệ giao thành công dự kiến ${(100 - economics.returnRatePct).toFixed(1)}%.`,
         );
@@ -1012,6 +1116,7 @@ export function computeAdsUnitEconomics(
       netContributionMarginPct,
       breakEvenRoas,
       orderSource,
+      revenueScope: 'none',
       confirmedOrdersUsed: 0,
       deliveredOrdersUsed: 0,
       estimatedGrossRevenueVnd: null,
@@ -1021,6 +1126,8 @@ export function computeAdsUnitEconomics(
       grossRoas: null,
       netRoas: null,
       mer,
+      blendedNetMer: null,
+      blendedPoas: null,
       poas: null,
       trueRoiPct: null,
       dataCoverageStatus: 'missing_sales_data',
@@ -1033,15 +1140,21 @@ export function computeAdsUnitEconomics(
   const returnedOrders = explicitReturnedOrders ?? Math.max(0, confirmedOrdersUsed - deliveredOrdersUsed);
   const cogsVnd = estimatedNetRevenueVnd * (1 - effectiveGrossMarginPct / 100);
   const commissionAndFeesVnd = estimatedNetRevenueVnd * (variablePctDeductions / 100);
-  const shippingTotalVnd = confirmedOrdersUsed * economics.shippingAndCodFeePerOrderVnd;
+  const shippingTotalVnd = shippingOrdersCharged * economics.shippingAndCodFeePerOrderVnd;
   const returnLossTotalVnd = returnedOrders * economics.returnCostPerOrderVnd;
   const totalNonAdVariableCostVnd = cogsVnd + commissionAndFeesVnd + shippingTotalVnd + returnLossTotalVnd;
 
   const contributionMarginPreAdsVnd = Math.round(estimatedNetRevenueVnd - totalNonAdVariableCostVnd);
   const netProfitAfterAdsVnd = Math.round(contributionMarginPreAdsVnd - spendVnd);
-  const grossRoas = spendVnd > 0 ? Number((estimatedGrossRevenueVnd / spendVnd).toFixed(2)) : null;
-  const netRoas = spendVnd > 0 ? Number((estimatedNetRevenueVnd / spendVnd).toFixed(2)) : null;
-  const poas = spendVnd > 0 ? Number((contributionMarginPreAdsVnd / spendVnd).toFixed(2)) : null;
+  const isWholeShop = revenueScope === 'whole_shop_blended';
+
+  // Keep ad-attributed ROAS/POAS strictly separate from whole-shop Blended MER/Blended POAS.
+  const grossRoas = !isWholeShop && spendVnd > 0 ? Number((estimatedGrossRevenueVnd / spendVnd).toFixed(2)) : null;
+  const netRoas = !isWholeShop && spendVnd > 0 ? Number((estimatedNetRevenueVnd / spendVnd).toFixed(2)) : null;
+  const poas = !isWholeShop && spendVnd > 0 ? Number((contributionMarginPreAdsVnd / spendVnd).toFixed(2)) : null;
+  const blendedNetMer = isWholeShop && spendVnd > 0 ? Number((estimatedNetRevenueVnd / spendVnd).toFixed(2)) : null;
+  const blendedPoas = isWholeShop && spendVnd > 0 ? Number((contributionMarginPreAdsVnd / spendVnd).toFixed(2)) : null;
+
   const totalCapitalInvested = spendVnd + totalNonAdVariableCostVnd;
   const trueRoiPct = totalCapitalInvested > 0
     ? Number(((netProfitAfterAdsVnd / totalCapitalInvested) * 100).toFixed(1))
@@ -1058,6 +1171,7 @@ export function computeAdsUnitEconomics(
     netContributionMarginPct,
     breakEvenRoas,
     orderSource,
+    revenueScope,
     confirmedOrdersUsed,
     deliveredOrdersUsed,
     estimatedGrossRevenueVnd,
@@ -1067,6 +1181,8 @@ export function computeAdsUnitEconomics(
     grossRoas,
     netRoas,
     mer,
+    blendedNetMer,
+    blendedPoas,
     poas,
     trueRoiPct,
     dataCoverageStatus,
@@ -1409,7 +1525,8 @@ export function evaluateAccountKpiSummary(
     }
   }
 
-  const economics = computeAdsUnitEconomics(overview, config.economics, config.pancakeSync ?? null);
+  const matchedPancake = resolvePancakeSnapshotForPreset(config, overview.datePreset) ?? config.pancakeSync ?? null;
+  const economics = computeAdsUnitEconomics(overview, config.economics, matchedPancake);
   const phoneCir = computePhoneCirSummary(overview, config);
 
   // Honest coverage score (0-100): checks 4 data pillars (Meta spend, Page mapping, CRM attribution, Sales/POS profit).
@@ -1635,7 +1752,8 @@ export function diagnoseAdsSnapshot(
 
   // LAYER 2: Auction, Targeting, Budget & Paused Winners
   const poasIsUnprofitable =
-    accountSummary.economics.poas !== null && accountSummary.economics.poas < 1.0;
+    (accountSummary.economics.poas !== null && accountSummary.economics.poas < 1.0)
+    || (accountSummary.economics.blendedPoas !== null && accountSummary.economics.blendedPoas < 1.0);
   const activeNotMetCamps = targetCampaigns.filter(
     (c) =>
       c.effectiveStatus.toUpperCase() === 'ACTIVE'
@@ -1832,6 +1950,24 @@ export function diagnoseAdsSnapshot(
       confidence: 'high',
       affectedCampaignIds: [],
     });
+  } else if (econ.orderSource === 'pancake_pos') {
+    const blendedPoasVal = econ.blendedPoas;
+    const isBlendedLosing = blendedPoasVal !== null && blendedPoasVal < 1.0;
+    findings.push({
+      layer: 'sales_profit_poas',
+      layerLabel: LAYER_LABELS.sales_profit_poas,
+      state: isBlendedLosing ? 'fail' : (econ.dataCoverageStatus === 'complete' ? 'pass' : 'unknown'),
+      title: isBlendedLosing
+        ? `Cảnh báo dòng tiền toàn shop (Pancake POS): Blended POAS = ${blendedPoasVal}x (< 1,0x)`
+        : `Hiệu quả toàn shop Pancake POS: MER = ${econ.mer ?? 'N/A'}x · Blended POAS = ${blendedPoasVal ?? 'N/A'}x`,
+      observation: `Đơn xác nhận ${econ.confirmedOrdersUsed}, đã giao ${econ.deliveredOrdersUsed}; Doanh thu giao ${fmtVnd(econ.estimatedNetRevenueVnd ?? 0)}, Blended Net MER ${econ.blendedNetMer ?? 'N/A'}x, Lãi ròng toàn shop sau Ads ước tính ${fmtVnd(econ.netProfitAfterAdsVnd ?? 0)}.`,
+      diagnosis: 'Số liệu Pancake POS phản ánh tổng đơn toàn shop (gồm cả khách cũ/tự nhiên), chưa tách riêng đơn quy về từng chiến dịch Ads.',
+      recommendation: isBlendedLosing
+        ? 'Cắt ngay chi tiêu các chiến dịch có Giá/SĐT vượt trần và rà soát tỷ lệ hoàn COD + biên gộp SKU trước khi tăng ngân sách.'
+        : 'Dùng MER & Blended POAS toàn shop làm sàn an toàn dòng tiền, kết hợp Giá/SĐT từng Page/chiến dịch trước khi scale.',
+      confidence: econ.dataCoverageStatus === 'complete' ? 'medium' : 'low',
+      affectedCampaignIds: isBlendedLosing ? activeNotMetCamps.map((c) => c.id) : [],
+    });
   } else if (econ.poas !== null && econ.poas < 1.0) {
     findings.push({
       layer: 'sales_profit_poas',
@@ -1939,7 +2075,9 @@ export function buildAdsOptimizerLlmPrompt(input: {
     `Phạm vi: ${input.scopeLabel} | Cửa sổ: ${input.overview.datePreset} | Tiền tệ báo cáo: ${fx.currency}`,
     `Tổng quan: Chi tiêu=${fmtSpendForPrompt(input.overview.blended.spend)}, Tin=${input.overview.blended.messagingConversations}, SĐT đối soát=${input.accountSummary.attributedLeads}, Tỷ lệ ra SĐT=${cir.actualPhoneCaptureRatePct !== null ? `${cir.actualPhoneCaptureRatePct}%` : 'N/A'}, Giá/SĐT=${cir.actualCostPerPhoneVnd !== null ? fmtVnd(cir.actualCostPerPhoneVnd) : 'N/A'}, SĐT chưa gắn Ads=${input.accountSummary.unattributedLeads}, Độ phủ data=${input.accountSummary.dataCoveragePct}%`,
     `KPI SĐT & Mốc MKT: ${cirLine}`,
-    `Tài chính POS (nếu có): Break-Even ROAS=${econ.breakEvenRoas ?? 'N/A'}x, Net ROAS=${econ.netRoas ?? 'N/A'}x, POAS=${econ.poas ?? 'N/A'}x, Lãi ròng=${econ.netProfitAfterAdsVnd !== null ? fmtVnd(econ.netProfitAfterAdsVnd) : 'Chưa đủ dữ liệu'}`,
+    econ.orderSource === 'pancake_pos'
+      ? `Tài chính toàn shop Pancake POS (Blended, chưa tách đơn Ads): MER=${econ.mer ?? 'N/A'}x, Blended Net MER=${econ.blendedNetMer ?? 'N/A'}x, Blended POAS=${econ.blendedPoas ?? 'N/A'}x, Lãi ròng toàn shop sau Ads=${econ.netProfitAfterAdsVnd !== null ? fmtVnd(econ.netProfitAfterAdsVnd) : 'N/A'} (${econ.dataCoverageStatus})`
+      : `Tài chính POS (nếu có): Break-Even ROAS=${econ.breakEvenRoas ?? 'N/A'}x, Net ROAS=${econ.netRoas ?? 'N/A'}x, POAS=${econ.poas ?? 'N/A'}x, Lãi ròng=${econ.netProfitAfterAdsVnd !== null ? fmtVnd(econ.netProfitAfterAdsVnd) : 'Chưa đủ dữ liệu'}`,
     `Chiến dịch trọng tâm (JSON): ${JSON.stringify(compactCampaigns)}`,
     `Phát hiện tất định 5 tầng: ${input.findings.map((f) => `[${f.state}] ${f.title}: ${f.diagnosis}`).join(' | ')}`,
     `Bản nháp hành động gợi ý sẵn: ${input.draftActions.map((a) => `[${a.priority}] ${a.title}`).join(' | ')}`,

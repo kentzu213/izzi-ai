@@ -119,6 +119,7 @@ export class AdsWatchdogService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
   private stopped = false;
+  private readonly attemptedSlots = new Set<string>();
 
   constructor(private readonly options: AdsWatchdogServiceOptions) {
     this.now = options.now ?? (() => Date.now());
@@ -255,6 +256,13 @@ export class AdsWatchdogService {
         if (this.stopped) break;
         const due = computeDueAdsScheduleSlot(rule, nowDate);
         if (!due) continue;
+        const attemptKey = `${g.authority.workspaceId}:${rule.id}:${due.slotKey}`;
+        if (this.attemptedSlots.has(attemptKey)) continue;
+        this.attemptedSlots.add(attemptKey);
+        if (this.attemptedSlots.size > 64) {
+          const oldest = this.attemptedSlots.values().next().value as string | undefined;
+          if (oldest) this.attemptedSlots.delete(oldest);
+        }
         const preset = defaultDatePresetForSchedule(rule.id);
         await this.executeRule(g.authority, rule, 'scheduled', due.slotKey, preset);
         executed += 1;
@@ -331,6 +339,24 @@ export class AdsWatchdogService {
             topAlerts: [],
             errorMessage: safeCleanText(cfgRes.message, 200),
           };
+        } else if (overviewRes.overview.workspaceId !== authority.workspaceId) {
+          run = {
+            id: randomUUID(),
+            scheduleId: rule.id,
+            scheduleName,
+            trigger,
+            ranAt,
+            datePreset,
+            status: 'error',
+            redCampaignsCount: 0,
+            draftActionsCount: 0,
+            spendVnd: 0,
+            phoneLeads: 0,
+            costPerPhoneVnd: null,
+            headline: 'Bỏ qua chu kỳ quét do workspace vừa chuyển đổi.',
+            topAlerts: [],
+            errorMessage: 'Dữ liệu quảng cáo trả về không khớp workspace hiện tại.',
+          };
         } else {
           const overview = overviewRes.overview;
           const config = cfgRes.config;
@@ -348,19 +374,29 @@ export class AdsWatchdogService {
           }
 
           let aiSnippet: string | null = null;
-          if (rule.includeAiSummary && hasAlert && this.options.analyzeWithPrompt) {
-            try {
-              const aiRes = await this.options.analyzeWithPrompt({
-                prompt: `Tóm tắt nhanh trong 2 câu cảnh báo đỏ từ lịch "${scheduleName}" và 1 hành động ưu tiên nhất.`,
-                selectedCampaignIds: [],
-                overview,
-                config,
-              });
-              if (aiRes.ok && aiRes.aiSynthesis) {
-                aiSnippet = safeCleanText(aiRes.aiSynthesis, 180);
+          if (rule.includeAiSummary && hasAlert && this.options.analyzeWithPrompt && !this.stopped) {
+            const preAiAuth = await this.options.resolveAuthority().catch(() => 'unavailable' as const);
+            const preAiId = this.options.currentIdentityId();
+            if (
+              preAiAuth
+              && preAiAuth !== 'unavailable'
+              && preAiAuth.identityId === authority.identityId
+              && preAiAuth.workspaceId === authority.workspaceId
+              && preAiId === authority.identityId
+            ) {
+              try {
+                const aiRes = await this.options.analyzeWithPrompt({
+                  prompt: `Tóm tắt nhanh trong 2 câu cảnh báo đỏ từ lịch "${scheduleName}" và 1 hành động ưu tiên nhất.`,
+                  selectedCampaignIds: [],
+                  overview,
+                  config,
+                });
+                if (aiRes.ok && aiRes.aiSynthesis) {
+                  aiSnippet = safeCleanText(aiRes.aiSynthesis, 180);
+                }
+              } catch {
+                // Deterministic report already stands on its own.
               }
-            } catch {
-              // Deterministic report already stands on its own.
             }
           }
 
@@ -417,13 +453,20 @@ export class AdsWatchdogService {
       };
     }
 
+    // Abort cleanly if the scheduler stopped (app quitting) before writing to SQLite or notifying.
+    if (this.stopped) {
+      return { ok: false, error: 'unavailable', message: 'Lịch theo dõi AI đã dừng.' };
+    }
+
     // Re-verify live authority before writing so a logout/workspace switch mid-run never corrupts another tenant.
     const afterAuth = await this.options.resolveAuthority().catch(() => 'unavailable' as const);
+    const afterIdentity = this.options.currentIdentityId();
     if (
       !afterAuth
       || afterAuth === 'unavailable'
       || afterAuth.identityId !== authority.identityId
       || afterAuth.workspaceId !== authority.workspaceId
+      || afterIdentity !== authority.identityId
     ) {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi.' };
     }

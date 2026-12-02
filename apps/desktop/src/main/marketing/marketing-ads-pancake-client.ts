@@ -47,6 +47,7 @@ export interface PancakeSafeStorage {
   isEncryptionAvailable(): boolean;
   encryptString(value: string): Buffer;
   decryptString(value: Buffer): string;
+  getSelectedStorageBackend?: () => string;
 }
 
 export type PancakePosFetch = (
@@ -178,8 +179,42 @@ export function computeVietnamDatePresetUnixRange(
   }
 }
 
-export type PancakeOrderBucket = 'deleted' | 'canceled' | 'returned' | 'delivered' | 'confirmed';
+export type PancakeOrderBucket =
+  | 'deleted'
+  | 'canceled'
+  | 'pending'
+  | 'returned'
+  | 'delivered'
+  | 'confirmed'
+  | 'unknown';
 
+const CONFIRMED_STATUS_CODES = new Set([1, 2, 8, 9, 12, 13, 20]);
+const CONFIRMED_STATUS_NAMES = new Set([
+  'submitted',
+  'confirmed',
+  'shipped',
+  'shipping',
+  'packing',
+  'pending_shipment',
+  'wait_ship',
+  'wait_print',
+  'printed',
+  'ordered',
+]);
+const PENDING_STATUS_CODES = new Set([0, 11, 17]);
+const PENDING_STATUS_NAMES = new Set([
+  'new',
+  'wait_product',
+  'waitting',
+  'waiting_confirm',
+  'wait_confirm',
+]);
+
+/**
+ * Explicit allowlist classifier for Pancake POS order status codes/names.
+ * Unconfirmed drafts (0=new, 11=wait_product, 17=waiting_confirm) and unknown status values
+ * are excluded from confirmed revenue/orders so unverified orders never inflate AOV or MER.
+ */
 export function classifyPancakeOrderStatus(status: unknown, statusName: unknown): PancakeOrderBucket {
   const code = typeof status === 'number' && Number.isInteger(status)
     ? status
@@ -207,7 +242,13 @@ export function classifyPancakeOrderStatus(status: unknown, statusName: unknown)
   ) {
     return 'delivered';
   }
-  return 'confirmed';
+  if ((code !== null && PENDING_STATUS_CODES.has(code)) || PENDING_STATUS_NAMES.has(label)) {
+    return 'pending';
+  }
+  if ((code !== null && CONFIRMED_STATUS_CODES.has(code)) || CONFIRMED_STATUS_NAMES.has(label)) {
+    return 'confirmed';
+  }
+  return 'unknown';
 }
 
 function extractOrderRevenueVnd(order: Record<string, unknown>): number {
@@ -360,7 +401,7 @@ export class PancakePosClient {
         totalOrdersFetched += 1;
         // Zero-PII: only read numeric status, totals, and item import cost; never touch customer PII fields.
         const bucket = classifyPancakeOrderStatus(rawOrder.status, rawOrder.status_name);
-        if (bucket === 'deleted') continue;
+        if (bucket === 'deleted' || bucket === 'pending' || bucket === 'unknown') continue;
         if (bucket === 'canceled') {
           canceledOrders += 1;
           continue;
@@ -406,7 +447,7 @@ export class PancakePosClient {
       && confirmedOrders > 0
       && cogsCoveredOrders / confirmedOrders >= 0.8
       && grossRevenueVnd > 0
-        ? Number((Math.min(95, Math.max(5, (1 - totalCogsVnd / grossRevenueVnd) * 100))).toFixed(1))
+        ? Number((Math.min(100, Math.max(-100, (1 - totalCogsVnd / grossRevenueVnd) * 100))).toFixed(1))
         : null;
 
     return {
@@ -496,7 +537,12 @@ export class PancakePosCredentialStore {
 
   getVaultState(): 'ready' | 'locked' {
     try {
-      return this.crypto.isEncryptionAvailable() ? 'ready' : 'locked';
+      if (!this.crypto.isEncryptionAvailable()) return 'locked';
+      if (typeof this.crypto.getSelectedStorageBackend === 'function') {
+        const backend = this.crypto.getSelectedStorageBackend();
+        if (backend === 'basic_text') return 'locked';
+      }
+      return 'ready';
     } catch {
       return 'locked';
     }

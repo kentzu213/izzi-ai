@@ -297,7 +297,7 @@ describe('MarketingAdsOptimizerService', () => {
               success: true,
               shops: [
                 { id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' },
-                { id: 6036603, name: 'Chi nhánh HCM', currency: 'VND' },
+                { id: 6036603, name: 'Chi nhánh US', currency: 'USD' },
               ],
             }),
           };
@@ -348,7 +348,14 @@ describe('MarketingAdsOptimizerService', () => {
       expect(multiRes.shops).toHaveLength(2);
     }
 
-    // Owner connects chosen shop -> encrypts key & runs immediate sync
+    // Non-VND shop currency is rejected instead of misreading USD as VND
+    expect(await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036603',
+      datePreset: 'last_7d',
+    })).toMatchObject({ ok: false, error: 'invalid_input' });
+
+    // Owner connects chosen VND shop -> encrypts key & runs immediate sync
     const connRes = await service.connectPancakePos({
       apiKey: 'pk_live_1234567890abcdef',
       shopId: '6036602',
@@ -360,6 +367,15 @@ describe('MarketingAdsOptimizerService', () => {
       expect(connRes.summary.shopName).toBe('Xưởng Đồng Đại Long');
       expect(connRes.config?.pancakeSync?.confirmedOrders).toBe(2);
       expect(connRes.config?.pancakeSync?.deliveredOrders).toBe(1);
+      expect(connRes.config?.pancakeSnapshotsByPreset?.last_7d?.confirmedOrders).toBe(2);
+    }
+
+    // Syncing `today` (e.g. from background watchdog) must NOT overwrite `pancakeSnapshotsByPreset.last_7d`
+    const todaySync = await service.syncPancakePos({ datePreset: 'today', applyToEconomics: false });
+    expect(todaySync.ok).toBe(true);
+    if (todaySync.ok) {
+      expect(todaySync.config.pancakeSnapshotsByPreset?.today?.datePreset).toBe('today');
+      expect(todaySync.config.pancakeSnapshotsByPreset?.last_7d?.datePreset).toBe('last_7d');
     }
 
     // Editor can sync read-only, but cannot overwrite target economics (applyToEconomics: true)
@@ -380,23 +396,40 @@ describe('MarketingAdsOptimizerService', () => {
       expect(applied.config.economics.grossMarginPct).toBe(50);
     }
 
-    // Saving KPI config preserves existing pancakeSync snapshot
+    // Renderer saveConfig must NEVER overwrite or forge server-side pancakeSync
     const cfgBefore = await service.getConfig();
     expect(cfgBefore.ok).toBe(true);
     if (cfgBefore.ok) {
-      const updated = await service.saveConfig({ ...cfgBefore.config, pancakeSync: undefined });
-      expect(updated.ok).toBe(true);
-      if (updated.ok) {
-        expect(updated.config.pancakeSync?.shopId).toBe('6036602');
+      const forged = await service.saveConfig({
+        ...cfgBefore.config,
+        pancakeSync: {
+          ...cfgBefore.config.pancakeSync!,
+          grossRevenueVnd: 999_999_999,
+          shopName: 'Injected Fake Shop',
+        },
+      });
+      expect(forged.ok).toBe(true);
+      if (forged.ok) {
+        expect(forged.config.pancakeSync?.shopName).toBe('Xưởng Đồng Đại Long');
+        expect(forged.config.pancakeSync?.grossRevenueVnd).toBe(10_000_000);
       }
     }
 
-    // Disconnect wipes encrypted credential and clears pancakeSync
+    // Disconnect wipes encrypted credential and clears pancakeSync + preset map; stale renderer saveConfig cannot resurrect it
     const disc = await service.disconnectPancakePos();
     expect(disc.ok).toBe(true);
     if (disc.ok) {
       expect(disc.summary.connected).toBe(false);
       expect(disc.config.pancakeSync).toBeNull();
+      expect(disc.config.pancakeSnapshotsByPreset).toEqual({});
+    }
+    if (cfgBefore.ok) {
+      const resurrectAttempt = await service.saveConfig(cfgBefore.config);
+      expect(resurrectAttempt.ok).toBe(true);
+      if (resurrectAttempt.ok) {
+        expect(resurrectAttempt.config.pancakeSync).toBeNull();
+        expect(resurrectAttempt.config.pancakeSnapshotsByPreset).toEqual({});
+      }
     }
   });
 });

@@ -259,6 +259,7 @@ export class MarketingAdsOptimizerService {
   private readonly skills: readonly AdsOptimizerKnowledgeSkill[];
   private readonly pancakeClient: PancakePosClient;
   private readonly pancakeStore: PancakePosCredentialStore;
+  private readonly pancakeSyncInFlight = new Map<string, Promise<AdsPancakePosSyncResult>>();
 
   constructor(private readonly options: MarketingAdsOptimizerServiceOptions) {
     this.now = options.now ?? Date.now;
@@ -337,9 +338,12 @@ export class MarketingAdsOptimizerService {
       };
     }
     const existing = this.readWorkspaceConfig(g.authority.workspaceId);
+    // Server-side Pancake POS snapshots are authoritative; never allow renderer saveConfig payloads
+    // to overwrite, resurrect, or inject fabricated POS data.
     const stamped: AdsWorkspaceOptimizerConfig = {
       ...validated,
-      pancakeSync: validated.pancakeSync !== undefined ? validated.pancakeSync : (existing.pancakeSync ?? null),
+      pancakeSync: existing.pancakeSync ?? null,
+      pancakeSnapshotsByPreset: existing.pancakeSnapshotsByPreset ?? {},
       updatedAt: new Date(this.now()).toISOString(),
     };
     try {
@@ -402,10 +406,21 @@ export class MarketingAdsOptimizerService {
     if (!chosenShop) {
       return { ok: true, status: 'select_shop', shops: shopsRes.value };
     }
+    if (chosenShop.currency !== 'VND') {
+      return {
+        ok: false,
+        error: 'invalid_input',
+        message: `Shop "${chosenShop.name}" dùng tiền tệ ${chosenShop.currency}; hiện chỉ hỗ trợ đồng bộ trực tiếp shop Pancake POS dùng VND.`,
+      };
+    }
 
-    // Re-verify live authority before saving credentials to ensure no logout/workspace switch happened mid-network.
+    // Re-verify live authority (both workspaceId and identityId) before saving credentials.
     const afterGate = await this.gate(CONFIG_MANAGE_ROLES);
-    if (!afterGate.ok || afterGate.authority.workspaceId !== g.authority.workspaceId) {
+    if (
+      !afterGate.ok
+      || afterGate.authority.workspaceId !== g.authority.workspaceId
+      || afterGate.authority.identityId !== g.authority.identityId
+    ) {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi. Vui lòng thử lại.' };
     }
 
@@ -418,8 +433,13 @@ export class MarketingAdsOptimizerService {
       return { ok: false, error: 'unavailable', message: saved.message };
     }
 
-    // Best-effort immediate aggregate sync for the active period so POAS/ROAS unlocks right away.
-    const syncRes = await this.runPancakeSyncForWorkspace(g.authority.workspaceId, requestedPreset, false);
+    // Best-effort immediate aggregate sync for the active period so Blended MER/POAS unlocks right away.
+    const syncRes = await this.runPancakeSyncForWorkspace(
+      g.authority.workspaceId,
+      g.authority.identityId,
+      requestedPreset,
+      false,
+    );
     if (syncRes.ok) {
       return {
         ok: true,
@@ -452,7 +472,12 @@ export class MarketingAdsOptimizerService {
     if (applyToEconomics && !CONFIG_MANAGE_ROLES.has(g.authority.role)) {
       return { ok: false, error: 'forbidden', message: 'Chỉ Quản trị viên (owner/manager) mới được ghi đè AOV & tỷ lệ hoàn mục tiêu.' };
     }
-    return this.runPancakeSyncForWorkspace(g.authority.workspaceId, datePreset, applyToEconomics);
+    return this.runPancakeSyncForWorkspace(
+      g.authority.workspaceId,
+      g.authority.identityId,
+      datePreset,
+      applyToEconomics,
+    );
   }
 
   async disconnectPancakePos(): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary; config: AdsWorkspaceOptimizerConfig } | AdsOptimizerFailure> {
@@ -463,6 +488,7 @@ export class MarketingAdsOptimizerService {
     const updated: AdsWorkspaceOptimizerConfig = {
       ...current,
       pancakeSync: null,
+      pancakeSnapshotsByPreset: {},
       updatedAt: new Date(this.now()).toISOString(),
     };
     this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
@@ -479,11 +505,29 @@ export class MarketingAdsOptimizerService {
     if (!g.ok) return;
     const summary = this.pancakeStore.getSummary(g.authority.workspaceId);
     if (!summary.connected || summary.vaultState !== 'ready') return;
-    await this.runPancakeSyncForWorkspace(g.authority.workspaceId, datePreset, false);
+    await this.runPancakeSyncForWorkspace(g.authority.workspaceId, g.authority.identityId, datePreset, false);
   }
 
-  private async runPancakeSyncForWorkspace(
+  private runPancakeSyncForWorkspace(
     workspaceId: string,
+    identityId: string,
+    datePreset: AdsDatePreset,
+    applyToEconomics: boolean,
+  ): Promise<AdsPancakePosSyncResult> {
+    const dedupKey = `${workspaceId}:${datePreset}:${applyToEconomics ? 'apply' : 'sync'}`;
+    const existingFlight = this.pancakeSyncInFlight.get(dedupKey);
+    if (existingFlight) return existingFlight;
+
+    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics).finally(() => {
+      this.pancakeSyncInFlight.delete(dedupKey);
+    });
+    this.pancakeSyncInFlight.set(dedupKey, run);
+    return run;
+  }
+
+  private async executePancakeSync(
+    workspaceId: string,
+    identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
   ): Promise<AdsPancakePosSyncResult> {
@@ -514,9 +558,13 @@ export class MarketingAdsOptimizerService {
       };
     }
 
-    // Re-check authority after network call before persisting snapshot to workspace config.
-    const afterGate = await this.gate(ANALYZE_ROLES);
-    if (!afterGate.ok || afterGate.authority.workspaceId !== workspaceId) {
+    // Re-check authority (both workspaceId and identityId) after network call before persisting snapshot.
+    const afterGate = await this.gate(applyToEconomics ? CONFIG_MANAGE_ROLES : ANALYZE_ROLES);
+    if (
+      !afterGate.ok
+      || afterGate.authority.workspaceId !== workspaceId
+      || afterGate.authority.identityId !== identityId
+    ) {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi.' };
     }
 
@@ -524,6 +572,12 @@ export class MarketingAdsOptimizerService {
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     const current = this.readWorkspaceConfig(workspaceId);
+    const validObservedMargin =
+      snapshot.observedGrossMarginPct !== null
+      && snapshot.observedGrossMarginPct >= 5
+      && snapshot.observedGrossMarginPct <= 95
+        ? snapshot.observedGrossMarginPct
+        : null;
     const nextEconomics = applyToEconomics
       ? {
         ...current.economics,
@@ -533,8 +587,8 @@ export class MarketingAdsOptimizerService {
         returnRatePct: snapshot.observedReturnRatePct !== null
           ? Math.min(80, Math.max(0, snapshot.observedReturnRatePct))
           : current.economics.returnRatePct,
-        grossMarginPct: snapshot.observedGrossMarginPct !== null
-          ? Math.min(95, Math.max(5, snapshot.observedGrossMarginPct))
+        grossMarginPct: validObservedMargin !== null
+          ? validObservedMargin
           : current.economics.grossMarginPct,
       }
       : current.economics;
@@ -543,6 +597,10 @@ export class MarketingAdsOptimizerService {
       ...current,
       economics: nextEconomics,
       pancakeSync: snapshot,
+      pancakeSnapshotsByPreset: {
+        ...(current.pancakeSnapshotsByPreset ?? {}),
+        [datePreset]: snapshot,
+      },
       updatedAt: new Date(this.now()).toISOString(),
     };
     this.options.settingsStore.setSetting(configStorageKey(workspaceId), JSON.stringify(updatedConfig));

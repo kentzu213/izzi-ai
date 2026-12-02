@@ -5,6 +5,7 @@ import {
   getDefaultAdsWatchScheduleRules,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
+  resolvePancakeSnapshotForPreset,
   validateAdsOptimizerConfig,
   type AdsPancakePosConnectionSummary,
   type AdsPancakePosShopOption,
@@ -176,13 +177,16 @@ export function AdsGoalsScheduleView({
       activeDatePreset,
     );
     const candidate: AdsWorkspaceOptimizerConfig = {
-      ...draft,
+      schemaVersion: draft.schemaVersion,
+      presetId: draft.presetId,
+      kpi: draft.kpi,
       economics: {
         ...draft.economics,
         targetMarketingCostPct: parsedCir!,
         phoneCloseRatePct: parsedCloseRate,
         manualOrdersDatePreset: resolvedPreset,
       },
+      updatedAt: draft.updatedAt,
     };
     const validated = validateAdsOptimizerConfig(candidate);
     if (!validated) {
@@ -206,7 +210,11 @@ export function AdsGoalsScheduleView({
   );
   const recentWatchRuns = watchSnapshot?.recentRuns ?? [];
   const activePresetLabel = ADS_DATE_PRESET_LABELS[activeDatePreset];
-  const pancakeSnapshot = pancakeStatus?.lastSnapshot ?? config.pancakeSync ?? null;
+  const pancakeSnapshot =
+    resolvePancakeSnapshotForPreset(config, activeDatePreset)
+    ?? pancakeStatus?.lastSnapshot
+    ?? config.pancakeSync
+    ?? null;
   const pancakeMatchesWindow = Boolean(pancakeSnapshot && pancakeSnapshot.datePreset === activeDatePreset);
 
   const handlePancakeConnect = async () => {

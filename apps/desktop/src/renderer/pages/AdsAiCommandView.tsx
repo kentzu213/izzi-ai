@@ -334,21 +334,24 @@ export function AdsAiCommandView({
           </div>
 
           {summary.economics.orderSource === 'pancake_pos' && (
-            <div className="v2-ads__pos-strip" aria-label="Tóm tắt doanh thu và POAS thực từ Pancake POS">
-              <span className="v2-ads__pill v2-ads__pill--good">Pancake POS thực</span>
+            <div className="v2-ads__pos-strip" aria-label="Tóm tắt doanh thu và Blended POAS toàn shop từ Pancake POS">
+              <span className="v2-ads__pill v2-ads__pill--good">Pancake POS (Toàn shop)</span>
               <span>
-                <strong>{summary.economics.confirmedOrdersUsed}</strong> chốt /{' '}
-                <strong>{summary.economics.deliveredOrdersUsed}</strong> giao
+                <strong>{summary.economics.confirmedOrdersUsed}</strong> xác nhận /{' '}
+                <strong>{summary.economics.deliveredOrdersUsed}</strong> đã giao
               </span>
-              {summary.economics.netRoas !== null && (
+              {summary.economics.mer !== null && (
                 <span>
-                  Net ROAS <strong>{summary.economics.netRoas.toFixed(2)}x</strong>
+                  MER <strong>{summary.economics.mer.toFixed(2)}x</strong>
                 </span>
               )}
-              {summary.economics.poas !== null && (
+              {summary.economics.blendedPoas !== null && (
                 <span>
-                  POAS <strong>{summary.economics.poas.toFixed(2)}x</strong>
+                  Blended POAS <strong>{summary.economics.blendedPoas.toFixed(2)}x</strong>
                 </span>
+              )}
+              {summary.economics.dataCoverageStatus === 'partial' && (
+                <span className="v2-ads__pill">Chưa chín COD</span>
               )}
             </div>
           )}

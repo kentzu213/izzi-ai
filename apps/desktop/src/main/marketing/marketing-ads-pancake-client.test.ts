@@ -51,7 +51,7 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
     expect(yesterdayRange.endDateTime).toBe(Math.floor(Date.parse('2026-12-01T16:59:59.000Z') / 1000));
   });
 
-  it('classifies Pancake POS numeric status codes and status_name fallbacks accurately', () => {
+  it('classifies Pancake POS status codes with an explicit allowlist excluding unconfirmed/unknown orders', () => {
     expect(classifyPancakeOrderStatus(7, 'deleted')).toBe('deleted');
     expect(classifyPancakeOrderStatus(6, 'canceled')).toBe('canceled');
     expect(classifyPancakeOrderStatus(4, 'returning')).toBe('returned');
@@ -62,6 +62,11 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
     expect(classifyPancakeOrderStatus(1, 'submitted')).toBe('confirmed');
     expect(classifyPancakeOrderStatus(2, 'shipped')).toBe('confirmed');
     expect(classifyPancakeOrderStatus(undefined, 'received_money')).toBe('delivered');
+    // Unconfirmed drafts and unrecognized codes must NEVER inflate confirmed orders or revenue
+    expect(classifyPancakeOrderStatus(0, 'new')).toBe('pending');
+    expect(classifyPancakeOrderStatus(17, 'waiting_confirm')).toBe('pending');
+    expect(classifyPancakeOrderStatus(11, 'wait_product')).toBe('pending');
+    expect(classifyPancakeOrderStatus(99, 'weird_custom')).toBe('unknown');
   });
 
   it('uses pinned HTTPS GET with redirect:error, strips all customer PII, aggregates orders & COGS, and never leaks api_key in errors', async () => {
@@ -124,6 +129,11 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
               { status: 6, status_name: 'canceled', total_price: 2_000_000 },
               // Deleted (status 7)
               { status: 7, status_name: 'deleted', total_price: 1_000_000 },
+              // New / unconfirmed (status 0) and awaiting confirmation (status 17) must be excluded from confirmed revenue
+              { status: 0, status_name: 'new', total_price: 9_000_000 },
+              { status: 17, status_name: 'waiting_confirm', total_price: 8_000_000 },
+              // Unknown custom status must also be excluded
+              { status: 99, status_name: 'custom_unknown', total_price: 7_000_000 },
             ],
           }),
         };
@@ -194,6 +204,15 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
       shopName: 'Xưởng Đồng',
     }).ok).toBe(false);
     expect(settings.map.size).toBe(0);
+
+    // Linux basic_text fallback backend must also fail closed as locked
+    const basicTextStore = new PancakePosCredentialStore(settings, {
+      crypto: {
+        ...createFakeSafeStorage(true),
+        getSelectedStorageBackend: () => 'basic_text',
+      },
+    });
+    expect(basicTextStore.getVaultState()).toBe('locked');
 
     const readyStore = new PancakePosCredentialStore(settings, {
       crypto: createFakeSafeStorage(true),

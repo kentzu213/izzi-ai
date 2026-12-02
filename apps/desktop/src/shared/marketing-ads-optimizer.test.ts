@@ -507,43 +507,68 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(usdCir.overallStatus).toBe('insufficient_data');
   });
 
-  it('computes real Net ROAS, POAS, and MER from matching Pancake POS sync and refuses cross-window Pancake distortion', () => {
+  it('computes whole-shop Blended MER and Blended POAS from fresh Pancake POS sync while rejecting stale, immature, or cross-window data', () => {
+    // Overview synced at 2026-12-01T09:15:00Z (= 16:15 UTC+7); Pancake synced same UTC+7 day (15:00 UTC+7).
     const overview = buildRealisticOverview(); // spend = 6,419,231 VND, datePreset = 'last_7d'
     const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const freshSnap = {
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-01T08:00:00.000Z',
+      totalOrdersFetched: 12,
+      truncated: false,
+      confirmedOrders: 10,
+      deliveredOrders: 9,
+      returningOrReturnedOrders: 1,
+      canceledOrders: 2,
+      grossRevenueVnd: 50_000_000,
+      deliveredRevenueVnd: 45_000_000,
+      totalCogsVnd: 22_500_000,
+      cogsCoveredOrders: 10,
+      avgOrderValueVnd: 5_000_000,
+      observedReturnRatePct: 10,
+      observedGrossMarginPct: 55,
+    };
     const syncedCfg = validateAdsOptimizerConfig({
       ...baseCfg,
-      pancakeSync: {
-        shopId: '6036602',
-        shopName: 'Xưởng Đồng Đại Long',
-        datePreset: 'last_7d',
-        syncedAt: '2026-12-02T03:00:00.000Z',
-        totalOrdersFetched: 12,
-        truncated: false,
-        confirmedOrders: 10,
-        deliveredOrders: 9,
-        returningOrReturnedOrders: 1,
-        canceledOrders: 2,
-        grossRevenueVnd: 50_000_000,
-        deliveredRevenueVnd: 45_000_000,
-        totalCogsVnd: 22_500_000,
-        cogsCoveredOrders: 10,
-        avgOrderValueVnd: 5_000_000,
-        observedReturnRatePct: 10,
-        observedGrossMarginPct: 55,
-      },
+      pancakeSync: freshSnap,
+      pancakeSnapshotsByPreset: { last_7d: freshSnap },
     });
     expect(syncedCfg).not.toBeNull();
 
     const econ = computeAdsUnitEconomics(overview, syncedCfg!.economics, syncedCfg!.pancakeSync);
     expect(econ.orderSource).toBe('pancake_pos');
-    expect(econ.dataCoverageStatus).toBe('complete');
+    expect(econ.revenueScope).toBe('whole_shop_blended');
+    expect(econ.dataCoverageStatus).toBe('complete'); // 10/10 matured (100% >= 85%) & last_7d >= 5d maturity
     expect(econ.confirmedOrdersUsed).toBe(10);
     expect(econ.deliveredOrdersUsed).toBe(9);
     expect(econ.estimatedGrossRevenueVnd).toBe(50_000_000);
     expect(econ.estimatedNetRevenueVnd).toBe(45_000_000);
+    // Whole-shop POS populates Blended MER / Blended POAS, NEVER ad-attributed ROAS/POAS
     expect(econ.mer).toBeGreaterThan(7);
-    expect(econ.netRoas).toBeGreaterThan(6.5);
-    expect(econ.poas).toBeGreaterThan(2.5);
+    expect(econ.blendedNetMer).toBeGreaterThan(6.5);
+    expect(econ.blendedPoas).toBeGreaterThan(2.5);
+    expect(econ.grossRoas).toBeNull();
+    expect(econ.netRoas).toBeNull();
+    expect(econ.poas).toBeNull();
+
+    // Immature COD orders (5 of 10 still in-transit -> 50% matured < 85%) MUST be marked partial
+    const inTransitEcon = computeAdsUnitEconomics(overview, syncedCfg!.economics, {
+      ...freshSnap,
+      deliveredOrders: 4,
+      deliveredRevenueVnd: 20_000_000,
+      returningOrReturnedOrders: 1,
+    });
+    expect(inTransitEcon.dataCoverageStatus).toBe('partial');
+
+    // Stale POS snapshot from previous UTC+7 day MUST be rejected
+    const staleEcon = computeAdsUnitEconomics(overview, syncedCfg!.economics, {
+      ...freshSnap,
+      syncedAt: '2026-11-29T08:00:00.000Z',
+    });
+    expect(staleEcon.orderSource).toBe('none');
+    expect(staleEcon.assumptions.some((a) => a.includes('đã cũ'))).toBe(true);
 
     // Cross-window mismatch (overview is last_30d while Pancake snapshot is last_7d) must NOT mix windows
     const mismatched = computeAdsUnitEconomics({ ...overview, datePreset: 'last_30d' }, syncedCfg!.economics, syncedCfg!.pancakeSync);
