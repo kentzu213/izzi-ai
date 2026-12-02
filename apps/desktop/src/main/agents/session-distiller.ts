@@ -24,10 +24,12 @@
 
 import {
   extractWorkBlockFromTurn,
+  recallQueryTokens,
   type CaptureSessionResult,
   type SessionMemoryWriteInput,
   type UnifiedRecallResult,
 } from '../../shared/memory-loop-types';
+import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import type { AgentSessionCapturer, AgentSessionInput } from './agent-session-graph';
 import {
   assembleHybridAgentBriefing,
@@ -123,13 +125,36 @@ export class DistilledSessionCapturer {
   }
 }
 
+/** Max cached briefings (oldest entry evicted on overflow). */
+const RECALL_CACHE_MAX_ENTRIES = 200;
+/** Empty/failed briefings are cached briefly so offline/empty accounts don't pay a 2s cloud timeout every turn. */
+const EMPTY_BRIEFING_TTL_MS = 30_000;
+const QUERY_KEY_MAX_TOKENS = 8;
+const QUERY_KEY_MAX_CHARS = 120;
+
+/** Diacritic-folded, stopword-free, deduplicated + sorted leading query tokens. */
+function normalizedQueryKey(text: string | undefined): string {
+  return recallQueryTokens(text ?? '')
+    .slice(0, QUERY_KEY_MAX_TOKENS)
+    .sort()
+    .join(' ')
+    .slice(0, QUERY_KEY_MAX_CHARS);
+}
+
+interface RecallCacheEntry {
+  scopeKey: string;
+  briefing: string;
+  expiresAt: number;
+}
+
 /**
  * Cached, opt-in recall briefing provider for desktop agents (`IzziAgent` and
- * `AgentService`). Caches per-scope briefing for `ttlMs` so multi-turn chats
- * don't hit `/recall` on every single message.
+ * `AgentService`). Caches per (scope, workspace, agent, featureSpec, query)
+ * briefing for `ttlMs` so multi-turn chats don't hit `/recall` on every message,
+ * while a different question in the same scope still gets fresh recall.
  */
 export class AgentRecallContextProvider {
-  private cache = new Map<string, { briefing: string; expiresAt: number }>();
+  private cache = new Map<string, RecallCacheEntry>();
 
   constructor(
     private readonly transport: Pick<MemoryLoopTransport, 'recallMemory'>,
@@ -148,12 +173,24 @@ export class AgentRecallContextProvider {
   }): Promise<string> {
     if (!this.isRecallEnabled()) return '';
 
-    const key = opts.scopeKey || 'default';
+    const scopeKey = opts.scopeKey || 'default';
+    const maxChars = opts.maxChars ?? 3200;
+    // Security: redact secrets & PII upfront so neither in-memory cache keys nor outbound recall params carry raw PII.
+    const safeQueryText = opts.queryText ? redactSensitiveText(opts.queryText).text : opts.queryText;
+    const key = JSON.stringify([
+      scopeKey,
+      opts.workspaceId ?? '',
+      opts.agentId ?? '',
+      opts.featureSpec ?? '',
+      maxChars,
+      normalizedQueryKey(safeQueryText),
+    ]);
     const now = Date.now();
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > now) {
       return cached.briefing;
     }
+    if (cached) this.cache.delete(key);
 
     // 1. Local Selective Knowledge (sub-2ms, works 100% offline).
     const localRecords = this.localKnowledge
@@ -162,7 +199,7 @@ export class AgentRecallContextProvider {
             return this.localKnowledge.recall({
               workspaceId: opts.workspaceId,
               agent: opts.agentId,
-              query: opts.queryText || opts.featureSpec,
+              query: safeQueryText || opts.featureSpec,
               limit: 6,
             });
           } catch {
@@ -175,7 +212,7 @@ export class AgentRecallContextProvider {
     let cloudRecall: UnifiedRecallResult | null = null;
     try {
       cloudRecall = await this.transport.recallMemory({
-        queryText: opts.queryText,
+        queryText: safeQueryText,
         featureSpec: opts.featureSpec,
         limit: 8,
         timeoutMs: 2000,
@@ -187,16 +224,30 @@ export class AgentRecallContextProvider {
     const briefing = assembleHybridAgentBriefing({
       localRecords,
       cloudRecall,
-      maxChars: opts.maxChars ?? 3200,
+      maxChars,
     });
-    if (briefing) {
-      this.cache.set(key, { briefing, expiresAt: now + this.ttlMs });
+    this.cache.delete(key);
+    while (this.cache.size >= RECALL_CACHE_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
     }
+    this.cache.set(key, {
+      scopeKey,
+      briefing,
+      expiresAt: now + (briefing ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
+    });
     return briefing;
   }
 
+  /** Drop every cached briefing for `scopeKey` (all queries), or the whole cache when omitted. */
   invalidate(scopeKey?: string): void {
-    if (scopeKey) this.cache.delete(scopeKey);
-    else this.cache.clear();
+    if (!scopeKey) {
+      this.cache.clear();
+      return;
+    }
+    for (const [key, entry] of this.cache) {
+      if (entry.scopeKey === scopeKey) this.cache.delete(key);
+    }
   }
 }

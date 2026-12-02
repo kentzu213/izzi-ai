@@ -87,4 +87,30 @@ describe('registerIzziAgentIpc', () => {
     expect(plain.chat.mock.calls[0][0]).toBe(PAYLOAD);
     expect(failing.chat.mock.calls[0][0]).toEqual(PAYLOAD);
   });
+
+  it('records failed tool turns with a redacted error summary, while skipping failed turns with zero tool steps', async () => {
+    const recorder = fakeRecorder();
+    const failingToolAgent = {
+      chat: vi.fn(async (_payload: IzziAgentChatPayload, onEvent?: (evt: unknown) => void) => {
+        onEvent?.({ turnId: 'turn-1', kind: 'step', step: { id: 's1', kind: 'tool', label: 'postNow', status: 'error', detail: 'expired' } });
+        return { reply: '', error: 'Token sk-proj-1234567890abcdefghijklmno failed for boss@company.com' };
+      }),
+    };
+    registerIzziAgentIpc(failingToolAgent as unknown as IzziAgent, recorder as unknown as SessionRecorder);
+    await handlers.get('izziAgent:chat')!(EVENT, PAYLOAD);
+
+    expect(recorder.record).toHaveBeenCalledTimes(1);
+    const recorded = recorder.record.mock.calls[0][0];
+    expect(recorded.reply).toContain('Lượt chạy công cụ thất bại:');
+    expect(recorded.reply).not.toContain('sk-proj-1234567890');
+    expect(recorded.reply).not.toContain('boss@company.com');
+    expect(recorded.steps).toHaveLength(1);
+
+    // Zero-tool failed turn is NOT recorded.
+    recorder.record.mockClear();
+    const zeroToolFail = { chat: vi.fn(async () => ({ reply: '', error: 'network' })) };
+    registerIzziAgentIpc(zeroToolFail as unknown as IzziAgent, recorder as unknown as SessionRecorder);
+    await handlers.get('izziAgent:chat')!(EVENT, PAYLOAD);
+    expect(recorder.record).not.toHaveBeenCalled();
+  });
 });

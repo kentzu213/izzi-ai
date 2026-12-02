@@ -361,6 +361,7 @@ export class AgentService extends EventEmitter {
           const briefing = await this.recallProvider.getBriefing({
             scopeKey: input.sessionId,
             queryText: input.message,
+            agentId: 'izzi-main',
           });
           if (briefing) {
             history.unshift({ role: 'system', content: briefing });

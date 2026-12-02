@@ -96,6 +96,46 @@ export interface TurnDistillInput {
   workspaceSpec?: string | null;
 }
 
+// ── Vietnamese-aware recall text folding ───────────────────────────────────
+
+/** Common Vietnamese (diacritic-folded) + English function words dropped from recall queries. */
+const RECALL_STOPWORDS: ReadonlySet<string> = new Set<string>([
+  // Vietnamese. Folded homographs with common content meanings
+  // (tu/tủ, anh/ảnh, chi/chi phí, ban/bàn) are deliberately NOT listed.
+  'va', 'la', 'cua', 'cho', 'voi', 'cac', 'nhung', 'mot', 'nay', 'kia', 'thi', 'ma', 'de', 'khi',
+  'trong', 'tren', 'duoi', 'duoc', 'khong', 'chua', 'da', 'dang', 'se', 'cung', 'nhu', 've',
+  'den', 'rang', 'hoac', 'neu', 'vi', 'bi', 'gi', 'nao', 'sao', 'nhe', 'oi', 'roi',
+  'hay', 'lam', 'giup', 'xin', 'vui', 'long', 'toi', 'em', 'minh',
+  // English
+  'the', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'is', 'are', 'was', 'were',
+  'be', 'it', 'its', 'this', 'that', 'at', 'by', 'from', 'as', 'how', 'what', 'do', 'does', 'please',
+  'me', 'my', 'we', 'you', 'can',
+]);
+
+/** Lowercase + NFKD + strip combining diacritics + `đ → d` (Vietnamese-aware folding). */
+export function foldRecallText(text: string): string {
+  return String(text ?? '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/đ/g, 'd');
+}
+
+/** Folded alphanumeric tokens of at least 2 characters (no stopword filtering). */
+export function recallFoldedTokens(text: string): string[] {
+  return (foldRecallText(text).match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2);
+}
+
+/**
+ * Unique recall query tokens: folded and VI/EN stopword-filtered, falling back
+ * to the folded tokens when every token was a stopword. Keeps query order.
+ */
+export function recallQueryTokens(query: string): string[] {
+  const all = recallFoldedTokens(query);
+  const meaningful = all.filter((t) => !RECALL_STOPWORDS.has(t));
+  return Array.from(new Set(meaningful.length > 0 ? meaningful : all));
+}
+
 // ── Own-property helpers ────────────────────────────────────────────────────
 
 function asRecord(raw: unknown): Record<string, unknown> | null {
@@ -114,6 +154,31 @@ function ownStringArray(obj: Record<string, unknown>, key: string): string[] {
   const v = obj[key];
   if (!Array.isArray(v)) return [];
   return v.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+/**
+ * Backend `/api/aibase/memory/recall` returns `procedure.steps` either as plain
+ * strings or as `ProcedureStep` objects (`{ order, description, tool, slots }`).
+ * Reads `description` via own-property lookup only (no prototype keys).
+ */
+function ownProcedureSteps(obj: Record<string, unknown>): string[] {
+  if (!Object.hasOwn(obj, 'steps')) return [];
+  const v = obj.steps;
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item === 'string') {
+      if (item.trim().length > 0) out.push(item);
+      continue;
+    }
+    const step = asRecord(item);
+    if (step === null || !Object.hasOwn(step, 'description')) continue;
+    const description = step.description;
+    if (typeof description === 'string' && description.trim().length > 0) {
+      out.push(description.trim());
+    }
+  }
+  return out;
 }
 
 function coerceOutcome(raw: unknown): SessionOutcome {
@@ -182,7 +247,7 @@ export function parseProcedureNode(raw: unknown): ProcedureNodeView | null {
   return {
     id,
     intent,
-    steps: ownStringArray(obj, 'steps'),
+    steps: ownProcedureSteps(obj),
     tools: ownStringArray(obj, 'tools'),
     featureSpec: featureSpecRaw && featureSpecRaw.trim().length > 0 ? featureSpecRaw.trim() : null,
     createdAt,

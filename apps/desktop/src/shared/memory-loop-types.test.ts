@@ -125,6 +125,47 @@ describe('memory-loop-types', () => {
     expect(briefing).toMatch(/<<<END_MYGRAPH_MEMORY_[a-z0-9]{12}>>>$/);
   });
 
+  it('parses backend ProcedureStep objects into clean string steps and ignores invalid/prototype keys', () => {
+    const inherited = Object.create({ description: 'Bước từ prototype' }) as Record<string, unknown>;
+    inherited.order = 9;
+    const parsed = parseUnifiedRecallPayload(
+      JSON.parse(
+        JSON.stringify({
+          insights: [],
+          sessions: [],
+          procedures: [
+            {
+              id: 'procedure--obj',
+              intent: 'Đăng bài Facebook theo lịch',
+              steps: [
+                { order: 1, description: '  Soạn nội dung  ', tool: 'composer', slots: { page: 'x' } },
+                'Duyệt bản nháp',
+                { order: 3, tool: 'postNow' },
+                { order: 4, description: 42 },
+                { __proto__: { description: 'polluted' } },
+                null,
+                ['nested'],
+                '   ',
+                { order: 5, description: 'Kiểm tra kết quả' },
+              ],
+              tools: ['composer'],
+              createdAt: '2026-11-26T10:00:00Z',
+              validTo: null,
+            },
+          ],
+        }),
+      ),
+    );
+    // Prototype-only `description` must never be read either.
+    const direct = parseUnifiedRecallPayload({
+      procedures: [{ id: 'procedure--proto', intent: 'Proto check', steps: [inherited] }],
+    });
+
+    expect(parsed.procedures).toHaveLength(1);
+    expect(parsed.procedures[0].steps).toEqual(['Soạn nội dung', 'Duyệt bản nháp', 'Kiểm tra kết quả']);
+    expect(direct.procedures[0].steps).toEqual([]);
+  });
+
   it('neutralizes prompt-injection payloads (NFKC, invisible chars, role lines, fence breakouts) in recall briefings', () => {
     const hostile = parseUnifiedRecallPayload({
       insights: [

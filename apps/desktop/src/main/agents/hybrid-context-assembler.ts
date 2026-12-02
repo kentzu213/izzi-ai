@@ -124,65 +124,66 @@ export function assembleHybridAgentBriefing(input: {
   ];
   const seen = new Set<string>();
 
-  const pushUnique = (line: string): boolean => {
-    const key = dedupeKey(line);
-    if (!key || seen.has(key)) return false;
-    const projectedLen = lines.join('\n').length + line.length + endFence.length + 8;
-    if (projectedLen > maxChars) return false;
-    seen.add(key);
-    lines.push(line);
-    return true;
+  /**
+   * Append a section only if at least one of its items fits. The header, every
+   * item, the trailing blank line and the end fence are all charged against
+   * `maxChars`, so the output never exceeds the budget or leaves an orphan header.
+   */
+  const pushSection = (header: string, items: readonly string[]): void => {
+    // Each joined line costs its length + 1 newline; reserve the blank line + end fence.
+    let projected = lines.join('\n').length + 1 + header.length + 1 + 1 + endFence.length;
+    const accepted: string[] = [];
+    const acceptedKeys = new Set<string>();
+    for (const item of items) {
+      const key = dedupeKey(item);
+      if (!key || seen.has(key) || acceptedKeys.has(key)) continue;
+      if (projected + 1 + item.length > maxChars) continue;
+      projected += 1 + item.length;
+      accepted.push(item);
+      acceptedKeys.add(key);
+    }
+    if (accepted.length === 0) return;
+    for (const key of acceptedKeys) seen.add(key);
+    lines.push(header, ...accepted, '');
   };
 
-  if (localEligible.length > 0) {
-    lines.push('### Tri thức chuẩn lọc (Local Vault)');
-    for (const rec of localEligible.slice(0, 6)) {
+  pushSection(
+    '### Tri thức chuẩn lọc (Local Vault)',
+    localEligible.slice(0, 6).flatMap((rec) => {
       const title = sanitizeRecalledLine(rec.title, 100);
       const summary = sanitizeRecalledLine(rec.summary, 200);
-      if (!title && !summary) continue;
-      pushUnique(`- [${rec.kind}] ${title}: ${summary}`);
-    }
-    lines.push('');
-  }
+      return title || summary ? [`- [${rec.kind}] ${title}: ${summary}`] : [];
+    }),
+  );
 
-  if (insights.length > 0) {
-    lines.push('### Bài học đúc kết (L4)');
-    for (const ins of insights.slice(0, 4)) {
+  pushSection(
+    '### Bài học đúc kết (L4)',
+    insights.slice(0, 4).flatMap((ins) => {
       const text = sanitizeRecalledLine(ins.summary, 200);
-      if (text) pushUnique(`- ${text}`);
-    }
-    lines.push('');
-  }
+      return text ? [`- ${text}`] : [];
+    }),
+  );
 
-  if (procedures.length > 0) {
-    lines.push('### Quy trình đã học (L5)');
-    for (const proc of procedures.slice(0, 3)) {
+  pushSection(
+    '### Quy trình đã học (L5)',
+    procedures.slice(0, 3).flatMap((proc) => {
       const intent = sanitizeRecalledLine(proc.intent, 120);
       const steps = proc.steps
         .slice(0, 4)
         .map((s) => sanitizeRecalledLine(s, 70))
         .filter(Boolean)
         .join(' -> ');
-      if (intent) pushUnique(`- ${intent}${steps ? `: ${steps}` : ''}`);
-    }
-    lines.push('');
-  }
+      return intent ? [`- ${intent}${steps ? `: ${steps}` : ''}`] : [];
+    }),
+  );
 
-  if (sessions.length > 0) {
-    const sessionLines: string[] = [];
-    for (const sess of sessions.slice(0, 3)) {
+  pushSection(
+    '### Phiên gần đây',
+    sessions.slice(0, 3).flatMap((sess) => {
       const text = sanitizeRecalledLine(sess.summary, 160);
-      if (text) sessionLines.push(`- ${text}`);
-    }
-    if (sessionLines.length > 0) {
-      const header = '### Phiên gần đây';
-      if (lines.join('\n').length + header.length + sessionLines[0].length + endFence.length + 12 <= maxChars) {
-        lines.push(header);
-        for (const sl of sessionLines) pushUnique(sl);
-        lines.push('');
-      }
-    }
-  }
+      return text ? [`- ${text}`] : [];
+    }),
+  );
 
   if (seen.size === 0) return '';
   lines.push(endFence);

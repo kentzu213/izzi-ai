@@ -191,6 +191,128 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
+  it('keeps the local .md edit untouched and records lastError when the cloud push fails', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-push-fail',
+        title: 'Ghi chú đẩy lỗi',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: 'Nội dung gốc trên cloud',
+        createdAt: '2026-11-26T09:00:00Z',
+        updatedAt: '2026-11-26T09:00:00Z',
+      },
+    ]);
+
+    try {
+      await fx.engine.syncNow();
+      const notesDir = path.join(fx.dir, 'notes');
+      const noteFile = path.join(notesDir, fs.readdirSync(notesDir)[0]);
+      const edited = `${fs.readFileSync(noteFile, 'utf8')}\nBản sửa cục bộ chưa đẩy được.\n`;
+      fs.writeFileSync(noteFile, edited, 'utf8');
+      fx.updateNode.mockResolvedValueOnce({ error: 'HTTP 503' } as never);
+
+      const failed = await fx.engine.syncNow();
+
+      expect(fx.updateNode).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(noteFile, 'utf8')).toBe(edited);
+      expect(failed.lastError).toContain('Push failed for notes/');
+      expect(failed.lastError).toContain('HTTP 503');
+      expect(failed.conflicts).toEqual([]);
+
+      // Next sync retries the push because the manifest still records the pre-edit hash.
+      const retried = await fx.engine.syncNow();
+      expect(fx.updateNode).toHaveBeenCalledTimes(2);
+      expect(retried.lastError).toBeNull();
+      expect(fx.cloudNodes[0].content).toContain('Bản sửa cục bộ chưa đẩy được.');
+    } finally {
+      fx.close();
+    }
+  });
+
+  it('does not raise a false conflict on a second local edit when the server clock differs from the client', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-clock',
+        title: 'Ghi chú lệch giờ',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: 'Bản đầu',
+        createdAt: '2026-11-26T09:00:00Z',
+        updatedAt: '2026-11-26T09:00:00Z',
+      },
+    ]);
+    let serverTick = 0;
+    fx.updateNode.mockImplementation(async (id: string, patch: Partial<GraphNode>) => {
+      const target = fx.cloudNodes.find((n) => n.id === id);
+      if (target) {
+        if (patch.title !== undefined) target.title = patch.title;
+        if (patch.content !== undefined) target.content = patch.content;
+        // Server clock is years away from the client clock.
+        serverTick += 1;
+        target.updatedAt = `2019-01-01T00:00:0${serverTick}.000Z`;
+      }
+      return { ok: true as const };
+    });
+
+    try {
+      await fx.engine.syncNow();
+      const notesDir = path.join(fx.dir, 'notes');
+      const noteFile = path.join(notesDir, fs.readdirSync(notesDir)[0]);
+
+      fs.writeFileSync(noteFile, `${fs.readFileSync(noteFile, 'utf8')}\nSửa lần 1.\n`, 'utf8');
+      const s1 = await fx.engine.syncNow();
+      expect(s1.conflicts).toEqual([]);
+      expect(fx.updateNode).toHaveBeenCalledTimes(1);
+
+      fs.writeFileSync(noteFile, `${fs.readFileSync(noteFile, 'utf8')}\nSửa lần 2.\n`, 'utf8');
+      const s2 = await fx.engine.syncNow();
+
+      expect(s2.conflicts).toEqual([]);
+      expect(s2.lastError).toBeNull();
+      expect(fx.updateNode).toHaveBeenCalledTimes(2);
+      expect(fs.readdirSync(notesDir).some((f) => f.includes('.conflict-'))).toBe(false);
+      expect(fx.cloudNodes[0].content).toContain('Sửa lần 2.');
+    } finally {
+      fx.close();
+    }
+  });
+
+  it('skips rewriting unchanged .md files on repeated syncs', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-stable',
+        title: 'Ghi chú ổn định',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: 'Không đổi giữa các lần sync',
+        createdAt: '2026-11-26T09:00:00Z',
+        updatedAt: '2026-11-26T09:00:00Z',
+      },
+    ]);
+
+    try {
+      await fx.engine.syncNow();
+      const notesDir = path.join(fx.dir, 'notes');
+      const noteFile = path.join(notesDir, fs.readdirSync(notesDir)[0]);
+      const insightFile = path.join(fx.dir, 'insights', 'insight--1.md');
+      const past = new Date('2020-01-01T00:00:00Z');
+      fs.utimesSync(noteFile, past, past);
+      fs.utimesSync(insightFile, past, past);
+      const noteBefore = fs.readFileSync(noteFile, 'utf8');
+
+      await fx.engine.syncNow();
+      await fx.engine.syncNow();
+
+      expect(fs.statSync(noteFile).mtimeMs).toBe(past.getTime());
+      expect(fs.statSync(insightFile).mtimeMs).toBe(past.getTime());
+      expect(fs.readFileSync(noteFile, 'utf8')).toBe(noteBefore);
+      expect(fx.updateNode).not.toHaveBeenCalled();
+    } finally {
+      fx.close();
+    }
+  });
+
   it('imports an external Obsidian folder as local candidates while blocking files containing secrets', () => {
     const fx = makeFixture();
     const extObsidian = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-obs-'));

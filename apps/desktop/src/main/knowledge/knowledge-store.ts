@@ -50,7 +50,12 @@ import {
   redactSensitiveText,
   validateSourceUri,
 } from '../../shared/secret-pii-gate';
-import type { SessionMemoryWriteInput } from '../../shared/memory-loop-types';
+import {
+  foldRecallText,
+  recallFoldedTokens,
+  recallQueryTokens,
+  type SessionMemoryWriteInput,
+} from '../../shared/memory-loop-types';
 import type { AgentSessionInput } from '../agents/agent-session-graph';
 import type { SessionCandidateHook } from '../agents/session-distiller';
 
@@ -243,6 +248,35 @@ function resolveLocalFilePath(uri: string): string | null {
   return null;
 }
 
+/** Files modified within this window are always re-hashed (catches same-second edits). */
+const FILE_HASH_FRESH_WINDOW_MS = 1500;
+/** Cross-call file-hash cache lifetime. */
+const FILE_HASH_CACHE_TTL_MS = 30_000;
+const FILE_HASH_CACHE_MAX = 500;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const SCOPE_SCORE_MULTIPLIER: Record<KnowledgeScope, number> = {
+  task: 1.15,
+  project: 1.1,
+  role: 1.05,
+  user: 1.0,
+  'policy-reference': 0.95,
+};
+
+interface FileHashCacheEntry {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  expected: string;
+  ok: boolean;
+  cachedAt: number;
+}
+
+/** Normalized folded title used by the candidate near-duplicate guard. */
+function normalizedTitleKey(title: string): string {
+  return foldRecallText(title).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
 function matchingFileSha256(filePath: string | null, expected: string | null): boolean {
   if (!filePath || !expected) return false;
   try {
@@ -274,6 +308,8 @@ function slugifyTopic(raw: string): string {
 }
 
 export class KnowledgeStore implements SessionCandidateHook {
+  private readonly fileHashCache = new Map<string, FileHashCacheEntry>();
+
   constructor(
     private readonly db: WorkDb,
     private readonly nowFn: () => Date = () => new Date(),
@@ -301,13 +337,72 @@ export class KnowledgeStore implements SessionCandidateHook {
     );
   }
 
-  private sourceCurrent(row: KnowledgeRow): boolean {
+  /**
+   * Whether an artifact/test record's file still matches its SHA-256.
+   * `memo` (per operation) checks each record at most once; the cross-call
+   * stat cache is only trusted for files untouched for > 1.5s, so a file
+   * mutated just now is always re-hashed.
+   */
+  private sourceCurrent(row: KnowledgeRow, memo?: Map<string, boolean>): boolean {
     if (row.source_type !== 'artifact' && row.source_type !== 'test') return true;
-    return matchingFileSha256(resolveLocalFilePath(row.source_uri), row.source_sha256);
+    const memoHit = memo?.get(row.id);
+    if (memoHit !== undefined) return memoHit;
+    const ok = this.fileMatchesSha256Cached(resolveLocalFilePath(row.source_uri), row.source_sha256);
+    memo?.set(row.id, ok);
+    return ok;
   }
 
-  private conflictsFor(row: KnowledgeRow): string[] {
-    if (row.state !== 'active' || !this.sourceCurrent(row)) return [];
+  private fileMatchesSha256Cached(filePath: string | null, expected: string | null): boolean {
+    if (!filePath || !expected) return false;
+    const expectedLower = expected.toLowerCase();
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      this.fileHashCache.delete(filePath);
+      return false;
+    }
+    if (!stat.isFile()) return false;
+
+    const now = Date.now();
+    const cached = this.fileHashCache.get(filePath);
+    if (
+      cached &&
+      cached.expected === expectedLower &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs &&
+      cached.size === stat.size &&
+      now - stat.mtimeMs > FILE_HASH_FRESH_WINDOW_MS &&
+      now - cached.cachedAt < FILE_HASH_CACHE_TTL_MS
+    ) {
+      return cached.ok;
+    }
+
+    let ok = false;
+    try {
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+      ok = hash.toLowerCase() === expectedLower;
+    } catch {
+      ok = false;
+    }
+    this.fileHashCache.delete(filePath);
+    if (this.fileHashCache.size >= FILE_HASH_CACHE_MAX) {
+      const oldest = this.fileHashCache.keys().next().value;
+      if (oldest !== undefined) this.fileHashCache.delete(oldest);
+    }
+    this.fileHashCache.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      expected: expectedLower,
+      ok,
+      cachedAt: now,
+    });
+    return ok;
+  }
+
+  private conflictsFor(row: KnowledgeRow, memo?: Map<string, boolean>): string[] {
+    if (row.state !== 'active' || !this.sourceCurrent(row, memo)) return [];
     let sql = `SELECT * FROM knowledge_records
       WHERE id <> ? AND state = 'active' AND scope = ?
         AND ((workspace_id = ?) OR (workspace_id IS NULL AND ? IS NULL))
@@ -319,13 +414,16 @@ export class KnowledgeStore implements SessionCandidateHook {
     }
     sql += ' ORDER BY id ASC';
     const others = this.db.all<KnowledgeRow>(sql, ...params);
-    return others.filter((other) => this.sourceCurrent(other)).map((other) => other.id);
+    return others.filter((other) => this.sourceCurrent(other, memo)).map((other) => other.id);
   }
 
   /** Batch conflict resolution in 1 SQLite query so `list()`/`recall()`/`search()` avoid N+1 scans. */
-  private toRecordsBatch(rows: readonly KnowledgeRow[]): KnowledgeRecord[] {
+  private toRecordsBatch(
+    rows: readonly KnowledgeRow[],
+    memo: Map<string, boolean> = new Map(),
+  ): KnowledgeRecord[] {
     if (rows.length === 0) return [];
-    const activeTargets = rows.filter((r) => r.state === 'active' && this.sourceCurrent(r));
+    const activeTargets = rows.filter((r) => r.state === 'active' && this.sourceCurrent(r, memo));
     const conflictIdsById = new Map<string, string[]>();
     if (activeTargets.length > 0) {
       const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
@@ -334,7 +432,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       );
       const groups = new Map<string, string[]>();
       for (const peer of peers) {
-        if (!targetTopics.has(peer.topic_key) || !this.sourceCurrent(peer)) continue;
+        if (!targetTopics.has(peer.topic_key) || !this.sourceCurrent(peer, memo)) continue;
         const partitionKey =
           peer.scope === 'role'
             ? `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}\0${peer.agent ?? ''}`
@@ -352,10 +450,14 @@ export class KnowledgeStore implements SessionCandidateHook {
         conflictIdsById.set(r.id, allIds.filter((id) => id !== r.id));
       }
     }
-    return rows.map((row) => this.toRecord(row, conflictIdsById.get(row.id)));
+    return rows.map((row) => this.toRecord(row, conflictIdsById.get(row.id), memo));
   }
 
-  private toRecord(row: KnowledgeRow, precomputedConflicts?: string[]): KnowledgeRecord {
+  private toRecord(
+    row: KnowledgeRow,
+    precomputedConflicts?: string[],
+    memo: Map<string, boolean> = new Map(),
+  ): KnowledgeRecord {
     const nowMs = this.nowFn().getTime();
     let relations: KnowledgeRelation[] = [];
     try {
@@ -389,9 +491,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       reviewAfter: row.review_after,
       relations,
       state: row.state,
-      sourceCurrent: this.sourceCurrent(row),
+      sourceCurrent: this.sourceCurrent(row, memo),
       expired: Date.parse(row.review_after) <= nowMs,
-      conflicts: precomputedConflicts ?? this.conflictsFor(row),
+      conflicts: precomputedConflicts ?? this.conflictsFor(row, memo),
       cloudNodeId: row.cloud_node_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -800,14 +902,15 @@ export class KnowledgeStore implements SessionCandidateHook {
     const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 5), 20));
     const includeShared = opts.includeShared !== false;
     const nowMs = this.nowFn().getTime();
-    const queryTokens = tokenize(opts.query ?? '');
+    const queryTokens = new Set(recallQueryTokens(opts.query ?? ''));
+    const memo = new Map<string, boolean>();
 
     const activeRows = this.db.all<KnowledgeRow>(
       `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY created_at DESC, id ASC`,
     );
 
     const eligible = activeRows.filter((row) => {
-      if (!this.sourceCurrent(row)) return false;
+      if (!this.sourceCurrent(row, memo)) return false;
       if (Date.parse(row.review_after) <= nowMs) return false;
       if (row.scope === 'project' || row.scope === 'task') {
         return (
@@ -844,20 +947,15 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (top.length === 1) winners.push(top[0]);
     }
 
+    // Relevance first, then scope priority, then recency. Without a query every
+    // score is 0, so ordering stays scope priority → newest (previous behavior).
     const ranked = winners
-      .map((row) => {
-        const hay = tokenize(`${row.title} ${row.summary} ${row.topic_key} ${row.kind}`);
-        let overlap = 0;
-        for (const t of queryTokens) {
-          if (hay.has(t)) overlap += 1;
-        }
-        return { row, overlap };
-      })
-      .filter((entry) => queryTokens.size === 0 || entry.overlap > 0)
+      .map((row) => ({ row, score: this.relevanceScore(row, queryTokens, nowMs) }))
+      .filter((entry) => queryTokens.size === 0 || entry.score > 0)
       .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
         const pDiff = SCOPE_PRIORITY[a.row.scope] - SCOPE_PRIORITY[b.row.scope];
         if (pDiff !== 0) return pDiff;
-        if (b.overlap !== a.overlap) return b.overlap - a.overlap;
         return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
       });
 
@@ -870,7 +968,35 @@ export class KnowledgeStore implements SessionCandidateHook {
       chars += sz;
       if (selectedRows.length >= limit) break;
     }
-    return this.toRecordsBatch(selectedRows);
+    return this.toRecordsBatch(selectedRows, memo);
+  }
+
+  /**
+   * Diacritic-folded token relevance: title 2.5, topicKey 2.0, summary 1.0 per
+   * matching query token, scaled by confidence, mild recency decay, and a mild
+   * scope multiplier. Returns 0 when the query is empty or nothing matches.
+   */
+  private relevanceScore(row: KnowledgeRow, queryTokens: ReadonlySet<string>, nowMs: number): number {
+    if (queryTokens.size === 0) return 0;
+    const titleTokens = new Set(recallFoldedTokens(row.title));
+    const topicTokens = new Set(recallFoldedTokens(row.topic_key));
+    const summaryTokens = new Set(recallFoldedTokens(row.summary));
+    let raw = 0;
+    for (const t of queryTokens) {
+      if (titleTokens.has(t)) raw += 2.5;
+      if (topicTokens.has(t)) raw += 2.0;
+      if (summaryTokens.has(t)) raw += 1.0;
+    }
+    if (raw === 0) return 0;
+    const confidence = Math.max(0, Math.min(1, row.confidence));
+    const createdMs = Date.parse(row.created_at);
+    const ageDays = Number.isFinite(createdMs) ? Math.max(0, (nowMs - createdMs) / DAY_MS) : 0;
+    return (
+      raw *
+      (0.5 + 0.5 * confidence) *
+      (0.85 + 0.15 * Math.exp(-ageDays / 60)) *
+      SCOPE_SCORE_MULTIPLIER[row.scope]
+    );
   }
 
   /** Local FTS5 search over active/candidate knowledge records (works 100% offline). */
@@ -925,6 +1051,21 @@ export class KnowledgeStore implements SessionCandidateHook {
   onWorkBlockDistilled(block: SessionMemoryWriteInput, raw: AgentSessionInput): void {
     if (!block.decisions || block.decisions.length === 0) return;
     const topicBase = slugifyTopic(block.featureSpec || block.specsTouched[0] || raw.agentId);
+    const workspaceId = 'default';
+    // Near-duplicate guard: skip decisions whose folded title already exists as a candidate/active record.
+    let knownTitles: Set<string>;
+    try {
+      knownTitles = new Set(
+        this.db
+          .all<{ title: string }>(
+            `SELECT title FROM knowledge_records WHERE workspace_id = ? AND state IN ('candidate', 'active')`,
+            workspaceId,
+          )
+          .map((r) => normalizedTitleKey(r.title)),
+      );
+    } catch {
+      return;
+    }
 
     for (const decision of block.decisions.slice(0, 3)) {
       const safeDecision = redactSensitiveText(decision).text.trim();
@@ -934,10 +1075,12 @@ export class KnowledgeStore implements SessionCandidateHook {
 
       const safeSummary = redactSensitiveText(`${block.summary}\n${safeDecision}`).text.slice(0, 1100);
       const title = safeDecision.slice(0, 150);
+      const titleKey = normalizedTitleKey(title);
+      if (!titleKey || knownTitles.has(titleKey)) continue;
       try {
         this.capture({
           scope: 'project',
-          workspaceId: 'default',
+          workspaceId,
           agent: raw.agentId && AGENT_RE.test(raw.agentId) ? raw.agentId : null,
           kind: 'decision',
           title,
@@ -952,6 +1095,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           confidence: block.outcome === 'success' ? 0.75 : 0.45,
           sensitivity: 'local',
         });
+        knownTitles.add(titleKey);
       } catch {
         // Best-effort — validation rejection (e.g. residual PII) safely skips capture.
       }

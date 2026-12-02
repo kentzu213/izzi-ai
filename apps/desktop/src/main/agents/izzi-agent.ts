@@ -29,6 +29,7 @@ import type { AgentRecallContextProvider } from './session-distiller';
 import { AGENT_IDS_NOT_READING_PROFILE } from '../../shared/agent-profile-types';
 import { DIRECTOR_AGENT } from './memory/agent-profile-digest';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
+import { redactSensitiveText } from '../../shared/secret-pii-gate';
 
 const IZZI_LLM_BASE = 'https://api.izziapi.com/v1';
 const MAX_TOOL_ITERATIONS = 20;
@@ -106,6 +107,8 @@ export interface IzziAgentChatPayload {
   /** Identifies the agent for my-graph work-session capture. */
   agentId?: string;
   agentName?: string;
+  /** Scopes local knowledge recall to this workspace (project/task records). */
+  workspaceId?: string;
   /** Pasted image attachments as data URLs; sent as multimodal `image_url` parts. */
   images?: string[];
   /** Output budget for this turn; clamped to the supported ceiling. */
@@ -372,6 +375,8 @@ export class IzziAgent {
         const briefing = await this.recallProvider.getBriefing({
           scopeKey: payload.agentId || 'izzi-agent',
           queryText: message,
+          agentId: payload.agentId,
+          workspaceId: payload.workspaceId,
         });
         if (briefing) {
           system = baseSystem ? `${baseSystem}\n\n${briefing}` : briefing;
@@ -474,17 +479,21 @@ export class IzziAgent {
           try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { args = {}; }
           let resultStr: string;
           let ok = true;
+          let errorDetail = 'lỗi';
           try {
             const result = await executeExtensionTool(this.toolHost!, toolIndex, toolName, args);
             resultStr = JSON.stringify(result ?? null);
           } catch (err) {
             ok = false;
             resultStr = JSON.stringify({ error: (err as Error).message });
+            // Concise, redacted detail so L1/L2 records WHY the tool failed (never secrets/PII).
+            const redacted = redactSensitiveText(String((err as Error)?.message ?? '')).text.trim().slice(0, 120);
+            if (redacted) errorDetail = redacted;
           }
           emit?.({
             turnId,
             kind: 'step',
-            step: { id: stepId, kind: 'tool', label, status: ok ? 'done' : 'error', detail: ok ? undefined : 'lỗi' },
+            step: { id: stepId, kind: 'tool', label, status: ok ? 'done' : 'error', detail: ok ? undefined : errorDetail },
           });
           reqMessages.push({ role: 'tool', tool_call_id: tc.id, content: resultStr.slice(0, 6000) });
         }
@@ -565,14 +574,20 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
     const result = await agent.chat(withMainContext(payload, options), turnId ? collector.onEvent : undefined);
 
     // Record the finished turn into the unified surfaces (my-graph + Replay tasks).
-    if (recorder && payload?.agentId && typeof result.reply === 'string' && result.reply.length > 0) {
+    const steps = collector.steps();
+    const hasReply = typeof result.reply === 'string' && result.reply.length > 0;
+    // A turn that ran tools but then failed is still worth remembering (L1/L2), with a redacted summary.
+    const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
+    if (recorder && payload?.agentId && (hasReply || failedToolRun)) {
       recorder.record({
         agentId: payload.agentId,
         agentName: payload.agentName || payload.agentId,
         model: payload.model,
         request: payload.message,
-        reply: result.reply,
-        steps: collector.steps(),
+        reply: hasReply
+          ? result.reply
+          : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
+        steps,
         startedAt,
         finishedAt: new Date().toISOString(),
         turnId,

@@ -9,6 +9,11 @@ export interface VaultManifestEntry {
   relativePath: string;
   localSha256: string;
   remoteUpdatedAt: string;
+  /**
+   * SHA-256 of the cloud node's timestamp-independent Markdown rendering at last
+   * sync. Detects real remote edits without trusting server vs client clocks.
+   */
+  remoteContentSha256?: string;
   nodeType: string;
   sensitivity: 'local' | 'shareable';
   readOnly?: boolean;

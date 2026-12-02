@@ -384,6 +384,57 @@ describe('IzziAgent tool-calling', () => {
   });
 });
 
+describe('IzziAgent recall scoping + tool error detail', () => {
+  it('passes agentId and workspaceId into recallProvider.getBriefing', async () => {
+    vi.stubGlobal('fetch', mockFetchSequence([{ choices: [{ message: { content: 'ok' } }] }]));
+    const getBriefing = vi.fn(async () => '');
+    const agent = new IzziAgent(auth, toolHost, { getBriefing } as any);
+
+    await agent.chat({
+      systemPrompt: 's',
+      message: 'kế hoạch tuần này',
+      agentId: 'orchestrator',
+      workspaceId: 'shop-1',
+    });
+
+    expect(getBriefing).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scopeKey: 'orchestrator',
+        queryText: 'kế hoạch tuần này',
+        agentId: 'orchestrator',
+        workspaceId: 'shop-1',
+      }),
+    );
+  });
+
+  it('emits a concise redacted error detail when a tool throws', async () => {
+    const failingHost: ExtensionToolHost = {
+      ...toolHost,
+      executeCommand: vi.fn(async () => {
+        throw new Error('Page token sk-proj-1234567890abcdefghijklmno expired for boss@company.com');
+      }),
+    };
+    vi.stubGlobal('fetch', mockFetchSequence([
+      { choices: [{ message: { content: '', tool_calls: [{ id: 'c1', function: { name: 'social-auto-poster__postNow', arguments: '{}' } }] } }] },
+      { choices: [{ message: { content: 'Không đăng được' } }] },
+    ]));
+    const events: any[] = [];
+
+    await new IzziAgent(auth, failingHost).chat(
+      { systemPrompt: 's', message: 'đăng giúp tôi', enableTools: true, turnId: 't-1' },
+      (evt) => events.push(evt),
+    );
+
+    const errorStep = events.find((e) => e.kind === 'step' && e.step.status === 'error');
+    expect(errorStep).toBeTruthy();
+    expect(errorStep.step.detail).not.toBe('lỗi');
+    expect(errorStep.step.detail).toContain('expired');
+    expect(errorStep.step.detail).not.toContain('sk-proj-1234567890');
+    expect(errorStep.step.detail).not.toContain('boss@company.com');
+    expect(errorStep.step.detail.length).toBeLessThanOrEqual(120);
+  });
+});
+
 describe('readIzziAgentHttpError', () => {
   it('handles a plain string error body', async () => {
     const text = await readIzziAgentHttpError({ status: 401, json: async () => ({ error: 'Unauthorized' }) });

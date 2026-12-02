@@ -141,6 +141,40 @@ function tokenizeQuery(query: string): string[] {
   return Array.from(new Set(matches ?? [])).slice(0, 6);
 }
 
+/** Quiet window after a sync so the watcher ignores our own atomic renames. */
+const WATCH_SUPPRESS_AFTER_SYNC_MS = 1500;
+
+/**
+ * Write only when the on-disk bytes differ. Avoids needless disk churn and
+ * stops `fs.watch` from re-triggering sync on files we just wrote ourselves.
+ */
+function writeIfChanged(absPath: string, content: string): boolean {
+  try {
+    if (fs.existsSync(absPath) && sha256Hex(fs.readFileSync(absPath, 'utf8')) === sha256Hex(content)) {
+      return false;
+    }
+  } catch {
+    // Unreadable target → fall through and rewrite it atomically.
+  }
+  writeFileAtomic(absPath, content);
+  return true;
+}
+
+/**
+ * SHA-256 of a cloud node's Markdown rendering with server timestamps blanked.
+ * The rendered frontmatter embeds `updatedAt`, so hashing it directly would
+ * read every server-side timestamp bump (or client/server clock skew) as a
+ * remote edit and raise false 3-way conflicts.
+ */
+function remoteContentHash(node: GraphNode, linkedTitles: string[]): string {
+  return sha256Hex(
+    renderGraphNodeMarkdown(
+      { ...node, createdAt: '', updatedAt: '' },
+      { sensitivity: 'shareable', linkedTitles },
+    ),
+  );
+}
+
 function isLiveProfileOrPrivateNode(node: Pick<GraphNode, 'nodeType' | 'metadata'>): boolean {
   if (node.nodeType === 'live-profile' || node.nodeType === 'live-section') return true;
   const m = node.metadata;
@@ -162,6 +196,7 @@ export class VaultSyncEngine {
   private blockedSecrets: string[] = [];
   private watcher: fs.FSWatcher | null = null;
   private watchTimer: NodeJS.Timeout | null = null;
+  private suppressWatchUntil = 0;
   private lastRecall: UnifiedRecallResult | null = null;
 
   constructor(
@@ -201,6 +236,8 @@ export class VaultSyncEngine {
       fs.mkdirSync(this.vaultDir, { recursive: true });
       this.watcher = fs.watch(this.vaultDir, { recursive: true }, (_event, filename) => {
         if (!filename) return;
+        // Ignore our own writes: during a sync and briefly after it finishes.
+        if (this.syncing || Date.now() < this.suppressWatchUntil) return;
         const rel = String(filename).replace(/\\/g, '/');
         if (
           !rel.endsWith('.md') ||
@@ -376,6 +413,7 @@ export class VaultSyncEngine {
     this.syncing = true;
     this.lastError = null;
     this.blockedSecrets = [];
+    this.conflicts = [];
 
     try {
       fs.mkdirSync(this.vaultDir, { recursive: true });
@@ -413,17 +451,24 @@ export class VaultSyncEngine {
         const prevEntry = manifest.entries[node.id];
         const relPath = prevEntry?.relativePath || relativePathForNode(node);
         const absPath = safeChild(this.vaultDir, relPath);
+        const linkedTitles = outgoingTitles.get(node.id) ?? [];
         const rendered = renderGraphNodeMarkdown(node, {
           sensitivity: 'shareable',
-          linkedTitles: outgoingTitles.get(node.id) ?? [],
+          linkedTitles,
         });
+        const renderedHash = sha256Hex(rendered);
+        const remoteHash = remoteContentHash(node, linkedTitles);
 
         const fileExists = fs.existsSync(absPath);
         if (fileExists && prevEntry && !prevEntry.readOnly) {
           const localDisk = fs.readFileSync(absPath, 'utf8');
           const localHash = sha256Hex(localDisk);
           const localChanged = localHash !== prevEntry.localSha256;
-          const remoteChanged = (node.updatedAt || '') !== prevEntry.remoteUpdatedAt;
+          // Content hash, not timestamps: server `updatedAt` vs client clock must never fake a remote edit.
+          // Legacy manifest entries (no content hash yet) fall back to timestamp + rendered-hash check.
+          const remoteChanged = prevEntry.remoteContentSha256
+            ? remoteHash !== prevEntry.remoteContentSha256
+            : (node.updatedAt || '') !== prevEntry.remoteUpdatedAt && renderedHash !== prevEntry.localSha256;
 
           if (localChanged && !remoteChanged) {
             // Only local changed → check secret/PII gate before pushing to cloud!
@@ -435,32 +480,40 @@ export class VaultSyncEngine {
             }
             const parsed = parseVaultMarkdown(localDisk);
             const nextTitle = parsed.title || node.title;
+            const nextMetadata = {
+              ...(node.metadata ?? {}),
+              ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
+            };
             const patchRes = await this.cloud.updateNode(node.id, {
               title: nextTitle,
               content: parsed.body,
-              metadata: {
-                ...(node.metadata ?? {}),
-                ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
-              },
+              metadata: nextMetadata,
             });
-            if (!('error' in patchRes)) {
-              const updatedNode: GraphNode = {
-                ...node,
-                title: nextTitle,
-                content: parsed.body,
-                updatedAt: new Date().toISOString(),
-              };
-              manifest.entries[node.id] = {
-                nodeId: node.id,
-                relativePath: relPath,
-                localSha256: localHash,
-                remoteUpdatedAt: updatedNode.updatedAt,
-                nodeType: updatedNode.nodeType,
-                sensitivity: 'shareable',
-              };
-              reconciledNodes.push(updatedNode);
+            if ('error' in patchRes) {
+              // Push failed → keep the user's local edit on disk untouched (manifest entry unchanged,
+              // so the next sync retries the push). NEVER overwrite it with the stale cloud copy.
+              this.lastError = `Push failed for ${relPath}: ${patchRes.error}`;
+              reconciledNodes.push(node);
               continue;
             }
+            const updatedNode: GraphNode = {
+              ...node,
+              title: nextTitle,
+              content: parsed.body,
+              metadata: nextMetadata,
+            };
+            manifest.entries[node.id] = {
+              nodeId: node.id,
+              relativePath: relPath,
+              localSha256: localHash,
+              // Keep the server-issued timestamp; never invent a client-clock value.
+              remoteUpdatedAt: node.updatedAt || prevEntry.remoteUpdatedAt,
+              remoteContentSha256: remoteContentHash(updatedNode, linkedTitles),
+              nodeType: updatedNode.nodeType,
+              sensitivity: 'shareable',
+            };
+            reconciledNodes.push(updatedNode);
+            continue;
           } else if (localChanged && remoteChanged) {
             // 3-way conflict → preserve local edits in sibling conflict file, never silently overwrite!
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
@@ -470,13 +523,14 @@ export class VaultSyncEngine {
           }
         }
 
-        // Write/refresh canonical file from cloud state.
-        writeFileAtomic(absPath, rendered);
+        // Write/refresh canonical file from cloud state (skipped when bytes are already identical).
+        writeIfChanged(absPath, rendered);
         manifest.entries[node.id] = {
           nodeId: node.id,
           relativePath: relPath,
-          localSha256: sha256Hex(rendered),
+          localSha256: renderedHash,
           remoteUpdatedAt: node.updatedAt || node.createdAt || '',
+          remoteContentSha256: remoteHash,
           nodeType: node.nodeType || 'note',
           sensitivity: 'shareable',
           readOnly: node.nodeType === 'agent-session',
@@ -507,6 +561,7 @@ export class VaultSyncEngine {
         // Ignore secondary disk error; primary sync error already recorded.
       }
     } finally {
+      this.suppressWatchUntil = Date.now() + WATCH_SUPPRESS_AFTER_SYNC_MS;
       this.syncing = false;
     }
 
@@ -600,7 +655,7 @@ export class VaultSyncEngine {
     for (const rec of activeRecords) {
       const fileName = `${rec.id}.md`;
       const rel = `knowledge/${rec.scope}/${fileName}`;
-      writeFileAtomic(safeChild(this.vaultDir, rel), renderKnowledgeRecordMarkdown(rec));
+      writeIfChanged(safeChild(this.vaultDir, rel), renderKnowledgeRecordMarkdown(rec));
       const set = activeByScope.get(rec.scope) ?? new Set<string>();
       set.add(fileName);
       activeByScope.set(rec.scope, set);
@@ -691,17 +746,17 @@ export class VaultSyncEngine {
   private projectKnowledgeAndMemory(recall: UnifiedRecallResult): void {
     for (const ins of recall.insights.filter((i) => i.validTo === null)) {
       const rel = `insights/${ins.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeFileAtomic(safeChild(this.vaultDir, rel), renderInsightMarkdown(ins));
+      writeIfChanged(safeChild(this.vaultDir, rel), renderInsightMarkdown(ins));
     }
 
     for (const proc of recall.procedures.filter((p) => p.validTo === null)) {
       const rel = `insights/${proc.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeFileAtomic(safeChild(this.vaultDir, rel), renderProcedureMarkdown(proc));
+      writeIfChanged(safeChild(this.vaultDir, rel), renderProcedureMarkdown(proc));
     }
 
     for (const sess of recall.sessions.filter((s) => s.validTo === null).slice(0, 20)) {
       const rel = `sessions/${sess.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeFileAtomic(safeChild(this.vaultDir, rel), renderSessionMarkdown(sess));
+      writeIfChanged(safeChild(this.vaultDir, rel), renderSessionMarkdown(sess));
     }
 
     this.projectLocalKnowledgeNow();

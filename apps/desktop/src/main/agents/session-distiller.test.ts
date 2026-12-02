@@ -162,4 +162,86 @@ describe('AgentRecallContextProvider', () => {
     enabled = false;
     expect(await provider.getBriefing({ scopeKey: 's2' })).toBe('');
   });
+
+  it('fetches fresh recall when the question changes within the same scope', async () => {
+    const transport = makeTransport();
+    const provider = new AgentRecallContextProvider(transport, () => true, 60_000);
+
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'đồng bộ MyGraph' });
+    // Same meaning after folding/stopwords → cache hit.
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'MyGraph và dong bo' });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(1);
+
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'giá bàn thờ gỗ' });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(2);
+    expect((transport.recallMemory as ReturnType<typeof vi.fn>).mock.calls[1][0].queryText).toBe('giá bàn thờ gỗ');
+  });
+
+  it('caches an empty recall briefly instead of re-hitting the cloud every turn', async () => {
+    vi.useFakeTimers();
+    try {
+      const recallMemory = vi.fn().mockResolvedValue({ status: 'empty', sessions: [], insights: [], procedures: [] });
+      const provider = new AgentRecallContextProvider({ recallMemory }, () => true, 5 * 60_000);
+
+      expect(await provider.getBriefing({ scopeKey: 's1', queryText: 'mygraph' })).toBe('');
+      expect(await provider.getBriefing({ scopeKey: 's1', queryText: 'mygraph' })).toBe('');
+      expect(recallMemory).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(30_001);
+      await provider.getBriefing({ scopeKey: 's1', queryText: 'mygraph' });
+      expect(recallMemory).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('redacts secrets and PII from queryText before it reaches transport.recallMemory', async () => {
+    const transport = makeTransport();
+    const provider = new AgentRecallContextProvider(transport, () => true, 60_000);
+
+    await provider.getBriefing({
+      scopeKey: 's1',
+      queryText: 'Dùng key sk-proj-1234567890abcdefghijklmno và gửi mail boss@company.com, gọi 0912 345 678',
+    });
+
+    const sent = (transport.recallMemory as ReturnType<typeof vi.fn>).mock.calls[0][0].queryText as string;
+    expect(sent).not.toContain('sk-proj-1234567890');
+    expect(sent).not.toContain('boss@company.com');
+    expect(sent).not.toContain('0912 345 678');
+
+    // Same query with different PII shares the redacted cache key (no raw PII stored in cache key).
+    await provider.getBriefing({
+      scopeKey: 's1',
+      queryText: 'Dùng key sk-proj-9999999999zzzzzzzzzzzzzzz và gửi mail other@company.com, gọi 0988 777 666',
+    });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(1);
+
+    // Distinct maxChars budget fetches/builds cleanly without returning a mismatched-budget entry.
+    await provider.getBriefing({
+      scopeKey: 's1',
+      queryText: 'Dùng key sk-proj-9999999999zzzzzzzzzzzzzzz và gửi mail other@company.com, gọi 0988 777 666',
+      maxChars: 800,
+    });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidate(scopeKey) clears every query-keyed entry for that scope only', async () => {
+    const transport = makeTransport();
+    const provider = new AgentRecallContextProvider(transport, () => true, 60_000);
+
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'mygraph' });
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'release desktop' });
+    await provider.getBriefing({ scopeKey: 's2', queryText: 'mygraph' });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(3);
+
+    provider.invalidate('s1');
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'mygraph' });
+    await provider.getBriefing({ scopeKey: 's1', queryText: 'release desktop' });
+    await provider.getBriefing({ scopeKey: 's2', queryText: 'mygraph' });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(5);
+
+    provider.invalidate();
+    await provider.getBriefing({ scopeKey: 's2', queryText: 'mygraph' });
+    expect(transport.recallMemory).toHaveBeenCalledTimes(6);
+  });
 });
