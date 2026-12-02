@@ -572,6 +572,11 @@ export class IzziAgent {
       return { reply: '', error: 'network' };
     }
   }
+
+  /** Whether the latest recall briefing for `scopeKey` carried cloud or graph hints (anti-laundering taint flag). */
+  didBriefingReceiveExternalContext(scopeKey: string): boolean {
+    return this.recallProvider?.didScopeReceiveExternalContext(scopeKey) ?? false;
+  }
 }
 
 export interface IzziAgentIpcOptions {
@@ -622,6 +627,9 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
         steps,
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
         ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+        ...(agent.didBriefingReceiveExternalContext(payload.agentId || 'izzi-agent')
+          ? { briefingHadExternalContext: true }
+          : {}),
         startedAt,
         finishedAt: new Date().toISOString(),
         turnId,

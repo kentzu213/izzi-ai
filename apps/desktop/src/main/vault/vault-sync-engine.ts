@@ -853,6 +853,7 @@ export class VaultSyncEngine {
           if (!entry.isFile()) continue;
           if (!entry.name.toLowerCase().endsWith('.md')) continue;
           if (entry.name.includes('.conflict-')) continue;
+          if (trackedPaths.has(childRel.toLowerCase())) continue;
           relFiles.push({ relPath: childRel, fileName: entry.name });
         }
       };

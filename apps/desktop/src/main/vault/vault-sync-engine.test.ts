@@ -17,7 +17,10 @@ afterEach(() => {
   }
 });
 
-function makeFixture(initialNodes: GraphNode[] = []) {
+function makeFixture(
+  initialNodes: GraphNode[] = [],
+  engineOpts: { pushNewLocalNotes?: boolean } = {},
+) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'izzi-vault-sync-'));
   tempDirs.push(dir);
   const { db, close } = createNodeSqliteDatabase();
@@ -91,7 +94,11 @@ function makeFixture(initialNodes: GraphNode[] = []) {
     })),
   };
 
-  const engine = new VaultSyncEngine(workDb, cloud, knowledge, { vaultDir: dir, enabled: true });
+  const engine = new VaultSyncEngine(workDb, cloud, knowledge, {
+    vaultDir: dir,
+    enabled: true,
+    ...engineOpts,
+  });
   return { dir, close, knowledge, cloud, cloudNodes, cloudLinks, updateNode, createNode, createLink, engine };
 }
 
@@ -715,7 +722,9 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
         id: 'graph-pack-1',
         title: 'Bản đồ quy chuẩn đóng gói đi tỉnh',
         nodeType: 'note',
+        color: '#5ca7ff',
         content: 'Sơ đồ đóng gói carton 5 lớp và bàn giao bưu cục.',
+        createdAt: '2026-12-02T09:00:00.000Z',
         updatedAt: '2026-12-02T10:00:00.000Z',
       },
     ]);
@@ -750,14 +759,15 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
-  it('ingests opt-in shareable Markdown notes inside nested Obsidian subfolders while skipping hidden/symlink dirs', async () => {
+  it('ingests opt-in untagged Markdown notes inside nested Obsidian subfolders while skipping hidden/symlink dirs', async () => {
     const fx = makeFixture([], { pushNewLocalNotes: true });
     try {
       const nestedDir = path.join(fx.dir, 'notes', 'operations', 'shipping');
       fs.mkdirSync(nestedDir, { recursive: true });
+      // Deliberately NO `sensitivity: shareable` frontmatter — proves `pushNewLocalNotes: true` is genuinely active.
       fs.writeFileSync(
         path.join(nestedDir, 'carton-spec.md'),
-        '---\ntitle: "Nested Carton Spec"\nsensitivity: shareable\n---\n\nAlways reinforce corners.\n',
+        '---\ntitle: "Nested Carton Spec"\n---\n\nAlways reinforce corners.\n',
         'utf8',
       );
       const hiddenDir = path.join(fx.dir, 'notes', '.obsidian');

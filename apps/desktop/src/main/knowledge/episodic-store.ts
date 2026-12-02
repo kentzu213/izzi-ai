@@ -335,7 +335,8 @@ export class EpisodicStore {
     }
 
     // Desktop L1 24h content-fingerprint dedup: skip identical (agent, workspace, title, detail)
-    // turn observations captured within the past 24h unless a distinct turnId carries changed content.
+    // turn observations captured within the past 24h (including replays of the same turnId),
+    // while allowing same-turnId retries with CHANGED content to record normally.
     const turnDraft = drafts[0];
     const dedupCutoffMs = this.nowFn().getTime() - 24 * 60 * 60 * 1000;
     const recentSameScope = this.db.all<ObservationRow>(
@@ -348,7 +349,6 @@ export class EpisodicStore {
       workspaceId,
     );
     const dupRow = recentSameScope.find((existing) => {
-      if (turnId && existing.turn_id === turnId) return false;
       const ms = Date.parse(existing.created_at);
       if (!Number.isFinite(ms) || ms < dedupCutoffMs) return false;
       return existing.title === turnDraft.title && existing.detail === turnDraft.detail;

@@ -339,7 +339,6 @@ const PROVISIONAL_MIN_CONFIDENCE = 0.7;
  * or `memory_get` to prevent episodic laundering) stays at `0.45` (Review Inbox only).
  */
 const SAFE_LOCAL_ONLY_STEPS = new Set([
-  'read_file',
   'write_file',
   'edit_file',
   'create_file',
@@ -371,6 +370,65 @@ const SAFE_LOCAL_ONLY_STEPS = new Set([
   'gitnexus_context',
   'gitnexus_detect_changes',
 ]);
+
+/**
+ * Normalize a title into a numeric- and negation-stripped stem so contradictory
+ * distilled rules on distinct hashed `topic_key`s (e.g. "bọc 3 lớp" vs "bọc 5 lớp",
+ * "bảo hành 12 tháng" vs "bảo hành 24 tháng", "luôn gửi" vs "không gửi") still
+ * surface as active conflicts and can supersede each other cleanly.
+ */
+function normalizedConflictStem(title: string): string {
+  const withoutNumbers = String(title ?? '')
+    .normalize('NFC')
+    .replace(/\d+(?:[.,]\d+)?/g, ' ')
+    .replace(
+      /(?:^|[^\p{L}\p{N}])(?:không|chưa|đừng|cấm|tránh|never|not|don't|dont|cannot|can't|avoid)(?=$|[^\p{L}\p{N}])/giu,
+      ' ',
+    );
+  const tokens = recallFoldedTokens(withoutNumbers);
+  return tokens.length >= 4 ? tokens.join(' ') : '';
+}
+
+/**
+ * Vietnamese structural document prefixes & pure prepositions that appear across unrelated
+ * documents ("hướng dẫn ...", "quy trình ...", "... tại ...") and must not satisfy the
+ * multi-word content-coverage gate on their own.
+ */
+const LOW_SIGNAL_VI_NFC_TOKENS = new Set([
+  'hướng',
+  'dẫn',
+  'quy',
+  'trình',
+  'tại',
+  'thế',
+  'mỗi',
+  'cùng',
+  'cuối',
+  'tuần',
+  'ngày',
+  'tháng',
+  'năm',
+]);
+
+/**
+ * Identify true technical/ASCII identifiers (e.g. `sqlite`, `vietqr`, `obsidian`, `roas`,
+ * `etag`, `fts5`, `vitest`) while rejecting ordinary unaccented Vietnamese syllables
+ * like `thanh`, `trong`, `nhanh`, `quang`.
+ */
+function isTechnicalAnchor(rawToken: string): boolean {
+  if (!/^[a-z0-9_-]+$/i.test(rawToken)) return false;
+  if (rawToken.length < 3) return false;
+  if (/\d|[_-]/.test(rawToken)) return true;
+  if (rawToken.length >= 3 && rawToken === rawToken.toUpperCase()) return true;
+  if (/[a-z][A-Z]/.test(rawToken)) return true;
+  const lower = rawToken.toLowerCase();
+  // Non-Vietnamese letters or English/technical consonant clusters.
+  if (/[fjzw]/.test(lower)) return true;
+  if (/(?:st|sk|sp|sl|fl|pl|pr|br|cr|dr|fr|gr|bl|cl|gl|ck|kt|pt|xt|mp|nd|nt|rd|rk|rt|lt|ld|lf|lk|ft|ct|bs|ds|ts|ks|ps|fs|gs|ws|ys|zs|ql|qr|bs|db|ml)/.test(lower)) {
+    return true;
+  }
+  return lower.length >= 8;
+}
 
 function normalizeStepLabel(label: unknown): string {
   return String(label ?? '')
@@ -452,7 +510,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     }
   }
 
-  /** Optional online neural embedding hook (stores alongside offline local-concept-v3 vector). */
+  /** Optional online neural embedding hook (stores alongside offline local-concept-v4 vector). */
   setExternalEmbedding(recordId: string, model: string, vector: readonly number[]): boolean {
     const row = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', recordId);
     if (!row || row.state !== 'active') return false;
@@ -558,10 +616,10 @@ export class KnowledgeStore implements SessionCandidateHook {
     const rowReview = this.effectiveReviewAfterIso(row, extMap.get(row.id) ?? null);
     if (Date.parse(rowReview) <= nowMs) return [];
 
+    const rowStem = normalizedConflictStem(row.title);
     const sql = `SELECT * FROM knowledge_records
       WHERE id <> ? AND state = 'active' AND scope = ?
         AND ((workspace_id = ?) OR (workspace_id IS NULL AND ? IS NULL))
-        AND topic_key = ?
         AND ((agent = ?) OR (agent IS NULL AND ? IS NULL))
       ORDER BY id ASC`;
     const others = this.db.all<KnowledgeRow>(
@@ -570,7 +628,6 @@ export class KnowledgeStore implements SessionCandidateHook {
       row.scope,
       row.workspace_id,
       row.workspace_id,
-      row.topic_key,
       row.agent,
       row.agent,
     );
@@ -578,7 +635,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       .filter((other) => {
         if (!this.sourceCurrent(other, memo)) return false;
         const otherReview = this.effectiveReviewAfterIso(other, extMap.get(other.id) ?? null);
-        return Date.parse(otherReview) > nowMs;
+        if (Date.parse(otherReview) <= nowMs) return false;
+        if (other.topic_key === row.topic_key) return true;
+        return rowStem.length > 0 && normalizedConflictStem(other.title) === rowStem;
       })
       .map((other) => other.id);
   }
@@ -600,22 +659,42 @@ export class KnowledgeStore implements SessionCandidateHook {
     const conflictIdsById = new Map<string, string[]>();
     if (activeTargets.length > 0) {
       const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
+      const targetStems = new Set(
+        activeTargets.map((r) => normalizedConflictStem(r.title)).filter((s) => s.length > 0),
+      );
       const peers = this.db.all<KnowledgeRow>(
         `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY id ASC`,
       );
-      const groups = new Map<string, string[]>();
+      const topicGroups = new Map<string, string[]>();
+      const stemGroups = new Map<string, string[]>();
       for (const peer of peers) {
-        if (!targetTopics.has(peer.topic_key) || !isLiveActive(peer)) continue;
-        // Partition includes `agent` for project/task/role scopes so it matches `recall()` audience priority.
-        const partitionKey = `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.topic_key}\0${peer.agent ?? ''}`;
-        const list = groups.get(partitionKey);
-        if (list) list.push(peer.id);
-        else groups.set(partitionKey, [peer.id]);
+        if (!isLiveActive(peer)) continue;
+        const basePartition = `${peer.scope}\0${peer.workspace_id ?? ''}\0${peer.agent ?? ''}`;
+        if (targetTopics.has(peer.topic_key)) {
+          const pk = `${basePartition}\0${peer.topic_key}`;
+          const list = topicGroups.get(pk);
+          if (list) list.push(peer.id);
+          else topicGroups.set(pk, [peer.id]);
+        }
+        if (targetStems.size > 0) {
+          const stem = normalizedConflictStem(peer.title);
+          if (stem && targetStems.has(stem)) {
+            const sk = `${basePartition}\0${stem}`;
+            const list = stemGroups.get(sk);
+            if (list) list.push(peer.id);
+            else stemGroups.set(sk, [peer.id]);
+          }
+        }
       }
       for (const r of activeTargets) {
-        const partitionKey = `${r.scope}\0${r.workspace_id ?? ''}\0${r.topic_key}\0${r.agent ?? ''}`;
-        const allIds = groups.get(partitionKey) ?? [];
-        conflictIdsById.set(r.id, allIds.filter((id) => id !== r.id));
+        const basePartition = `${r.scope}\0${r.workspace_id ?? ''}\0${r.agent ?? ''}`;
+        const topicPeers = topicGroups.get(`${basePartition}\0${r.topic_key}`) ?? [];
+        const stem = normalizedConflictStem(r.title);
+        const stemPeers = stem ? (stemGroups.get(`${basePartition}\0${stem}`) ?? []) : [];
+        const merged = new Set<string>();
+        for (const id of topicPeers) if (id !== r.id) merged.add(id);
+        for (const id of stemPeers) if (id !== r.id) merged.add(id);
+        conflictIdsById.set(r.id, Array.from(merged).sort());
       }
     }
     return rows.map((row) =>
@@ -941,11 +1020,15 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (oldRow.state !== 'active' || newRow.state !== 'active') {
         throw new KnowledgeValidationError('supersession requires active records');
       }
+      const oldStem = normalizedConflictStem(oldRow.title);
+      const newStem = normalizedConflictStem(newRow.title);
+      const sameTopicOrStem =
+        oldRow.topic_key === newRow.topic_key || (oldStem.length > 0 && oldStem === newStem);
       const samePartition =
         oldRow.scope === newRow.scope &&
         (oldRow.workspace_id ?? '') === (newRow.workspace_id ?? '') &&
-        oldRow.topic_key === newRow.topic_key &&
-        (oldRow.scope !== 'role' || (oldRow.agent ?? '') === (newRow.agent ?? ''));
+        (oldRow.agent ?? '') === (newRow.agent ?? '') &&
+        sameTopicOrStem;
       if (!samePartition) {
         throw new KnowledgeValidationError('records are not in the same partition');
       }
@@ -994,6 +1077,8 @@ export class KnowledgeStore implements SessionCandidateHook {
         id,
       );
       this.semanticIndex.deleteRecord(id);
+      this.db.run(`DELETE FROM knowledge_usage WHERE record_id = ?`, id);
+      this.db.run(`DELETE FROM knowledge_review_extensions WHERE record_id = ?`, id);
       this.insertEvent('retracted', {
         actor: cleanActor,
         recordId: id,
@@ -1231,7 +1316,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     query?: string;
     limit?: number;
     includeShared?: boolean;
-    /** Increment `knowledge_usage` reinforcement counters (default `true`; renderer previews pass `false`). */
+    /** Increment `knowledge_usage` reinforcement counters (default `false`; opt-in for agent briefings only). */
     recordUsage?: boolean;
   } = {}): KnowledgeRecord[] {
     const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 5), 20));
@@ -1288,10 +1373,26 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (top.length === 1) winners.push(top[0]);
     }
 
+    // Exclude active-vs-active numeric/negation stem conflicts across distinct hashed topic_keys
+    // (consistent with `conflictsFor` / `toRecordsBatch`).
+    const stemCounts = new Map<string, number>();
+    for (const w of winners) {
+      const stem = normalizedConflictStem(w.title);
+      if (!stem) continue;
+      const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
+      stemCounts.set(sk, (stemCounts.get(sk) ?? 0) + 1);
+    }
+    const conflictFreeWinners = winners.filter((w) => {
+      const stem = normalizedConflictStem(w.title);
+      if (!stem) return true;
+      const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
+      return (stemCounts.get(sk) ?? 0) <= 1;
+    });
+
     let ranked: Array<{ row: KnowledgeRow; score: number }>;
     if (queryTokens.size === 0) {
       // No query: deterministic scope priority → newest.
-      ranked = winners
+      ranked = conflictFreeWinners
         .map((row) => ({ row, score: 0 }))
         .sort((a, b) => {
           const pDiff = SCOPE_PRIORITY[a.row.scope] - SCOPE_PRIORITY[b.row.scope];
@@ -1302,7 +1403,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       // Hybrid RRF: Lexical Vietnamese/English ranking + Semantic concept/embedding cosine ranking.
       const lexById = new Map<string, number>();
       const lexEntries: Array<{ id: string; score: number }> = [];
-      for (const row of winners) {
+      for (const row of conflictFreeWinners) {
         const ls = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
         lexById.set(row.id, ls);
         if (ls > 0) lexEntries.push({ id: row.id, score: ls });
@@ -1311,7 +1412,7 @@ export class KnowledgeStore implements SessionCandidateHook {
 
       const semHits = this.semanticIndex.rankCandidates(
         rawQuery,
-        winners.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
+        conflictFreeWinners.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
         { minCosine: MIN_SEMANTIC_COSINE },
       );
       const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
@@ -1321,7 +1422,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         semHits.map((h) => h.id),
       );
 
-      ranked = winners
+      ranked = conflictFreeWinners
         .filter((row) => (lexById.get(row.id) ?? 0) > 0 || (semById.get(row.id) ?? 0) >= MIN_SEMANTIC_COSINE)
         .map((row) => {
           const lex = lexById.get(row.id) ?? 0;
@@ -1511,6 +1612,7 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     let raw = 0;
     let matchedCount = 0;
+    let contentMatchedCount = 0;
     let hasStrongSingleAnchor = false;
     for (const t of activeQueryTokens) {
       const ft = foldRecallText(t);
@@ -1519,26 +1621,26 @@ export class KnowledgeStore implements SessionCandidateHook {
       const inSummary = summaryTokens.has(t);
       if (inTitle || inTopic || inSummary) {
         matchedCount += 1;
+        if (!LOW_SIGNAL_VI_NFC_TOKENS.has(t)) contentMatchedCount += 1;
         if (inTitle) raw += 2.5;
         if (inTopic) raw += 2.0;
         if (inSummary) raw += 1.0;
-        // A long specific technical/ASCII identifier (e.g. "obsidian", "vietqr", "sqlite", "roas")
-        // matching directly in title/topic is a genuine anchor even inside a longer sentence.
-        if ((inTitle || inTopic) && /^[a-z0-9]{4,}$/i.test(t)) {
+        // True technical/ASCII anchor (digits, ALL-CAPS acronym, or non-Vietnamese consonant cluster)
+        // — never ordinary Vietnamese syllables like `thanh`, `trong`, `nhanh`.
+        if ((inTitle || inTopic) && isTechnicalAnchor(t)) {
           hasStrongSingleAnchor = true;
         }
       }
     }
     if (raw === 0) return 0;
 
-    // Minimum lexical coverage gate for multi-word sentences:
-    //  - 4+ tokens: blocks 1-word incidental overlaps ("tháng", "hai", "sáng", "nhà").
-    //  - 5+ tokens: requires >= 40% token coverage (unless anchored by a specific technical identifier)
-    //    so generic 2-syllable verb phrases ("chăm sóc vườn lan ban công") don't hijack CRM playbooks.
+    // Minimum lexical coverage gate for multi-word sentences (uses original token count so
+    // homograph stripping never lowers the bar, and ignores structural boilerplate words):
+    const denomTokens = Math.max(activeQueryTokens.length, queryTokens.size);
     if (
       !hasStrongSingleAnchor &&
-      ((activeQueryTokens.length >= 4 && matchedCount < 2) ||
-        (activeQueryTokens.length >= 5 && matchedCount / activeQueryTokens.length < 0.4))
+      ((denomTokens >= 4 && (matchedCount < 2 || contentMatchedCount < 1)) ||
+        (denomTokens >= 5 && (matchedCount / denomTokens < 0.45 || contentMatchedCount < 2)))
     ) {
       return 0;
     }
@@ -1638,15 +1740,17 @@ export class KnowledgeStore implements SessionCandidateHook {
       return;
     }
 
-    // Security (allow-list, fail-closed): only direct user↔agent turns (0 steps) or turns whose
-    // EVERY tool step is in `SAFE_LOCAL_ONLY_STEPS` can emit `confidence: 0.75`. Turns using ANY
-    // web/browser/MCP/CRM/inbox/shell OR `memory_*` tool (prevents episodic laundering) stay at 0.45.
+    // Security (allow-list + briefing taint check, fail-closed): only direct user↔agent turns
+    // (0 steps) or turns whose EVERY tool step is in `SAFE_LOCAL_ONLY_STEPS` AND whose briefing
+    // did NOT carry cloud insights/sessions or graph hints can emit `confidence: 0.75`.
+    // Prevents indirect prompt injection from web/browser/MCP/CRM/files AND cloud-briefing laundering.
     const steps = Array.isArray(raw.steps) ? raw.steps : [];
     const allStepsLocallySafe = steps.every((s) => {
       const norm = normalizeStepLabel(s?.label);
       return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
-    const derivedConfidence = block.outcome === 'success' && allStepsLocallySafe ? 0.75 : 0.45;
+    const derivedConfidence =
+      block.outcome === 'success' && allStepsLocallySafe && !raw.briefingHadExternalContext ? 0.75 : 0.45;
 
     for (const decision of block.decisions.slice(0, 3)) {
       const safeDecision = redactSensitiveText(decision).text.trim();

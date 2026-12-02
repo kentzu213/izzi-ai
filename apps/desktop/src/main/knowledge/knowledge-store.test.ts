@@ -304,8 +304,8 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       });
       const taskRec = seedActive(store, {
         scope: 'task',
-        title: 'Ghi chú quy trình nội bộ',
-        summary: 'Cập nhật bảng tính hằng ngày.',
+        title: 'Ghi chú quy trình bàn thờ nội bộ',
+        summary: 'Cập nhật bảng tính bàn thờ hằng ngày.',
         topicKey: 'ops:daily',
       });
 
@@ -1039,12 +1039,12 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         finishedAt: '2026-11-26T10:01:00Z',
       };
 
-      // Pure local file/test tools → confidence 0.75 (provisional eligible).
+      // Pure local build/test tools → confidence 0.75 (provisional eligible).
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Luôn chạy vitest trước khi tạo bản phát hành mới'] },
-        { ...baseRaw, turnId: 't-safe', steps: [{ label: 'read_file', status: 'done' }, { label: 'vitest', status: 'done' }] },
+        { ...baseRaw, turnId: 't-safe', steps: [{ label: 'tsc', status: 'done' }, { label: 'vitest', status: 'done' }] },
       );
-      // Unlisted search/inbox tools AND `memory_get` (episodic laundering vector!) → confidence 0.45.
+      // Unlisted search/inbox/read_file tools, `memory_get` (episodic laundering), AND tainted briefing → confidence 0.45.
       store.onWorkBlockDistilled(
         { ...baseBlock, decisions: ['Quy tắc từ google_search cần kiểm duyệt thủ công'] },
         { ...baseRaw, turnId: 't-gsearch', steps: [{ label: 'google_search', status: 'done' }] },
@@ -1057,12 +1057,92 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         { ...baseBlock, decisions: ['Nội dung lặp lại qua memory_get để tránh rửa nguồn'] },
         { ...baseRaw, turnId: 't-memget', steps: [{ label: 'memory_get', status: 'done' }] },
       );
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc trích từ tệp README bằng read_file ngoài'] },
+        { ...baseRaw, turnId: 't-readfile', steps: [{ label: 'read_file', status: 'done' }] },
+      );
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc lặp lại từ lượt có cloud briefing gắn cờ ngoài'] },
+        { ...baseRaw, turnId: 't-cloud-taint', steps: [], briefingHadExternalContext: true },
+      );
 
       const cands = store.list({ state: 'candidate', workspaceId: 'shop-1' });
       expect(cands.find((c) => c.title.includes('vitest'))?.confidence).toBe(0.75);
       expect(cands.find((c) => c.title.includes('google_search'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('Facebook inbox'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('memory_get'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('read_file'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('cloud briefing'))?.confidence).toBe(0.45);
+    } finally {
+      close();
+    }
+  });
+
+  it('detects active-vs-active numeric/negation stem conflicts across distinct hashed topic_keys and resolves via supersede (P2-A)', () => {
+    const { store, close } = makeStore();
+    try {
+      const raw = {
+        agentId: 'orchestrator',
+        agentName: 'Orchestrator',
+        workspaceId: 'shop-1',
+        request: 'r',
+        reply: 'x',
+        startedAt: '2026-11-26T10:00:00Z',
+        finishedAt: '2026-11-26T10:01:00Z',
+      };
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Chính sách bảo hành cũ',
+          filesTouched: [],
+          specsTouched: ['warranty'],
+          decisions: ['Chính sách bảo hành kết cấu gỗ trong 12 tháng'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'warranty',
+        },
+        { ...raw, turnId: 't-w12' },
+      );
+      store.onWorkBlockDistilled(
+        {
+          summary: 'Chính sách bảo hành mới',
+          filesTouched: [],
+          specsTouched: ['warranty'],
+          decisions: ['Chính sách bảo hành kết cấu gỗ trong 24 tháng'],
+          followUps: [],
+          outcome: 'success',
+          featureSpec: 'warranty',
+        },
+        { ...raw, turnId: 't-w24' },
+      );
+      const cands = store.list({ state: 'candidate', workspaceId: 'shop-1' });
+      expect(cands).toHaveLength(2);
+      // Distinct hashed topic_keys!
+      expect(cands[0].topicKey).not.toBe(cands[1].topicKey);
+
+      const r12 = store.promote({
+        id: cands.find((c) => c.title.includes('12 tháng'))!.id,
+        reviewer: 'user',
+        basis: 'user_approval',
+        sensitivity: 'local',
+      });
+      const r24 = store.promote({
+        id: cands.find((c) => c.title.includes('24 tháng'))!.id,
+        reviewer: 'user',
+        basis: 'user_approval',
+        sensitivity: 'local',
+      });
+
+      // Both flag each other as conflicts and are withheld from recall until superseded.
+      expect(store.get(r12.id)?.conflicts).toEqual([r24.id]);
+      expect(store.get(r24.id)?.conflicts).toEqual([r12.id]);
+      expect(store.recall({ workspaceId: 'shop-1', agent: 'orchestrator', query: 'bảo hành kết cấu gỗ' })).toEqual([]);
+
+      // Superseding resolves the conflict across distinct hashed topic_keys cleanly!
+      store.supersede(r12.id, r24.id, 'user', 'Nâng lên 24 tháng');
+      expect(store.get(r24.id)?.conflicts).toEqual([]);
+      expect(
+        store.recall({ workspaceId: 'shop-1', agent: 'orchestrator', query: 'bảo hành kết cấu gỗ' }).map((r) => r.id),
+      ).toEqual([r24.id]);
     } finally {
       close();
     }

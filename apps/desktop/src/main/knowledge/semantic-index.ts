@@ -46,8 +46,10 @@ interface ConceptCluster {
   readonly folded: readonly string[];
   /** Diacritic-sensitive NFC Vietnamese terms (prevents homograph collisions). */
   readonly nfc?: readonly string[];
-  /** Optional negative NFC lookbehind/phrase exclusions (e.g. `đánh giá` must not trigger `giá`). */
+  /** Optional negative NFC phrase exclusions (e.g. `đánh giá` must not trigger `giá`). */
   readonly excludeNfc?: readonly string[];
+  /** Optional negative folded phrase exclusions (e.g. `danh gia` must not trigger `gia ban`). */
+  readonly excludeFolded?: readonly string[];
 }
 
 /**
@@ -75,6 +77,7 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
     ],
     nfc: ['giá bán', 'giá vốn', 'báo giá', 'giảm giá', 'bảng giá', 'định giá', 'chiết khấu'],
     excludeNfc: ['đánh giá'],
+    excludeFolded: ['danh gia'],
   },
   // Customer care, CRM, lead follow-up & closing
   {
@@ -109,14 +112,14 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
   {
     folded: [
       'dong bo', 'vault', 'obsidian', 'mygraph', 'wikilink', 'markdown',
-      'manifest', 'xung dot', 'conflict', 'local-first', 'ghi chu',
+      'manifest', 'xung dot', 'conflict', 'local-first',
     ],
     nfc: ['đồ thị', 'đồng bộ', 'xung đột'],
   },
   // Memory, recall, context, insights & procedures
   {
     folded: [
-      'bo nho', 'tri thuc', 'truy hoi', 'ngu canh', 'bai hoc', 'quy trinh', 'hop duyet',
+      'bo nho', 'tri thuc', 'truy hoi', 'ngu canh', 'bai hoc', 'hop duyet',
       'memory', 'recall', 'knowledge', 'insight', 'procedure', 'episodic', 'semantic', 'fts5',
     ],
   },
@@ -196,11 +199,11 @@ const CONCEPT_CLUSTERS: readonly ConceptCluster[] = [
 ];
 
 /**
- * Diacritic-safe negation detection for Vietnamese + English:
- * Avoids ASCII homograph false positives (`cam kết`, `cạnh tranh`, `dùng`/`nội dung`, `chua ngọt`).
+ * Diacritic-safe negation detection for Vietnamese (accented + unaccented `khong <word>`)
+ * and English: avoids false positives on `cam kết`, `cạnh tranh`, `dùng`, `ăn no`.
  */
 const NEGATION_RE =
-  /(?:^|[^\p{L}\p{N}])(?:không|chưa|đừng|cấm|tránh|khong\s+duoc|khong\s+nen|khong\s+gui|khong\s+dung|never|not|don't|dont|cannot|can't|avoid|no)(?=$|[^\p{L}\p{N}])/iu;
+  /(?:^|[^\p{L}\p{N}])(?:không|chưa|đừng|cấm|tránh|khong(?=\s+[\p{L}\p{N}])|never|not|don't|dont|cannot|can't|avoid|no\s+(?:longer|more|need|allow|use|push|auto|send|share))(?=$|[^\p{L}\p{N}])/iu;
 
 /** Deterministic 32-bit FNV-1a hash (fast, pure, zero external deps). */
 function fnv1a(str: string, seed = 0x811c9dc5): number {
@@ -291,6 +294,12 @@ export function buildLocalConceptVector(raw: string): Float32Array {
   let hasConcept = false;
   for (let cid = 0; cid < CONCEPT_CLUSTERS.length && cid < CONCEPT_SUBSPACE_DIM; cid += 1) {
     const cluster = CONCEPT_CLUSTERS[cid];
+    let foldedText = paddedFolded;
+    if (cluster.excludeFolded) {
+      for (const ex of cluster.excludeFolded) {
+        foldedText = foldedText.split(` ${ex} `).join(' ');
+      }
+    }
     let nfcText = paddedNfc;
     if (cluster.excludeNfc && nfcText) {
       for (const ex of cluster.excludeNfc) {
@@ -299,7 +308,7 @@ export function buildLocalConceptVector(raw: string): Float32Array {
     }
     let hits = 0;
     for (const term of cluster.folded) {
-      if (paddedFolded.includes(` ${term} `)) {
+      if (foldedText.includes(` ${term} `)) {
         hits += term.includes(' ') ? 2 : 1;
       }
     }

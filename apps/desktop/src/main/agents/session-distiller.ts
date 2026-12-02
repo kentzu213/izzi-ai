@@ -167,6 +167,7 @@ function normalizedQueryKey(text: string | undefined): string {
 interface RecallCacheEntry {
   scopeKey: string;
   briefing: string;
+  hadExternalContext: boolean;
   expiresAt: number;
 }
 
@@ -186,6 +187,7 @@ export interface RecallExtraSources {
  */
 export class AgentRecallContextProvider {
   private cache = new Map<string, RecallCacheEntry>();
+  private lastExternalByScope = new Map<string, boolean>();
 
   constructor(
     private readonly transport: Pick<MemoryLoopTransport, 'recallMemory'>,
@@ -232,6 +234,7 @@ export class AgentRecallContextProvider {
       // Refresh recency so eviction is true LRU rather than FIFO.
       this.cache.delete(key);
       this.cache.set(key, cached);
+      this.lastExternalByScope.set(scopeKey, cached.hadExternalContext);
       return cached.briefing;
     }
     if (cached) this.cache.delete(key);
@@ -368,12 +371,25 @@ export class AgentRecallContextProvider {
       cloudRecall === null ||
       cloudRecall.status === 'error' ||
       cloudRecall.status === 'unauthorized';
+    const hadExternalContext =
+      graphHints.length > 0 ||
+      (cloudRecall?.status === 'ok' &&
+        (cloudRecall.insights.length > 0 ||
+          cloudRecall.procedures.length > 0 ||
+          cloudRecall.sessions.length > 0));
+    this.lastExternalByScope.set(scopeKey, hadExternalContext);
     this.cache.set(key, {
       scopeKey,
       briefing,
+      hadExternalContext,
       expiresAt: now + (briefing && !degradedCloud ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
     return briefing;
+  }
+
+  /** Whether the most recent briefing for `scopeKey` carried cloud insights/sessions or graph hints. */
+  didScopeReceiveExternalContext(scopeKey: string): boolean {
+    return this.lastExternalByScope.get(scopeKey || 'default') === true;
   }
 
   /** Drop every cached briefing for `scopeKey` (all queries), or the whole cache when omitted. */

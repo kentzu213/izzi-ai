@@ -52,6 +52,8 @@ export interface AgentSessionInput {
   sessionId?: string;
   /** The assistant message id for this turn — used as a stable task/source id. */
   turnId?: string;
+  /** True when this turn's auto-briefing contained cloud insights/sessions or graph hints (caps distilled confidence at 0.45). */
+  briefingHadExternalContext?: boolean;
 }
 
 const MAX_TITLE = 80;
