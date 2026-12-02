@@ -1992,3 +1992,178 @@
   color: var(--v2-text-secondary);
   line-height: 1.4;
 }
+
+/* Axis 1: Prominent Multi-Channel Switcher Bar */
+.izzi-v2 .v2-ads__channel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__channel-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-ads__channel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 13px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: 10px;
+  background: var(--v2-bg-panel);
+  color: var(--v2-text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.izzi-v2 .v2-ads__channel-pill:hover {
+  border-color: color-mix(in srgb, var(--v2-brand-primary) 45%, var(--v2-border-default));
+  color: var(--v2-text-primary);
+}
+
+.izzi-v2 .v2-ads__channel-pill.is-active {
+  border-color: color-mix(in srgb, var(--v2-brand-primary) 75%, transparent);
+  background: color-mix(in srgb, var(--v2-brand-primary) 16%, var(--v2-bg-panel));
+  color: var(--v2-text-primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--v2-brand-primary) 25%, transparent);
+}
+
+.izzi-v2 .v2-ads__channel-meta {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--v2-bg-canvas) 82%, transparent);
+  border: 1px solid var(--v2-border-subtle);
+  color: var(--v2-text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.izzi-v2 .v2-ads__channel-pill.is-active .v2-ads__channel-meta {
+  border-color: color-mix(in srgb, var(--v2-brand-primary) 42%, transparent);
+  color: var(--v2-text-primary);
+}
+
+.izzi-v2 .v2-ads__status-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--v2-text-muted);
+}
+
+.izzi-v2 .v2-ads__status-dot.is-connected {
+  background: var(--v2-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--v2-success) 20%, transparent);
+}
+
+.izzi-v2 .v2-ads__status-dot.is-standby {
+  background: color-mix(in srgb, var(--v2-text-muted) 65%, transparent);
+}
+
+/* Omnichannel Comparison Matrix (shown on "Tất cả kênh") */
+.izzi-v2 .v2-ads__channel-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.izzi-v2 .v2-ads__matrix-table tbody tr.is-ready-channel td {
+  opacity: 0.84;
+}
+
+.izzi-v2 .v2-ads__matrix-channel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.izzi-v2 .v2-ads__matrix-channel strong {
+  display: block;
+  color: var(--v2-text-primary);
+  font-size: 12.5px;
+}
+
+.izzi-v2 .v2-ads__matrix-signal {
+  font-size: 12px;
+  color: var(--v2-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.izzi-v2 .v2-ads__share-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.izzi-v2 .v2-ads__share-bar {
+  display: inline-block;
+  width: 44px;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--v2-border-default) 75%, transparent);
+  overflow: hidden;
+}
+
+.izzi-v2 .v2-ads__share-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--v2-brand-primary);
+}
+
+/* Channel-Native Ready Blueprint (Google & YouTube / TikTok) */
+.izzi-v2 .v2-ads__channel-blueprint {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px;
+}
+
+.izzi-v2 .v2-ads__blueprint-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.izzi-v2 .v2-ads__blueprint-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--v2-border-default);
+  border-radius: var(--v2-radius-control);
+  background: var(--v2-bg-canvas);
+}
+
+.izzi-v2 .v2-ads__blueprint-card ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--v2-text-secondary);
+}
+
+@media (max-width: 900px) {
+  .izzi-v2 .v2-ads__blueprint-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

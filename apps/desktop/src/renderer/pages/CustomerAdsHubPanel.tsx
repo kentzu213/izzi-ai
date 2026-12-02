@@ -56,9 +56,9 @@ export const ADS_HEALTH_META: Record<AdsHealthStatus, { label: string; tone: 'go
 };
 
 const CHANNEL_TABS: ReadonlyArray<{ id: AdsProvider | 'all'; label: string }> = [
-  { id: 'all', label: 'Tất cả' },
+  { id: 'all', label: 'Tất cả kênh' },
   { id: 'facebook_ads', label: 'Facebook Ads' },
-  { id: 'youtube_ads', label: 'YouTube Ads' },
+  { id: 'youtube_ads', label: 'Google & YouTube Ads' },
   { id: 'tiktok_ads', label: 'TikTok Ads' },
 ];
 
@@ -1054,7 +1054,22 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     || healthFilter !== 'all'
     || campaignSearch.trim() !== '';
 
-  const isFuturePlatformSelected = platform === 'youtube_ads' || platform === 'tiktok_ads';
+  const isFuturePlatformSelected =
+    (platform === 'youtube_ads' && !status?.providers.youtube_ads?.connected)
+    || (platform === 'tiktok_ads' && !status?.providers.tiktok_ads?.connected);
+  const showFutureBlueprint = isFuturePlatformSelected && activeSubView !== 'goals';
+  const connectedChannelsCount =
+    (isMetaConnected ? 1 : 0)
+    + (status?.providers.youtube_ads?.connected ? 1 : 0)
+    + (status?.providers.tiktok_ads?.connected ? 1 : 0);
+
+  const selectPlatform = useCallback((next: AdsProvider | 'all') => {
+    setPlatform(next);
+    setCampaignPage(1);
+    if (next === 'youtube_ads' || next === 'tiktok_ads') {
+      setPageId('all');
+    }
+  }, []);
 
   return (
     <section className="v2-ads" aria-labelledby="v2-ads-title">
@@ -1075,7 +1090,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             )}
           </div>
           <p className="v2-ads__subtitle">
-            Bám sát Tỷ lệ ra SĐT, Trần Giá/SĐT theo mốc chi phí Marketing {optimizerConfig.economics.targetMarketingCostPct}% và đề xuất tối ưu AI.
+            Quản lý đa kênh (Facebook, Google &amp; YouTube, TikTok), bám sát Tỷ lệ ra SĐT, mốc chi phí Marketing {optimizerConfig.economics.targetMarketingCostPct}% và tối ưu AI.
           </p>
         </div>
 
@@ -1103,7 +1118,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 onClick={openManageModal}
               >
                 <SettingsIcon className="v2-ads__btn-icon" />
-                Quản lý TKQC ({enabledAccounts.length}/{allAccounts.length})
+                Kênh &amp; TKQC ({enabledAccounts.length}/{allAccounts.length})
               </button>
             ) : (
               <button
@@ -1120,7 +1135,70 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </div>
       </header>
 
-      {/* Tier 1B: AI-First 3-SubView Switcher + Compact Context Filters */}
+      {/* Tier 1B (Axis 1): Prominent Multi-Channel Switcher Bar */}
+      <div className="v2-ads__channel-bar">
+        <div
+          className="v2-ads__channel-pills"
+          role="tablist"
+          aria-label="Kênh quảng cáo đa nền tảng"
+          onKeyDown={(e) => {
+            const order: Array<AdsProvider | 'all'> = ['all', 'facebook_ads', 'youtube_ads', 'tiktok_ads'];
+            const idx = order.indexOf(platform);
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const next = e.key === 'ArrowRight'
+                ? order[(idx + 1) % order.length]
+                : order[(idx - 1 + order.length) % order.length];
+              selectPlatform(next);
+              document.getElementById(`v2-ads-chtab-${next}`)?.focus();
+            }
+          }}
+        >
+          {CHANNEL_TABS.map((item) => {
+            const active = platform === item.id;
+            const isConnected =
+              item.id === 'all'
+                ? connectedChannelsCount > 0
+                : item.id === 'facebook_ads'
+                  ? isMetaConnected
+                  : Boolean(status?.providers[item.id]?.connected);
+            const providerCount =
+              item.id === 'all'
+                ? `${connectedChannelsCount}/3 kênh`
+                : item.id === 'facebook_ads' && isMetaConnected
+                  ? `${enabledAccounts.length} TKQC`
+                  : item.id === 'facebook_ads'
+                    ? 'Chưa nối'
+                    : isConnected
+                      ? `${status?.providers[item.id]?.adAccounts.filter((a) => a.enabled).length ?? 0} TKQC`
+                      : 'Sẵn sàng';
+
+            return (
+              <button
+                key={item.id}
+                id={`v2-ads-chtab-${item.id}`}
+                type="button"
+                role="tab"
+                tabIndex={active ? 0 : -1}
+                aria-selected={active}
+                className={`v2-ads__channel-pill${active ? ' is-active' : ''}${isConnected ? ' is-connected' : ' is-standby'}`}
+                onClick={() => selectPlatform(item.id)}
+              >
+                {item.id !== 'all' && (
+                  <span
+                    className={`v2-ads__status-dot ${isConnected ? 'is-connected' : 'is-standby'}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{item.label}</span>
+                <span className="v2-ads__channel-meta">{providerCount}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Tier 1C (Axis 2): AI-First 3-SubView Switcher + Adaptive Context Filters */}
       <div className="v2-ads__filter-bar">
         <div
           className="v2-project-tabs v2-ads__subview-tabs"
@@ -1145,13 +1223,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             role="tab"
             tabIndex={activeSubView === 'ai_home' ? 0 : -1}
             aria-selected={activeSubView === 'ai_home'}
-            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'ai_home' ? 'v2-ads-subpanel-ai_home' : undefined}
+            aria-controls={!(loading && !overview) && !showFutureBlueprint && activeSubView === 'ai_home' ? 'v2-ads-subpanel-ai_home' : undefined}
             className={`v2-tab${activeSubView === 'ai_home' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('ai_home')}
           >
             <SparkIcon className="v2-ads__btn-icon" />
             <span>Hôm nay &amp; AI</span>
-            {aiRecommendationCount > 0 && (
+            {!showFutureBlueprint && aiRecommendationCount > 0 && (
               <span className="v2-ads__badge-count">{aiRecommendationCount}</span>
             )}
           </button>
@@ -1161,12 +1239,16 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             role="tab"
             tabIndex={activeSubView === 'campaigns' ? 0 : -1}
             aria-selected={activeSubView === 'campaigns'}
-            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'campaigns' ? 'v2-ads-subpanel-campaigns' : undefined}
+            aria-controls={!(loading && !overview) && !showFutureBlueprint && activeSubView === 'campaigns' ? 'v2-ads-subpanel-campaigns' : undefined}
             className={`v2-tab${activeSubView === 'campaigns' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('campaigns')}
           >
             <TrendUpIcon className="v2-ads__btn-icon" />
-            <span>Chiến dịch &amp; Page{spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}</span>
+            <span>
+              {platform === 'youtube_ads' || platform === 'tiktok_ads'
+                ? 'Chiến dịch & Kênh'
+                : `Chiến dịch & Page${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`}
+            </span>
           </button>
           <button
             id="v2-ads-subtab-goals"
@@ -1174,7 +1256,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             role="tab"
             tabIndex={activeSubView === 'goals' ? 0 : -1}
             aria-selected={activeSubView === 'goals'}
-            aria-controls={!(loading && !overview) && !isFuturePlatformSelected && activeSubView === 'goals' ? 'v2-ads-subpanel-goals' : undefined}
+            aria-controls={!(loading && !overview) && activeSubView === 'goals' ? 'v2-ads-subpanel-goals' : undefined}
             className={`v2-tab${activeSubView === 'goals' ? ' is-active' : ''}`}
             onClick={() => setActiveSubView('goals')}
           >
@@ -1184,27 +1266,6 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </div>
 
         <div className="v2-ads__filter-selects">
-          <label htmlFor="v2-ads-channel">
-            <span>Kênh</span>
-            <select
-              id="v2-ads-channel"
-              value={platform}
-              onChange={(e) => {
-                setPlatform(e.currentTarget.value as AdsProvider | 'all');
-                setCampaignPage(1);
-              }}
-            >
-              {CHANNEL_TABS.map((item) => {
-                const isSoon = item.id === 'youtube_ads' || item.id === 'tiktok_ads';
-                return (
-                  <option key={item.id} value={item.id}>
-                    {item.label}{isSoon ? ' (Sắp mở)' : ''}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-
           <label htmlFor="v2-ads-date">
             <span>Thời gian</span>
             <select
@@ -1240,22 +1301,24 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             </select>
           </label>
 
-          <label htmlFor="v2-ads-page">
-            <span>Page</span>
-            <select
-              id="v2-ads-page"
-              value={pageId}
-              onChange={(e) => {
-                setPageId(e.currentTarget.value);
-                setCampaignPage(1);
-              }}
-            >
-              <option value="all">Tất cả Page</option>
-              {pageOptions.map((p) => (
-                <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
-              ))}
-            </select>
-          </label>
+          {(platform === 'all' || platform === 'facebook_ads') && (
+            <label htmlFor="v2-ads-page">
+              <span>Page</span>
+              <select
+                id="v2-ads-page"
+                value={pageId}
+                onChange={(e) => {
+                  setPageId(e.currentTarget.value);
+                  setCampaignPage(1);
+                }}
+              >
+                <option value="all">Tất cả Page</option>
+                {pageOptions.map((p) => (
+                  <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
+                ))}
+              </select>
+            </label>
+          )}
 
           {hasNonDefaultFilters && (
             <button type="button" className="v2-button v2-button--ghost v2-ads__reset-btn" onClick={resetAllFilters}>
@@ -1293,24 +1356,67 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           <div className="v2-ads__skeleton-table" />
           <span className="v2-ads__sr-status">Đang tải số liệu Quảng cáo...</span>
         </div>
-      ) : isFuturePlatformSelected ? (
-        <section className="v2-ads__panel v2-ads__future-state">
+      ) : showFutureBlueprint ? (
+        <section
+          className="v2-ads__panel v2-ads__channel-blueprint"
+          aria-label={platform === 'youtube_ads' ? 'Cấu trúc Google & YouTube Ads' : 'Cấu trúc TikTok Ads'}
+        >
           <div className="v2-ads__future-head">
             <TrendUpIcon className="v2-ads__future-icon" />
             <div>
-              <h3>{platform === 'youtube_ads' ? 'YouTube Ads (Google Ads)' : 'TikTok Ads'} đang ở trạng thái sẵn sàng</h3>
+              <div className="v2-ads__title-row">
+                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Sẵn sàng kết nối chỉ đọc</h3>
+                <span className="v2-ads__meta-chip">
+                  <StatusIcon className="v2-ads__chip-icon" />
+                  Đa kênh mốc MKT {optimizerConfig.economics.targetMarketingCostPct}%
+                </span>
+              </div>
               <p>
-                Cổng đọc chi phí, lượt nhấp và gán chiến dịch về CRM đã chuẩn hóa sẵn trong schema.
-                Kết nối trực tiếp qua OAuth sẽ được mở khi kích hoạt nhà cung cấp trên máy chủ.
+                {platform === 'youtube_ads'
+                  ? 'Áp dụng chung khung AI-First và Trần Giá/SĐT (mốc MKT %) với Facebook Ads, đồng thời tự động chuyển lớp chỉ số sang đặc thù Google Search, Performance Max và YouTube.'
+                  : 'Áp dụng chung khung AI-First và Trần Giá/SĐT (mốc MKT %) với Facebook Ads, đồng thời tự động chuyển lớp chỉ số sang đặc thù video ngắn và độ mỏi creative nhanh của TikTok.'}
               </p>
             </div>
           </div>
+
+          <div className="v2-ads__blueprint-grid">
+            <article className="v2-ads__blueprint-card">
+              <span className="v2-ads__kpi-label">1. Xương sống KPI chung (đồng bộ CRM)</span>
+              <ul>
+                <li>Tổng chi tiêu quy đổi VND và tỷ trọng ngân sách đa kênh</li>
+                <li>SĐT / Form / Cuộc gọi đối soát từ CRM (không đếm trùng nền tảng)</li>
+                <li>Giá / SĐT đối chiếu Trần MKT {optimizerConfig.economics.targetMarketingCostPct}% và Doanh số cần đạt</li>
+              </ul>
+            </article>
+            <article className="v2-ads__blueprint-card">
+              <span className="v2-ads__kpi-label">
+                2. Chỉ số đặc thù {platform === 'youtube_ads' ? 'Google & YouTube' : 'TikTok Ads'}
+              </span>
+              {platform === 'youtube_ads' ? (
+                <ul>
+                  <li>Clicks, CPC, Search Impression Share và tỷ lệ xem YouTube (CPV)</li>
+                  <li>Đối soát theo Landing Page, UTM và Hotline thay cho Facebook Page</li>
+                  <li>Skill AI dự kiến: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset</li>
+                </ul>
+              ) : (
+                <ul>
+                  <li>3s Hook Rate, Hold Rate, CPM và cảnh báo mỏi video sau 3 đến 5 ngày</li>
+                  <li>Đối soát theo Lead Form TikTok, UTM và đơn từ TikTok Shop</li>
+                  <li>Skill AI dự kiến: phát hiện creative tụt hook sớm và gợi ý 3 hook mở đầu mới</li>
+                </ul>
+              )}
+            </article>
+          </div>
+
           <div className="v2-ads__header-actions">
-            <button type="button" className="v2-button v2-button--primary" onClick={() => setPlatform('facebook_ads')}>
-              Xem Facebook Ads
+            <button type="button" className="v2-button v2-button--primary v2-ads__btn" onClick={() => selectPlatform('all')}>
+              Quay về Ma trận Tất cả kênh
             </button>
-            <button type="button" className="v2-button v2-button--ghost" onClick={() => setPlatform('all')}>
-              Xem tất cả kênh
+            <button type="button" className="v2-button v2-button--ghost v2-ads__btn" onClick={() => selectPlatform('facebook_ads')}>
+              Xem báo cáo Facebook Ads
+            </button>
+            <button type="button" className="v2-button v2-button--ghost v2-ads__btn" onClick={() => setActiveSubView('goals')}>
+              Chỉnh mục tiêu {optimizerConfig.economics.targetMarketingCostPct}% dùng chung
             </button>
           </div>
         </section>
@@ -1319,6 +1425,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         <AdsAiCommandView
           overview={overview}
           config={optimizerConfig}
+          platform={platform}
+          vndMultiplier={vndFx.multiplier}
           reportingCurrency={reportingCurrency}
           canAnalyze={canAnalyze}
           skills={optimizerSkills}
@@ -1329,6 +1437,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           savedLessonIds={savedLessonIds}
           formatCurrency={formatAdsCurrency}
           formatMetricCost={formatAdsMetricCost}
+          onSelectPlatform={selectPlatform}
           onRunInlinePrompt={(prompt) => runOptimizerPrompt(prompt, [])}
           onOpenDrawerForCampaigns={openOptimizerFor}
           onOpenDrawerFullAnalysis={openDrawerWithCurrentResult}

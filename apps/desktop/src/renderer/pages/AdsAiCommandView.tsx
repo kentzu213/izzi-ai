@@ -11,6 +11,8 @@ import {
 import {
   ADS_DATE_PRESET_LABELS,
   type AdsOverviewPayload,
+  type AdsProvider,
+  type UnifiedChannelRollup,
 } from '../../shared/marketing-ads-types';
 import {
   CloseIcon,
@@ -24,6 +26,8 @@ import {
 export interface AdsAiCommandViewProps {
   overview: AdsOverviewPayload | null;
   config: AdsWorkspaceOptimizerConfig;
+  platform: AdsProvider | 'all';
+  vndMultiplier: number | null;
   reportingCurrency: string;
   canAnalyze: boolean;
   skills: AdsOptimizerSkillSummary[];
@@ -34,6 +38,7 @@ export interface AdsAiCommandViewProps {
   savedLessonIds: ReadonlySet<string>;
   formatCurrency: (amount: number, currency: string) => string;
   formatMetricCost: (amount: number | null, currency: string) => string;
+  onSelectPlatform: (next: AdsProvider | 'all') => void;
   onRunInlinePrompt: (prompt: string) => Promise<boolean>;
   onOpenDrawerForCampaigns: (campaignIds: string[]) => void;
   onOpenDrawerFullAnalysis: () => void;
@@ -41,6 +46,31 @@ export interface AdsAiCommandViewProps {
   onGoToGoals: () => void;
   onGoToCampaigns: (filter?: 'all' | 'kpi_not_met' | 'unmapped') => void;
   onClearAnalysis: () => void;
+}
+
+const CHANNEL_DISPLAY_LABEL: Readonly<Record<AdsProvider, string>> = {
+  facebook_ads: 'Facebook Ads',
+  youtube_ads: 'Google & YouTube Ads',
+  tiktok_ads: 'TikTok Ads',
+};
+
+function describeChannelPrimarySignal(
+  ch: UnifiedChannelRollup,
+  reportingCurrency: string,
+  formatMetricCost: (amount: number | null, currency: string) => string,
+): string {
+  if (ch.status !== 'connected') {
+    if (ch.provider === 'youtube_ads') return 'Clicks · CPC · View YouTube';
+    if (ch.provider === 'tiktok_ads') return 'Hook 3s · CPM · Lead Form';
+    return 'Chưa kết nối';
+  }
+  if (ch.provider === 'facebook_ads') {
+    return `${ch.messagingConversations.toLocaleString('vi-VN')} tin · ${formatMetricCost(ch.costPerMessagingConversation, reportingCurrency)}/tin`;
+  }
+  if (ch.provider === 'youtube_ads') {
+    return `${ch.clicks.toLocaleString('vi-VN')} click · CPC ${formatMetricCost(ch.cpc > 0 ? ch.cpc : null, reportingCurrency)}`;
+  }
+  return `${ch.clicks.toLocaleString('vi-VN')} click · CPM ${formatMetricCost(ch.cpm > 0 ? ch.cpm : null, reportingCurrency)}`;
 }
 
 type InboxTab = 'active' | 'saved' | 'dismissed';
@@ -59,6 +89,8 @@ function clampPct(value: number): number {
 export function AdsAiCommandView({
   overview,
   config,
+  platform,
+  vndMultiplier,
   reportingCurrency,
   canAnalyze,
   skills,
@@ -69,6 +101,7 @@ export function AdsAiCommandView({
   savedLessonIds,
   formatCurrency,
   formatMetricCost,
+  onSelectPlatform,
   onRunInlinePrompt,
   onOpenDrawerForCampaigns,
   onOpenDrawerFullAnalysis,
@@ -363,6 +396,131 @@ export function AdsAiCommandView({
           </div>
         </section>
       </div>
+
+      {/* Row 2B: Omnichannel Comparison Matrix (ONLY on "Tất cả kênh"; FB Ads view stays 100% pure) */}
+      {platform === 'all' && overview.channels.length > 0 && (() => {
+        const totalChannelSpend = overview.channels.reduce((sum, ch) => sum + Math.max(0, ch.spend || 0), 0);
+        const targetCirPct = Math.max(1, Math.min(80, phoneCir.targetMarketingCostPct || 15));
+        const attributionIncomplete = (summary.unattributedRatioPct ?? 0) >= 40;
+        const connectedCount = overview.channels.filter((ch) => ch.status === 'connected').length;
+
+        return (
+          <section className="v2-ads__panel v2-ads__channel-matrix" aria-label="So sánh hiệu suất đa kênh quảng cáo">
+            <div className="v2-ads__panel-head">
+              <div>
+                <h3 className="v2-ads__panel-title">Ma trận so sánh đa kênh ({connectedCount}/{overview.channels.length} kênh đang nối)</h3>
+                <p className="v2-ads__panel-hint">
+                  Bấm vào từng kênh để mở báo cáo chuyên sâu theo chỉ số đặc thù. SĐT/Lead tổng hợp neo theo CRM thực (không cộng trùng chuyển đổi tự báo cáo).
+                </p>
+              </div>
+              <span className="v2-ads__meta-chip">
+                <TrendUpIcon className="v2-ads__chip-icon" />
+                Mốc MKT {targetCirPct}%
+              </span>
+            </div>
+
+            <div className="v2-ads__table-wrap">
+              <table className="v2-ads__table v2-ads__matrix-table">
+                <thead>
+                  <tr>
+                    <th>Kênh quảng cáo</th>
+                    <th className="is-num">Chi tiêu &amp; Tỷ trọng</th>
+                    <th>Tín hiệu đặc thù kênh</th>
+                    <th className="is-num">SĐT CRM</th>
+                    <th className="is-num v2-ads__col-decision">Giá / SĐT</th>
+                    <th className="is-num v2-ads__col-decision">DS cần ({targetCirPct}%)</th>
+                    <th className="is-num">Góc nhìn sâu</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.channels.map((ch) => {
+                    const isConnected = ch.status === 'connected';
+                    const sharePct = totalChannelSpend > 0 && ch.spend > 0
+                      ? Math.round((ch.spend / totalChannelSpend) * 100)
+                      : 0;
+                    const chSpendVnd = vndMultiplier !== null ? ch.spend * vndMultiplier : null;
+                    const chRequiredRev = chSpendVnd !== null && chSpendVnd > 0
+                      ? Math.round(chSpendVnd / (targetCirPct / 100))
+                      : null;
+                    const chCppVnd = vndMultiplier !== null && ch.costPerPhoneLead !== null
+                      ? ch.costPerPhoneLead * vndMultiplier
+                      : null;
+                    const chCppTone =
+                      !isConnected || attributionIncomplete || chCppVnd === null
+                        ? ''
+                        : chCppVnd <= phoneCir.goodCostPerPhoneCapVnd
+                          ? 'v2-ads__text-good'
+                          : chCppVnd <= phoneCir.failCostPerPhoneCapVnd
+                            ? 'v2-ads__text-warn'
+                            : 'v2-ads__text-danger';
+
+                    return (
+                      <tr key={ch.provider} className={isConnected ? undefined : 'is-ready-channel'}>
+                        <td>
+                          <div className="v2-ads__matrix-channel">
+                            <span
+                              className={`v2-ads__status-dot ${isConnected ? 'is-connected' : 'is-standby'}`}
+                              aria-hidden="true"
+                            />
+                            <div>
+                              <strong>{CHANNEL_DISPLAY_LABEL[ch.provider] ?? ch.label}</strong>
+                              <span className="v2-ads__cell-sub">
+                                {isConnected
+                                  ? `${ch.adAccountsCount} TKQC · ${ch.activeCampaignsCount} CD chạy`
+                                  : 'Sẵn sàng mở kết nối chỉ đọc'}
+                              </span>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="is-num">
+                          <strong>{isConnected ? formatCurrency(ch.spend, reportingCurrency) : '-'}</strong>
+                          {isConnected && totalChannelSpend > 0 && (
+                            <div className="v2-ads__share-wrap">
+                              <span className="v2-ads__cell-sub">{sharePct}%</span>
+                              <span className="v2-ads__share-bar" aria-hidden="true">
+                                <span style={{ width: `${clampPct(sharePct)}%` }} />
+                              </span>
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <span className="v2-ads__matrix-signal">
+                            {describeChannelPrimarySignal(ch, reportingCurrency, formatMetricCost)}
+                          </span>
+                        </td>
+                        <td className="is-num">
+                          <strong>
+                            {isConnected && ch.crmPhoneLeads !== null
+                              ? `${ch.crmPhoneLeads.toLocaleString('vi-VN')} SĐT`
+                              : '-'}
+                          </strong>
+                        </td>
+                        <td className="is-num v2-ads__col-decision">
+                          <strong className={chCppTone}>
+                            {isConnected ? formatMetricCost(ch.costPerPhoneLead, reportingCurrency) : '-'}
+                          </strong>
+                        </td>
+                        <td className="is-num v2-ads__col-decision">
+                          {chRequiredRev !== null ? formatCurrency(chRequiredRev, 'VND') : '-'}
+                        </td>
+                        <td className="is-num">
+                          <button
+                            type="button"
+                            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                            onClick={() => onSelectPlatform(ch.provider)}
+                          >
+                            {isConnected ? 'Mở báo cáo' : 'Xem cấu trúc'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Row 3: Madgicx Action Queue + AdScale Inline 1-Prompt */}
       <section className="v2-ads__panel v2-ads__ai-inbox" aria-label="Danh sách việc AI đề xuất">

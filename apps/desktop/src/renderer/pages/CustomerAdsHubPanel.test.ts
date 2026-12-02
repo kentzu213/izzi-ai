@@ -29,11 +29,12 @@ describe('CustomerAdsHubPanel', () => {
 
     expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
     expect(html).toContain('Chỉ đọc');
+    expect(html).toContain('Tất cả kênh');
     expect(html).toContain('Hôm nay &amp; AI');
     expect(html).toContain('Chiến dịch &amp; Page');
     expect(html).toContain('Mục tiêu 15% &amp; Lịch');
     expect(html).toContain('Facebook Ads');
-    expect(html).toContain('YouTube Ads');
+    expect(html).toContain('Google &amp; YouTube Ads');
     expect(html).toContain('TikTok Ads');
     expect(html).toContain('Kết nối Facebook Ads');
     expect(html).toContain('Tất cả TKQC');
@@ -41,7 +42,7 @@ describe('CustomerAdsHubPanel', () => {
     expect(html).not.toContain('—');
   });
 
-  it('renders AdsAiCommandView and AdsGoalsScheduleView with Cách B 15% MKT formula and zero em-dashes', () => {
+  it('renders AdsAiCommandView (omnichannel matrix on all, pure FB Ads on facebook_ads) and AdsGoalsScheduleView without em-dashes', () => {
     const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
     const cfg = {
       ...baseCfg,
@@ -56,7 +57,7 @@ describe('CustomerAdsHubPanel', () => {
     const sampleOverview = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       datePreset: 'last_7d' as const,
-      platform: 'facebook_ads' as const,
+      platform: 'all' as const,
       accountId: null,
       pageId: null,
       reportingCurrency: 'VND',
@@ -85,17 +86,74 @@ describe('CustomerAdsHubPanel', () => {
         crmDeposits: 0,
         costPerDeposit: null,
       },
-      channels: [],
+      channels: [
+        {
+          provider: 'facebook_ads' as const,
+          label: 'Facebook Ads',
+          status: 'connected' as const,
+          adAccountsCount: 3,
+          activeCampaignsCount: 5,
+          spend: 6_419_231,
+          impressions: 44_569,
+          clicks: 1_012,
+          reach: 25_000,
+          ctr: 2.27,
+          cpc: 6_343,
+          cpm: 143_984,
+          messagingConversations: 139,
+          costPerMessagingConversation: 46_182,
+          crmPhoneLeads: 31,
+          costPerPhoneLead: 207_072,
+        },
+        {
+          provider: 'youtube_ads' as const,
+          label: 'YouTube Ads',
+          status: 'ready_to_connect' as const,
+          adAccountsCount: 0,
+          activeCampaignsCount: 0,
+          spend: 0,
+          impressions: 0,
+          clicks: 0,
+          reach: 0,
+          ctr: 0,
+          cpc: 0,
+          cpm: 0,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          crmPhoneLeads: null,
+          costPerPhoneLead: null,
+        },
+        {
+          provider: 'tiktok_ads' as const,
+          label: 'TikTok Ads',
+          status: 'ready_to_connect' as const,
+          adAccountsCount: 0,
+          activeCampaignsCount: 0,
+          spend: 0,
+          impressions: 0,
+          clicks: 0,
+          reach: 0,
+          ctr: 0,
+          cpc: 0,
+          cpm: 0,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          crmPhoneLeads: null,
+          costPerPhoneLead: null,
+        },
+      ],
       accounts: [],
       pages: [],
       campaigns: [],
       daily: [],
     };
 
-    const aiHtml = renderToStaticMarkup(
+    const allAiHtml = renderToStaticMarkup(
       createElement(AdsAiCommandView, {
         overview: sampleOverview,
         config: cfg,
+        platform: 'all',
+        vndMultiplier: 1,
         reportingCurrency: 'VND',
         canAnalyze: true,
         skills: [],
@@ -106,6 +164,7 @@ describe('CustomerAdsHubPanel', () => {
         savedLessonIds: new Set<string>(),
         formatCurrency: formatAdsCurrency,
         formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
         onRunInlinePrompt: async () => true,
         onOpenDrawerForCampaigns: () => undefined,
         onOpenDrawerFullAnalysis: () => undefined,
@@ -115,12 +174,45 @@ describe('CustomerAdsHubPanel', () => {
         onClearAnalysis: () => undefined,
       }),
     );
-    expect(aiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
-    expect(aiHtml).toContain('22.3%');
-    expect(aiHtml).toContain('Mục tiêu KPI (Mốc MKT 15%)');
-    expect(aiHtml).toContain('150.000');
-    expect(aiHtml).toContain('42.794.873');
-    expect(aiHtml).not.toContain('—');
+    expect(allAiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
+    expect(allAiHtml).toContain('22.3%');
+    expect(allAiHtml).toContain('Mục tiêu KPI (Mốc MKT 15%)');
+    expect(allAiHtml).toContain('150.000');
+    expect(allAiHtml).toContain('42.794.873');
+    expect(allAiHtml).toContain('Ma trận so sánh đa kênh');
+    expect(allAiHtml).toContain('Google &amp; YouTube Ads');
+    expect(allAiHtml).toContain('TikTok Ads');
+    expect(allAiHtml).not.toContain('—');
+
+    const fbAiHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: { ...sampleOverview, platform: 'facebook_ads' as const },
+        config: cfg,
+        platform: 'facebook_ads',
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(fbAiHtml).not.toContain('Ma trận so sánh đa kênh');
+    expect(fbAiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
+    expect(fbAiHtml).not.toContain('—');
 
     const goalsHtml = renderToStaticMarkup(
       createElement(AdsGoalsScheduleView, {
