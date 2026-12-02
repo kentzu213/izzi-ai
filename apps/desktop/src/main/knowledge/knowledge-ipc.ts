@@ -107,8 +107,19 @@ export function registerKnowledgeIpc(
     'knowledge:recall',
     (
       e,
-      opts?: { workspaceId?: string; agent?: string; query?: string; limit?: number },
-    ) => (isTrustedRendererSender(e) ? store.recall({ ...(opts ?? {}), recordUsage: false }) : []),
+      opts?: { workspaceId?: string; agent?: string; query?: string; limit?: number; includeShared?: boolean },
+    ) => {
+      if (!isTrustedRendererSender(e)) return [];
+      const safeOpts = opts && typeof opts === 'object' ? opts : {};
+      return store.recall({
+        ...(typeof safeOpts.workspaceId === 'string' ? { workspaceId: safeOpts.workspaceId } : {}),
+        ...(typeof safeOpts.agent === 'string' ? { agent: safeOpts.agent } : {}),
+        ...(typeof safeOpts.query === 'string' ? { query: safeOpts.query } : {}),
+        ...(typeof safeOpts.limit === 'number' && Number.isFinite(safeOpts.limit) ? { limit: safeOpts.limit } : {}),
+        ...(typeof safeOpts.includeShared === 'boolean' ? { includeShared: safeOpts.includeShared } : {}),
+        recordUsage: false,
+      });
+    },
   );
 
   ipcMain.handle('knowledge:search', (e, query: string, limit?: number) =>
@@ -216,7 +227,6 @@ export function registerKnowledgeIpc(
         if (typeof input.enabled === 'boolean') patch.enabled = input.enabled;
         if (typeof input.includeLocal === 'boolean') patch.includeLocal = input.includeLocal;
         const status = embeddings.configure(patch);
-        onMutated?.();
         return { ok: true, status };
       } catch (err) {
         return { ok: false, error: errMsg(err) };

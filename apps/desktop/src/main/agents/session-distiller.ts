@@ -174,6 +174,7 @@ interface RecallCacheEntry {
 export interface NeuralQueryEmbedder {
   isEnabled(): boolean;
   getActiveModel(): string;
+  getCacheNamespace?: () => string;
   embedQuery(rawQuery: string): Promise<{ model: string; vector: Float32Array; minCosine?: number } | null>;
 }
 
@@ -243,7 +244,9 @@ export class AgentRecallContextProvider {
       ? this.extraSources.provisionalEnabled()
       : true;
     const neuralEmbedder = this.extraSources?.neuralEmbedder ?? null;
-    const neuralModelKey = neuralEmbedder?.isEnabled() ? neuralEmbedder.getActiveModel() : '';
+    const neuralModelKey = neuralEmbedder?.isEnabled()
+      ? (neuralEmbedder.getCacheNamespace?.() || neuralEmbedder.getActiveModel())
+      : '';
     // Security: redact secrets & PII upfront so neither in-memory cache keys nor outbound recall params carry raw PII.
     const safeQueryText = opts.queryText ? redactSensitiveText(opts.queryText).text : opts.queryText;
     const key = JSON.stringify([
@@ -407,6 +410,7 @@ export class AgentRecallContextProvider {
       cloudRecall === null ||
       cloudRecall.status === 'error' ||
       cloudRecall.status === 'unauthorized';
+    const degradedNeural = Boolean(neuralModelKey && effectiveQuery && this.localKnowledge && !queryVector);
     const hadExternalContext =
       graphHints.length > 0 ||
       provisionalRecords.length > 0 ||
@@ -420,7 +424,7 @@ export class AgentRecallContextProvider {
       scopeKey,
       briefing,
       hadExternalContext,
-      expiresAt: now + (briefing && !degradedCloud ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
+      expiresAt: now + (briefing && !degradedCloud && !degradedNeural ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
     return { briefing, hadExternalContext };
   }

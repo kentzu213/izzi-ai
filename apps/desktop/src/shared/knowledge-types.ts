@@ -139,7 +139,7 @@ export interface NeuralEmbeddingStatus {
   enabled: boolean;
   includeLocal: boolean;
   model: string;
-  endpointKind: 'izzi' | 'local';
+  endpointKind: 'izzi' | 'local' | 'invalid';
   activeEligible: number;
   embeddedCount: number;
   circuitOpen: boolean;

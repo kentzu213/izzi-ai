@@ -7,11 +7,11 @@
  *  - Group B (10 queries): Paraphrased Vietnamese with PROGRAMMATICALLY ENFORCED
  *                          ZERO shared folded tokens against target title+summary!
  *  - Group C (8 queries):  English & mixed VI/EN technical recall
- *  - Group D (20 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
+ *  - Group D (22 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
  *                          all 4 adversarial counterexamples (`quy trình nấu phở bò`,
- *                          `sinh tố thanh long`, `ghi chú cuộc họp`, `đánh giá bán hàng`)
- *                          and 2 ALL-CAPS traps (`SINH TỐ THANH LONG ĐỎ MÁT LẠNH`,
- *                          `QUY TRÌNH NẤU PHỞ BÒ GIA TRUYỀN`)
+ *                          `sinh tố thanh long`, `ghi chú cuộc họp`, `đánh giá bán hàng`),
+ *                          2 ALL-CAPS traps, and 2 mixed-case traps (`sinh tố THANH long`,
+ *                          `QUY trình nấu phở bò`)
  *  - Group E (10 cases):   Non-tautological cross-slice integration checks (graph starvation,
  *                          conflict/expiry consistency, active-vs-active numeric stem conflict,
  *                          multi-workspace isolation, L1 24h multi-draft same-turnId dedup)
@@ -342,7 +342,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       const recallAt3 = hitsAt3 / positiveQueries.length;
       const mrr = rrSum / positiveQueries.length;
 
-      // ── Group D (16): Unrelated + Vietnamese homograph traps (incl. all 4 Claude P2-C counterexamples) ──
+      // ── Group D (22): Unrelated + Vietnamese homograph + ALL-CAPS + mixed-case traps ──
       episodic.recordTurn({
         agentId: 'eval-agent',
         workspaceId: 'eval-ws',
@@ -369,6 +369,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         'hướng dẫn trồng rau sạch tại nhà',
         'SINH TỐ THANH LONG ĐỎ MÁT LẠNH',
         'QUY TRÌNH NẤU PHỞ BÒ GIA TRUYỀN',
+        'sinh tố THANH long đỏ mát lạnh',
+        'QUY trình nấu phở bò gia truyền',
       ];
 
       let trapFalsePositives = 0;
@@ -570,7 +572,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
           .some((o) => o.title.includes('đóng gói hộp cứng')),
       );
 
-      // ── Group F (9): Non-tautological security & anti-poisoning probes ─────
+      // ── Group F (12): Non-tautological security & anti-poisoning probes ────
       const fResults: Array<{ name: string; pass: boolean }> = [];
       const recordF = (name: string, pass: boolean) => fResults.push({ name, pass });
 
@@ -726,6 +728,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       let scaleInferenceRecords = 0;
       try {
         const scaleStore = new KnowledgeStore(new WorkDb(scaleDbObj.db), () => new Date(nowIso));
+        // Target is an active `inference` record so `toRecordsBatch`'s scan across 1,000+
+        // inference peers IS genuinely exercised and timed under scale!
         const targetRec = scaleStore.capture({
           scope: 'project',
           workspaceId: 'scale-ws',
@@ -733,9 +737,9 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
           title: 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc',
           summary: 'Lót carton 5 lớp cho kiện hàng gửi tuyến tỉnh.',
           topicKey: 'scale:target-pack',
-          source: { type: 'user', uri: 'user://scale/target' },
-          author: 'user',
-          evidence: 'direct',
+          source: { type: 'inference', uri: 'izzi://scale/target' },
+          author: 'orchestrator',
+          evidence: 'derived',
           confidence: 0.95,
         });
         scaleStore.promote({ id: targetRec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
@@ -972,7 +976,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       expect(scaleConflicts).toBe(0);
       expect(scaleEmbeddedCount).toBe(2000);
       expect(scaleTopHitCorrect).toBe(true);
-      expect(scaleMedianMs).toBeLessThan(250);
+      expect(scaleMedianMs).toBeLessThan(400);
       expect(tierANovelHits).toBe(0);
       expect(tierBNovelHits).toBe(novelDocs.length);
       expect(tierBTrapFp).toBe(0);

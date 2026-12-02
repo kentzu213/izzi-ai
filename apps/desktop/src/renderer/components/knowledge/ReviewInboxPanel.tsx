@@ -360,7 +360,7 @@ export function ReviewInboxPanel({
         setEmbeddingStatus(res.status);
         setNotice({
           text: nextEnabled
-            ? `Đã bật Neural Embedding (${res.status.model}) cho tri thức Cloud (chỉ mục shareable).`
+            ? `Đã bật Neural Embedding (${res.status.model}): tri thức Cloud (shareable) và câu truy vấn tìm kiếm (đã lọc PII, chặn bí mật) được gửi tới ${res.status.endpointKind === 'local' ? 'endpoint local' : 'api.izziapi.com/v1/embeddings'}.`
             : 'Đã tắt Neural Embedding (chỉ dùng Tier A offline local-concept-v4).',
         });
         if (nextEnabled && knowledgeApi.syncEmbeddings) {
@@ -468,7 +468,7 @@ export function ReviewInboxPanel({
             className="ri-btn"
             disabled={busy}
             onClick={() => void handleToggleNeural()}
-            title="Bật/tắt Tier B Neural Embedding (text-embedding-3-small) để tăng độ chính xác truy hồi đa lĩnh vực; mặc định chỉ đồng bộ mục Cloud (shareable)"
+            title="Bật/tắt Tier B Neural Embedding (text-embedding-3-small): khi bật trên Izzi API, tri thức Cloud (shareable) và câu truy vấn tìm kiếm (đã lọc PII, chặn bí mật) sẽ gửi tới api.izziapi.com/v1/embeddings; tri thức Local giữ nguyên trên máy."
           >
             {embeddingStatus.enabled
               ? `Neural: ${embeddingStatus.embeddedCount}/${embeddingStatus.activeEligible}`

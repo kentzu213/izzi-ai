@@ -750,6 +750,10 @@ function setupIPC() {
           dbManager.setSetting('memory.neuralEmbeddingsIncludeLocal', patch.includeLocal ? 'true' : 'false');
         }
         neuralEmbeddingClient.reset();
+        recallProvider.invalidate();
+        if (neuralEmbeddingClient.isEnabled()) {
+          void neuralEmbeddingClient.backfillActiveRecords();
+        }
         return neuralEmbeddingClient.getStatus();
       },
       syncNow: (limit) => neuralEmbeddingClient.backfillActiveRecords({ limit }),

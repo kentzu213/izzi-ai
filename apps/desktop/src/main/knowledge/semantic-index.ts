@@ -34,7 +34,7 @@ export const MIN_SEMANTIC_COSINE = 0.34;
  * Calibrated against Izzi backend `sessionEmbedder.ts` (unrelated Vietnamese tail ~0.13–0.26,
  * genuine unseen-domain paraphrases ~0.38–0.75).
  */
-export const MIN_NEURAL_COSINE = 0.36;
+export const MIN_NEURAL_COSINE = 0.38;
 /** RRF smoothing constant (standard Cormack et al. k = 60). */
 export const RRF_K = 60;
 
@@ -486,12 +486,30 @@ interface EmbeddingRow {
   content_hash: string;
 }
 
+const LOCAL_MEM_CACHE_MAX = 4096;
+
 export class SemanticIndex {
+  /**
+   * Bounded per-instance cache of deterministic `local-concept-v4` vectors keyed by `recordId`
+   * and validated by exact `text` equality (avoids 2,000 SHA-256 + SQLite BLOB decodes per recall).
+   */
+  private readonly localVecCache = new Map<string, { text: string; vec: Float32Array }>();
+
   constructor(
     private readonly db: WorkDb,
     private readonly nowFn: () => Date = () => new Date(),
   ) {
     ensureSemanticIndexSchema(this.db);
+  }
+
+  private rememberLocalVec(recordId: string, text: string, vec: Float32Array): void {
+    this.localVecCache.delete(recordId);
+    while (this.localVecCache.size >= LOCAL_MEM_CACHE_MAX) {
+      const oldest = this.localVecCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.localVecCache.delete(oldest);
+    }
+    this.localVecCache.set(recordId, { text, vec });
   }
 
   /** Synchronously upsert the offline `local-concept-v4` vector for a record (skips if hash unchanged). */
@@ -525,11 +543,13 @@ export class SemanticIndex {
       hash,
       this.nowFn().toISOString(),
     );
+    this.localVecCache.delete(recordId);
     return vec;
   }
 
   /** Delete all stored embeddings for a retracted/superseded record (prevents orphaned BLOB growth). */
   deleteRecord(recordId: string): void {
+    this.localVecCache.delete(recordId);
     this.db.run(`DELETE FROM knowledge_embeddings WHERE record_id = ?`, recordId);
   }
 
@@ -695,33 +715,62 @@ export class SemanticIndex {
     }
     if (!hasLocalSignal && !normalizedExtQuery) return [];
 
-    const { localById, extById } = this.loadEmbeddingsForIds(
-      candidates.map((c) => c.id),
-      normalizedExtQuery ? opts.queryVector!.model : undefined,
-    );
+    // Fast path: when scoring purely with Tier A (`!normalizedExtQuery`), only query SQLite
+    // for candidates not already cached with exact text equality in `localVecCache`.
+    const dbLookupIds = normalizedExtQuery
+      ? candidates.map((c) => c.id)
+      : candidates
+          .filter((c) => {
+            const mem = this.localVecCache.get(c.id);
+            return !mem || mem.text !== c.text;
+          })
+          .map((c) => c.id);
+    const { localById, extById } =
+      dbLookupIds.length > 0
+        ? this.loadEmbeddingsForIds(
+            dbLookupIds,
+            normalizedExtQuery ? opts.queryVector!.model : undefined,
+          )
+        : {
+            localById: new Map<string, { vec: Float32Array; hash: string }>(),
+            extById: new Map<string, { vec: Float32Array; hash: string }>(),
+          };
 
     const hits: Array<{ id: string; cosine: number; tier: 'neural' | 'local' }> = [];
     for (const c of candidates) {
       let cosine = 0;
       let tier: 'neural' | 'local' = 'local';
       let threshold = minCosine;
-      const textHash = contentSha256(c.text);
-      const extEntry = extById.get(c.id);
-      if (
-        normalizedExtQuery &&
-        extEntry &&
-        extEntry.hash === textHash &&
-        extEntry.vec.length === normalizedExtQuery.length
-      ) {
-        cosine = cosineSimilarity(normalizedExtQuery, extEntry.vec);
-        tier = 'neural';
-        threshold = extMinCosine;
+      const extEntry = normalizedExtQuery ? extById.get(c.id) : undefined;
+      if (normalizedExtQuery && extEntry && extEntry.vec.length === normalizedExtQuery.length) {
+        const textHash = contentSha256(c.text);
+        if (extEntry.hash === textHash) {
+          cosine = cosineSimilarity(normalizedExtQuery, extEntry.vec);
+          tier = 'neural';
+          threshold = extMinCosine;
+        } else if (hasLocalSignal) {
+          const localEntry = localById.get(c.id);
+          const recVec =
+            localEntry && localEntry.hash === textHash
+              ? localEntry.vec
+              : this.upsertLocal(c.id, c.text);
+          this.rememberLocalVec(c.id, c.text, recVec);
+          cosine = cosineSimilarity(localQueryVec, recVec);
+        }
       } else if (hasLocalSignal) {
-        const localEntry = localById.get(c.id);
-        const recVec =
-          localEntry && localEntry.hash === textHash
-            ? localEntry.vec
-            : this.upsertLocal(c.id, c.text);
+        const mem = this.localVecCache.get(c.id);
+        let recVec: Float32Array;
+        if (mem && mem.text === c.text) {
+          recVec = mem.vec;
+        } else {
+          const textHash = contentSha256(c.text);
+          const localEntry = localById.get(c.id);
+          recVec =
+            localEntry && localEntry.hash === textHash
+              ? localEntry.vec
+              : this.upsertLocal(c.id, c.text);
+          this.rememberLocalVec(c.id, c.text, recVec);
+        }
         cosine = cosineSimilarity(localQueryVec, recVec);
       }
       if (cosine >= threshold) {

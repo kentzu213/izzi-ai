@@ -412,17 +412,27 @@ function normalizedConflictStem(title: string): string {
 }
 
 /**
+ * Plausible unaccented Vietnamese syllable pattern (rejects repeated vowel pairs like `ii`/`aa`
+ * so technical acronyms like `PII`, `ROAS`, `JWT`, `LRU`, `POS`, `CPM`, `API`, `CRM`, `SQL`
+ * remain anchors while mixed-case Vietnamese words like `THANH`, `QUY`, `LONG` cannot).
+ */
+const VI_SYLLABLE_RE =
+  /^(?!.*(?:aa|ee|ii|uu))(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?[aeiouy]+(?:ch|ng|nh|[cmnpt])?$/;
+
+/**
  * Identify true technical/ASCII identifiers (e.g. `sqlite`, `vietqr`, `obsidian`, `roas`,
- * `etag`, `fts5`, `vitest`) while rejecting ordinary unaccented Vietnamese syllables
- * like `thanh`, `trong`, `nhanh`, `quang`.
+ * `fts5`, `vitest`, `JWT`, `API`) while rejecting ordinary unaccented Vietnamese syllables
+ * like `thanh`, `quy`, `long`, `trong`, `nhanh`, `quang` even when capitalized (F-1).
  */
 function isTechnicalAnchor(rawToken: string, ignoreAllCaps = false): boolean {
   if (!/^[a-z0-9_-]+$/i.test(rawToken)) return false;
   if (rawToken.length < 3) return false;
   if (/\d|[_-]/.test(rawToken)) return true;
-  if (!ignoreAllCaps && rawToken.length >= 3 && rawToken === rawToken.toUpperCase()) return true;
-  if (/[a-z][A-Z]/.test(rawToken)) return true;
   const lower = rawToken.toLowerCase();
+  if (!ignoreAllCaps && rawToken.length >= 3 && rawToken === rawToken.toUpperCase() && !VI_SYLLABLE_RE.test(lower)) {
+    return true;
+  }
+  if (/[a-z][A-Z]/.test(rawToken)) return true;
   // Non-Vietnamese letters or English/technical consonant clusters.
   if (/[fjzw]/.test(lower)) return true;
   if (/(?:st|sk|sp|sl|fl|pl|pr|br|cr|dr|fr|gr|bl|cl|gl|ck|kt|pt|xt|mp|nd|nt|rd|rk|rt|lt|ld|lf|lk|ft|ct|bs|ds|ts|ks|ps|fs|gs|ws|ys|zs|ql|qr|bs|db|ml)/.test(lower)) {
@@ -1501,10 +1511,11 @@ export class KnowledgeStore implements SessionCandidateHook {
         });
     } else {
       // Hybrid RRF: Lexical Vietnamese/English ranking + Semantic concept/neural cosine ranking.
+      const prepared = this.prepareQuery(queryTokens, rawQuery);
       const lexById = new Map<string, number>();
       const lexEntries: Array<{ id: string; score: number }> = [];
       for (const row of conflictFreeWinners) {
-        const ls = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
+        const ls = this.relevanceScore(row, prepared, nowMs);
         lexById.set(row.id, ls);
         if (ls > 0) lexEntries.push({ id: row.id, score: ls });
       }
@@ -1638,9 +1649,10 @@ export class KnowledgeStore implements SessionCandidateHook {
     );
     const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
 
+    const prepared = this.prepareQuery(queryTokens, rawQuery);
     const ordered = eligible
       .map((row) => {
-        const lex = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
+        const lex = this.relevanceScore(row, prepared, nowMs);
         const sem = semById.get(row.id) ?? 0;
         const score = lex > 0 || semById.has(row.id) ? (lex + sem * 2.5) * 0.6 : 0;
         return { row, score };
@@ -1666,6 +1678,55 @@ export class KnowledgeStore implements SessionCandidateHook {
     return this.toRecordsBatch(winners);
   }
 
+  /** Precompute query-level NFC/folded tokens and technical anchor flags ONCE per recall call. */
+  private prepareQuery(queryTokens: ReadonlySet<string>, rawQuery: string): {
+    queryHasDiacritics: boolean;
+    denomTokens: number;
+    entries: Array<{ token: string; folded: string; lowSignal: boolean; anchor: boolean }>;
+  } {
+    const rawNfc = rawQuery.normalize('NFC').toLowerCase();
+    const queryHasDiacritics = /[^\x00-\x7F]/.test(rawNfc);
+    let activeQueryTokens: string[];
+    if (queryHasDiacritics) {
+      const rawNfcList = (rawNfc.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2);
+      const meaningfulNfc = Array.from(
+        new Set(rawNfcList.filter((t) => queryTokens.has(foldRecallText(t)))),
+      );
+      activeQueryTokens = meaningfulNfc.length > 0 ? meaningfulNfc : Array.from(queryTokens);
+      // Strip phrase-level homograph `đánh giá` from matching bare `giá` in pricing records.
+      if (rawNfc.includes('đánh giá')) {
+        activeQueryTokens = activeQueryTokens.filter((t) => t !== 'giá' && t !== 'đánh');
+      }
+    } else {
+      activeQueryTokens = Array.from(queryTokens);
+    }
+
+    // Preserve original casing from `rawQuery` so non-Vietnamese ALL-CAPS acronyms (`ROAS`, `JWT`, `LRU`)
+    // are recognized by `isTechnicalAnchor`, while CAPS-LOCK queries and mixed-case Vietnamese
+    // syllables (`THANH`, `QUY`) cannot bypass the multi-word coverage gate (F-1).
+    const isAllCapsQuery = /[a-z]/i.test(rawQuery) && rawQuery === rawQuery.toUpperCase();
+    const rawCaseByLower = new Map<string, string>();
+    for (const tok of rawQuery.normalize('NFC').match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+      rawCaseByLower.set(tok.toLowerCase(), tok);
+    }
+
+    const entries = activeQueryTokens.map((token) => {
+      const originalCase = rawCaseByLower.get(token) ?? token;
+      return {
+        token,
+        folded: foldRecallText(token),
+        lowSignal: LOW_SIGNAL_VI_TOKENS.has(token),
+        anchor: isTechnicalAnchor(originalCase, isAllCapsQuery),
+      };
+    });
+
+    return {
+      queryHasDiacritics,
+      denomTokens: Math.max(activeQueryTokens.length, queryTokens.size),
+      entries,
+    };
+  }
+
   /**
    * Diacritic-aware Vietnamese/English token relevance:
    *  - When the query contains Vietnamese diacritics, requires exact NFC token matching
@@ -1677,20 +1738,20 @@ export class KnowledgeStore implements SessionCandidateHook {
    */
   private relevanceScore(
     row: KnowledgeRow,
-    queryTokens: ReadonlySet<string>,
+    prepared: {
+      queryHasDiacritics: boolean;
+      denomTokens: number;
+      entries: Array<{ token: string; folded: string; lowSignal: boolean; anchor: boolean }>;
+    },
     nowMs: number,
-    rawQuery = '',
   ): number {
-    if (queryTokens.size === 0) return 0;
-    const rawNfc = rawQuery.normalize('NFC').toLowerCase();
-    const queryHasDiacritics = /[^\x00-\x7F]/.test(rawNfc);
+    if (prepared.entries.length === 0) return 0;
 
     let titleTokens: Set<string>;
     let topicTokens: Set<string>;
     let summaryTokens: Set<string>;
-    let activeQueryTokens: string[];
 
-    if (queryHasDiacritics) {
+    if (prepared.queryHasDiacritics) {
       const nfcToks = (text: string): Set<string> =>
         new Set(
           (text.normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2),
@@ -1698,58 +1759,29 @@ export class KnowledgeStore implements SessionCandidateHook {
       titleTokens = nfcToks(row.title);
       topicTokens = nfcToks(row.topic_key);
       summaryTokens = nfcToks(row.summary);
-      // Map each meaningful folded query token back to its NFC form(s) from the raw query.
-      const rawNfcList = (rawNfc.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2);
-      const meaningfulNfc = Array.from(
-        new Set(rawNfcList.filter((t) => queryTokens.has(foldRecallText(t)))),
-      );
-      activeQueryTokens = meaningfulNfc.length > 0 ? meaningfulNfc : Array.from(queryTokens);
-      // Strip phrase-level homograph `đánh giá` from matching bare `giá` in pricing records.
-      if (rawNfc.includes('đánh giá')) {
-        activeQueryTokens = activeQueryTokens.filter((t) => t !== 'giá' && t !== 'đánh');
-      }
       // Also allow ASCII folded topicKey tokens (e.g. `vault-sync`, `sqlite`) to match NFC query tokens.
       for (const ft of recallFoldedTokens(row.topic_key)) topicTokens.add(ft);
     } else {
       titleTokens = new Set(recallFoldedTokens(row.title));
       topicTokens = new Set(recallFoldedTokens(row.topic_key));
       summaryTokens = new Set(recallFoldedTokens(row.summary));
-      activeQueryTokens = Array.from(queryTokens);
-    }
-
-    if (activeQueryTokens.length === 0) return 0;
-
-    // Preserve original casing from `rawQuery` so ALL-CAPS acronyms (`ROAS`, `JWT`, `LRU`)
-    // are recognized by `isTechnicalAnchor` before lowercasing. Ignore the ALL-CAPS shortcut
-    // when the entire query is typed in CAPS LOCK so Vietnamese syllables like `THANH` or `QUY`
-    // cannot bypass the multi-word coverage gate.
-    const isAllCapsQuery = /[a-z]/i.test(rawQuery) && rawQuery === rawQuery.toUpperCase();
-    const rawCaseByLower = new Map<string, string>();
-    for (const tok of rawQuery.normalize('NFC').match(/[\p{L}\p{N}_-]+/gu) ?? []) {
-      rawCaseByLower.set(tok.toLowerCase(), tok);
     }
 
     let raw = 0;
     let matchedCount = 0;
     let contentMatchedCount = 0;
     let hasStrongSingleAnchor = false;
-    for (const t of activeQueryTokens) {
-      const ft = foldRecallText(t);
-      const inTitle = titleTokens.has(t);
-      const inTopic = topicTokens.has(t) || topicTokens.has(ft);
-      const inSummary = summaryTokens.has(t);
+    for (const q of prepared.entries) {
+      const inTitle = titleTokens.has(q.token);
+      const inTopic = topicTokens.has(q.token) || topicTokens.has(q.folded);
+      const inSummary = summaryTokens.has(q.token);
       if (inTitle || inTopic || inSummary) {
         matchedCount += 1;
-        // `LOW_SIGNAL_VI_TOKENS` holds both NFC accented and folded unaccented forms; check `t`
-        // directly so accented content words like `hương`, `mới`, `thẻ`, `tải` are not downgraded.
-        if (!LOW_SIGNAL_VI_TOKENS.has(t)) contentMatchedCount += 1;
+        if (!q.lowSignal) contentMatchedCount += 1;
         if (inTitle) raw += 2.5;
         if (inTopic) raw += 2.0;
         if (inSummary) raw += 1.0;
-        // True technical/ASCII anchor (digits, ALL-CAPS acronym, camelCase, or non-Vietnamese cluster)
-        // — never ordinary Vietnamese syllables like `thanh`, `trong`, `nhanh`.
-        const originalCase = rawCaseByLower.get(t) ?? t;
-        if ((inTitle || inTopic) && isTechnicalAnchor(originalCase, isAllCapsQuery)) {
+        if ((inTitle || inTopic) && q.anchor) {
           hasStrongSingleAnchor = true;
         }
       }
@@ -1758,7 +1790,7 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     // Minimum lexical coverage gate for multi-word sentences (uses original token count so
     // homograph stripping never lowers the bar, and ignores structural boilerplate words):
-    const denomTokens = Math.max(activeQueryTokens.length, queryTokens.size);
+    const denomTokens = prepared.denomTokens;
     if (
       !hasStrongSingleAnchor &&
       ((denomTokens >= 4 && (matchedCount < 2 || contentMatchedCount < 1)) ||

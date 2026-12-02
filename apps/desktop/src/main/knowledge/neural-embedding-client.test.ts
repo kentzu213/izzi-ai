@@ -230,7 +230,8 @@ describe('NeuralEmbeddingClient (Tier B Online & Local-Loopback Neural Embedding
     expect(b2.embedded).toBe(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Circuit breaker on HTTP 402 (insufficient credits) → 10m cooldown, skips network until elapsed.
+    // Circuit breaker on HTTP 402 (insufficient credits) → 10m cooldown, skips network until elapsed,
+    // while STILL serving previously cached query vectors from LRU cache!
     nextStatus = 402;
     expect(await client.embedQuery('câu hỏi mới kích hoạt 402')).toBeNull();
     expect(client.isCircuitOpen()).toBe(true);
@@ -238,13 +239,91 @@ describe('NeuralEmbeddingClient (Tier B Online & Local-Loopback Neural Embedding
 
     expect(await client.embedQuery('câu hỏi khi circuit đang mở')).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(3); // skipped!
+    // Cached query stays usable even while circuit is open.
+    expect(await client.embedQuery('hỏi khách khach@example.com sđt 0912345678 về độ ẩm gỗ')).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
 
-    // Advance 11 minutes → circuit closes and resumes cleanly.
+    // Advance 11 minutes → circuit closes; one success resets consecutiveFailures,
+    // then test HTTP 503 exponential backoff (60s -> 120s).
     nowMs += 11 * 60 * 1000;
     nextStatus = 200;
     expect(client.isCircuitOpen()).toBe(false);
-    expect(await client.embedQuery('câu hỏi sau khi hết cooldown')).not.toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(await client.embedQuery('câu hỏi hồi phục sau 402')).not.toBeNull();
+
+    nextStatus = 503;
+    expect(await client.embedQuery('câu hỏi kích hoạt 503 lần một')).toBeNull();
+    expect(client.isCircuitOpen()).toBe(true);
+    nowMs += 55_000;
+    expect(client.isCircuitOpen()).toBe(true);
+    nowMs += 10_000; // > 60s
+    expect(client.isCircuitOpen()).toBe(false);
+    expect(await client.embedQuery('câu hỏi kích hoạt 503 lần hai')).toBeNull();
+    expect(client.isCircuitOpen()).toBe(true);
+    nowMs += 90_000; // < 120s second backoff
+    expect(client.isCircuitOpen()).toBe(true);
+    nowMs += 35_000; // > 120s
+    nextStatus = 200;
+    expect(client.isCircuitOpen()).toBe(false);
+    expect(await client.embedQuery('câu hỏi sau khi hết backoff 503')).not.toBeNull();
+  });
+
+  it('enforces hard full-call deadline over hung key mint (F-3), sets redirect=error (F-4), trips circuit on invalid 200 body, and reports invalid endpoint cleanly', async () => {
+    const { store } = createFixture();
+    // 1. F-3: hung `ensureDesktopApiKey` is bounded by `queryTimeoutMs` and trips circuit.
+    const hungAuth = {
+      ensureDesktopApiKey: () => new Promise<string | null>(() => { /* never resolves */ }),
+    };
+    const fetchNever = vi.fn();
+    const hungClient = new NeuralEmbeddingClient(hungAuth, store, {
+      enabled: () => true,
+      queryTimeoutMs: 40,
+      fetchFn: fetchNever as unknown as typeof fetch,
+    });
+    const t0 = performance.now();
+    expect(await hungClient.embedQuery('kiểm tra timeout mint key')).toBeNull();
+    expect(performance.now() - t0).toBeLessThan(400);
+    expect(hungClient.isCircuitOpen()).toBe(true);
+    expect(fetchNever).not.toHaveBeenCalled();
+
+    // 2. F-4: fetch receives `redirect: 'error'` and redirect throw trips circuit cleanly.
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const redirectFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      seenRedirects.push(init?.redirect);
+      throw new TypeError('redirect mode is set to error');
+    });
+    const redirClient = new NeuralEmbeddingClient(
+      { getApiKey: () => 'izzi-test-key-00000000000000000000' },
+      store,
+      { enabled: () => true, fetchFn: redirectFetch as unknown as typeof fetch },
+    );
+    expect(await redirClient.embedQuery('kiểm tra chặn redirect 307')).toBeNull();
+    expect(seenRedirects).toEqual(['error']);
+    expect(redirClient.isCircuitOpen()).toBe(true);
+
+    // 3. Malformed 200 response (NaN / duplicate index) trips transient circuit to prevent re-billing.
+    const badBodyFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ data: [{ index: 0, embedding: [Number.NaN, ...new Array(31).fill(1)] }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const badClient = new NeuralEmbeddingClient(
+      { getApiKey: () => 'izzi-test-key-00000000000000000000' },
+      store,
+      { enabled: () => true, fetchFn: badBodyFetch as unknown as typeof fetch },
+    );
+    expect(await badClient.embedQuery('kiểm tra body lỗi NaN')).toBeNull();
+    expect(badClient.isCircuitOpen()).toBe(true);
+
+    // 4. Invalid endpoint reports `endpointKind: 'invalid'` and `enabled: false`.
+    const invalidClient = new NeuralEmbeddingClient(null, store, {
+      enabled: () => true,
+      endpoint: () => 'https://evil.example/v1/embeddings',
+    });
+    expect(invalidClient.getStatus()).toMatchObject({
+      enabled: false,
+      endpointKind: 'invalid',
+    });
   });
 
   it('bridges unseen-domain paraphrases end-to-end across KnowledgeStore, AgentRecallContextProvider, and memory_search while rejecting unrelated vectors', async () => {

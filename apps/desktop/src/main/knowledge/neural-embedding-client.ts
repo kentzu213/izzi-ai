@@ -77,6 +77,8 @@ export interface NeuralEmbeddingClientOptions {
   fetchFn?: typeof fetch;
   /** Injectable clock for deterministic cache/circuit-breaker tests. */
   nowFn?: () => number;
+  /** Optional query deadline override in ms (defaults to 2000ms; bounded 20..5000ms). */
+  queryTimeoutMs?: number;
 }
 
 export interface ResolvedEmbeddingEndpoint {
@@ -183,6 +185,13 @@ export class NeuralEmbeddingClient {
     }
   }
 
+  /** Stable cache namespace combining endpoint + model so switching endpoints never mixes vector spaces. */
+  getCacheNamespace(): string {
+    const resolved = this.getResolvedEndpoint();
+    if (!resolved) return '';
+    return `${resolved.kind}:${resolved.url}:${this.getActiveModel()}`;
+  }
+
   private getResolvedEndpoint(): ResolvedEmbeddingEndpoint | null {
     try {
       return resolveEmbeddingEndpoint(this.options.endpoint?.());
@@ -215,7 +224,7 @@ export class NeuralEmbeddingClient {
   getStatus(): NeuralEmbeddingStatus {
     const resolved = this.getResolvedEndpoint();
     const model = this.getActiveModel();
-    const endpointKind = resolved?.kind ?? 'izzi';
+    const endpointKind: NeuralEmbeddingStatus['endpointKind'] = resolved ? resolved.kind : 'invalid';
     const includeLocal = resolved ? this.isIncludeLocalAllowed(resolved) : false;
     const coverage = this.store.getEmbeddingCoverage(model, { includeLocal });
     return {
@@ -278,29 +287,42 @@ export class NeuralEmbeddingClient {
     if (!endpoint) return null;
     const model = this.getActiveModel();
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (endpoint.kind === 'izzi') {
-      const key = await this.resolveIzziKey(endpoint.url);
-      if (!key) return null;
-      headers.Authorization = `Bearer ${key}`;
-      Object.assign(headers, buildIzziRequestHeaders(endpoint.url));
-    }
-
+    // Enforce a hard full-call deadline covering key resolution (which may hit Supabase),
+    // fetch, and JSON parsing so a hung key mint or slow server can never stall chat turns (F-3).
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const deadlinePromise = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve('timeout');
+      }, timeoutMs);
+    });
+
+    const workPromise = (async (): Promise<{ model: string; vectors: Float32Array[] } | null> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (endpoint.kind === 'izzi') {
+        const key = await this.resolveIzziKey(endpoint.url);
+        if (!key) {
+          this.tripCircuit('transient');
+          return null;
+        }
+        headers.Authorization = `Bearer ${key}`;
+        Object.assign(headers, buildIzziRequestHeaders(endpoint.url));
+      }
+
       const res = await this.fetchFn(endpoint.url, {
         method: 'POST',
         headers,
         body: JSON.stringify({ model, input: inputs }),
+        redirect: 'error',
         signal: controller.signal,
       });
       if (!res.ok) {
         if (res.status === 401 || res.status === 402 || res.status === 403) {
           this.tripCircuit('auth');
-        } else if (res.status === 429 || res.status >= 500) {
+        } else {
           this.tripCircuit('transient');
         }
         return null;
@@ -310,35 +332,57 @@ export class NeuralEmbeddingClient {
       };
       const items = parsed?.data;
       if (!Array.isArray(items) || items.length !== inputs.length) {
+        this.tripCircuit('transient');
         return null;
       }
       const vectors = new Array<Float32Array | null>(inputs.length).fill(null);
       for (const item of items) {
-        if (!item || typeof item !== 'object') return null;
+        if (!item || typeof item !== 'object') {
+          this.tripCircuit('transient');
+          return null;
+        }
         const idx = typeof item.index === 'number' && Number.isInteger(item.index) ? item.index : -1;
-        if (idx < 0 || idx >= inputs.length || vectors[idx] !== null) return null;
+        if (idx < 0 || idx >= inputs.length || vectors[idx] !== null) {
+          this.tripCircuit('transient');
+          return null;
+        }
         const vec = l2NormalizeFloat32(item.embedding as number[]);
-        if (!vec) return null;
+        if (!vec) {
+          this.tripCircuit('transient');
+          return null;
+        }
         vectors[idx] = vec;
       }
-      if (vectors.some((v) => v === null)) return null;
+      if (vectors.some((v) => v === null)) {
+        this.tripCircuit('transient');
+        return null;
+      }
       this.recordSuccess();
       return { model, vectors: vectors as Float32Array[] };
-    } catch {
+    })().catch(() => {
       this.tripCircuit('transient');
       return null;
+    });
+
+    try {
+      const outcome = await Promise.race([workPromise, deadlinePromise]);
+      if (outcome === 'timeout') {
+        this.tripCircuit('transient');
+        return null;
+      }
+      return outcome;
     } finally {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
   /**
-   * Embed a single search/briefing query (with LRU cache, fail-closed secret gate, and
-   * 2s bounded timeout). Returns `null` cleanly whenever disabled, offline, secret-bearing,
-   * or circuit-open so callers seamlessly fall back to Tier A `local-concept-v4`.
+   * Embed a single search/briefing query (with LRU cache checked BEFORE circuit state,
+   * fail-closed secret gate, and hard 2s full-call deadline). Returns `null` cleanly whenever
+   * disabled, offline, secret-bearing, or circuit-open so callers fall back to Tier A.
    */
   async embedQuery(rawQuery: string): Promise<NeuralQueryVector | null> {
-    if (!this.isEnabled() || this.isCircuitOpen()) return null;
+    if (!this.isEnabled()) return null;
     const trimmed = String(rawQuery ?? '').trim();
     if (trimmed.length < 2) return null;
 
@@ -355,14 +399,20 @@ export class NeuralEmbeddingClient {
     const now = this.nowFn();
     const cached = this.queryCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      // Refresh LRU recency.
+      // Refresh LRU recency — still usable even while circuit is open!
       this.queryCache.delete(cacheKey);
       this.queryCache.set(cacheKey, cached);
       return { model, vector: cached.vector, minCosine: MIN_NEURAL_COSINE };
     }
     if (cached) this.queryCache.delete(cacheKey);
 
-    const res = await this.requestEmbeddings([redacted], QUERY_TIMEOUT_MS);
+    if (this.isCircuitOpen()) return null;
+
+    const queryTimeout =
+      typeof this.options.queryTimeoutMs === 'number' && Number.isFinite(this.options.queryTimeoutMs)
+        ? Math.max(20, Math.min(5_000, Math.trunc(this.options.queryTimeoutMs)))
+        : QUERY_TIMEOUT_MS;
+    const res = await this.requestEmbeddings([redacted], queryTimeout);
     if (!res || res.vectors.length !== 1) return null;
 
     const vector = res.vectors[0];
