@@ -11,7 +11,7 @@
  * Collapsed by default so it never covers the graph. All state logic lives in
  * `lib/live-profile-view` so it can be tested without a DOM.
  */
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import '../styles/live-profile-panel.css';
 import {
   describeLiveProfile,
@@ -21,9 +21,31 @@ import {
 
 type Notice = { readonly tone: 'normal' | 'warning'; readonly message: string } | null;
 
-export function LiveProfilePanel(): React.ReactElement | null {
+export interface LiveProfilePanelProps {
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  hideLauncher?: boolean;
+  anchor?: 'top' | 'bottom';
+}
+
+export function LiveProfilePanel({
+  open: controlledOpen,
+  onOpenChange,
+  hideLauncher = false,
+  anchor = 'bottom',
+}: LiveProfilePanelProps = {}): React.ReactElement | null {
   const api = window.electronAPI?.liveProfile;
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) {
+        setUncontrolledOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
   const [view, setView] = useState<LiveProfileViewModel | null>(null);
   const [filePath, setFilePath] = useState('');
   const [draft, setDraft] = useState('');
@@ -65,11 +87,18 @@ export function LiveProfilePanel(): React.ReactElement | null {
     }
   }, [api, draft, filePath]);
 
+  useEffect(() => {
+    if (open) {
+      void load();
+    }
+  }, [open, load]);
+
   // Feature-detect: an older main process has no liveProfile channels, and a
   // dead button is worse than no button.
   if (!api) return null;
 
   if (!open) {
+    if (hideLauncher) return null;
     return (
       <button
         type="button"
@@ -86,7 +115,7 @@ export function LiveProfilePanel(): React.ReactElement | null {
   }
 
   return (
-    <section className="lp-panel" aria-label="Live.md">
+    <section className={`lp-panel${anchor === 'top' ? ' lp-panel--top' : ''}`} aria-label="Live.md">
       <header className="lp-panel__head">
         <div>
           <h2 className="lp-panel__title">{view?.headline ?? 'Live.md'}</h2>

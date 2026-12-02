@@ -48,6 +48,12 @@
   box-shadow: 0 12px 32px rgb(0 0 0 / 45%);
 }
 
+.lp-panel--top {
+  top: 10px;
+  bottom: auto;
+  max-height: min(560px, calc(100% - 20px));
+}
+
 .lp-panel__head {
   display: flex;
   align-items: flex-start;

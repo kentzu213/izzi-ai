@@ -2058,6 +2058,49 @@
   font-size: var(--v2-text-meta-size);
 }
 
+.izzi-v2 .v2-mygraph__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.izzi-v2 .v2-mygraph__vault-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-color: rgba(139, 92, 246, 0.45) !important;
+  background: rgba(139, 92, 246, 0.14) !important;
+  color: #e9e4ff !important;
+  -webkit-text-fill-color: currentColor !important;
+}
+
+.izzi-v2 .v2-mygraph__vault-btn:hover,
+.izzi-v2 .v2-mygraph__vault-btn.is-active,
+.izzi-v2 .v2-mygraph__header-btn.is-active {
+  border-color: rgba(167, 139, 250, 0.78) !important;
+  background: rgba(139, 92, 246, 0.28) !important;
+  color: #ffffff !important;
+  -webkit-text-fill-color: currentColor !important;
+}
+
+.izzi-v2 .v2-mygraph__vault-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #8b5cf6;
+  color: #ffffff !important;
+  -webkit-text-fill-color: currentColor !important;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
 .izzi-v2 .v2-mygraph__error {
   margin: 0;
   color: var(--v2-danger) !important;

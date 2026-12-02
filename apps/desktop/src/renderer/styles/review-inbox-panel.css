@@ -62,6 +62,12 @@
   box-shadow: 0 16px 40px rgb(0 0 0 / 50%);
 }
 
+.ri-panel--top {
+  top: 10px;
+  bottom: auto;
+  max-height: min(620px, calc(100% - 20px));
+}
+
 .ri-head {
   display: flex;
   align-items: flex-start;

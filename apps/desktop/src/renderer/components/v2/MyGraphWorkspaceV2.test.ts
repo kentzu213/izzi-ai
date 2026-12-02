@@ -73,6 +73,14 @@ describe('MyGraphWorkspaceV2', () => {
   it('has no tab strip when no CRM panel is given', () => {
     expect(render()).not.toContain('role="tablist"');
   });
+
+  it('renders optional headerActions beside the web button without breaking pure layout', () => {
+    const html = render({
+      headerActions: createElement('button', { type: 'button', 'data-testid': 'izzi-vault-btn' }, 'Izzi Vault'),
+    });
+    expect(html).toContain('data-testid="izzi-vault-btn"');
+    expect(html.indexOf('Izzi Vault')).toBeLessThan(html.indexOf('Mở trên web ↗'));
+  });
 });
 
 describe('MyGraphWorkspaceV2 with the CRM tab (Care CRM S2)', () => {

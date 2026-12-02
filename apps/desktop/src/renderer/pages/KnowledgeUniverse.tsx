@@ -55,7 +55,12 @@ export default function MyGraphPage({ v2 = false }: { v2?: boolean } = {}) {
   const [openWebError, setOpenWebError] = useState<string | undefined>();
   const [openWebGuard] = useState(createOpenWebGuard);
   const [graphViewKey, setGraphViewKey] = useState(0);
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [liveOpen, setLiveOpen] = useState(false);
+  const [vaultPendingCount, setVaultPendingCount] = useState(0);
   const api = useMemo(() => createMyGraphWithCrmApi(baseApi), []);
+  const hasVaultSurface = Boolean(window.electronAPI?.vault || window.electronAPI?.knowledge);
+  const hasLiveProfile = Boolean(window.electronAPI?.liveProfile);
 
   useEffect(() => {
     openWebGuard.setMounted(true);
@@ -114,10 +119,62 @@ export default function MyGraphPage({ v2 = false }: { v2?: boolean } = {}) {
     return (
       <MyGraphWorkspaceV2
         graph={<MyGraphView key={graphViewKey} api={api} navigate={navigate} detached={false} />}
+        headerActions={
+          <>
+            {hasVaultSurface && (
+              <button
+                type="button"
+                className={`v2-button v2-button--ghost v2-mygraph__vault-btn${vaultOpen ? " is-active" : ""}`}
+                aria-expanded={vaultOpen}
+                onClick={() => {
+                  setVaultOpen((prev) => {
+                    const next = !prev;
+                    if (next) setLiveOpen(false);
+                    return next;
+                  });
+                }}
+                title="Mở Izzi Vault (~/IzziVault), đồng bộ Cloud, nhập Obsidian/Codex & Hộp duyệt"
+              >
+                <span>Izzi Vault</span>
+                {vaultPendingCount > 0 && (
+                  <span className="v2-mygraph__vault-badge">{vaultPendingCount}</span>
+                )}
+              </button>
+            )}
+            {hasLiveProfile && (
+              <button
+                type="button"
+                className={`v2-button v2-button--ghost v2-mygraph__header-btn${liveOpen ? " is-active" : ""}`}
+                aria-expanded={liveOpen}
+                onClick={() => {
+                  setLiveOpen((prev) => {
+                    const next = !prev;
+                    if (next) setVaultOpen(false);
+                    return next;
+                  });
+                }}
+                title="Live.md — hồ sơ ký ức cục bộ chỉ lưu trên máy này"
+              >
+                Live.md
+              </button>
+            )}
+          </>
+        }
         aside={
           <>
-            <LiveProfilePanel />
-            <ReviewInboxPanel />
+            <LiveProfilePanel
+              open={liveOpen}
+              onOpenChange={setLiveOpen}
+              hideLauncher
+              anchor="top"
+            />
+            <ReviewInboxPanel
+              open={vaultOpen}
+              onOpenChange={setVaultOpen}
+              hideLauncher
+              anchor="top"
+              onPendingCountChange={setVaultPendingCount}
+            />
           </>
         }
         onOpenWeb={() => void openMyGraphWeb()}

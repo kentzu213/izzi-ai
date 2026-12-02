@@ -23,13 +23,39 @@ type TabKey = 'inbox' | 'search' | 'capture';
 export interface ReviewInboxPanelProps {
   /** When true, renders expanded inline without the floating launcher button (used in Mini-Window). */
   embedded?: boolean;
+  /** Controlled open state (used when launched from the V2 MyGraph header). */
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  /** Hide the legacy bottom-right floating launcher button when hosted in the V2 header. */
+  hideLauncher?: boolean;
+  /** Anchor drawer to top-right (under V2 header) or bottom-right (legacy). */
+  anchor?: 'top' | 'bottom';
+  /** Report live pending candidate count to host header badges. */
+  onPendingCountChange?: (count: number) => void;
 }
 
-export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): React.ReactElement | null {
+export function ReviewInboxPanel({
+  embedded = false,
+  open: controlledOpen,
+  onOpenChange,
+  hideLauncher = false,
+  anchor = 'bottom',
+  onPendingCountChange,
+}: ReviewInboxPanelProps): React.ReactElement | null {
   const knowledgeApi = window.electronAPI?.knowledge;
   const vaultApi = window.electronAPI?.vault;
 
-  const [open, setOpen] = useState(embedded);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(embedded);
+  const open = embedded ? true : (controlledOpen ?? uncontrolledOpen);
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) {
+        setUncontrolledOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
   const [tab, setTab] = useState<TabKey>('inbox');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; warn?: boolean } | null>(null);
@@ -96,9 +122,13 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
     return () => window.clearTimeout(timer);
   }, [open, tab, query, vaultApi]);
 
-  if (!knowledgeApi && !vaultApi) return null;
-
   const pendingCount = stats?.candidate ?? status?.pendingCandidates ?? candidates.length;
+
+  useEffect(() => {
+    onPendingCountChange?.(pendingCount);
+  }, [onPendingCountChange, pendingCount]);
+
+  if (!knowledgeApi && !vaultApi) return null;
 
   async function handleSync() {
     if (!vaultApi?.sync) return;
@@ -110,9 +140,9 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
       await refresh();
       if (next.lastError) {
         setNotice({ text: `Đồng bộ gặp lỗi: ${next.lastError}`, warn: true });
-      } else if (next.conflicts.length > 0 || next.blockedSecrets.length > 0) {
+      } else if ((next.conflicts?.length ?? 0) > 0 || (next.blockedSecrets?.length ?? 0) > 0) {
         setNotice({
-          text: `Đã đồng bộ (${next.localNodes} nodes). Xung đột: ${next.conflicts.length}, chặn bí mật: ${next.blockedSecrets.length}.`,
+          text: `Đã đồng bộ (${next.localNodes} nodes). Xung đột: ${next.conflicts?.length ?? 0}, chặn bí mật: ${next.blockedSecrets?.length ?? 0}.`,
           warn: true,
         });
       } else {
@@ -233,6 +263,7 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
   }
 
   if (!open && !embedded) {
+    if (hideLauncher) return null;
     return (
       <button
         type="button"
@@ -241,9 +272,9 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
           setOpen(true);
           void refresh();
         }}
-        title="Local Vault (Obsidian) & Hộp duyệt tri thức MyGraph"
+        title="Izzi Vault (Obsidian) & Hộp duyệt tri thức MyGraph"
       >
-        <span>Vault &amp; Lọc</span>
+        <span>Izzi Vault</span>
         {pendingCount > 0 && <span className="ri-badge">{pendingCount}</span>}
       </button>
     );
@@ -251,13 +282,13 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
 
   return (
     <section
-      className={embedded ? '' : 'ri-panel'}
+      className={embedded ? '' : `ri-panel${anchor === 'top' ? ' ri-panel--top' : ''}`}
       style={embedded ? { display: 'flex', flexDirection: 'column', gap: 10, padding: 14, color: '#e6e8ee' } : undefined}
-      aria-label="Local Vault và Hộp duyệt tri thức"
+      aria-label="Izzi Vault và Hộp duyệt tri thức"
     >
       <header className="ri-head">
         <div>
-          <h2 className="ri-title">Local Vault &amp; Bộ lọc chuẩn Obsidian</h2>
+          <h2 className="ri-title">Izzi Vault &amp; Bộ lọc chuẩn Obsidian</h2>
           <p className="ri-sub">
             {status?.vaultDir || '~/IzziVault'} · {status?.localNodes ?? 0} nodes ·{' '}
             {stats?.active ?? 0} active ({stats?.shareable ?? 0} cloud)
@@ -294,7 +325,7 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
         </p>
       )}
 
-      {status && status.conflicts.length > 0 && (
+      {status && Array.isArray(status.conflicts) && status.conflicts.length > 0 && (
         <p className="ri-notice ri-notice--warn">
           Có {status.conflicts.length} file xung đột (.conflict-*.md) đã được giữ bản sao an toàn trong thư mục Vault.
         </p>
@@ -341,9 +372,11 @@ export function ReviewInboxPanel({ embedded = false }: ReviewInboxPanelProps): R
               <article key={rec.id} className="ri-card">
                 <div className="ri-card__meta">
                   <span>{rec.kind}</span>
-                  <span>scope: {rec.scope}</span>
-                  <span>topic: {rec.topicKey}</span>
-                  <span>tin cậy: {Math.round(rec.confidence * 100)}%</span>
+                  {rec.scope && <span>scope: {rec.scope}</span>}
+                  {rec.topicKey && <span>topic: {rec.topicKey}</span>}
+                  {typeof rec.confidence === 'number' && Number.isFinite(rec.confidence) && (
+                    <span>tin cậy: {Math.round(rec.confidence * 100)}%</span>
+                  )}
                 </div>
                 <h3 className="ri-card__title">{rec.title}</h3>
                 <p className="ri-card__body">{rec.summary}</p>

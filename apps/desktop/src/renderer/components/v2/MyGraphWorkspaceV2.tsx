@@ -11,6 +11,8 @@ export interface MyGraphWorkspaceV2Props {
    * unchanged; CRM mounts the first time it is opened and stays mounted, paused while hidden.
    */
   crm?: ReactNode;
+  /** Optional header action controls (e.g. Izzi Vault, Live.md) rendered beside "Mở trên web ↗". */
+  headerActions?: ReactNode;
   onOpenWeb: () => void;
   /** Shown when the last "open on web" attempt failed. */
   openWebError?: string;
@@ -76,7 +78,7 @@ const TABS: ReadonlyArray<{ id: MyGraphTab; label: string }> = [
  * The graph keeps its own `.graphview-scope` token island, so the V2 CSS
  * never targets that class.
  */
-export function MyGraphWorkspaceV2({ graph, aside, crm, onOpenWeb, openWebError }: MyGraphWorkspaceV2Props) {
+export function MyGraphWorkspaceV2({ graph, aside, crm, headerActions, onOpenWeb, openWebError }: MyGraphWorkspaceV2Props) {
   const [tabs, setTabs] = useState<MyGraphTabsState>({ tab: 'memory', crmOpened: false });
   const { tab } = tabs;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -113,9 +115,12 @@ export function MyGraphWorkspaceV2({ graph, aside, crm, onOpenWeb, openWebError 
           <h1 id="v2-mygraph-title" className="v2-surface__title">MyGraph</h1>
           <p className="v2-mygraph__lead">Bản đồ tri thức của bạn, đồng bộ với tài khoản izziapi.com.</p>
         </div>
-        <button type="button" className="v2-button v2-button--ghost" onClick={onOpenWeb}>
-          Mở trên web ↗
-        </button>
+        <div className="v2-mygraph__actions">
+          {headerActions}
+          <button type="button" className="v2-button v2-button--ghost" onClick={onOpenWeb}>
+            Mở trên web ↗
+          </button>
+        </div>
       </header>
       {openWebError && <p className="v2-mygraph__error" role="alert">{openWebError}</p>}
       {crm === undefined ? stage : (
