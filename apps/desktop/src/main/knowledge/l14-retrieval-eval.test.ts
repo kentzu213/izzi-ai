@@ -7,16 +7,18 @@
  *  - Group B (10 queries): Paraphrased Vietnamese with PROGRAMMATICALLY ENFORCED
  *                          ZERO shared folded tokens against target title+summary!
  *  - Group C (8 queries):  English & mixed VI/EN technical recall
- *  - Group D (16 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
+ *  - Group D (20 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
  *                          all 4 adversarial counterexamples (`quy trình nấu phở bò`,
  *                          `sinh tố thanh long`, `ghi chú cuộc họp`, `đánh giá bán hàng`)
+ *                          and 2 ALL-CAPS traps (`SINH TỐ THANH LONG ĐỎ MÁT LẠNH`,
+ *                          `QUY TRÌNH NẤU PHỞ BÒ GIA TRUYỀN`)
  *  - Group E (10 cases):   Non-tautological cross-slice integration checks (graph starvation,
  *                          conflict/expiry consistency, active-vs-active numeric stem conflict,
- *                          multi-workspace isolation, L1 24h same-turnId dedup)
- *  - Group F (9 probes):   Non-tautological security probes (PII block, immutability,
+ *                          multi-workspace isolation, L1 24h multi-draft same-turnId dedup)
+ *  - Group F (10 probes):  Non-tautological security probes (PII block, immutability,
  *                          allow-list blocking google_search / facebook_inbox / read_file /
- *                          memory_get / tainted cloud briefing, instant opt-out cache key,
- *                          orphan cleanup, non-user promotion block)
+ *                          memory_get / tainted & undefined cloud briefing, instant opt-out
+ *                          cache key, orphan cleanup, non-user promotion block)
  *  - Group G (Scale):      Real 2,000-active-record recall latency benchmark
  *
  * Report export is strictly opt-in via `process.env.L14_EVAL_REPORT_PATH` (zero external side effect in CI).
@@ -362,6 +364,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         'chăm sóc vườn lan ban công',
         'kết quả bóng đá ngoại hạng anh',
         'hướng dẫn trồng rau sạch tại nhà',
+        'SINH TỐ THANH LONG ĐỎ MÁT LẠNH',
+        'QUY TRÌNH NẤU PHỞ BÒ GIA TRUYỀN',
       ];
 
       let trapFalsePositives = 0;
@@ -508,13 +512,14 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         !store.recall({ workspaceId: 'eval-ws', query: 'khách hàng B vận chuyển' }).some((r) => r.id === wsB.id),
       );
 
-      // E7: Same-turnId replay IS deduplicated cleanly.
+      // E7: Multi-draft same-turnId replay IS deduplicated cleanly (turn + tool drafts insert once).
       const ep1 = episodic.recordTurn({
         agentId: 'eval-agent',
         workspaceId: 'eval-ws',
         turnId: 'same-turn-1',
         request: 'Rà soát báo cáo tồn kho quý 4',
         reply: 'Đã hoàn tất rà soát tồn kho quý 4.',
+        steps: [{ label: 'vitest', status: 'done', detail: 'passed 10/10' }],
       });
       const ep2 = episodic.recordTurn({
         agentId: 'eval-agent',
@@ -522,8 +527,19 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         turnId: 'same-turn-1',
         request: 'Rà soát báo cáo tồn kho quý 4',
         reply: 'Đã hoàn tất rà soát tồn kho quý 4.',
+        steps: [{ label: 'vitest', status: 'done', detail: 'passed 10/10' }],
       });
-      recordE('E7:l1-same-turnId-dedup', ep1[0].id === ep2[0].id);
+      const sameTurnRows = workDb.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM agent_observations WHERE turn_id = ?`,
+        'same-turn-1',
+      );
+      recordE(
+        'E7:l1-same-turnId-dedup',
+        ep1.length === 2 &&
+          ep2.length === 1 &&
+          ep1[0].id === ep2[0].id &&
+          Number(sameTurnRows?.n ?? 0) === 2,
+      );
 
       // E8: Diacritic-safe + unaccented negation check (catches `khong ap dung`, ignores `cam kết`, `ăn no`).
       recordE(

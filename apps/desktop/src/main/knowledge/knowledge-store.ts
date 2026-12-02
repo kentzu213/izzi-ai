@@ -415,11 +415,11 @@ function normalizedConflictStem(title: string): string {
  * `etag`, `fts5`, `vitest`) while rejecting ordinary unaccented Vietnamese syllables
  * like `thanh`, `trong`, `nhanh`, `quang`.
  */
-function isTechnicalAnchor(rawToken: string): boolean {
+function isTechnicalAnchor(rawToken: string, ignoreAllCaps = false): boolean {
   if (!/^[a-z0-9_-]+$/i.test(rawToken)) return false;
   if (rawToken.length < 3) return false;
   if (/\d|[_-]/.test(rawToken)) return true;
-  if (rawToken.length >= 3 && rawToken === rawToken.toUpperCase()) return true;
+  if (!ignoreAllCaps && rawToken.length >= 3 && rawToken === rawToken.toUpperCase()) return true;
   if (/[a-z][A-Z]/.test(rawToken)) return true;
   const lower = rawToken.toLowerCase();
   // Non-Vietnamese letters or English/technical consonant clusters.
@@ -1624,8 +1624,11 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     if (activeQueryTokens.length === 0) return 0;
 
-    // Preserve original casing from `rawQuery` so ALL-CAPS acronyms (`ROAS`, `ETag`, `JWT`)
-    // are recognized by `isTechnicalAnchor` before lowercasing.
+    // Preserve original casing from `rawQuery` so ALL-CAPS acronyms (`ROAS`, `JWT`, `LRU`)
+    // are recognized by `isTechnicalAnchor` before lowercasing. Ignore the ALL-CAPS shortcut
+    // when the entire query is typed in CAPS LOCK so Vietnamese syllables like `THANH` or `QUY`
+    // cannot bypass the multi-word coverage gate.
+    const isAllCapsQuery = /[a-z]/i.test(rawQuery) && rawQuery === rawQuery.toUpperCase();
     const rawCaseByLower = new Map<string, string>();
     for (const tok of rawQuery.normalize('NFC').match(/[\p{L}\p{N}_-]+/gu) ?? []) {
       rawCaseByLower.set(tok.toLowerCase(), tok);
@@ -1642,14 +1645,16 @@ export class KnowledgeStore implements SessionCandidateHook {
       const inSummary = summaryTokens.has(t);
       if (inTitle || inTopic || inSummary) {
         matchedCount += 1;
-        if (!LOW_SIGNAL_VI_TOKENS.has(t) && !LOW_SIGNAL_VI_TOKENS.has(ft)) contentMatchedCount += 1;
+        // `LOW_SIGNAL_VI_TOKENS` holds both NFC accented and folded unaccented forms; check `t`
+        // directly so accented content words like `hương`, `mới`, `thẻ`, `tải` are not downgraded.
+        if (!LOW_SIGNAL_VI_TOKENS.has(t)) contentMatchedCount += 1;
         if (inTitle) raw += 2.5;
         if (inTopic) raw += 2.0;
         if (inSummary) raw += 1.0;
         // True technical/ASCII anchor (digits, ALL-CAPS acronym, camelCase, or non-Vietnamese cluster)
         // — never ordinary Vietnamese syllables like `thanh`, `trong`, `nhanh`.
         const originalCase = rawCaseByLower.get(t) ?? t;
-        if ((inTitle || inTopic) && isTechnicalAnchor(originalCase)) {
+        if ((inTitle || inTopic) && isTechnicalAnchor(originalCase, isAllCapsQuery)) {
           hasStrongSingleAnchor = true;
         }
       }

@@ -394,7 +394,7 @@ export class AgentRecallContextProvider {
       graphHints.length > 0 ||
       provisionalRecords.length > 0 ||
       pinnedMemories.length > 0 ||
-      (cloudRecall?.status === 'ok' &&
+      (cloudRecall !== null &&
         (cloudRecall.insights.length > 0 ||
           cloudRecall.procedures.length > 0 ||
           cloudRecall.sessions.length > 0));
