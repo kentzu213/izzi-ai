@@ -35,15 +35,16 @@ describe('CustomerAdsHubPanel', () => {
     expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
     expect(html).toContain('Chỉ đọc');
     expect(html).toContain('Tất cả kênh');
-    expect(html).toContain('Hôm nay &amp; AI');
-    expect(html).toContain('Chiến dịch &amp; Page');
+    expect(html).toContain('Tổng quan &amp; AI');
+    expect(html).toContain('Chiến dịch &amp; Chi tiết');
     expect(html).toContain('Mục tiêu 15% &amp; Lịch');
     expect(html).toContain('Facebook Ads');
     expect(html).toContain('Google &amp; YouTube Ads');
     expect(html).toContain('TikTok Ads');
     expect(html).toContain('Kết nối Facebook Ads');
     expect(html).toContain('Tất cả TKQC');
-    expect(html).toContain('Tất cả Page');
+    // Page dropdown is scoped strictly to Facebook Ads drill-down, not All Channels
+    expect(html).not.toContain('Tất cả Page');
     expect(html).not.toContain('—');
   });
 
@@ -147,10 +148,89 @@ describe('CustomerAdsHubPanel', () => {
           costPerPhoneLead: null,
         },
       ],
-      accounts: [],
-      pages: [],
-      campaigns: [],
-      daily: [],
+      accounts: [
+        {
+          id: 'act_11111',
+          accountId: '11111',
+          provider: 'facebook_ads' as const,
+          name: 'TKQC Xưởng Đồng',
+          accountStatus: 1,
+          currency: 'VND',
+          amountSpent: 6_419_231,
+          timezoneName: 'Asia/Ho_Chi_Minh',
+          businessName: 'Đại Long',
+          enabled: true,
+          defaultPageId: '100001',
+        },
+        {
+          id: 'act_22222',
+          accountId: '22222',
+          provider: 'facebook_ads' as const,
+          name: 'TKQC Đang Tắt',
+          accountStatus: 2,
+          currency: 'VND',
+          amountSpent: 0,
+          timezoneName: 'Asia/Ho_Chi_Minh',
+          businessName: 'Đại Long',
+          enabled: false,
+          defaultPageId: null,
+        },
+      ],
+      pages: [
+        {
+          pageId: '100001',
+          pageName: 'Đồ Thờ Hồng Hưng',
+          spend: 6_419_231,
+          impressions: 44_569,
+          clicks: 1_012,
+          messagingConversations: 139,
+          costPerMessagingConversation: 46_182,
+          crmPhoneLeads: 31,
+          costPerPhoneLead: 207_072,
+          phoneCaptureRate: 22.3,
+          crmDeposits: 0,
+          costPerDeposit: null,
+          campaignsCount: 1,
+        },
+      ],
+      campaigns: [
+        {
+          id: '120201',
+          adAccountId: 'act_11111',
+          adAccountName: 'TKQC Xưởng Đồng',
+          provider: 'facebook_ads' as const,
+          name: 'TN Đồng ĐL 9/11',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'OUTCOME_ENGAGEMENT',
+          dailyBudget: 1_000_000,
+          lifetimeBudget: null,
+          pageId: '100001',
+          pageName: 'Đồ Thờ Hồng Hưng',
+          spend: 6_419_231,
+          impressions: 44_569,
+          clicks: 1_012,
+          reach: 25_000,
+          ctr: 2.27,
+          cpc: 6_343,
+          cpm: 143_984,
+          frequency: 1.78,
+          messagingConversations: 139,
+          costPerMessagingConversation: 46_182,
+          health: 'good' as const,
+          healthReasons: [],
+        },
+      ],
+      daily: [
+        {
+          date: '2026-12-01',
+          spend: 917_033,
+          impressions: 6_367,
+          clicks: 145,
+          messagingConversations: 20,
+          crmPhoneLeads: 5,
+        },
+      ],
     };
 
     const allAiHtml = renderToStaticMarkup(
@@ -179,14 +259,28 @@ describe('CustomerAdsHubPanel', () => {
         onClearAnalysis: () => undefined,
       }),
     );
-    expect(allAiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
-    expect(allAiHtml).toContain('22.3%');
-    expect(allAiHtml).toContain('Mục tiêu KPI (Mốc MKT 15%)');
+    expect(allAiHtml).toContain('Tổng chi tiêu Ads');
+    expect(allAiHtml).toContain('SĐT CRM đối soát');
+    expect(allAiHtml).toContain('Phân phối đa kênh');
+    expect(allAiHtml).toContain('Xu hướng Chi tiêu &amp; SĐT toàn bộ quảng cáo');
+    expect(allAiHtml).toContain('AI tối ưu ngân sách 15%');
     expect(allAiHtml).toContain('150.000');
     expect(allAiHtml).toContain('42.794.873');
     expect(allAiHtml).toContain('Ma trận so sánh đa kênh');
+    expect(allAiHtml).toContain('AI kênh');
+    // Enabled accounts & spending campaigns count excludes disabled act_22222
+    expect(allAiHtml).toContain('1 TKQC bật · 1 CD có chi');
+    // Matrix Facebook row must stay consistent with attributed leads (31 SĐT + 90 chưa gắn), never conflicting 121 SĐT
+    expect(allAiHtml).toContain('31 SĐT');
+    expect(allAiHtml).toContain('+90 chưa gắn');
+    expect(allAiHtml).toContain('207.072');
+    expect(allAiHtml).toContain('AI đọc biến động');
+    expect(allAiHtml).toContain('Top chiến dịch đa kênh');
+    expect(allAiHtml).toContain('TN Đồng ĐL 9/11');
+    expect(allAiHtml).toContain('Tối ưu AI');
     expect(allAiHtml).toContain('Google &amp; YouTube Ads');
     expect(allAiHtml).toContain('TikTok Ads');
+    expect(allAiHtml).toContain('Trung tâm Can thiệp AI');
     expect(allAiHtml).not.toContain('—');
 
     const fbAiHtml = renderToStaticMarkup(
@@ -216,7 +310,8 @@ describe('CustomerAdsHubPanel', () => {
       }),
     );
     expect(fbAiHtml).not.toContain('Ma trận so sánh đa kênh');
-    expect(fbAiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính)');
+    expect(fbAiHtml).toContain('Tỷ lệ ra SĐT (Chỉ số chính Facebook Ads)');
+    expect(fbAiHtml).toContain('22.3%');
     expect(fbAiHtml).not.toContain('—');
 
     const goalsHtml = renderToStaticMarkup(

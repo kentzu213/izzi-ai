@@ -39,6 +39,7 @@ import {
   TrendUpIcon,
 } from '../components/AppIcons';
 import { AdsAiCommandView } from './AdsAiCommandView';
+import { AdsDailyTrendChart } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
@@ -282,217 +283,6 @@ function mergePageOptions(prev: PageOption[], incoming: PageOption[]): PageOptio
 
 function isSpendingCampaign(campaign: UnifiedAdCampaign): boolean {
   return campaign.spend > 0 || campaign.messagingConversations > 0 || campaign.impressions > 0;
-}
-
-function DualAxisDailyChart({
-  daily,
-  currency,
-}: {
-  daily: AdsOverviewPayload['daily'];
-  currency: string;
-}) {
-  const [showSpend, setShowSpend] = useState(true);
-  const [showLeads, setShowLeads] = useState(true);
-  const [showMessages, setShowMessages] = useState(false);
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
-
-  const visiblePoint = useMemo(() => {
-    if (daily.length === 0) return null;
-    if (activeIndex !== null && daily[activeIndex]) return daily[activeIndex];
-    return daily[daily.length - 1];
-  }, [activeIndex, daily]);
-
-  const maxSpend = Math.max(1, ...daily.map((d) => d.spend));
-  const maxRight = Math.max(
-    1,
-    ...daily.map((d) => Math.max(showLeads ? d.crmPhoneLeads : 0, showMessages ? d.messagingConversations : 0)),
-  );
-
-  const chartWidth = 680;
-  const chartHeight = 210;
-  const padLeft = 48;
-  const padRight = 38;
-  const padTop = 14;
-  const padBottom = 26;
-  const plotW = chartWidth - padLeft - padRight;
-  const plotH = chartHeight - padTop - padBottom;
-  const groupW = daily.length > 0 ? plotW / daily.length : plotW;
-  const gridSteps = [0, 0.25, 0.5, 0.75, 1];
-  const visibleCostPerLead =
-    visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
-      ? visiblePoint.spend / visiblePoint.crmPhoneLeads
-      : null;
-
-  return (
-    <section className="v2-ads__panel v2-ads__chart-panel" aria-label="Biểu đồ chi tiêu và SĐT theo ngày">
-      <div className="v2-ads__panel-head">
-        <div>
-          <h3 className="v2-ads__panel-title">Xu hướng Chi tiêu &amp; SĐT CRM theo ngày</h3>
-          {visiblePoint && (
-            <p className="v2-ads__chart-readout">
-              <strong>{visiblePoint.date.slice(5)}</strong>
-              <span>Chi tiêu: {formatAdsCurrency(visiblePoint.spend, currency)}</span>
-              <span>SĐT CRM: {visiblePoint.crmPhoneLeads}</span>
-              <span>Tin nhắn: {visiblePoint.messagingConversations}</span>
-              {visibleCostPerLead !== null && (
-                <span>Giá/SĐT: {formatAdsMetricCost(visibleCostPerLead, currency)}</span>
-              )}
-            </p>
-          )}
-        </div>
-        <div className="v2-ads__series-toggles" role="group" aria-label="Loại số liệu trên biểu đồ">
-          <button
-            type="button"
-            className={`v2-ads__series-pill${showSpend ? ' is-active' : ''}`}
-            aria-pressed={showSpend}
-            onClick={() => setShowSpend((v) => !v)}
-          >
-            <i className="v2-ads__swatch v2-ads__swatch--spend" />
-            Chi tiêu
-          </button>
-          <button
-            type="button"
-            className={`v2-ads__series-pill${showLeads ? ' is-active' : ''}`}
-            aria-pressed={showLeads}
-            onClick={() => setShowLeads((v) => !v)}
-          >
-            <i className="v2-ads__swatch v2-ads__swatch--leads" />
-            SĐT CRM
-          </button>
-          <button
-            type="button"
-            className={`v2-ads__series-pill${showMessages ? ' is-active' : ''}`}
-            aria-pressed={showMessages}
-            onClick={() => setShowMessages((v) => !v)}
-          >
-            <i className="v2-ads__swatch v2-ads__swatch--msgs" />
-            Tin nhắn
-          </button>
-        </div>
-      </div>
-
-      {daily.length === 0 ? (
-        <div className="v2-ads__empty-inline">Chưa có dữ liệu theo ngày trong khoảng thời gian đã chọn.</div>
-      ) : (
-        <div className="v2-ads__chart-wrap">
-          <svg
-            className="v2-ads__chart-svg"
-            viewBox={`0 0 ${chartWidth} ${chartHeight}`}
-            role="img"
-            aria-label="Biểu đồ cột đôi Chi tiêu Ads và SĐT thật CRM theo ngày"
-          >
-            {gridSteps.map((ratio) => {
-              const y = padTop + plotH * (1 - ratio);
-              const leftLabel = formatCompactCurrency(maxSpend * ratio, currency);
-              const rightLabel = Math.round(maxRight * ratio).toString();
-              return (
-                <g key={ratio}>
-                  <line
-                    x1={padLeft}
-                    y1={y}
-                    x2={chartWidth - padRight}
-                    y2={y}
-                    className="v2-ads__gridline"
-                  />
-                  {ratio > 0 && (
-                    <>
-                      <text x={padLeft - 6} y={y + 3} textAnchor="end" className="v2-ads__axis-label">
-                        {leftLabel}
-                      </text>
-                      <text x={chartWidth - padRight + 6} y={y + 3} textAnchor="start" className="v2-ads__axis-label">
-                        {rightLabel}
-                      </text>
-                    </>
-                  )}
-                </g>
-              );
-            })}
-
-            {daily.map((pt, idx) => {
-              const cx = padLeft + groupW * idx + groupW / 2;
-              const isSelected = activeIndex === idx;
-              const barCount = (showSpend ? 1 : 0) + (showLeads ? 1 : 0) + (showMessages ? 1 : 0);
-              const barW = Math.min(18, Math.max(6, Math.floor((groupW * 0.62) / Math.max(1, barCount))));
-              const gap = 3;
-              const totalBarsW = barCount * barW + Math.max(0, barCount - 1) * gap;
-              let cursorX = cx - totalBarsW / 2;
-
-              const spendH = showSpend ? Math.max(pt.spend > 0 ? 3 : 0, (pt.spend / maxSpend) * plotH) : 0;
-              const spendX = cursorX;
-              if (showSpend) cursorX += barW + gap;
-
-              const msgH = showMessages ? Math.max(pt.messagingConversations > 0 ? 3 : 0, (pt.messagingConversations / maxRight) * plotH) : 0;
-              const msgX = cursorX;
-              if (showMessages) cursorX += barW + gap;
-
-              const leadH = showLeads ? Math.max(pt.crmPhoneLeads > 0 ? 3 : 0, (pt.crmPhoneLeads / maxRight) * plotH) : 0;
-              const leadX = cursorX;
-
-              const baseY = padTop + plotH;
-              const stepSkip = daily.length > 14 ? Math.ceil(daily.length / 10) : 1;
-              const showTick = idx % stepSkip === 0 || idx === daily.length - 1;
-
-              return (
-                <g
-                  key={pt.date}
-                  className={`v2-ads__chart-day${isSelected ? ' is-selected' : ''}`}
-                  tabIndex={0}
-                  onMouseEnter={() => setActiveIndex(idx)}
-                  onMouseLeave={() => setActiveIndex(null)}
-                  onFocus={() => setActiveIndex(idx)}
-                  onBlur={() => setActiveIndex(null)}
-                >
-                  <rect
-                    x={padLeft + groupW * idx + 1}
-                    y={padTop}
-                    width={Math.max(4, groupW - 2)}
-                    height={plotH}
-                    rx={4}
-                    className="v2-ads__day-hit"
-                  />
-                  {showSpend && (
-                    <rect
-                      x={spendX}
-                      y={baseY - spendH}
-                      width={barW}
-                      height={spendH}
-                      rx={3}
-                      className="v2-ads__bar-spend-svg"
-                    />
-                  )}
-                  {showMessages && (
-                    <rect
-                      x={msgX}
-                      y={baseY - msgH}
-                      width={barW}
-                      height={msgH}
-                      rx={3}
-                      className="v2-ads__bar-msgs-svg"
-                    />
-                  )}
-                  {showLeads && (
-                    <rect
-                      x={leadX}
-                      y={baseY - leadH}
-                      width={barW}
-                      height={leadH}
-                      rx={3}
-                      className="v2-ads__bar-leads-svg"
-                    />
-                  )}
-                  {showTick && (
-                    <text x={cx} y={chartHeight - 6} textAnchor="middle" className="v2-ads__axis-label">
-                      {pt.date.slice(5)}
-                    </text>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
-        </div>
-      )}
-    </section>
-  );
 }
 
 export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelProps) {
@@ -1228,16 +1018,19 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     + (status?.providers.tiktok_ads?.connected ? 1 : 0);
 
   const selectPlatform = useCallback((next: AdsProvider | 'all') => {
+    if (next !== platform) {
+      setAccountId('all');
+    }
     setPlatform(next);
     setCampaignPage(1);
-    if (next === 'youtube_ads' || next === 'tiktok_ads') {
+    if (next !== 'facebook_ads') {
       setPageId('all');
     }
-  }, []);
+  }, [platform]);
 
   return (
     <section className="v2-ads" aria-labelledby="v2-ads-title">
-      {/* Tier 1A: Ultra-Clean Single-Line Command Header */}
+      {/* Row 1: Compact Single-Line Command Header + Primary 1-Click AI Trigger */}
       <header className="v2-ads__command-bar">
         <div className="v2-ads__command-left">
           <div className="v2-ads__title-row">
@@ -1253,9 +1046,6 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </span>
             )}
           </div>
-          <p className="v2-ads__subtitle">
-            Quản lý đa kênh (Facebook, Google &amp; YouTube, TikTok), bám sát Tỷ lệ ra SĐT, mốc chi phí Marketing {optimizerConfig.economics.targetMarketingCostPct}% và tối ưu AI.
-          </p>
         </div>
 
         <div className="v2-ads__header-actions">
@@ -1278,7 +1068,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               <button
                 ref={modalTriggerRef}
                 type="button"
-                className="v2-button v2-button--primary v2-ads__btn"
+                className="v2-button v2-button--ghost v2-ads__btn"
                 onClick={openManageModal}
               >
                 <SettingsIcon className="v2-ads__btn-icon" />
@@ -1296,10 +1086,21 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </button>
             )
           )}
+          {canAnalyze && overview && !showFutureBlueprint && (
+            <button
+              type="button"
+              className="v2-button v2-button--primary v2-ads__btn"
+              disabled={analyzingAi}
+              onClick={() => openOptimizerFor([])}
+            >
+              <SparkIcon className="v2-ads__btn-icon" />
+              {analyzingAi ? 'AI đang phân tích...' : 'Phân tích AI'}
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Tier 1B (Axis 1): Prominent Multi-Channel Switcher Bar */}
+      {/* Row 2A: Multi-Channel Switcher Bar */}
       <div className="v2-ads__channel-bar">
         <div
           className="v2-ads__channel-pills"
@@ -1362,7 +1163,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         </div>
       </div>
 
-      {/* Tier 1C (Axis 2): AI-First 3-SubView Switcher + Adaptive Context Filters */}
+      {/* Row 2B: Data & AI Sub-Views + Contextual Filters (Page shown strictly on Facebook Ads) */}
       <div className="v2-ads__filter-bar">
         <div
           className="v2-project-tabs v2-ads__subview-tabs"
@@ -1392,7 +1193,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             onClick={() => setActiveSubView('ai_home')}
           >
             <SparkIcon className="v2-ads__btn-icon" />
-            <span>Hôm nay &amp; AI</span>
+            <span>Tổng quan &amp; AI</span>
             {!showFutureBlueprint && aiRecommendationCount > 0 && (
               <span className="v2-ads__badge-count">{aiRecommendationCount}</span>
             )}
@@ -1409,9 +1210,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           >
             <TrendUpIcon className="v2-ads__btn-icon" />
             <span>
-              {platform === 'youtube_ads' || platform === 'tiktok_ads'
-                ? 'Chiến dịch & Kênh'
-                : `Chiến dịch & Page${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`}
+              {platform === 'facebook_ads'
+                ? `Chiến dịch & Page${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`
+                : `Chiến dịch & Chi tiết${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`}
             </span>
           </button>
           <button
@@ -1468,7 +1269,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             </select>
           </label>
 
-          {(platform === 'all' || platform === 'facebook_ads') && (
+          {platform === 'facebook_ads' && (
             <label htmlFor="v2-ads-page">
               <span>Page</span>
               <select
@@ -1625,6 +1426,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           savedLessonIds={savedLessonIds}
           formatCurrency={formatAdsCurrency}
           formatMetricCost={formatAdsMetricCost}
+          formatCompactCurrency={formatCompactCurrency}
           onSelectPlatform={selectPlatform}
           onRunInlinePrompt={(prompt) => runOptimizerPrompt(prompt, [])}
           onOpenDrawerForCampaigns={openOptimizerFor}
@@ -2054,7 +1856,25 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
           {/* Page Reconciliation (with 15% MKT Required Revenue) + Daily Trend Chart below table */}
           <div className="v2-ads__analytics-row">
-            <DualAxisDailyChart daily={overview?.daily ?? []} currency={reportingCurrency} />
+            <AdsDailyTrendChart
+              daily={overview?.daily ?? []}
+              currency={reportingCurrency}
+              showClicksToggle={platform !== 'facebook_ads'}
+              canAnalyze={canAnalyze}
+              analyzingAi={analyzingAi}
+              formatCurrency={formatAdsCurrency}
+              formatMetricCost={formatAdsMetricCost}
+              formatCompactCurrency={formatCompactCurrency}
+              onAiAnalyzeTrend={(focusDate) => {
+                openOptimizerFor([]);
+                void runOptimizerPrompt(
+                  focusDate
+                    ? `Phân tích biến động chi tiêu, tin nhắn và SĐT CRM theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
+                    : 'Phân tích xu hướng chi tiêu và SĐT CRM theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.',
+                  [],
+                );
+              }}
+            />
 
             <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">
               <div className="v2-ads__panel-head">
