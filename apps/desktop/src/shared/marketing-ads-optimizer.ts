@@ -85,11 +85,134 @@ export interface AdsEconomicsConfig {
   manualShopTotalRevenueVnd: number | null;
 }
 
+export interface AdsPancakePosSnapshot {
+  shopId: string;
+  shopName: string;
+  datePreset: AdsDatePreset;
+  syncedAt: string;
+  totalOrdersFetched: number;
+  truncated: boolean;
+  confirmedOrders: number;
+  deliveredOrders: number;
+  returningOrReturnedOrders: number;
+  canceledOrders: number;
+  grossRevenueVnd: number;
+  deliveredRevenueVnd: number;
+  totalCogsVnd: number | null;
+  cogsCoveredOrders: number;
+  avgOrderValueVnd: number | null;
+  observedReturnRatePct: number | null;
+  observedGrossMarginPct: number | null;
+}
+
+export interface AdsPancakePosShopOption {
+  id: string;
+  name: string;
+  currency: string;
+}
+
+export interface AdsPancakePosConnectionSummary {
+  connected: boolean;
+  vaultState: 'ready' | 'locked';
+  shopId: string | null;
+  shopName: string | null;
+  connectedAt: string | null;
+  lastSyncedAt: string | null;
+  lastSyncError: string | null;
+  lastSnapshot: AdsPancakePosSnapshot | null;
+}
+
+export interface AdsPancakePosConnectInput {
+  apiKey: string;
+  shopId?: string;
+  datePreset?: AdsDatePreset;
+}
+
+export type AdsPancakePosConnectResult =
+  | {
+    ok: true;
+    status: 'connected';
+    summary: AdsPancakePosConnectionSummary;
+    config?: AdsWorkspaceOptimizerConfig;
+  }
+  | {
+    ok: true;
+    status: 'select_shop';
+    shops: AdsPancakePosShopOption[];
+  }
+  | AdsOptimizerFailure;
+
+export interface AdsPancakePosSyncInput {
+  datePreset: AdsDatePreset;
+  applyToEconomics?: boolean;
+}
+
+export type AdsPancakePosSyncResult =
+  | {
+    ok: true;
+    summary: AdsPancakePosConnectionSummary;
+    snapshot: AdsPancakePosSnapshot;
+    config: AdsWorkspaceOptimizerConfig;
+  }
+  | AdsOptimizerFailure;
+
+export type AdsScheduleTemplateId =
+  | 'ads-pacing-stoploss-3h'
+  | 'ads-morning-brief-daily'
+  | 'ads-weekly-poas-creative';
+
+export interface AdsWatchScheduleRule {
+  id: AdsScheduleTemplateId;
+  enabled: boolean;
+  hoursLocal: string[];
+  weekdays: number[];
+  includeAiSummary: boolean;
+  lastRunAt: string | null;
+  lastSlotKey: string | null;
+}
+
+export interface AdsWatchRunRecord {
+  id: string;
+  scheduleId: AdsScheduleTemplateId;
+  scheduleName: string;
+  trigger: 'scheduled' | 'manual';
+  ranAt: string;
+  datePreset: AdsDatePreset;
+  status: 'ok' | 'alert' | 'error';
+  redCampaignsCount: number;
+  draftActionsCount: number;
+  spendVnd: number;
+  phoneLeads: number;
+  costPerPhoneVnd: number | null;
+  headline: string;
+  topAlerts: string[];
+  errorMessage: string | null;
+}
+
+export interface AdsWatchSchedulerSnapshot {
+  rules: AdsWatchScheduleRule[];
+  recentRuns: AdsWatchRunRecord[];
+  activeAlertCount: number;
+}
+
+export interface AdsWatchSaveScheduleInput {
+  id: AdsScheduleTemplateId;
+  enabled: boolean;
+  includeAiSummary?: boolean;
+}
+
+export interface AdsWatchEvent {
+  workspaceId: string;
+  snapshot: AdsWatchSchedulerSnapshot;
+  latestRun: AdsWatchRunRecord;
+}
+
 export interface AdsWorkspaceOptimizerConfig {
   schemaVersion: 1;
   presetId: AdsKpiPresetId;
   kpi: AdsKpiConfig;
   economics: AdsEconomicsConfig;
+  pancakeSync?: AdsPancakePosSnapshot | null;
   updatedAt: string | null;
 }
 
@@ -106,7 +229,7 @@ export interface AdsOptimizerSkillSummary {
 export interface AdsUnitEconomicsReport {
   netContributionMarginPct: number | null;
   breakEvenRoas: number | null;
-  orderSource: 'crm_deposits' | 'manual_input' | 'none';
+  orderSource: 'pancake_pos' | 'crm_deposits' | 'manual_input' | 'none';
   confirmedOrdersUsed: number;
   deliveredOrdersUsed: number;
   estimatedGrossRevenueVnd: number | null;
@@ -448,6 +571,79 @@ const VALID_PRESETS = new Set<AdsKpiPresetId>([
   'profit_poas_scale',
 ]);
 
+export function validatePancakePosSnapshot(raw: unknown): AdsPancakePosSnapshot | null {
+  if (!isPlainRecord(raw)) return null;
+  const shopId = typeof raw.shopId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.shopId.trim())
+    ? raw.shopId.trim()
+    : null;
+  const shopName = typeof raw.shopName === 'string' && raw.shopName.trim().length > 0
+    ? raw.shopName.trim().slice(0, 120)
+    : null;
+  const datePreset = typeof raw.datePreset === 'string' && (ADS_DATE_PRESETS as readonly string[]).includes(raw.datePreset)
+    ? (raw.datePreset as AdsDatePreset)
+    : null;
+  const syncedAt = typeof raw.syncedAt === 'string' && raw.syncedAt.length > 0 && raw.syncedAt.length <= 64
+    ? raw.syncedAt
+    : null;
+  const totalOrdersFetched = boundedNum(raw.totalOrdersFetched, 0, 100_000);
+  const confirmedOrders = boundedNum(raw.confirmedOrders, 0, 100_000);
+  const deliveredOrders = boundedNum(raw.deliveredOrders, 0, 100_000);
+  const returningOrReturnedOrders = boundedNum(raw.returningOrReturnedOrders, 0, 100_000);
+  const canceledOrders = boundedNum(raw.canceledOrders, 0, 100_000);
+  const grossRevenueVnd = boundedNum(raw.grossRevenueVnd, 0, 1_000_000_000_000);
+  const deliveredRevenueVnd = boundedNum(raw.deliveredRevenueVnd, 0, 1_000_000_000_000);
+  const totalCogsVnd = boundedNullableInt(raw.totalCogsVnd ?? null, 0, 1_000_000_000_000);
+  const cogsCoveredOrders = boundedNum(raw.cogsCoveredOrders, 0, 100_000);
+  const avgOrderValueVnd = boundedNullableInt(raw.avgOrderValueVnd ?? null, 0, 500_000_000);
+  const observedReturnRatePct = raw.observedReturnRatePct === null || raw.observedReturnRatePct === undefined
+    ? null
+    : boundedNum(raw.observedReturnRatePct, 0, 100);
+  const observedGrossMarginPct = raw.observedGrossMarginPct === null || raw.observedGrossMarginPct === undefined
+    ? null
+    : boundedNum(raw.observedGrossMarginPct, 0, 100);
+
+  if (
+    !shopId
+    || !shopName
+    || !datePreset
+    || !syncedAt
+    || typeof raw.truncated !== 'boolean'
+    || totalOrdersFetched === null
+    || confirmedOrders === null
+    || deliveredOrders === null
+    || returningOrReturnedOrders === null
+    || canceledOrders === null
+    || grossRevenueVnd === null
+    || deliveredRevenueVnd === null
+    || totalCogsVnd === undefined
+    || cogsCoveredOrders === null
+    || avgOrderValueVnd === undefined
+    || (raw.observedReturnRatePct !== null && raw.observedReturnRatePct !== undefined && observedReturnRatePct === null)
+    || (raw.observedGrossMarginPct !== null && raw.observedGrossMarginPct !== undefined && observedGrossMarginPct === null)
+    || deliveredOrders > confirmedOrders
+  ) return null;
+
+  return {
+    shopId,
+    shopName,
+    datePreset,
+    syncedAt,
+    totalOrdersFetched: Math.round(totalOrdersFetched),
+    truncated: raw.truncated,
+    confirmedOrders: Math.round(confirmedOrders),
+    deliveredOrders: Math.round(deliveredOrders),
+    returningOrReturnedOrders: Math.round(returningOrReturnedOrders),
+    canceledOrders: Math.round(canceledOrders),
+    grossRevenueVnd: Math.round(grossRevenueVnd),
+    deliveredRevenueVnd: Math.round(deliveredRevenueVnd),
+    totalCogsVnd,
+    cogsCoveredOrders: Math.round(cogsCoveredOrders),
+    avgOrderValueVnd,
+    observedReturnRatePct: observedReturnRatePct !== null ? Number(observedReturnRatePct.toFixed(1)) : null,
+    observedGrossMarginPct: observedGrossMarginPct !== null ? Number(observedGrossMarginPct.toFixed(1)) : null,
+  };
+}
+
 export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerConfig | null {
   if (!isPlainRecord(raw)) return null;
   if (raw.schemaVersion !== 1) return null;
@@ -534,6 +730,14 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
   ) return null;
 
   const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.length <= 64 ? raw.updatedAt : null;
+  let pancakeSync: AdsPancakePosSnapshot | null | undefined;
+  if (raw.pancakeSync === null) {
+    pancakeSync = null;
+  } else if (raw.pancakeSync !== undefined) {
+    const validatedPancake = validatePancakePosSnapshot(raw.pancakeSync);
+    if (!validatedPancake) return null;
+    pancakeSync = validatedPancake;
+  }
 
   return {
     schemaVersion: 1,
@@ -567,6 +771,7 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
       manualDeliveredOrders,
       manualShopTotalRevenueVnd,
     },
+    ...(pancakeSync !== undefined ? { pancakeSync } : {}),
     updatedAt,
   };
 }
@@ -630,6 +835,7 @@ export function resolveVndMultiplier(
 export function computeAdsUnitEconomics(
   overview: Pick<AdsOverviewPayload, 'blended' | 'datePreset' | 'reportingCurrency' | 'fxRates'>,
   economics: AdsEconomicsConfig,
+  pancakeSync?: AdsPancakePosSnapshot | null,
 ): AdsUnitEconomicsReport {
   const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
   const rawSpend = Math.max(0, overview.blended.spend || 0);
@@ -639,11 +845,31 @@ export function computeAdsUnitEconomics(
   // Net contribution margin % on delivered revenue (assumes returned COD items are restocked without COGS write-off,
   // incurring outbound ship + returnCostPerOrderVnd per returned unit).
   const variablePctDeductions = economics.salesCommissionPct + economics.taxAndPaymentFeePct;
-  const baseUnitMarginPct = economics.grossMarginPct - variablePctDeductions;
-  const aov = economics.avgOrderValueVnd;
+  const effectiveGrossMarginPct =
+    pancakeSync
+    && pancakeSync.datePreset === overview.datePreset
+    && pancakeSync.confirmedOrders > 0
+    && pancakeSync.observedGrossMarginPct !== null
+    && pancakeSync.cogsCoveredOrders / pancakeSync.confirmedOrders >= 0.8
+      ? pancakeSync.observedGrossMarginPct
+      : economics.grossMarginPct;
+  const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
+  const effectiveReturnRateForMargin =
+    pancakeSync
+    && pancakeSync.datePreset === overview.datePreset
+    && pancakeSync.observedReturnRatePct !== null
+      ? pancakeSync.observedReturnRatePct
+      : economics.returnRatePct;
+  const aov =
+    pancakeSync
+    && pancakeSync.datePreset === overview.datePreset
+    && pancakeSync.avgOrderValueVnd !== null
+    && pancakeSync.avgOrderValueVnd > 0
+      ? pancakeSync.avgOrderValueVnd
+      : economics.avgOrderValueVnd;
   let perOrderFulfillmentPct = 0;
   if (aov > 0) {
-    const returnRate = economics.returnRatePct / 100;
+    const returnRate = effectiveReturnRateForMargin / 100;
     const deliveredShare = Math.max(0.05, 1 - returnRate);
     const fulfillmentCostPerDeliveredOrder =
       (economics.shippingAndCodFeePerOrderVnd + returnRate * economics.returnCostPerOrderVnd) / deliveredShare;
@@ -659,7 +885,7 @@ export function computeAdsUnitEconomics(
     : null;
 
   assumptions.push(
-    `Biên gộp ${economics.grossMarginPct}%, hoa hồng + thuế/phí ${variablePctDeductions}%, tỷ lệ hoàn COD ${economics.returnRatePct}% (giả định hàng hoàn nhập kho lại, chỉ chịu phí ship đi & phí hoàn ${fmtVnd(economics.returnCostPerOrderVnd)}/đơn), độ trễ chín đơn ${economics.codMaturityDays} ngày.`,
+    `Biên gộp ${effectiveGrossMarginPct}%, hoa hồng + thuế/phí ${variablePctDeductions}%, tỷ lệ hoàn COD ${effectiveReturnRateForMargin}% (giả định hàng hoàn nhập kho lại, chỉ chịu phí ship đi & phí hoàn ${fmtVnd(economics.returnCostPerOrderVnd)}/đơn), độ trễ chín đơn ${economics.codMaturityDays} ngày.`,
   );
 
   if (spendVnd === null) {
@@ -686,6 +912,10 @@ export function computeAdsUnitEconomics(
     };
   }
 
+  const hasPancakeOrders =
+    Boolean(pancakeSync) && (pancakeSync?.confirmedOrders ?? 0) > 0 && (pancakeSync?.grossRevenueVnd ?? 0) > 0;
+  const pancakeWindowMatches = Boolean(pancakeSync) && pancakeSync?.datePreset === overview.datePreset;
+
   const hasManualOrders =
     (economics.manualConfirmedOrders !== null && economics.manualConfirmedOrders > 0)
     || (economics.manualDeliveredOrders !== null && economics.manualDeliveredOrders > 0);
@@ -698,44 +928,83 @@ export function computeAdsUnitEconomics(
   let orderSource: AdsUnitEconomicsReport['orderSource'] = 'none';
   let confirmedOrdersUsed = 0;
   let deliveredOrdersUsed = 0;
+  let explicitGrossRevenueVnd: number | null = null;
+  let explicitNetRevenueVnd: number | null = null;
+  let explicitReturnedOrders: number | null = null;
+  let pancakePartial = false;
 
-  if (hasManualOrders && manualWindowMatches) {
-    orderSource = 'manual_input';
-    confirmedOrdersUsed = economics.manualConfirmedOrders ?? economics.manualDeliveredOrders ?? 0;
-    deliveredOrdersUsed = economics.manualDeliveredOrders
-      ?? Math.round(confirmedOrdersUsed * (1 - economics.returnRatePct / 100));
-    assumptions.push(
-      `Số đơn lấy từ cấu hình nhập tay khớp kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]} (${confirmedOrdersUsed} đơn chốt, ${deliveredOrdersUsed} đơn giao thành công).`,
-    );
-  } else {
-    if (hasManualOrders && !manualWindowMatches) {
-      const savedLabel = economics.manualOrdersDatePreset
-        ? ADS_DATE_PRESET_LABELS[economics.manualOrdersDatePreset]
-        : 'chưa gắn kỳ';
+  if (hasPancakeOrders && pancakeWindowMatches && pancakeSync) {
+    orderSource = 'pancake_pos';
+    confirmedOrdersUsed = pancakeSync.confirmedOrders;
+    explicitGrossRevenueVnd = pancakeSync.grossRevenueVnd;
+    if (pancakeSync.deliveredOrders > 0 && pancakeSync.deliveredRevenueVnd > 0) {
+      deliveredOrdersUsed = pancakeSync.deliveredOrders;
+      explicitNetRevenueVnd = pancakeSync.deliveredRevenueVnd;
+      explicitReturnedOrders = pancakeSync.returningOrReturnedOrders;
+      pancakePartial = pancakeSync.truncated;
       assumptions.push(
-        `Số đơn nhập tay thuộc kỳ "${savedLabel}", không khớp kỳ đang xem "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" nên không gộp tính POAS/ROAS để tránh sai lệch cửa sổ thời gian.`,
+        `Đồng bộ trực tiếp từ Pancake POS (${pancakeSync.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn chốt, ${deliveredOrdersUsed} đơn giao thành công, ${pancakeSync.returningOrReturnedOrders} đơn hoàn.`,
+      );
+    } else {
+      deliveredOrdersUsed = Math.round(confirmedOrdersUsed * (1 - effectiveReturnRateForMargin / 100));
+      explicitNetRevenueVnd = Math.round(pancakeSync.grossRevenueVnd * (1 - effectiveReturnRateForMargin / 100));
+      explicitReturnedOrders = Math.max(0, confirmedOrdersUsed - deliveredOrdersUsed);
+      pancakePartial = true;
+      assumptions.push(
+        `Đồng bộ Pancake POS (${pancakeSync.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn chốt đang chờ/đang giao (0 đơn đã giao xong), tạm ước tính doanh thu ròng theo tỷ lệ hoàn ${effectiveReturnRateForMargin}%.`,
       );
     }
-    if (crmDeposits > 0) {
-      orderSource = 'crm_deposits';
-      confirmedOrdersUsed = crmDeposits;
-      deliveredOrdersUsed = Math.round(crmDeposits * (1 - economics.returnRatePct / 100));
+    if (pancakeSync.truncated) {
       assumptions.push(
-        `Ước tính từ ${crmDeposits} đơn cọc CRM với tỷ lệ giao thành công dự kiến ${(100 - economics.returnRatePct).toFixed(1)}%.`,
+        `Pancake POS đạt giới hạn ${pancakeSync.totalOrdersFetched} đơn cho một lần đồng bộ nên số liệu ở trạng thái một phần.`,
       );
+    }
+  } else {
+    if (pancakeSync && !pancakeWindowMatches) {
+      assumptions.push(
+        `Dữ liệu Pancake POS gần nhất thuộc kỳ "${ADS_DATE_PRESET_LABELS[pancakeSync.datePreset]}", không khớp kỳ đang xem "${ADS_DATE_PRESET_LABELS[overview.datePreset]}". Bấm Đồng bộ Pancake POS để khớp kỳ hiện tại.`,
+      );
+    }
+    if (hasManualOrders && manualWindowMatches) {
+      orderSource = 'manual_input';
+      confirmedOrdersUsed = economics.manualConfirmedOrders ?? economics.manualDeliveredOrders ?? 0;
+      deliveredOrdersUsed = economics.manualDeliveredOrders
+        ?? Math.round(confirmedOrdersUsed * (1 - economics.returnRatePct / 100));
+      assumptions.push(
+        `Số đơn lấy từ cấu hình nhập tay khớp kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]} (${confirmedOrdersUsed} đơn chốt, ${deliveredOrdersUsed} đơn giao thành công).`,
+      );
+    } else {
+      if (hasManualOrders && !manualWindowMatches) {
+        const savedLabel = economics.manualOrdersDatePreset
+          ? ADS_DATE_PRESET_LABELS[economics.manualOrdersDatePreset]
+          : 'chưa gắn kỳ';
+        assumptions.push(
+          `Số đơn nhập tay thuộc kỳ "${savedLabel}", không khớp kỳ đang xem "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" nên không gộp tính POAS/ROAS để tránh sai lệch cửa sổ thời gian.`,
+        );
+      }
+      if (crmDeposits > 0) {
+        orderSource = 'crm_deposits';
+        confirmedOrdersUsed = crmDeposits;
+        deliveredOrdersUsed = Math.round(crmDeposits * (1 - economics.returnRatePct / 100));
+        assumptions.push(
+          `Ước tính từ ${crmDeposits} đơn cọc CRM với tỷ lệ giao thành công dự kiến ${(100 - economics.returnRatePct).toFixed(1)}%.`,
+        );
+      }
     }
   }
 
   // MER requires explicit total shop revenue matching the active date window; never alias Net ROAS as MER.
   const mer =
-    spendVnd > 0
-    && manualWindowMatches
-    && economics.manualShopTotalRevenueVnd !== null
-    && economics.manualShopTotalRevenueVnd > 0
-      ? Number((economics.manualShopTotalRevenueVnd / spendVnd).toFixed(2))
-      : null;
+    spendVnd > 0 && orderSource === 'pancake_pos' && explicitGrossRevenueVnd !== null && explicitGrossRevenueVnd > 0
+      ? Number((explicitGrossRevenueVnd / spendVnd).toFixed(2))
+      : spendVnd > 0
+        && manualWindowMatches
+        && economics.manualShopTotalRevenueVnd !== null
+        && economics.manualShopTotalRevenueVnd > 0
+        ? Number((economics.manualShopTotalRevenueVnd / spendVnd).toFixed(2))
+        : null;
 
-  if (orderSource === 'none' || aov <= 0) {
+  if (orderSource === 'none' || (orderSource !== 'pancake_pos' && aov <= 0)) {
     assumptions.push(
       'Chưa có dữ liệu đơn chốt/cọc khớp kỳ hoặc Giá trị đơn trung bình (AOV) để tính ROAS/POAS thực. Hãy kết nối Pancake POS hoặc nhập tay đúng kỳ đang xem trong Cấu hình KPI & Giá vốn.',
     );
@@ -759,10 +1028,10 @@ export function computeAdsUnitEconomics(
     };
   }
 
-  const estimatedGrossRevenueVnd = Math.round(confirmedOrdersUsed * aov);
-  const estimatedNetRevenueVnd = Math.round(deliveredOrdersUsed * aov);
-  const returnedOrders = Math.max(0, confirmedOrdersUsed - deliveredOrdersUsed);
-  const cogsVnd = estimatedNetRevenueVnd * (1 - economics.grossMarginPct / 100);
+  const estimatedGrossRevenueVnd = explicitGrossRevenueVnd ?? Math.round(confirmedOrdersUsed * aov);
+  const estimatedNetRevenueVnd = explicitNetRevenueVnd ?? Math.round(deliveredOrdersUsed * aov);
+  const returnedOrders = explicitReturnedOrders ?? Math.max(0, confirmedOrdersUsed - deliveredOrdersUsed);
+  const cogsVnd = estimatedNetRevenueVnd * (1 - effectiveGrossMarginPct / 100);
   const commissionAndFeesVnd = estimatedNetRevenueVnd * (variablePctDeductions / 100);
   const shippingTotalVnd = confirmedOrdersUsed * economics.shippingAndCodFeePerOrderVnd;
   const returnLossTotalVnd = returnedOrders * economics.returnCostPerOrderVnd;
@@ -779,9 +1048,11 @@ export function computeAdsUnitEconomics(
     : null;
 
   const dataCoverageStatus: AdsUnitEconomicsReport['dataCoverageStatus'] =
-    orderSource === 'manual_input' && economics.manualDeliveredOrders !== null
-      ? 'complete'
-      : 'partial';
+    orderSource === 'pancake_pos'
+      ? (pancakePartial ? 'partial' : 'complete')
+      : orderSource === 'manual_input' && economics.manualDeliveredOrders !== null
+        ? 'complete'
+        : 'partial';
 
   return {
     netContributionMarginPct,
@@ -1138,7 +1409,7 @@ export function evaluateAccountKpiSummary(
     }
   }
 
-  const economics = computeAdsUnitEconomics(overview, config.economics);
+  const economics = computeAdsUnitEconomics(overview, config.economics, config.pancakeSync ?? null);
   const phoneCir = computePhoneCirSummary(overview, config);
 
   // Honest coverage score (0-100): checks 4 data pillars (Meta spend, Page mapping, CRM attribution, Sales/POS profit).
@@ -1677,4 +1948,210 @@ export function buildAdsOptimizerLlmPrompt(input: {
   ].join('\n');
 
   return { systemPrompt, userMessage };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Pure Background AI Watchdog Schedule Evaluators (Zero I/O)
+// ---------------------------------------------------------------------------
+
+export const ADS_WATCH_SCHEDULE_IDS: readonly AdsScheduleTemplateId[] = [
+  'ads-pacing-stoploss-3h',
+  'ads-morning-brief-daily',
+  'ads-weekly-poas-creative',
+];
+
+const SCHEDULE_HOUR_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function getDefaultAdsWatchScheduleRules(): AdsWatchScheduleRule[] {
+  return [
+    {
+      id: 'ads-pacing-stoploss-3h',
+      enabled: false,
+      hoursLocal: ['10:00', '15:00', '21:00'],
+      weekdays: [],
+      includeAiSummary: false,
+      lastRunAt: null,
+      lastSlotKey: null,
+    },
+    {
+      id: 'ads-morning-brief-daily',
+      enabled: false,
+      hoursLocal: ['08:30'],
+      weekdays: [],
+      includeAiSummary: true,
+      lastRunAt: null,
+      lastSlotKey: null,
+    },
+    {
+      id: 'ads-weekly-poas-creative',
+      enabled: false,
+      hoursLocal: ['09:00'],
+      weekdays: [1], // Monday
+      includeAiSummary: true,
+      lastRunAt: null,
+      lastSlotKey: null,
+    },
+  ];
+}
+
+export function validateAdsWatchSaveScheduleInput(raw: unknown): AdsWatchSaveScheduleInput | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || !(ADS_WATCH_SCHEDULE_IDS as readonly string[]).includes(raw.id)) {
+    return null;
+  }
+  if (typeof raw.enabled !== 'boolean') return null;
+  if (raw.includeAiSummary !== undefined && typeof raw.includeAiSummary !== 'boolean') return null;
+  return {
+    id: raw.id as AdsScheduleTemplateId,
+    enabled: raw.enabled,
+    ...(raw.includeAiSummary !== undefined ? { includeAiSummary: raw.includeAiSummary } : {}),
+  };
+}
+
+export function normalizeAdsWatchSchedulerSnapshot(raw: unknown): AdsWatchSchedulerSnapshot {
+  const defaults = getDefaultAdsWatchScheduleRules();
+  const byId = new Map<AdsScheduleTemplateId, AdsWatchScheduleRule>(defaults.map((r) => [r.id, { ...r }]));
+  const recentRuns: AdsWatchRunRecord[] = [];
+
+  if (isPlainRecord(raw)) {
+    if (Array.isArray(raw.rules)) {
+      for (const item of raw.rules) {
+        if (!isPlainRecord(item) || typeof item.id !== 'string') continue;
+        const base = byId.get(item.id as AdsScheduleTemplateId);
+        if (!base) continue;
+        const hours = Array.isArray(item.hoursLocal)
+          ? item.hoursLocal.filter((h): h is string => typeof h === 'string' && SCHEDULE_HOUR_PATTERN.test(h)).slice(0, 6)
+          : [];
+        const weekdays = Array.isArray(item.weekdays)
+          ? item.weekdays.filter((d): d is number => Number.isInteger(d) && d >= 0 && d <= 6).slice(0, 7)
+          : base.weekdays;
+        byId.set(base.id, {
+          ...base,
+          enabled: typeof item.enabled === 'boolean' ? item.enabled : base.enabled,
+          hoursLocal: hours.length > 0 ? hours : base.hoursLocal,
+          weekdays,
+          includeAiSummary: typeof item.includeAiSummary === 'boolean' ? item.includeAiSummary : base.includeAiSummary,
+          lastRunAt: typeof item.lastRunAt === 'string' && item.lastRunAt.length <= 64 ? item.lastRunAt : null,
+          lastSlotKey: typeof item.lastSlotKey === 'string' && item.lastSlotKey.length <= 32 ? item.lastSlotKey : null,
+        });
+      }
+    }
+    if (Array.isArray(raw.recentRuns)) {
+      for (const item of raw.recentRuns.slice(0, 12)) {
+        if (!isPlainRecord(item)) continue;
+        if (
+          typeof item.id !== 'string'
+          || typeof item.scheduleId !== 'string'
+          || !(ADS_WATCH_SCHEDULE_IDS as readonly string[]).includes(item.scheduleId)
+          || typeof item.ranAt !== 'string'
+          || (item.status !== 'ok' && item.status !== 'alert' && item.status !== 'error')
+        ) continue;
+        recentRuns.push({
+          id: item.id.slice(0, 64),
+          scheduleId: item.scheduleId as AdsScheduleTemplateId,
+          scheduleName: typeof item.scheduleName === 'string' ? item.scheduleName.slice(0, 120) : item.scheduleId,
+          trigger: item.trigger === 'manual' ? 'manual' : 'scheduled',
+          ranAt: item.ranAt.slice(0, 64),
+          datePreset: typeof item.datePreset === 'string' && (ADS_DATE_PRESETS as readonly string[]).includes(item.datePreset)
+            ? (item.datePreset as AdsDatePreset)
+            : 'last_7d',
+          status: item.status,
+          redCampaignsCount: typeof item.redCampaignsCount === 'number' && Number.isFinite(item.redCampaignsCount)
+            ? Math.max(0, Math.round(item.redCampaignsCount))
+            : 0,
+          draftActionsCount: typeof item.draftActionsCount === 'number' && Number.isFinite(item.draftActionsCount)
+            ? Math.max(0, Math.round(item.draftActionsCount))
+            : 0,
+          spendVnd: typeof item.spendVnd === 'number' && Number.isFinite(item.spendVnd) ? Math.max(0, Math.round(item.spendVnd)) : 0,
+          phoneLeads: typeof item.phoneLeads === 'number' && Number.isFinite(item.phoneLeads) ? Math.max(0, Math.round(item.phoneLeads)) : 0,
+          costPerPhoneVnd: typeof item.costPerPhoneVnd === 'number' && Number.isFinite(item.costPerPhoneVnd)
+            ? Math.max(0, Math.round(item.costPerPhoneVnd))
+            : null,
+          headline: typeof item.headline === 'string' ? item.headline.slice(0, 220) : '',
+          topAlerts: Array.isArray(item.topAlerts)
+            ? item.topAlerts.filter((a): a is string => typeof a === 'string').map((a) => a.slice(0, 180)).slice(0, 4)
+            : [],
+          errorMessage: typeof item.errorMessage === 'string' ? item.errorMessage.slice(0, 200) : null,
+        });
+      }
+    }
+  }
+
+  const latestBySchedule = new Map<AdsScheduleTemplateId, AdsWatchRunRecord>();
+  for (const run of recentRuns) {
+    if (!latestBySchedule.has(run.scheduleId)) latestBySchedule.set(run.scheduleId, run);
+  }
+  const activeAlertCount = Array.from(latestBySchedule.values()).filter((r) => r.status === 'alert').length;
+
+  return {
+    rules: defaults.map((d) => byId.get(d.id)!),
+    recentRuns,
+    activeAlertCount,
+  };
+}
+
+function localDateKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Pure deterministic due-slot check for an enabled Ads Watchdog schedule rule.
+ * Returns `{ slotKey, scheduledHour }` when the current local time is within `[slot, slot + graceMinutes]`
+ * and `slotKey !== rule.lastSlotKey`, ensuring idempotent at-most-once execution per slot.
+ */
+export function computeDueAdsScheduleSlot(
+  rule: AdsWatchScheduleRule,
+  now: Date,
+  graceMinutes = 20,
+): { slotKey: string; scheduledHour: string } | null {
+  if (!rule.enabled) return null;
+  if (rule.weekdays.length > 0 && !rule.weekdays.includes(now.getDay())) return null;
+
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const todayKey = localDateKey(now);
+
+  // Evaluate slots in chronological order and pick the latest due slot within the grace window.
+  const sortedHours = [...rule.hoursLocal].sort();
+  let matched: { slotKey: string; scheduledHour: string } | null = null;
+  for (const hhmm of sortedHours) {
+    const m = SCHEDULE_HOUR_PATTERN.exec(hhmm);
+    if (!m) continue;
+    const slotMinutes = Number(m[1]) * 60 + Number(m[2]);
+    const diff = nowMinutes - slotMinutes;
+    if (diff >= 0 && diff <= graceMinutes) {
+      const slotKey = `${todayKey}@${hhmm}`;
+      if (slotKey !== rule.lastSlotKey) {
+        matched = { slotKey, scheduledHour: hhmm };
+      }
+    }
+  }
+  return matched;
+}
+
+const WEEKDAY_LABELS_VI = ['CN', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'] as const;
+
+export function formatNextAdsScheduleRun(rule: AdsWatchScheduleRule, now: Date): string {
+  if (!rule.enabled) return 'Đang tắt';
+  const sortedHours = [...rule.hoursLocal].filter((h) => SCHEDULE_HOUR_PATTERN.test(h)).sort();
+  if (sortedHours.length === 0) return 'Chưa cấu hình giờ';
+
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  for (let dayOffset = 0; dayOffset <= 7; dayOffset += 1) {
+    const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
+    if (rule.weekdays.length > 0 && !rule.weekdays.includes(candidate.getDay())) continue;
+    const candidateKey = localDateKey(candidate);
+    for (const hhmm of sortedHours) {
+      const m = SCHEDULE_HOUR_PATTERN.exec(hhmm)!;
+      const slotMinutes = Number(m[1]) * 60 + Number(m[2]);
+      if (dayOffset === 0 && slotMinutes <= nowMinutes) continue;
+      if (`${candidateKey}@${hhmm}` === rule.lastSlotKey) continue;
+      if (dayOffset === 0) return `Hôm nay ${hhmm}`;
+      if (dayOffset === 1) return `Ngày mai ${hhmm}`;
+      return `${WEEKDAY_LABELS_VI[candidate.getDay()]} ${hhmm}`;
+    }
+  }
+  return sortedHours[0];
 }

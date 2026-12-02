@@ -3,11 +3,14 @@ import type { AdsOverviewPayload } from './marketing-ads-types';
 import {
   buildAdsOptimizerLlmPrompt,
   computeAdsUnitEconomics,
+  computeDueAdsScheduleSlot,
   computePhoneCirSummary,
   diagnoseAdsSnapshot,
   evaluateAccountKpiSummary,
   evaluateCampaignKpi,
+  formatNextAdsScheduleRun,
   getDefaultAdsOptimizerConfig,
+  getDefaultAdsWatchScheduleRules,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
@@ -502,5 +505,71 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(usdCir.actualCostPerPhoneVnd).toBeNull();
     expect(usdCir.estimatedMarketingCostPct).toBeNull();
     expect(usdCir.overallStatus).toBe('insufficient_data');
+  });
+
+  it('computes real Net ROAS, POAS, and MER from matching Pancake POS sync and refuses cross-window Pancake distortion', () => {
+    const overview = buildRealisticOverview(); // spend = 6,419,231 VND, datePreset = 'last_7d'
+    const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const syncedCfg = validateAdsOptimizerConfig({
+      ...baseCfg,
+      pancakeSync: {
+        shopId: '6036602',
+        shopName: 'Xưởng Đồng Đại Long',
+        datePreset: 'last_7d',
+        syncedAt: '2026-12-02T03:00:00.000Z',
+        totalOrdersFetched: 12,
+        truncated: false,
+        confirmedOrders: 10,
+        deliveredOrders: 9,
+        returningOrReturnedOrders: 1,
+        canceledOrders: 2,
+        grossRevenueVnd: 50_000_000,
+        deliveredRevenueVnd: 45_000_000,
+        totalCogsVnd: 22_500_000,
+        cogsCoveredOrders: 10,
+        avgOrderValueVnd: 5_000_000,
+        observedReturnRatePct: 10,
+        observedGrossMarginPct: 55,
+      },
+    });
+    expect(syncedCfg).not.toBeNull();
+
+    const econ = computeAdsUnitEconomics(overview, syncedCfg!.economics, syncedCfg!.pancakeSync);
+    expect(econ.orderSource).toBe('pancake_pos');
+    expect(econ.dataCoverageStatus).toBe('complete');
+    expect(econ.confirmedOrdersUsed).toBe(10);
+    expect(econ.deliveredOrdersUsed).toBe(9);
+    expect(econ.estimatedGrossRevenueVnd).toBe(50_000_000);
+    expect(econ.estimatedNetRevenueVnd).toBe(45_000_000);
+    expect(econ.mer).toBeGreaterThan(7);
+    expect(econ.netRoas).toBeGreaterThan(6.5);
+    expect(econ.poas).toBeGreaterThan(2.5);
+
+    // Cross-window mismatch (overview is last_30d while Pancake snapshot is last_7d) must NOT mix windows
+    const mismatched = computeAdsUnitEconomics({ ...overview, datePreset: 'last_30d' }, syncedCfg!.economics, syncedCfg!.pancakeSync);
+    expect(mismatched.orderSource).toBe('none');
+    expect(mismatched.assumptions.some((a) => a.includes('không khớp kỳ'))).toBe(true);
+  });
+
+  it('evaluates due Watchdog schedule slots idempotently and formats next run cleanly', () => {
+    const [pacing, morning, weekly] = getDefaultAdsWatchScheduleRules();
+    const enabledPacing = { ...pacing, enabled: true };
+    const t1005 = new Date(2026, 11, 2, 10, 5, 0); // Wed Dec 2 2026 10:05
+    const due1 = computeDueAdsScheduleSlot(enabledPacing, t1005);
+    expect(due1).toEqual({ slotKey: '2026-12-02@10:00', scheduledHour: '10:00' });
+
+    // Once executed for this slotKey, same window does not re-fire
+    expect(computeDueAdsScheduleSlot({ ...enabledPacing, lastSlotKey: '2026-12-02@10:00' }, t1005)).toBeNull();
+    expect(formatNextAdsScheduleRun({ ...enabledPacing, lastSlotKey: '2026-12-02@10:00' }, t1005)).toBe('Hôm nay 15:00');
+
+    // Weekly Monday rule does NOT fire on Wednesday
+    const enabledWeekly = { ...weekly, enabled: true };
+    expect(computeDueAdsScheduleSlot(enabledWeekly, new Date(2026, 11, 2, 9, 5, 0))).toBeNull();
+    // Fires on Monday Dec 7 09:05
+    expect(computeDueAdsScheduleSlot(enabledWeekly, new Date(2026, 11, 7, 9, 5, 0))).toEqual({
+      slotKey: '2026-12-07@09:00',
+      scheduledHour: '09:00',
+    });
+    expect(formatNextAdsScheduleRun({ ...morning, enabled: false }, t1005)).toBe('Đang tắt');
   });
 });

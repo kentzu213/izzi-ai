@@ -1,21 +1,44 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
+  formatNextAdsScheduleRun,
+  getDefaultAdsWatchScheduleRules,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
+  type AdsPancakePosConnectionSummary,
+  type AdsPancakePosShopOption,
+  type AdsScheduleTemplateId,
+  type AdsWatchSchedulerSnapshot,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
-import type { AdsDatePreset } from '../../shared/marketing-ads-types';
-import { CostIcon, SettingsIcon, StatusIcon } from '../components/AppIcons';
+import { ADS_DATE_PRESET_LABELS, type AdsDatePreset } from '../../shared/marketing-ads-types';
+import { CostIcon, RefreshIcon, SettingsIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
 
 export interface AdsGoalsScheduleViewProps {
   config: AdsWorkspaceOptimizerConfig;
   activeDatePreset: AdsDatePreset;
   canManage: boolean;
+  canSync?: boolean;
   saving: boolean;
   onSaveConfig: (nextConfig: AdsWorkspaceOptimizerConfig) => Promise<boolean | void>;
   onOpenAdvancedModal: () => void;
+  pancakeStatus?: AdsPancakePosConnectionSummary | null;
+  pancakeBusy?: boolean;
+  pancakeError?: string | null;
+  pancakeShops?: AdsPancakePosShopOption[];
+  onConnectPancake?: (input: { apiKey: string; shopId?: string }) => Promise<boolean>;
+  onSyncPancake?: (applyToEconomics: boolean) => Promise<void>;
+  onDisconnectPancake?: () => Promise<void>;
+  watchSnapshot?: AdsWatchSchedulerSnapshot | null;
+  watchBusyId?: AdsScheduleTemplateId | null;
+  watchError?: string | null;
+  onToggleWatchSchedule?: (
+    id: AdsScheduleTemplateId,
+    enabled: boolean,
+    includeAiSummary?: boolean,
+  ) => Promise<void>;
+  onRunWatchNow?: (id: AdsScheduleTemplateId) => Promise<void>;
 }
 
 function numOrZero(raw: string): number {
@@ -39,9 +62,22 @@ export function AdsGoalsScheduleView({
   config,
   activeDatePreset,
   canManage,
+  canSync = canManage,
   saving,
   onSaveConfig,
   onOpenAdvancedModal,
+  pancakeStatus = null,
+  pancakeBusy = false,
+  pancakeError = null,
+  pancakeShops = [],
+  onConnectPancake,
+  onSyncPancake,
+  onDisconnectPancake,
+  watchSnapshot = null,
+  watchBusyId = null,
+  watchError = null,
+  onToggleWatchSchedule,
+  onRunWatchNow,
 }: AdsGoalsScheduleViewProps) {
   const [draft, setDraft] = useState<AdsWorkspaceOptimizerConfig>(config);
   const [closeRateText, setCloseRateText] = useState<string>(
@@ -50,6 +86,9 @@ export function AdsGoalsScheduleView({
   const [cirText, setCirText] = useState<string>(String(config.economics.targetMarketingCostPct));
   const [dirty, setDirty] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [pancakeApiKey, setPancakeApiKey] = useState<string>('');
+  const [pancakeShopId, setPancakeShopId] = useState<string>('');
+  const [pancakeFormError, setPancakeFormError] = useState<string | null>(null);
   const configSigRef = useRef<string>(JSON.stringify(config));
 
   useEffect(() => {
@@ -157,9 +196,41 @@ export function AdsGoalsScheduleView({
     }
   };
 
+  const watchRules = useMemo(
+    () => watchSnapshot?.rules ?? getDefaultAdsWatchScheduleRules(),
+    [watchSnapshot?.rules],
+  );
+  const enabledWatchCount = useMemo(
+    () => watchRules.filter((r) => r.enabled).length,
+    [watchRules],
+  );
+  const recentWatchRuns = watchSnapshot?.recentRuns ?? [];
+  const activePresetLabel = ADS_DATE_PRESET_LABELS[activeDatePreset];
+  const pancakeSnapshot = pancakeStatus?.lastSnapshot ?? config.pancakeSync ?? null;
+  const pancakeMatchesWindow = Boolean(pancakeSnapshot && pancakeSnapshot.datePreset === activeDatePreset);
+
+  const handlePancakeConnect = async () => {
+    if (!onConnectPancake || !canManage || pancakeBusy) return;
+    const key = pancakeApiKey.trim();
+    if (key.length < 10) {
+      setPancakeFormError('Vui lòng dán API Key Pancake POS hợp lệ (tối thiểu 10 ký tự).');
+      return;
+    }
+    setPancakeFormError(null);
+    const connected = await onConnectPancake({
+      apiKey: key,
+      shopId: pancakeShopId.trim() || undefined,
+    });
+    if (connected) {
+      setPancakeApiKey('');
+      setPancakeShopId('');
+    }
+  };
+
   return (
     <div className="v2-ads__goals-grid">
-      {/* Left: Cách B Formula - AOV x Close Rate x MKT % -> Allowed Cost/Phone */}
+      <div className="v2-ads__goals-col">
+      {/* Left Top: Cách B Formula - AOV x Close Rate x MKT % -> Allowed Cost/Phone */}
       <section className="v2-ads__panel v2-ads__goals-panel" aria-label="Công thức mục tiêu KPI 15% Marketing">
         <div className="v2-ads__panel-head">
           <div>
@@ -383,18 +454,195 @@ export function AdsGoalsScheduleView({
         </div>
       </section>
 
-      {/* Right: Birch-style 1-Sentence Rule Card + Honest Read-Only Schedule Preview */}
+      {/* Left Bottom: Pancake POS Read-Only Sync (Real Orders, Revenue, COGS & COD Return Rate) */}
+      <section className="v2-ads__panel v2-ads__goals-panel" aria-label="Đồng bộ Pancake POS chỉ đọc">
+        <div className="v2-ads__panel-head">
+          <div>
+            <h3 className="v2-ads__panel-title">Đồng bộ Pancake POS (Chỉ đọc)</h3>
+            <p className="v2-ads__panel-hint">
+              Lấy doanh thu thực, đơn giao thành công, tỷ lệ hoàn COD và giá vốn từ pos.pages.fm (không lưu SĐT/PII khách hàng).
+            </p>
+          </div>
+          <span className={`v2-ads__pill ${pancakeStatus?.connected ? 'v2-ads__pill--good' : ''}`}>
+            {pancakeStatus?.connected ? 'Đã kết nối' : 'Chưa kết nối'}
+          </span>
+        </div>
+
+        {(pancakeFormError || pancakeError || pancakeStatus?.lastSyncError) && (
+          <div className="cmr-alert cmr-alert--error v2-ads__banner" role="alert">
+            <span>{pancakeFormError || pancakeError || pancakeStatus?.lastSyncError}</span>
+          </div>
+        )}
+
+        {pancakeStatus?.connected ? (
+          <div className="v2-ads__pancake-connected">
+            <div className="v2-ads__pancake-meta">
+              <strong>{pancakeStatus.shopName || `Shop #${pancakeStatus.shopId}`}</strong>
+              <span className="v2-ads__sync-meta">
+                ID: {pancakeStatus.shopId} · Kho mã hóa OS ({pancakeStatus.vaultState === 'ready' ? 'an toàn' : 'đang khóa'})
+                {pancakeStatus.lastSyncedAt
+                  ? ` · Đồng bộ ${new Date(pancakeStatus.lastSyncedAt).toLocaleString('vi-VN')}`
+                  : ''}
+              </span>
+            </div>
+
+            {pancakeSnapshot && (
+              <div className="v2-ads__pancake-stats">
+                <div>
+                  <small>Kỳ POS</small>
+                  <strong>
+                    {ADS_DATE_PRESET_LABELS[pancakeSnapshot.datePreset]}
+                    {!pancakeMatchesWindow ? ' (khác kỳ đang xem)' : ''}
+                  </strong>
+                </div>
+                <div>
+                  <small>Đơn chốt / Đã giao</small>
+                  <strong>{pancakeSnapshot.confirmedOrders} / {pancakeSnapshot.deliveredOrders}</strong>
+                </div>
+                <div>
+                  <small>Doanh thu chốt</small>
+                  <strong>{fmtVnd(pancakeSnapshot.grossRevenueVnd)}</strong>
+                </div>
+                <div>
+                  <small>AOV thực</small>
+                  <strong>{pancakeSnapshot.avgOrderValueVnd ? fmtVnd(pancakeSnapshot.avgOrderValueVnd) : '-'}</strong>
+                </div>
+                <div>
+                  <small>Tỷ lệ hoàn COD</small>
+                  <strong>
+                    {pancakeSnapshot.observedReturnRatePct !== null
+                      ? `${pancakeSnapshot.observedReturnRatePct}%`
+                      : 'Chưa chín đơn'}
+                  </strong>
+                </div>
+                <div>
+                  <small>Biên gộp thực</small>
+                  <strong>
+                    {pancakeSnapshot.observedGrossMarginPct !== null
+                      ? `${pancakeSnapshot.observedGrossMarginPct}%`
+                      : 'Theo cấu hình'}
+                  </strong>
+                </div>
+              </div>
+            )}
+
+            <div className="v2-ads__pancake-actions">
+              {canSync && onSyncPancake && (
+                <button
+                  type="button"
+                  className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+                  disabled={pancakeBusy}
+                  onClick={() => { void onSyncPancake(false); }}
+                >
+                  <RefreshIcon className={`v2-ads__btn-icon${pancakeBusy ? ' is-spinning' : ''}`} />
+                  {pancakeBusy ? 'Đang đồng bộ...' : `Đồng bộ kỳ ${activePresetLabel}`}
+                </button>
+              )}
+              {canManage && onSyncPancake && (
+                <button
+                  type="button"
+                  className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                  disabled={pancakeBusy}
+                  title="Đồng bộ Pancake POS và cập nhật AOV, tỷ lệ hoàn COD (và biên gộp nếu có giá nhập) vào mục tiêu KPI"
+                  onClick={() => { void onSyncPancake(true); }}
+                >
+                  Áp AOV &amp; Hoàn vào mục tiêu
+                </button>
+              )}
+              {canManage && onDisconnectPancake && (
+                <button
+                  type="button"
+                  className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                  disabled={pancakeBusy}
+                  onClick={() => { void onDisconnectPancake(); }}
+                >
+                  Ngắt kết nối
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="v2-ads__pancake-form">
+            <div className="v2-ads__goals-fields">
+              <label className="v2-ads__field">
+                <span>API Key Pancake POS</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="Dán API Key từ Pancake POS..."
+                  disabled={!canManage || pancakeBusy}
+                  value={pancakeApiKey}
+                  onChange={(e) => {
+                    setPancakeApiKey(e.currentTarget.value);
+                    setPancakeFormError(null);
+                  }}
+                />
+              </label>
+
+              {pancakeShops.length > 0 ? (
+                <label className="v2-ads__field">
+                  <span>Chọn Shop Pancake POS</span>
+                  <select
+                    disabled={!canManage || pancakeBusy}
+                    value={pancakeShopId}
+                    onChange={(e) => setPancakeShopId(e.currentTarget.value)}
+                  >
+                    <option value="">-- Chọn shop cần đồng bộ --</option>
+                    {pancakeShops.map((shop) => (
+                      <option key={shop.id} value={shop.id}>
+                        {shop.name} (#{shop.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <label className="v2-ads__field">
+                  <span>Shop ID (để trống nếu chỉ có 1 shop)</span>
+                  <input
+                    type="text"
+                    placeholder="VD: 6036602"
+                    disabled={!canManage || pancakeBusy}
+                    value={pancakeShopId}
+                    onChange={(e) => setPancakeShopId(e.currentTarget.value)}
+                  />
+                </label>
+              )}
+            </div>
+
+            <div className="v2-ads__pancake-actions">
+              {canManage ? (
+                <button
+                  type="button"
+                  className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+                  disabled={pancakeBusy || !onConnectPancake}
+                  onClick={() => { void handlePancakeConnect(); }}
+                >
+                  {pancakeBusy ? 'Đang kết nối...' : 'Kết nối & Đồng bộ Pancake POS'}
+                </button>
+              ) : (
+                <span className="v2-ads__sync-meta">Chỉ Quản trị viên (owner/manager) mới được kết nối Pancake POS.</span>
+              )}
+              <span className="v2-ads__sync-meta">
+                Lấy key: Pancake POS · Cấu hình · Nâng cao · Kết nối bên thứ 3 · API Key.
+              </span>
+            </div>
+          </div>
+        )}
+      </section>
+      </div>
+
+      {/* Right: Birch-style 1-Sentence Rule Card + Live Background AI Watchdog Schedules */}
       <section className="v2-ads__panel v2-ads__goals-panel" aria-label="Luật cảnh báo và lịch theo dõi">
         <div className="v2-ads__panel-head">
           <div>
-            <h3 className="v2-ads__panel-title">Luật cảnh báo &amp; Lịch theo dõi AI</h3>
+            <h3 className="v2-ads__panel-title">Luật cảnh báo &amp; Lịch theo dõi AI tự động</h3>
             <p className="v2-ads__panel-hint">
-              Điều kiện kích hoạt chẩn đoán tự động khi chiến dịch chạm ngưỡng đỏ.
+              Chạy nền chỉ đọc khi Izzi AI đang mở: tự quét KPI, đồng bộ Pancake POS và bắn thông báo khi có camp Đỏ.
             </p>
           </div>
-          <span className="v2-ads__meta-chip">
+          <span className={`v2-ads__meta-chip${enabledWatchCount > 0 ? ' is-active' : ''}`}>
             <StatusIcon className="v2-ads__chip-icon" />
-            Xem trước Pha 1
+            {enabledWatchCount > 0 ? `Đang bật ${enabledWatchCount}/3 lịch nền` : 'Chưa bật lịch nền'}
           </span>
         </div>
 
@@ -417,28 +665,108 @@ export function AdsGoalsScheduleView({
           <div className="v2-ads__birch-rule-row">
             <span className="v2-ads__birch-op is-then">THÌ</span>
             <span>
-              Gắn cờ <strong>Chưa đạt</strong>, chẩn đoán nguyên nhân Ads vs Page và đẩy thẻ đề xuất bản nháp vào mục <strong>Hôm nay &amp; AI</strong>.
+              Gắn cờ <strong>Chưa đạt</strong>, chẩn đoán nguyên nhân Ads vs Page và đẩy cảnh báo cùng bản nháp vào <strong>Hôm nay &amp; AI</strong>.
             </span>
           </div>
         </div>
 
-        <div className="v2-ads__birch-schedule" aria-label="Các mẫu lịch theo dõi dự kiến Pha 2">
-          {ADS_SCHEDULE_TEMPLATE_PREVIEWS.map((tpl) => (
-            <article key={tpl.id} className="v2-ads__birch-radio">
-              <div>
-                <div className="v2-ads__birch-radio-top">
-                  <strong>{tpl.name}</strong>
-                  <span className="v2-ads__pill">{tpl.cadenceLabel}</span>
+        {watchError && (
+          <div className="cmr-alert cmr-alert--error v2-ads__banner" role="alert">
+            <span>{watchError}</span>
+          </div>
+        )}
+
+        <div className="v2-ads__birch-schedule" aria-label="Cấu hình lịch theo dõi tự động chạy nền">
+          {ADS_SCHEDULE_TEMPLATE_PREVIEWS.map((tpl) => {
+            const rule = watchRules.find((r) => r.id === tpl.id);
+            const enabled = rule?.enabled ?? false;
+            const includeAi = rule?.includeAiSummary ?? false;
+            const isBusy = watchBusyId === tpl.id;
+            const nextLabel = rule ? formatNextAdsScheduleRun(rule, new Date()) : 'Đang tắt';
+            const latestRun = recentWatchRuns.find((r) => r.scheduleId === tpl.id) ?? null;
+
+            return (
+              <article
+                key={tpl.id}
+                className={`v2-ads__birch-radio${enabled ? ' is-enabled' : ''}`}
+              >
+                <div className="v2-ads__watch-card">
+                  <div className="v2-ads__birch-radio-top">
+                    <div className="v2-ads__watch-title-group">
+                      <strong>{tpl.name}</strong>
+                      <span className="v2-ads__pill">{tpl.cadenceLabel}</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enabled}
+                      aria-label={`${enabled ? 'Tắt' : 'Bật'} lịch ${tpl.name}`}
+                      className={`v2-ads__switch${enabled ? ' is-on' : ''}`}
+                      disabled={!canManage || isBusy || !onToggleWatchSchedule}
+                      onClick={() => {
+                        void onToggleWatchSchedule?.(tpl.id as AdsScheduleTemplateId, !enabled, includeAi);
+                      }}
+                    >
+                      <span className="v2-ads__switch-thumb" />
+                    </button>
+                  </div>
+                  <p>{tpl.description}</p>
+                  <div className="v2-ads__watch-controls">
+                    <span className="v2-ads__sync-meta">
+                      Tiếp theo: <strong>{nextLabel}</strong>
+                      {latestRun
+                        ? ` · Gần nhất: ${latestRun.status === 'alert' ? `${latestRun.redCampaignsCount} camp Đỏ` : latestRun.status === 'ok' ? 'Ổn định' : 'Lỗi'}`
+                        : ''}
+                    </span>
+                    <div className="v2-ads__watch-actions">
+                      <label className="v2-ads__watch-ai-toggle">
+                        <input
+                          type="checkbox"
+                          checked={includeAi}
+                          disabled={!canManage || isBusy || !onToggleWatchSchedule}
+                          onChange={(e) => {
+                            void onToggleWatchSchedule?.(tpl.id as AdsScheduleTemplateId, enabled, e.currentTarget.checked);
+                          }}
+                        />
+                        <span>Kèm AI</span>
+                      </label>
+                      {canSync && onRunWatchNow && (
+                        <button
+                          type="button"
+                          className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                          disabled={isBusy}
+                          onClick={() => { void onRunWatchNow(tpl.id as AdsScheduleTemplateId); }}
+                        >
+                          <SparkIcon className="v2-ads__btn-icon" />
+                          {isBusy ? 'Đang quét...' : 'Chạy ngay'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <p>{tpl.description}</p>
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
         </div>
 
-        <p className="v2-ads__panel-hint">
-          Ghi chú: Ở Pha 1 các lịch trên là bản xem trước chỉ đọc. Tính năng bật/tắt chạy lịch tự động nền và đồng bộ doanh thu/giá vốn từ Pancake POS sẽ được kích hoạt ở Pha 2.
-        </p>
+        {recentWatchRuns.length > 0 && (
+          <div className="v2-ads__watch-history" aria-label="Lịch sử chạy Watchdog gần nhất">
+            <span className="v2-ads__kpi-label">Lịch sử quét gần nhất</span>
+            <ul className="v2-ads__watch-history-list">
+              {recentWatchRuns.slice(0, 5).map((run) => (
+                <li key={run.id} className={`v2-ads__watch-history-item is-${run.status}`}>
+                  <div className="v2-ads__watch-history-top">
+                    <strong>{run.scheduleName}</strong>
+                    <span className="v2-ads__sync-meta">
+                      {new Date(run.ranAt).toLocaleString('vi-VN')} · {run.trigger === 'manual' ? 'Chạy tay' : 'Tự động'}
+                    </span>
+                  </div>
+                  <p>{run.headline}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
     </div>
   );

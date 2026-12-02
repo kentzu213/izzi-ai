@@ -21,6 +21,10 @@ import {
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
+  type AdsPancakePosConnectionSummary,
+  type AdsPancakePosShopOption,
+  type AdsScheduleTemplateId,
+  type AdsWatchSchedulerSnapshot,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
 import {
@@ -537,6 +541,14 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [savingLessonId, setSavingLessonId] = useState<string | null>(null);
   const [savedLessonIds, setSavedLessonIds] = useState<Set<string>>(() => new Set());
+  // Phase 2: Pancake POS read-only sync + Background AI Watchdog scheduler state.
+  const [pancakeStatus, setPancakeStatus] = useState<AdsPancakePosConnectionSummary | null>(null);
+  const [pancakeShops, setPancakeShops] = useState<AdsPancakePosShopOption[]>([]);
+  const [pancakeBusy, setPancakeBusy] = useState<boolean>(false);
+  const [pancakeError, setPancakeError] = useState<string | null>(null);
+  const [watchSnapshot, setWatchSnapshot] = useState<AdsWatchSchedulerSnapshot | null>(null);
+  const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
+  const [watchError, setWatchError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
   const analysisSeqRef = useRef(0);
@@ -574,6 +586,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setAnalysisError(null);
     setSavedLessonIds(new Set());
     setOptimizerConfig(getDefaultAdsOptimizerConfig('messenger_lead_vn'));
+    setPancakeStatus(null);
+    setPancakeShops([]);
+    setPancakeBusy(false);
+    setPancakeError(null);
+    setWatchSnapshot(null);
+    setWatchBusyId(null);
+    setWatchError(null);
     setActiveSubView('ai_home');
     setShowTechColumns(false);
     setShowInactivePages(false);
@@ -606,7 +625,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setError(null);
 
     try {
-      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes] = await Promise.all([
+      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes] = await Promise.all([
         adsApi.getStatus(),
         adsApi.getOverview({
           datePreset,
@@ -618,6 +637,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         getCareSnapshotApi()?.getSnapshot().catch(() => null) ?? Promise.resolve(null),
         adsApi.getOptimizerConfig?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.listOptimizerSkills?.().catch(() => null) ?? Promise.resolve(null),
+        adsApi.getPancakePosStatus?.().catch(() => null) ?? Promise.resolve(null),
+        adsApi.getWatchSchedules?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       if (seq !== seqRef.current) return;
 
@@ -631,6 +652,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       if (skillsRes && skillsRes.ok) {
         setOptimizerSkills(skillsRes.skills);
+      }
+      if (pancakeRes && pancakeRes.ok) {
+        setPancakeStatus(pancakeRes.summary);
+      }
+      if (watchRes && watchRes.ok) {
+        setWatchSnapshot(watchRes.snapshot);
       }
       if (overviewRes.ok) {
         setOverview(overviewRes.overview);
@@ -674,9 +701,17 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     void adsApi.takeOAuthEvent().then((pending) => {
       if (pending) handleOAuthEvent(pending);
     }).catch(() => undefined);
-    return adsApi.onOAuthEvent((event) => {
+    const unsubOAuth = adsApi.onOAuthEvent((event) => {
       handleOAuthEvent(event);
     });
+    const unsubWatch = adsApi.onWatchEvent?.((event) => {
+      if (event.workspaceId !== workspaceId) return;
+      setWatchSnapshot(event.snapshot);
+    });
+    return () => {
+      unsubOAuth();
+      unsubWatch?.();
+    };
   }, [handleOAuthEvent, workspaceId]);
 
   useEffect(() => {
@@ -848,6 +883,133 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setSavingKpiConfig(false);
     }
   }, [canManage]);
+
+  const connectPancakePos = useCallback(async (input: { apiKey: string; shopId?: string }): Promise<boolean> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.connectPancakePos || !canManage) return false;
+    setPancakeBusy(true);
+    setPancakeError(null);
+    try {
+      const res = await adsApi.connectPancakePos({
+        apiKey: input.apiKey,
+        shopId: input.shopId,
+        datePreset,
+      });
+      if (!res.ok) {
+        setPancakeError(res.message);
+        return false;
+      }
+      if (res.status === 'select_shop') {
+        setPancakeShops(res.shops);
+        setNotice(`Tìm thấy ${res.shops.length} shop trên Pancake POS. Hãy chọn shop cần đồng bộ rồi bấm Kết nối lại.`);
+        return false;
+      }
+      setPancakeStatus(res.summary);
+      setPancakeShops([]);
+      if (res.config) setOptimizerConfig(res.config);
+      setNotice(`Đã kết nối Pancake POS (${res.summary.shopName || res.summary.shopId}) ở chế độ chỉ đọc.`);
+      return true;
+    } catch {
+      setPancakeError('Không kết nối được Pancake POS. Vui lòng thử lại.');
+      return false;
+    } finally {
+      setPancakeBusy(false);
+    }
+  }, [canManage, datePreset]);
+
+  const syncPancakePos = useCallback(async (applyToEconomics: boolean): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.syncPancakePos || !canAnalyze) return;
+    setPancakeBusy(true);
+    setPancakeError(null);
+    try {
+      const res = await adsApi.syncPancakePos({ datePreset, applyToEconomics });
+      if (!res.ok) {
+        setPancakeError(res.message);
+        return;
+      }
+      setPancakeStatus(res.summary);
+      setOptimizerConfig(res.config);
+      setAnalysisResult(null);
+      setNotice(
+        applyToEconomics
+          ? `Đã đồng bộ ${res.snapshot.confirmedOrders} đơn Pancake POS và cập nhật AOV/hoàn COD vào mục tiêu.`
+          : `Đã đồng bộ ${res.snapshot.confirmedOrders} đơn chốt (${res.snapshot.deliveredOrders} đã giao) từ Pancake POS.`,
+      );
+    } catch {
+      setPancakeError('Đồng bộ Pancake POS thất bại. Vui lòng thử lại.');
+    } finally {
+      setPancakeBusy(false);
+    }
+  }, [canAnalyze, datePreset]);
+
+  const disconnectPancakePos = useCallback(async (): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.disconnectPancakePos || !canManage) return;
+    const confirmed = window.confirm('Ngắt kết nối Pancake POS và xóa API Key đã mã hóa khỏi máy này?');
+    if (!confirmed) return;
+    setPancakeBusy(true);
+    setPancakeError(null);
+    try {
+      const res = await adsApi.disconnectPancakePos();
+      if (!res.ok) {
+        setPancakeError(res.message);
+        return;
+      }
+      setPancakeStatus(res.summary);
+      setOptimizerConfig(res.config);
+      setPancakeShops([]);
+      setNotice('Đã ngắt kết nối Pancake POS và xóa API Key cục bộ.');
+    } catch {
+      setPancakeError('Không ngắt được kết nối Pancake POS.');
+    } finally {
+      setPancakeBusy(false);
+    }
+  }, [canManage]);
+
+  const toggleWatchSchedule = useCallback(async (
+    id: AdsScheduleTemplateId,
+    enabled: boolean,
+    includeAiSummary?: boolean,
+  ): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.saveWatchSchedule || !canManage) return;
+    setWatchBusyId(id);
+    setWatchError(null);
+    try {
+      const res = await adsApi.saveWatchSchedule({ id, enabled, includeAiSummary });
+      if (!res.ok) {
+        setWatchError(res.message);
+        return;
+      }
+      setWatchSnapshot(res.snapshot);
+      setNotice(enabled ? 'Đã bật lịch theo dõi AI chạy nền.' : 'Đã tắt lịch theo dõi AI.');
+    } catch {
+      setWatchError('Không lưu được trạng thái lịch theo dõi AI.');
+    } finally {
+      setWatchBusyId(null);
+    }
+  }, [canManage]);
+
+  const runWatchScheduleNow = useCallback(async (id: AdsScheduleTemplateId): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.runWatchScheduleNow || !canAnalyze) return;
+    setWatchBusyId(id);
+    setWatchError(null);
+    try {
+      const res = await adsApi.runWatchScheduleNow({ id, datePreset });
+      if (!res.ok) {
+        setWatchError(res.message);
+        return;
+      }
+      setWatchSnapshot(res.snapshot);
+      setNotice(`Đã quét xong: ${res.run.headline}`);
+    } catch {
+      setWatchError('Không chạy được kiểm tra quảng cáo ngay lúc này.');
+    } finally {
+      setWatchBusyId(null);
+    }
+  }, [canAnalyze, datePreset]);
 
   const openOptimizerFor = useCallback((campaignIds: string[]) => {
     analysisSeqRef.current += 1;
@@ -1262,6 +1424,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           >
             <CostIcon className="v2-ads__btn-icon" />
             <span>Mục tiêu {optimizerConfig.economics.targetMarketingCostPct}% &amp; Lịch</span>
+            {(watchSnapshot?.activeAlertCount ?? 0) > 0 && (
+              <span className="v2-ads__badge-count">{watchSnapshot!.activeAlertCount}</span>
+            )}
           </button>
         </div>
 
@@ -1425,6 +1590,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         <AdsAiCommandView
           overview={overview}
           config={optimizerConfig}
+          watchSnapshot={watchSnapshot}
           platform={platform}
           vndMultiplier={vndFx.multiplier}
           reportingCurrency={reportingCurrency}
@@ -1460,9 +1626,22 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           config={optimizerConfig}
           activeDatePreset={datePreset}
           canManage={canManage}
+          canSync={canAnalyze}
           saving={savingKpiConfig}
           onSaveConfig={saveKpiConfig}
           onOpenAdvancedModal={() => setKpiModalOpen(true)}
+          pancakeStatus={pancakeStatus}
+          pancakeBusy={pancakeBusy}
+          pancakeError={pancakeError}
+          pancakeShops={pancakeShops}
+          onConnectPancake={connectPancakePos}
+          onSyncPancake={syncPancakePos}
+          onDisconnectPancake={disconnectPancakePos}
+          watchSnapshot={watchSnapshot}
+          watchBusyId={watchBusyId}
+          watchError={watchError}
+          onToggleWatchSchedule={toggleWatchSchedule}
+          onRunWatchNow={runWatchScheduleNow}
         />
         </div>
       ) : (

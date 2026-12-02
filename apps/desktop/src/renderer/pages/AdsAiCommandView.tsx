@@ -5,6 +5,7 @@ import {
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
+  type AdsWatchSchedulerSnapshot,
   type AdsWorkspaceOptimizerConfig,
   diagnoseAdsSnapshot,
 } from '../../shared/marketing-ads-optimizer';
@@ -26,6 +27,7 @@ import {
 export interface AdsAiCommandViewProps {
   overview: AdsOverviewPayload | null;
   config: AdsWorkspaceOptimizerConfig;
+  watchSnapshot?: AdsWatchSchedulerSnapshot | null;
   platform: AdsProvider | 'all';
   vndMultiplier: number | null;
   reportingCurrency: string;
@@ -89,6 +91,7 @@ function clampPct(value: number): number {
 export function AdsAiCommandView({
   overview,
   config,
+  watchSnapshot = null,
   platform,
   vndMultiplier,
   reportingCurrency,
@@ -267,6 +270,31 @@ export function AdsAiCommandView({
         </div>
       </div>
 
+      {/* Watchdog Alert Strip (shown when latest background scan reported red alerts) */}
+      {watchSnapshot?.recentRuns[0]?.status === 'alert' && (
+        <div className="v2-ads__watch-alert-bar" role="status">
+          <StatusIcon className="v2-ads__chip-icon" />
+          <span className="v2-ads__watch-alert-text">
+            <strong>Lịch nền ({watchSnapshot.recentRuns[0].scheduleName}):</strong>{' '}
+            {watchSnapshot.recentRuns[0].headline}
+          </span>
+          <button
+            type="button"
+            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+            onClick={() => onGoToCampaigns('kpi_not_met')}
+          >
+            Xem camp Đỏ
+          </button>
+          <button
+            type="button"
+            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+            onClick={onGoToGoals}
+          >
+            Quản lý lịch
+          </button>
+        </div>
+      )}
+
       {/* Row 2: Clean 2-Card Top Grid (Left: Phone Hero + 15% CIR, Right: 3 Horizontal Goal Bars) */}
       <div className="v2-ads__ai-cards-2col">
         <section className="v2-ads__panel v2-ads__ai-hero-card" aria-label="Hiệu suất SĐT và mốc chi phí Marketing">
@@ -304,6 +332,26 @@ export function AdsAiCommandView({
               </strong>
             </div>
           </div>
+
+          {summary.economics.orderSource === 'pancake_pos' && (
+            <div className="v2-ads__pos-strip" aria-label="Tóm tắt doanh thu và POAS thực từ Pancake POS">
+              <span className="v2-ads__pill v2-ads__pill--good">Pancake POS thực</span>
+              <span>
+                <strong>{summary.economics.confirmedOrdersUsed}</strong> chốt /{' '}
+                <strong>{summary.economics.deliveredOrdersUsed}</strong> giao
+              </span>
+              {summary.economics.netRoas !== null && (
+                <span>
+                  Net ROAS <strong>{summary.economics.netRoas.toFixed(2)}x</strong>
+                </span>
+              )}
+              {summary.economics.poas !== null && (
+                <span>
+                  POAS <strong>{summary.economics.poas.toFixed(2)}x</strong>
+                </span>
+              )}
+            </div>
+          )}
 
           {summary.unattributedLeads > 0 && (
             <button

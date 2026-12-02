@@ -120,6 +120,7 @@ import { MarketingAdsClient } from './marketing/marketing-ads-client';
 import { MarketingAdsService } from './marketing/marketing-ads-service';
 import { MarketingAdsOAuthCoordinator } from './marketing/marketing-ads-oauth';
 import { MarketingAdsOptimizerService } from './marketing/marketing-ads-optimizer-service';
+import { AdsWatchdogService } from './marketing/marketing-ads-watchdog';
 import { resolveAdsOptimizerSkillsRoot } from './marketing/marketing-ads-skills';
 import { registerMarketingAdsIpc } from './marketing/marketing-ads-ipc';
 import { CustomerMarketingService } from './customer-marketing/customer-marketing-service';
@@ -1116,7 +1117,39 @@ function setupIPC() {
       void vaultSyncEngine?.syncNow();
     },
   });
-  registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService);
+  const marketingAdsWatchdog = new AdsWatchdogService({
+    resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
+    currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    settingsStore: dbManager,
+    getOverview: (input) => marketingAdsService.getOverview(input),
+    getOptimizerConfig: () => marketingAdsOptimizerService.getConfig(),
+    syncPancakePosIfConnected: (datePreset) => marketingAdsOptimizerService.syncPancakePosIfConnected(datePreset),
+    analyzeWithPrompt: (input) => marketingAdsOptimizerService.analyzeWithPrompt(input),
+    notifyRenderer: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('marketingAds:watchEvent', event);
+      }
+    },
+    notifyDesktop: (title, body) => {
+      if (Notification.isSupported()) {
+        const note = new Notification({ title, body });
+        note.on('click', () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        });
+        note.show();
+      }
+    },
+    log: (message, error) => console.warn('[MarketingAdsWatchdog]', message, error),
+  });
+  registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService, marketingAdsWatchdog);
+  marketingAdsWatchdog.start();
+  powerMonitor.on('resume', () => void marketingAdsWatchdog.tick());
+  powerMonitor.on('unlock-screen', () => void marketingAdsWatchdog.tick());
+  app.on('before-quit', () => marketingAdsWatchdog.stop());
   registerAgentProfileIpc(agentProfileService);
   // Care → MyGraph: three count-only nodes, written only when they change; the Director reads them back
   // from the synced node list, so the Care block costs no request at planning time.

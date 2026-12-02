@@ -3,6 +3,7 @@ import { isTrustedMarketingSender } from './marketing-ipc';
 import type { MarketingAdsService } from './marketing-ads-service';
 import type { MarketingAdsOAuthCoordinator } from './marketing-ads-oauth';
 import type { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
+import type { AdsWatchdogService } from './marketing-ads-watchdog';
 
 const PUBLIC_ERROR = 'Không thể truy cập Quản lý Quảng cáo. Vui lòng kiểm tra đăng nhập và quyền workspace.';
 
@@ -21,6 +22,16 @@ const OPTIMIZER_METHODS = [
   'listOptimizerSkills',
   'analyzeWithPrompt',
   'saveOptimizerLesson',
+  'getPancakePosStatus',
+  'connectPancakePos',
+  'syncPancakePos',
+  'disconnectPancakePos',
+] as const;
+
+const WATCHDOG_METHODS = [
+  'getWatchSchedules',
+  'saveWatchSchedule',
+  'runWatchScheduleNow',
 ] as const;
 
 export function registerMarketingAdsIpc(
@@ -28,7 +39,19 @@ export function registerMarketingAdsIpc(
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
   optimizer?: Pick<
     MarketingAdsOptimizerService,
-    'getConfig' | 'saveConfig' | 'listSkills' | 'analyzeWithPrompt' | 'saveLesson'
+    | 'getConfig'
+    | 'saveConfig'
+    | 'listSkills'
+    | 'analyzeWithPrompt'
+    | 'saveLesson'
+    | 'getPancakePosStatus'
+    | 'connectPancakePos'
+    | 'syncPancakePos'
+    | 'disconnectPancakePos'
+  >,
+  watchdog?: Pick<
+    AdsWatchdogService,
+    'getSnapshot' | 'saveSchedule' | 'runNow'
   >,
 ): void {
   for (const method of METHODS) {
@@ -60,7 +83,29 @@ export function registerMarketingAdsIpc(
         if (method === 'saveOptimizerConfig') return await optimizer.saveConfig(input);
         if (method === 'listOptimizerSkills') return await optimizer.listSkills();
         if (method === 'analyzeWithPrompt') return await optimizer.analyzeWithPrompt(input);
-        return await optimizer.saveLesson(input);
+        if (method === 'saveOptimizerLesson') return await optimizer.saveLesson(input);
+        if (method === 'getPancakePosStatus') return await optimizer.getPancakePosStatus();
+        if (method === 'connectPancakePos') return await optimizer.connectPancakePos(input);
+        if (method === 'syncPancakePos') return await optimizer.syncPancakePos(input);
+        return await optimizer.disconnectPancakePos();
+      } catch {
+        return { ok: false, error: 'unavailable', message: PUBLIC_ERROR };
+      }
+    });
+  }
+
+  for (const method of WATCHDOG_METHODS) {
+    ipcMain.handle(`marketingAds:${method}`, async (event, input: unknown) => {
+      if (!isTrustedMarketingSender(event)) {
+        return { ok: false, error: 'forbidden', message: 'Nguồn gọi không được tin cậy.' };
+      }
+      if (!watchdog) {
+        return { ok: false, error: 'unavailable', message: 'Lịch theo dõi AI tự động chưa sẵn sàng.' };
+      }
+      try {
+        if (method === 'getWatchSchedules') return await watchdog.getSnapshot();
+        if (method === 'saveWatchSchedule') return await watchdog.saveSchedule(input);
+        return await watchdog.runNow(input);
       } catch {
         return { ok: false, error: 'unavailable', message: PUBLIC_ERROR };
       }

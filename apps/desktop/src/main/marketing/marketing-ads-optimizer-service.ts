@@ -40,8 +40,18 @@ import {
   type AdsOptimizerConfigResult,
   type AdsOptimizerFailure,
   type AdsOptimizerSkillSummary,
+  type AdsPancakePosConnectionSummary,
+  type AdsPancakePosConnectResult,
+  type AdsPancakePosSyncResult,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
+import {
+  isValidPancakeApiKey,
+  isValidPancakeShopId,
+  PancakePosClient,
+  PancakePosCredentialStore,
+  type PancakeSafeStorage,
+} from './marketing-ads-pancake-client';
 import { containsSensitiveMaterial, redactSensitiveText } from '../../shared/secret-pii-gate';
 import type { KnowledgeStore } from '../knowledge/knowledge-store';
 import {
@@ -67,6 +77,7 @@ const QUOTA_RE = /\b402\b|insufficient|quota/i;
 export interface AdsOptimizerSettingsStore {
   getSetting(key: string): string | null;
   setSetting(key: string, value: string): void;
+  deleteSetting?(key: string): void;
 }
 
 export interface MarketingAdsOptimizerServiceOptions {
@@ -76,6 +87,8 @@ export interface MarketingAdsOptimizerServiceOptions {
   skillsRoot: string;
   knowledgeStore: Pick<KnowledgeStore, 'capture'>;
   chat: AgentProfileChat;
+  pancakeClient?: PancakePosClient;
+  pancakeCrypto?: PancakeSafeStorage;
   onKnowledgeMutated?: () => void;
   now?: () => number;
 }
@@ -244,10 +257,30 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
 export class MarketingAdsOptimizerService {
   private readonly now: () => number;
   private readonly skills: readonly AdsOptimizerKnowledgeSkill[];
+  private readonly pancakeClient: PancakePosClient;
+  private readonly pancakeStore: PancakePosCredentialStore;
 
   constructor(private readonly options: MarketingAdsOptimizerServiceOptions) {
     this.now = options.now ?? Date.now;
     this.skills = loadAdsOptimizerSkills(options.skillsRoot);
+    this.pancakeClient = options.pancakeClient ?? new PancakePosClient({ now: this.now });
+    this.pancakeStore = new PancakePosCredentialStore(
+      {
+        getSetting: (k) => options.settingsStore.getSetting(k),
+        setSetting: (k, v) => options.settingsStore.setSetting(k, v),
+        deleteSetting: (k) => {
+          if (typeof options.settingsStore.deleteSetting === 'function') {
+            options.settingsStore.deleteSetting(k);
+          } else {
+            options.settingsStore.setSetting(k, '');
+          }
+        },
+      },
+      {
+        crypto: options.pancakeCrypto,
+        now: this.now,
+      },
+    );
   }
 
   private async gate(
@@ -303,8 +336,10 @@ export class MarketingAdsOptimizerService {
         message: 'Thông số KPI hoặc Giá vốn không hợp lệ (kiểm tra phạm vi số và số đơn giao <= số đơn chốt).',
       };
     }
+    const existing = this.readWorkspaceConfig(g.authority.workspaceId);
     const stamped: AdsWorkspaceOptimizerConfig = {
       ...validated,
+      pancakeSync: validated.pancakeSync !== undefined ? validated.pancakeSync : (existing.pancakeSync ?? null),
       updatedAt: new Date(this.now()).toISOString(),
     };
     try {
@@ -313,6 +348,211 @@ export class MarketingAdsOptimizerService {
     } catch {
       return { ok: false, error: 'unavailable', message: 'Không lưu được cấu hình KPI & Giá vốn. Vui lòng thử lại.' };
     }
+  }
+
+  async getPancakePosStatus(): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary } | AdsOptimizerFailure> {
+    const g = await this.gate(READ_ROLES);
+    if (!g.ok) return g;
+    return { ok: true, summary: this.pancakeStore.getSummary(g.authority.workspaceId) };
+  }
+
+  async connectPancakePos(input: unknown): Promise<AdsPancakePosConnectResult> {
+    const g = await this.gate(CONFIG_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!isPlainRecord(input)) {
+      return { ok: false, error: 'invalid_input', message: 'Thiếu API Key Pancake POS.' };
+    }
+    const rawKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    if (!isValidPancakeApiKey(rawKey)) {
+      return { ok: false, error: 'invalid_input', message: 'API Key Pancake POS không đúng định dạng (10-256 ký tự hợp lệ).' };
+    }
+    const requestedShopId = typeof input.shopId === 'string' && input.shopId.trim().length > 0
+      ? input.shopId.trim()
+      : null;
+    if (requestedShopId !== null && !isValidPancakeShopId(requestedShopId)) {
+      return { ok: false, error: 'invalid_input', message: 'Shop ID Pancake POS không hợp lệ.' };
+    }
+    const requestedPreset = typeof input.datePreset === 'string' && (ADS_DATE_PRESETS as readonly string[]).includes(input.datePreset)
+      ? (input.datePreset as AdsDatePreset)
+      : 'last_7d';
+
+    if (this.pancakeStore.getVaultState() !== 'ready') {
+      return { ok: false, error: 'unavailable', message: 'Kho mã hóa hệ điều hành đang khóa nên không thể lưu API Key Pancake POS an toàn.' };
+    }
+
+    const shopsRes = await this.pancakeClient.listShops(rawKey);
+    if (!shopsRes.ok) {
+      return {
+        ok: false,
+        error: shopsRes.error === 'auth' ? 'auth' : (shopsRes.error === 'invalid_input' ? 'invalid_input' : 'unavailable'),
+        message: shopsRes.message,
+      };
+    }
+    if (shopsRes.value.length === 0) {
+      return { ok: false, error: 'invalid_input', message: 'API Key hợp lệ nhưng không có quyền truy cập shop nào trên Pancake POS.' };
+    }
+
+    const chosenShop = requestedShopId
+      ? shopsRes.value.find((s) => s.id === requestedShopId) ?? null
+      : (shopsRes.value.length === 1 ? shopsRes.value[0] : null);
+
+    if (requestedShopId && !chosenShop) {
+      return { ok: false, error: 'invalid_input', message: `Shop ID "${requestedShopId}" không nằm trong danh sách shop của API Key này.` };
+    }
+    if (!chosenShop) {
+      return { ok: true, status: 'select_shop', shops: shopsRes.value };
+    }
+
+    // Re-verify live authority before saving credentials to ensure no logout/workspace switch happened mid-network.
+    const afterGate = await this.gate(CONFIG_MANAGE_ROLES);
+    if (!afterGate.ok || afterGate.authority.workspaceId !== g.authority.workspaceId) {
+      return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi. Vui lòng thử lại.' };
+    }
+
+    const saved = this.pancakeStore.saveCredential(g.authority.workspaceId, {
+      apiKey: rawKey,
+      shopId: chosenShop.id,
+      shopName: chosenShop.name,
+    });
+    if (!saved.ok) {
+      return { ok: false, error: 'unavailable', message: saved.message };
+    }
+
+    // Best-effort immediate aggregate sync for the active period so POAS/ROAS unlocks right away.
+    const syncRes = await this.runPancakeSyncForWorkspace(g.authority.workspaceId, requestedPreset, false);
+    if (syncRes.ok) {
+      return {
+        ok: true,
+        status: 'connected',
+        summary: syncRes.summary,
+        config: syncRes.config,
+      };
+    }
+    return {
+      ok: true,
+      status: 'connected',
+      summary: this.pancakeStore.getSummary(g.authority.workspaceId),
+      config: this.readWorkspaceConfig(g.authority.workspaceId),
+    };
+  }
+
+  async syncPancakePos(input: unknown): Promise<AdsPancakePosSyncResult> {
+    const g = await this.gate(ANALYZE_ROLES);
+    if (!g.ok) return g;
+    if (!isPlainRecord(input)) {
+      return { ok: false, error: 'invalid_input', message: 'Thiếu kỳ báo cáo cần đồng bộ Pancake POS.' };
+    }
+    const datePreset = typeof input.datePreset === 'string' && (ADS_DATE_PRESETS as readonly string[]).includes(input.datePreset)
+      ? (input.datePreset as AdsDatePreset)
+      : null;
+    if (!datePreset) {
+      return { ok: false, error: 'invalid_input', message: 'Kỳ báo cáo đồng bộ Pancake POS không hợp lệ.' };
+    }
+    const applyToEconomics = input.applyToEconomics === true;
+    if (applyToEconomics && !CONFIG_MANAGE_ROLES.has(g.authority.role)) {
+      return { ok: false, error: 'forbidden', message: 'Chỉ Quản trị viên (owner/manager) mới được ghi đè AOV & tỷ lệ hoàn mục tiêu.' };
+    }
+    return this.runPancakeSyncForWorkspace(g.authority.workspaceId, datePreset, applyToEconomics);
+  }
+
+  async disconnectPancakePos(): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary; config: AdsWorkspaceOptimizerConfig } | AdsOptimizerFailure> {
+    const g = await this.gate(CONFIG_MANAGE_ROLES);
+    if (!g.ok) return g;
+    this.pancakeStore.clearCredential(g.authority.workspaceId);
+    const current = this.readWorkspaceConfig(g.authority.workspaceId);
+    const updated: AdsWorkspaceOptimizerConfig = {
+      ...current,
+      pancakeSync: null,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
+    return {
+      ok: true,
+      summary: this.pancakeStore.getSummary(g.authority.workspaceId),
+      config: updated,
+    };
+  }
+
+  /** Internal helper used by AdsWatchdogService to refresh Pancake POS silently when connected. */
+  async syncPancakePosIfConnected(datePreset: AdsDatePreset): Promise<void> {
+    const g = await this.gate(ANALYZE_ROLES);
+    if (!g.ok) return;
+    const summary = this.pancakeStore.getSummary(g.authority.workspaceId);
+    if (!summary.connected || summary.vaultState !== 'ready') return;
+    await this.runPancakeSyncForWorkspace(g.authority.workspaceId, datePreset, false);
+  }
+
+  private async runPancakeSyncForWorkspace(
+    workspaceId: string,
+    datePreset: AdsDatePreset,
+    applyToEconomics: boolean,
+  ): Promise<AdsPancakePosSyncResult> {
+    const cred = this.pancakeStore.readCredential(workspaceId);
+    if (!cred) {
+      const vaultState = this.pancakeStore.getVaultState();
+      return {
+        ok: false,
+        error: vaultState === 'locked' ? 'unavailable' : 'invalid_input',
+        message: vaultState === 'locked'
+          ? 'Kho mã hóa hệ điều hành đang khóa nên chưa đọc được API Key Pancake POS.'
+          : 'Chưa kết nối Pancake POS cho workspace này.',
+      };
+    }
+
+    const res = await this.pancakeClient.syncOrdersAggregate({
+      apiKey: cred.apiKey,
+      shopId: cred.shopId,
+      shopName: cred.shopName,
+      datePreset,
+    });
+    if (!res.ok) {
+      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: res.message });
+      return {
+        ok: false,
+        error: res.error === 'auth' ? 'auth' : 'unavailable',
+        message: res.message,
+      };
+    }
+
+    // Re-check authority after network call before persisting snapshot to workspace config.
+    const afterGate = await this.gate(ANALYZE_ROLES);
+    if (!afterGate.ok || afterGate.authority.workspaceId !== workspaceId) {
+      return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi.' };
+    }
+
+    const snapshot = res.value;
+    this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
+
+    const current = this.readWorkspaceConfig(workspaceId);
+    const nextEconomics = applyToEconomics
+      ? {
+        ...current.economics,
+        avgOrderValueVnd: snapshot.avgOrderValueVnd && snapshot.avgOrderValueVnd > 0
+          ? Math.min(500_000_000, snapshot.avgOrderValueVnd)
+          : current.economics.avgOrderValueVnd,
+        returnRatePct: snapshot.observedReturnRatePct !== null
+          ? Math.min(80, Math.max(0, snapshot.observedReturnRatePct))
+          : current.economics.returnRatePct,
+        grossMarginPct: snapshot.observedGrossMarginPct !== null
+          ? Math.min(95, Math.max(5, snapshot.observedGrossMarginPct))
+          : current.economics.grossMarginPct,
+      }
+      : current.economics;
+
+    const updatedConfig: AdsWorkspaceOptimizerConfig = {
+      ...current,
+      economics: nextEconomics,
+      pancakeSync: snapshot,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.options.settingsStore.setSetting(configStorageKey(workspaceId), JSON.stringify(updatedConfig));
+
+    return {
+      ok: true,
+      summary: this.pancakeStore.getSummary(workspaceId),
+      snapshot,
+      config: updatedConfig,
+    };
   }
 
   async listSkills(): Promise<{ ok: true; skills: AdsOptimizerSkillSummary[] } | AdsOptimizerFailure> {

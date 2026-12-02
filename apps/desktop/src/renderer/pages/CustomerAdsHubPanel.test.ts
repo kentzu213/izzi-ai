@@ -16,7 +16,12 @@ import {
 } from './CustomerAdsHubPanel';
 import { AdsAiCommandView } from './AdsAiCommandView';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
-import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
+import {
+  getDefaultAdsOptimizerConfig,
+  getDefaultAdsWatchScheduleRules,
+  type AdsPancakePosConnectionSummary,
+  type AdsWatchSchedulerSnapshot,
+} from '../../shared/marketing-ads-optimizer';
 
 describe('CustomerAdsHubPanel', () => {
   it('renders the AI-first command header, 3 sub-views, compact filters and connect CTA without em-dashes', () => {
@@ -227,7 +232,7 @@ describe('CustomerAdsHubPanel', () => {
     expect(goalsHtml).toContain('Công thức Trần Giá / SĐT (Cách B');
     expect(goalsHtml).toContain('150.000');
     expect(goalsHtml).toContain('105.000');
-    expect(goalsHtml).toContain('Xem trước Pha 1');
+    expect(goalsHtml).toContain('Chưa bật lịch nền');
     expect(goalsHtml).not.toContain('—');
   });
 
@@ -340,5 +345,88 @@ describe('CustomerAdsHubPanel', () => {
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
       expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign/);
     }
+  });
+
+  it('renders Phase 2 Pancake POS read-only card and live Watchdog schedule controls in AdsGoalsScheduleView without em-dashes', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const pancakeStatus: AdsPancakePosConnectionSummary = {
+      connected: true,
+      vaultState: 'ready',
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      connectedAt: '2026-12-02T02:00:00.000Z',
+      lastSyncedAt: '2026-12-02T03:00:00.000Z',
+      lastSyncError: null,
+      lastSnapshot: {
+        shopId: '6036602',
+        shopName: 'Xưởng Đồng Đại Long',
+        datePreset: 'last_7d',
+        syncedAt: '2026-12-02T03:00:00.000Z',
+        totalOrdersFetched: 12,
+        truncated: false,
+        confirmedOrders: 10,
+        deliveredOrders: 9,
+        returningOrReturnedOrders: 1,
+        canceledOrders: 2,
+        grossRevenueVnd: 50_000_000,
+        deliveredRevenueVnd: 45_000_000,
+        totalCogsVnd: 22_500_000,
+        cogsCoveredOrders: 10,
+        avgOrderValueVnd: 5_000_000,
+        observedReturnRatePct: 10,
+        observedGrossMarginPct: 55,
+      },
+    };
+    const rules = getDefaultAdsWatchScheduleRules();
+    rules[0].enabled = true;
+    const watchSnapshot: AdsWatchSchedulerSnapshot = {
+      rules,
+      recentRuns: [
+        {
+          id: 'run-1',
+          scheduleId: 'ads-pacing-stoploss-3h',
+          scheduleName: 'Canh phòng Pacing & Stop-Loss (mỗi 3 giờ)',
+          trigger: 'scheduled',
+          ranAt: '2026-12-02T03:00:00.000Z',
+          datePreset: 'today',
+          status: 'alert',
+          redCampaignsCount: 2,
+          draftActionsCount: 3,
+          spendVnd: 2_400_000,
+          phoneLeads: 6,
+          costPerPhoneVnd: 400_000,
+          headline: 'Phát hiện 2 camp Đỏ & 3 đề xuất nháp',
+          topAlerts: [],
+          errorMessage: null,
+        },
+      ],
+      activeAlertCount: 1,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(AdsGoalsScheduleView, {
+        config: { ...cfg, pancakeSync: pancakeStatus.lastSnapshot },
+        activeDatePreset: 'last_7d',
+        canManage: true,
+        canSync: true,
+        saving: false,
+        onSaveConfig: async () => true,
+        onOpenAdvancedModal: () => undefined,
+        pancakeStatus,
+        watchSnapshot,
+        onToggleWatchSchedule: async () => undefined,
+        onRunWatchNow: async () => undefined,
+        onSyncPancake: async () => undefined,
+        onDisconnectPancake: async () => undefined,
+      }),
+    );
+
+    expect(html).toContain('Đồng bộ Pancake POS (Chỉ đọc)');
+    expect(html).toContain('Xưởng Đồng Đại Long');
+    expect(html).toContain('Đang bật 1/3 lịch nền');
+    expect(html).toContain('role="switch"');
+    expect(html).toContain('Chạy ngay');
+    expect(html).toContain('Phát hiện 2 camp Đỏ');
+    expect(html).not.toContain('—');
   });
 });

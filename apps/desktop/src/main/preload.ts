@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { AgentProfileActionInput, AgentProfilesResult } from '../shared/agent-profile-types';
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../shared/customer-care-types';
 import type {
+  AdsDatePreset,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
   MarketingAdsOAuthEvent,
@@ -16,7 +17,17 @@ import type {
   AdsOptimizerConfigResult,
   AdsOptimizerFailure,
   AdsOptimizerSkillSummary,
+  AdsPancakePosConnectInput,
+  AdsPancakePosConnectionSummary,
+  AdsPancakePosConnectResult,
+  AdsPancakePosSyncInput,
+  AdsPancakePosSyncResult,
   AdsPromptAnalysisInput,
+  AdsScheduleTemplateId,
+  AdsWatchEvent,
+  AdsWatchRunRecord,
+  AdsWatchSaveScheduleInput,
+  AdsWatchSchedulerSnapshot,
   AdsWorkspaceOptimizerConfig,
 } from '../shared/marketing-ads-optimizer';
 import type {
@@ -819,6 +830,32 @@ const electronAPI = {
       kind?: 'lesson' | 'procedure' | 'pitfall';
     }): Promise<{ ok: true; recordId: string } | AdsOptimizerFailure> =>
       ipcRenderer.invoke('marketingAds:saveOptimizerLesson', input),
+    getPancakePosStatus: (): Promise<{ ok: true; summary: AdsPancakePosConnectionSummary } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:getPancakePosStatus'),
+    connectPancakePos: (input: AdsPancakePosConnectInput): Promise<AdsPancakePosConnectResult> =>
+      ipcRenderer.invoke('marketingAds:connectPancakePos', input),
+    syncPancakePos: (input: AdsPancakePosSyncInput): Promise<AdsPancakePosSyncResult> =>
+      ipcRenderer.invoke('marketingAds:syncPancakePos', input),
+    disconnectPancakePos: (): Promise<
+      { ok: true; summary: AdsPancakePosConnectionSummary; config: AdsWorkspaceOptimizerConfig } | AdsOptimizerFailure
+    > =>
+      ipcRenderer.invoke('marketingAds:disconnectPancakePos'),
+    getWatchSchedules: (): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:getWatchSchedules'),
+    saveWatchSchedule: (
+      input: AdsWatchSaveScheduleInput,
+    ): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:saveWatchSchedule', input),
+    runWatchScheduleNow: (input: {
+      id: AdsScheduleTemplateId;
+      datePreset?: AdsDatePreset;
+    }): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot; run: AdsWatchRunRecord } | AdsOptimizerFailure> =>
+      ipcRenderer.invoke('marketingAds:runWatchScheduleNow', input),
+    onWatchEvent: (listener: (event: AdsWatchEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: AdsWatchEvent) => listener(payload);
+      ipcRenderer.on('marketingAds:watchEvent', handler);
+      return () => { ipcRenderer.removeListener('marketingAds:watchEvent', handler); };
+    },
   },
   // Agent profiles (MyGraph agent memory, S2): distilled on request, used only after the owner approves.
   agentProfiles: {

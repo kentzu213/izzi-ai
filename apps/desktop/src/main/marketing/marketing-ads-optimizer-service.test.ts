@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
 import { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
+import { PancakePosClient } from './marketing-ads-pancake-client';
 
 const WORKSPACE = '11111111-1111-4111-8111-111111111111';
 const BUNDLED_SKILLS_ROOT = join(__dirname, '..', '..', '..', 'resources', 'ads-optimizer-skills');
@@ -270,6 +271,132 @@ describe('MarketingAdsOptimizerService', () => {
     expect(saveErr).toMatchObject({ ok: false, error: 'unavailable' });
     if (!saveErr.ok) {
       expect(saveErr.message).not.toContain('SQLITE_FULL');
+    }
+  });
+
+  it('connects, syncs, applies economics, enforces RBAC, and disconnects Pancake POS cleanly', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(`enc:${v}`, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8').replace(/^enc:/, ''),
+    };
+    const pancakeClient = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/api/v1/shops?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [
+                { id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' },
+                { id: 6036603, name: 'Chi nhánh HCM', currency: 'VND' },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            total_pages: 1,
+            data: [
+              {
+                status: 3,
+                total_price_after_sub_discount: 5_000_000,
+                items: [{ quantity: 1, variation_info: { last_imported_price: 2_500_000 } }],
+              },
+              {
+                status: 5,
+                total_price: 5_000_000,
+                items: [{ quantity: 1, variation_info: { last_imported_price: 2_500_000 } }],
+              },
+            ],
+          }),
+        };
+      }),
+    });
+
+    let role: 'owner' | 'editor' = 'editor';
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-3' })) } as never,
+      chat: vi.fn(),
+      pancakeClient,
+      pancakeCrypto: fakeCrypto,
+    });
+
+    // Editor cannot connect Pancake POS
+    expect(await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef' })).toMatchObject({ ok: false, error: 'forbidden' });
+
+    // Owner with multi-shop API key gets select_shop prompt before saving
+    role = 'owner';
+    const multiRes = await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef' });
+    expect(multiRes).toMatchObject({ ok: true, status: 'select_shop' });
+    if (multiRes.ok && multiRes.status === 'select_shop') {
+      expect(multiRes.shops).toHaveLength(2);
+    }
+
+    // Owner connects chosen shop -> encrypts key & runs immediate sync
+    const connRes = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      datePreset: 'last_7d',
+    });
+    expect(connRes.ok).toBe(true);
+    if (connRes.ok && connRes.status === 'connected') {
+      expect(connRes.summary.connected).toBe(true);
+      expect(connRes.summary.shopName).toBe('Xưởng Đồng Đại Long');
+      expect(connRes.config?.pancakeSync?.confirmedOrders).toBe(2);
+      expect(connRes.config?.pancakeSync?.deliveredOrders).toBe(1);
+    }
+
+    // Editor can sync read-only, but cannot overwrite target economics (applyToEconomics: true)
+    role = 'editor';
+    expect(await service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: true })).toMatchObject({
+      ok: false,
+      error: 'forbidden',
+    });
+    expect(await service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false })).toMatchObject({ ok: true });
+
+    // Owner applies observed AOV, return rate, and gross margin into economics
+    role = 'owner';
+    const applied = await service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: true });
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      expect(applied.config.economics.avgOrderValueVnd).toBe(5_000_000);
+      expect(applied.config.economics.returnRatePct).toBe(50);
+      expect(applied.config.economics.grossMarginPct).toBe(50);
+    }
+
+    // Saving KPI config preserves existing pancakeSync snapshot
+    const cfgBefore = await service.getConfig();
+    expect(cfgBefore.ok).toBe(true);
+    if (cfgBefore.ok) {
+      const updated = await service.saveConfig({ ...cfgBefore.config, pancakeSync: undefined });
+      expect(updated.ok).toBe(true);
+      if (updated.ok) {
+        expect(updated.config.pancakeSync?.shopId).toBe('6036602');
+      }
+    }
+
+    // Disconnect wipes encrypted credential and clears pancakeSync
+    const disc = await service.disconnectPancakePos();
+    expect(disc.ok).toBe(true);
+    if (disc.ok) {
+      expect(disc.summary.connected).toBe(false);
+      expect(disc.config.pancakeSync).toBeNull();
     }
   });
 });
