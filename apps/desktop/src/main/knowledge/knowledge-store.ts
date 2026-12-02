@@ -331,6 +331,29 @@ function slugifyTopic(raw: string): string {
 const BATCH_MAX_IDS = 50;
 const PROVISIONAL_MAX_AGE_DAYS = 14;
 const PROVISIONAL_MIN_CONFIDENCE = 0.7;
+const EXTERNAL_STEP_TOKENS = new Set([
+  'web',
+  'fetch',
+  'http',
+  'https',
+  'browser',
+  'scrape',
+  'curl',
+  'wget',
+  'iwr',
+  'webrequest',
+  'tavily',
+  'firecrawl',
+  'url',
+  'navigate',
+  'download',
+  'crawl',
+  'puppeteer',
+  'playwright',
+  'exa',
+  'jina',
+  'serp',
+]);
 
 export class KnowledgeStore implements SessionCandidateHook {
   private readonly fileHashCache = new Map<string, FileHashCacheEntry>();
@@ -1293,7 +1316,7 @@ export class KnowledgeStore implements SessionCandidateHook {
    * Read-only local provisional recall: surfaces up to `limit` (default 2, max 3)
    * recent high-confidence (`>= 0.70`, `<= 14 days`), non-sensitive, local-only
    * (`sensitivity = 'local'`, `source_type IN ('inference', 'user')`) `candidate` items
-   * that match the query and do NOT conflict (by topicKey OR semantic similarity >= 0.55)
+   * that match the query and do NOT conflict (by topicKey OR semantic similarity >= 0.72)
    * with any active record in scope. NEVER marks items active, NEVER eligible for cloud push.
    */
   recallProvisional(opts: {
@@ -1336,29 +1359,13 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (!Number.isFinite(createdMs) || nowMs - createdMs > maxAgeMs) return false;
       if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) return false;
       if (row.scope === 'project' || row.scope === 'task') {
-        if (
-          (opts.workspaceId && row.workspace_id !== opts.workspaceId) ||
-          (row.agent !== null && (opts.agent === undefined || row.agent !== opts.agent))
-        ) {
-          return false;
-        }
-      } else if (row.scope === 'role') {
-        if (opts.agent === undefined || row.agent !== opts.agent) return false;
-      } else if (row.scope !== 'user' && row.scope !== 'policy-reference') {
-        return false;
-      }
-      // Semantic active-conflict suppression: if an active record already governs this subject
-      // (cosine >= 0.72, requiring both concept + lexical overlap rather than same-domain alone),
-      // do not inject an unreviewed candidate beside it.
-      if (activeDocs.length > 0) {
-        const conflictHits = this.semanticIndex.rankCandidates(
-          `${row.title}\n${row.summary}`,
-          activeDocs,
-          { minCosine: 0.72 },
+        return (
+          (!opts.workspaceId || row.workspace_id === opts.workspaceId) &&
+          (row.agent === null || (opts.agent !== undefined && row.agent === opts.agent))
         );
-        if (conflictHits.length > 0) return false;
       }
-      return true;
+      if (row.scope === 'role') return opts.agent !== undefined && row.agent === opts.agent;
+      return row.scope === 'user' || row.scope === 'policy-reference';
     });
     if (eligible.length === 0) return [];
 
@@ -1369,7 +1376,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     );
     const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
 
-    const ranked = eligible
+    const ordered = eligible
       .map((row) => {
         const lex = this.relevanceScore(row, queryTokens, nowMs);
         const sem = semById.get(row.id) ?? 0;
@@ -1377,11 +1384,24 @@ export class KnowledgeStore implements SessionCandidateHook {
         return { row, score };
       })
       .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score || Date.parse(b.row.created_at) - Date.parse(a.row.created_at))
-      .slice(0, limit)
-      .map((entry) => entry.row);
+      .sort((a, b) => b.score - a.score || Date.parse(b.row.created_at) - Date.parse(a.row.created_at));
 
-    return this.toRecordsBatch(ranked);
+    // Rank by query relevance first, then check semantic active-conflict (>= 0.72) only on top candidates.
+    const winners: KnowledgeRow[] = [];
+    for (const { row } of ordered) {
+      if (activeDocs.length > 0) {
+        const conflictHits = this.semanticIndex.rankCandidates(
+          `${row.title}\n${row.summary}`,
+          activeDocs,
+          { minCosine: 0.72 },
+        );
+        if (conflictHits.length > 0) continue;
+      }
+      winners.push(row);
+      if (winners.length >= limit) break;
+    }
+
+    return this.toRecordsBatch(winners);
   }
 
   /**
@@ -1493,20 +1513,6 @@ export class KnowledgeStore implements SessionCandidateHook {
     // provisional recall threshold (0.45 < 0.70) so indirect prompt injection cannot enter
     // future agent prompts without explicit human approval in Review Inbox.
     // Splits snake_case, kebab-case, dot-separated, and camelCase tool names cleanly.
-    const EXTERNAL_STEP_TOKENS = new Set([
-      'web',
-      'fetch',
-      'http',
-      'https',
-      'browser',
-      'scrape',
-      'curl',
-      'wget',
-      'iwr',
-      'webrequest',
-      'tavily',
-      'firecrawl',
-    ]);
     const hadExternalContentStep = (raw.steps ?? []).some((s) => {
       const combined = `${s.label ?? ''} ${s.detail ?? ''}`;
       if (/invoke-webrequest/i.test(combined)) return true;

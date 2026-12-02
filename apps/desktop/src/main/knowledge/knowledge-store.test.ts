@@ -813,6 +813,7 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         {
           agentId: 'orchestrator',
           agentName: 'Orchestrator',
+          workspaceId: 'shop-1',
           request: 'r',
           reply: 'x',
           startedAt: nowIso,
@@ -839,7 +840,7 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       expect(batchRes.skipped).toEqual([{ id: shareRec.id, reason: 'not-candidate' }]);
       expect(store.get(shareRec.id)?.sensitivity).toBe('shareable');
 
-      // P2-2: turn with external web_fetch / WebFetch / wget step (label-only, NO detail) gets confidence 0.45 (< 0.70).
+      // P2-2: turn with external web_fetch / WebFetch step (label-only, NO detail) gets confidence 0.45 (< 0.70).
       store.onWorkBlockDistilled(
         {
           summary: 'Tra cứu web về đóng gói hộp cứng',
@@ -853,6 +854,7 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         {
           agentId: 'orchestrator',
           agentName: 'Orchestrator',
+          workspaceId: 'shop-1',
           request: 'r',
           reply: 'x',
           steps: [{ label: 'web_fetch', status: 'done' }],
@@ -874,6 +876,7 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         {
           agentId: 'orchestrator',
           agentName: 'Orchestrator',
+          workspaceId: 'shop-1',
           request: 'r',
           reply: 'x',
           steps: [{ label: 'WebFetch', status: 'done' }],

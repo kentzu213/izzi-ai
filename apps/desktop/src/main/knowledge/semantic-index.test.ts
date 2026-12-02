@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createNodeSqliteDatabase } from '../work/test-support';
 import { WorkDb } from '../work/work-sqlite';
 import {
@@ -55,7 +55,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
     }
   });
 
-  it('persists local-concept-v1 BLOBs in SQLite and coexists cleanly with optional external neural embeddings', () => {
+  it('persists local-concept-v3 BLOBs in SQLite and coexists cleanly with optional external neural embeddings', () => {
     const { index, workDb, close } = makeIndex();
     try {
       const v1 = index.upsertLocal('rec-1', 'Đồng bộ Obsidian Vault hai chiều');
@@ -68,7 +68,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', new Array(32).fill(0), 'x')).toBe(false);
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', [Number.NaN, ...new Array(31).fill(1)], 'x')).toBe(false);
 
-      // Valid external neural embedding coexists alongside local-concept-v1 under composite PK(record_id, model).
+      // Valid external neural embedding coexists alongside local-concept-v3 under composite PK(record_id, model).
       const extVec1 = Array.from({ length: 32 }, (_, i) => (i === 0 ? 10 : 0.01));
       const extVec2 = Array.from({ length: 32 }, (_, i) => (i === 1 ? 10 : 0.01));
       expect(index.upsertExternal('rec-1', 'text-embedding-3-small', extVec1, 'alpha text')).toBe(true);
@@ -102,7 +102,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
     }
   });
 
-  it('fuses lexical and semantic ranks via RRF and detects semantic near-duplicates', () => {
+  it('fuses lexical and semantic ranks via RRF and detects lexical near-duplicates', () => {
     const { index, close } = makeIndex();
     try {
       const rrf = computeRrfScores(['a', 'b', 'c'], ['b', 'a', 'd']);
@@ -144,7 +144,7 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
   });
 
   it('loads cached embeddings across multiple SQL IN chunks when candidates exceed 400 rows (P2-8)', () => {
-    const { index, close } = makeIndex();
+    const { index, workDb, close } = makeIndex();
     try {
       const candidates = Array.from({ length: 450 }, (_, i) => ({
         id: `rec-${i}`,
@@ -157,7 +157,11 @@ describe('SemanticIndex (Local Vietnamese+English Concept Vector & Hybrid RRF)',
       for (const c of candidates) {
         index.upsertLocal(c.id, c.text);
       }
+      const runSpy = vi.spyOn(workDb, 'run');
+      const allSpy = vi.spyOn(workDb, 'all');
       const hits = index.rankCandidates('khách sợ hàng vỡ khi ship', candidates);
+      expect(runSpy).not.toHaveBeenCalled();
+      expect(allSpy.mock.calls.map((c) => c.length - 2)).toEqual([400, 50]);
       expect(hits.length).toBeGreaterThanOrEqual(1);
       expect(hits[0].id).toBe('rec-449');
     } finally {
