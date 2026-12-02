@@ -634,9 +634,22 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       expect(filteredEcon.trueRoiPct).toBeNull();
       expect(filteredEcon.dataCoverageStatus).toBe('partial');
       expect(filteredEcon.assumptions.some((a) => a.includes('chỉ tính khi xem Tất cả kênh'))).toBe(true);
+      // Filtered diagnoseAdsSnapshot with a live today snapshot MUST NEVER render fabricated "0 đ" whole-shop net profit
+      const liveNowIso = new Date().toISOString();
+      const liveFilteredOverview = { ...filteredOverview, syncedAt: liveNowIso };
+      const liveSnap = { ...freshSnap, syncedAt: liveNowIso };
+      const liveSyncedCfg = {
+        ...syncedCfg!,
+        pancakeSync: liveSnap,
+        pancakeSnapshotsByPreset: { last_7d: liveSnap },
+      };
+      const filteredDiag = diagnoseAdsSnapshot(liveFilteredOverview, [], liveSyncedCfg);
+      const posFinding = filteredDiag.findings.find((f) => f.layer === 'sales_profit_poas');
+      expect(posFinding?.observation).toContain('N/A (đang bật bộ lọc)');
+      expect(posFinding?.observation).not.toContain('ước tính 0 đ');
     }
 
-    // L4: Unparseable syncedAt gets an explicit invalid-timestamp message instead of "trước hôm nay"
+    // L4: Unparseable syncedAt AND midnight-crossing <=5m future skew get accurate non-misleading messages
     const invalidTsEcon = computeAdsUnitEconomics(
       overview,
       syncedCfg!.economics,
@@ -645,6 +658,17 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     );
     expect(invalidTsEcon.orderSource).toBe('none');
     expect(invalidTsEcon.assumptions.some((a) => a.includes('mốc thời gian không hợp lệ'))).toBe(true);
+
+    // 23:59 UTC+7 (= 16:59Z) vs snapshot 2 minutes ahead at 00:01 next day UTC+7 (= 17:01Z)
+    const preMidnightNowMs = Date.parse('2026-12-01T16:59:00.000Z');
+    const midnightSkewEcon = computeAdsUnitEconomics(
+      overview,
+      syncedCfg!.economics,
+      { ...freshSnap, syncedAt: '2026-12-01T17:01:00.000Z' },
+      preMidnightNowMs,
+    );
+    expect(midnightSkewEcon.orderSource).toBe('none');
+    expect(midnightSkewEcon.assumptions.some((a) => a.includes('lệch mốc ngày'))).toBe(true);
 
     // L5: Channel-aware LLM system prompt reflects YouTube / TikTok instead of hardcoding Facebook Ads
     const ytPrompt = buildAdsOptimizerLlmPrompt({

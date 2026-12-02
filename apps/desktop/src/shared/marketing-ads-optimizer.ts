@@ -2010,18 +2010,31 @@ export function diagnoseAdsSnapshot(
   } else if (econ.orderSource === 'pancake_pos') {
     const blendedPoasVal = econ.blendedPoas;
     const isBlendedLosing = blendedPoasVal !== null && blendedPoasVal < 1.0;
+    const isFilteredWholeShop = econ.mer === null && econ.netProfitAfterAdsVnd === null;
+    const merLabel = econ.mer !== null ? `${econ.mer}x` : 'N/A';
+    const netMerLabel = econ.blendedNetMer !== null ? `${econ.blendedNetMer}x` : 'N/A';
+    const poasLabel = blendedPoasVal !== null ? `${blendedPoasVal}x` : 'N/A';
+    const netProfitLabel = econ.netProfitAfterAdsVnd !== null
+      ? fmtVnd(econ.netProfitAfterAdsVnd)
+      : 'N/A (đang bật bộ lọc)';
     findings.push({
       layer: 'sales_profit_poas',
       layerLabel: LAYER_LABELS.sales_profit_poas,
       state: isBlendedLosing ? 'fail' : (econ.dataCoverageStatus === 'complete' ? 'pass' : 'unknown'),
       title: isBlendedLosing
-        ? `Cảnh báo dòng tiền toàn shop (Pancake POS): Blended POAS = ${blendedPoasVal}x (< 1,0x)`
-        : `Hiệu quả toàn shop Pancake POS: MER = ${econ.mer ?? 'N/A'}x · Blended POAS = ${blendedPoasVal ?? 'N/A'}x`,
-      observation: `Đơn xác nhận ${econ.confirmedOrdersUsed}, đã giao ${econ.deliveredOrdersUsed}; Doanh thu giao ${fmtVnd(econ.estimatedNetRevenueVnd ?? 0)}, Blended Net MER ${econ.blendedNetMer ?? 'N/A'}x, Lãi ròng toàn shop sau Ads ước tính ${fmtVnd(econ.netProfitAfterAdsVnd ?? 0)}.`,
-      diagnosis: 'Số liệu Pancake POS phản ánh tổng đơn toàn shop (gồm cả khách cũ/tự nhiên), chưa tách riêng đơn quy về từng chiến dịch Ads.',
+        ? `Cảnh báo dòng tiền toàn shop (Pancake POS): Blended POAS = ${poasLabel} (< 1,0x)`
+        : isFilteredWholeShop
+          ? `Đơn toàn shop Pancake POS (${econ.confirmedOrdersUsed} xác nhận · Tạm ẩn MER/POAS do đang bật bộ lọc)`
+          : `Hiệu quả toàn shop Pancake POS: MER = ${merLabel} · Blended POAS = ${poasLabel}`,
+      observation: `Đơn xác nhận ${econ.confirmedOrdersUsed}, đã giao ${econ.deliveredOrdersUsed}; Doanh thu giao ${fmtVnd(econ.estimatedNetRevenueVnd ?? 0)}, Blended Net MER ${netMerLabel}, Lãi ròng toàn shop sau Ads ước tính ${netProfitLabel}.`,
+      diagnosis: isFilteredWholeShop
+        ? 'Số liệu Pancake POS là tổng đơn toàn shop nên tạm ẩn MER, Blended POAS và Lãi ròng khi đang lọc theo kênh, TKQC hoặc Page.'
+        : 'Số liệu Pancake POS phản ánh tổng đơn toàn shop (gồm cả khách cũ/tự nhiên), chưa tách riêng đơn quy về từng chiến dịch Ads.',
       recommendation: isBlendedLosing
         ? 'Cắt ngay chi tiêu các chiến dịch có Giá/SĐT vượt trần và rà soát tỷ lệ hoàn COD + biên gộp SKU trước khi tăng ngân sách.'
-        : 'Dùng MER & Blended POAS toàn shop làm sàn an toàn dòng tiền, kết hợp Giá/SĐT từng Page/chiến dịch trước khi scale.',
+        : isFilteredWholeShop
+          ? 'Chuyển về Tất cả kênh, Tất cả TKQC và Tất cả Page để xem Blended MER, Blended POAS và Lãi ròng toàn shop chính xác.'
+          : 'Dùng MER & Blended POAS toàn shop làm sàn an toàn dòng tiền, kết hợp Giá/SĐT từng Page/chiến dịch trước khi scale.',
       confidence: econ.dataCoverageStatus === 'complete' ? 'medium' : 'low',
       affectedCampaignIds: isBlendedLosing ? activeNotMetCamps.map((c) => c.id) : [],
     });

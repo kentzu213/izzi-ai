@@ -141,7 +141,7 @@ describe('Ads Optimizer SHA-256 pinned skills', () => {
     expect(fbGenericCpc.map((s) => s.id)).not.toContain('google-youtube-ads-audit');
     expect(fbGenericCpc.map((s) => s.id)).not.toContain('tiktok-ads-audit');
 
-    const ytGenericCtr = selectAdsOptimizerSkills(skills, 'Audit CTR, CPM và learning phase đang tụt', ['auction_targeting'], 3, 'youtube_ads');
+    const ytGenericCtr = selectAdsOptimizerSkills(skills, 'Audit CTR, CPM, metadata và learning phase đang tụt', ['auction_targeting'], 3, 'youtube_ads');
     expect(ytGenericCtr[0]?.id).toBe('google-youtube-ads-audit');
     expect(ytGenericCtr.map((s) => s.id)).not.toContain('meta-ads-audit');
     expect(ytGenericCtr.map((s) => s.id)).not.toContain('tiktok-ads-audit');

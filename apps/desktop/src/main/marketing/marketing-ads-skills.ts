@@ -451,10 +451,20 @@ const CHANNEL_IDENTITY_TERMS: Readonly<Record<string, readonly string[]>> = {
   'tiktok-ads-audit': ['tiktok ads', 'tiktok', 'tiktok shop', 'spark ads'],
 };
 
+const CHANNEL_IDENTITY_PATTERNS: Readonly<Record<string, readonly RegExp[]>> = Object.fromEntries(
+  Object.entries(CHANNEL_IDENTITY_TERMS).map(([skillId, terms]) => [
+    skillId,
+    terms.map((term) => {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, 'iu');
+    }),
+  ]),
+);
+
 function hasExplicitChannelMention(skillId: string, lowerPrompt: string): boolean {
-  const terms = CHANNEL_IDENTITY_TERMS[skillId];
-  if (!terms) return false;
-  return terms.some((term) => lowerPrompt.includes(term));
+  const patterns = CHANNEL_IDENTITY_PATTERNS[skillId];
+  if (!patterns) return false;
+  return patterns.some((re) => re.test(lowerPrompt));
 }
 
 /**

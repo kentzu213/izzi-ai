@@ -351,7 +351,11 @@ export function AdsAiCommandView({
                 </span>
               )}
               {summary.economics.dataCoverageStatus === 'partial' && (
-                <span className="v2-ads__pill">Chưa chín COD</span>
+                <span className="v2-ads__pill">
+                  {platform !== 'all' || overview.accountId !== null || overview.pageId !== null
+                    ? 'Đang bật bộ lọc'
+                    : 'Chưa chín COD'}
+                </span>
               )}
             </div>
           )}

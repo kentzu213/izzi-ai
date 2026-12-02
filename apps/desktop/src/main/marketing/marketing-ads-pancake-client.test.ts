@@ -339,6 +339,15 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
                   { quantity: '2' as unknown as number, variation_info: {} },
                 ],
               },
+              // Missing quantity field on uncosted item -> MUST also fail closed and NOT count as COGS-covered
+              {
+                status: 3,
+                total_price: 7_000_000,
+                items: [
+                  { quantity: 1, variation_info: { last_imported_price: 2_000_000 } },
+                  { variation_info: {} },
+                ],
+              },
             ],
           }),
         };
@@ -361,7 +370,7 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
     });
     expect(syncRes.ok).toBe(true);
     if (syncRes.ok) {
-      expect(syncRes.value.confirmedOrders).toBe(3);
+      expect(syncRes.value.confirmedOrders).toBe(4);
       expect(syncRes.value.cogsCoveredOrders).toBe(1); // Only the fully costed order counts
       expect(syncRes.value.totalCogsVnd).toBe(3_000_000);
       expect(syncRes.value.observedGrossMarginPct).toBeNull();

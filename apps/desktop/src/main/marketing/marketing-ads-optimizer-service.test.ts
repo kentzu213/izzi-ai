@@ -561,6 +561,7 @@ describe('MarketingAdsOptimizerService', () => {
     let clockMs = Date.parse('2026-12-02T03:00:00.000Z');
     let releaseStaleShopA!: () => void;
     let staleShopAFetchStarted = false;
+    let shopAOrderFetches = 0;
     let shopBFetches = 0;
 
     const pancakeClient = new PancakePosClient({
@@ -595,7 +596,9 @@ describe('MarketingAdsOptimizerService', () => {
           return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036606 } }) };
         }
         if (url.includes('/api/v1/shops/6036602/orders')) {
-          if (!staleShopAFetchStarted && clockMs > Date.parse('2026-12-02T03:00:00.000Z')) {
+          shopAOrderFetches += 1;
+          // Second fetch on Shop A hangs so we can test BOTH same-ms same-shop reconnect eviction AND cross-shop swap!
+          if (shopAOrderFetches === 2) {
             staleShopAFetchStarted = true;
             await new Promise<void>((resolve) => { releaseStaleShopA = resolve; });
             return { ok: false, status: 500, json: async () => ({}) };
@@ -651,13 +654,24 @@ describe('MarketingAdsOptimizerService', () => {
       datePreset: 'last_7d',
     });
     expect(connA).toMatchObject({ ok: true, status: 'connected' });
+    expect(shopAOrderFetches).toBe(1);
 
-    // Start a slow failing sync on Shop A, then swap directly to Shop B in the SAME millisecond (without disconnect)
-    // to verify reconnect eviction works even when connectedAt timestamp is identical!
-    clockMs = Date.parse('2026-12-02T03:05:00.000Z');
+    // Start a hanging sync on Shop A, then reconnect the EXACT SAME Shop A at the EXACT SAME clockMs
+    // (identical dedup key!). Reconnect eviction MUST start a brand-new fetch (#3) instead of attaching to hanging #2!
     const slowFailSyncA = service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false });
     await vi.waitFor(() => expect(staleShopAFetchStarted).toBe(true));
+    expect(shopAOrderFetches).toBe(2);
 
+    const sameMsReconnectA = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      datePreset: 'last_7d',
+    });
+    expect(sameMsReconnectA).toMatchObject({ ok: true, status: 'connected' });
+    expect(shopAOrderFetches).toBe(3);
+
+    // Now swap to Shop B without disconnect, then release hanging Shop A fetch #2
+    clockMs = Date.parse('2026-12-02T03:05:00.000Z');
     const connB = await service.connectPancakePos({
       apiKey: 'pk_live_1234567890abcdef',
       shopId: '6036603',
