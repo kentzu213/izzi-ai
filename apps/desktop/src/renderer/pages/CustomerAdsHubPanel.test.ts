@@ -21,6 +21,7 @@ import {
 } from './AdsAiCommandView';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
@@ -445,11 +446,15 @@ describe('CustomerAdsHubPanel', () => {
     const cssSource = readFileSync(fileURLToPath(new URL('../styles/v2/customer-ads.css', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
-    // Scope isolation & Page dropdown guard checks
+    // Scope isolation, Page dropdown guard, and dark/light KPI tone specificity checks
     expect(source).toContain("platform === 'facebook_ads' && (");
     expect(source).toContain('invalidateInlineAnalysis();');
     expect(source).toContain("setAccountId('all');");
     expect(source).toContain("setPageId('all');");
+    expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-good');
+    expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-warn');
+    expect(cssSource).toContain('.izzi-v2 .v2-ads__kpi-tile-num.v2-ads__text-danger');
+    expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__chart-unpin:hover");
     for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, cssSource]) {
       expect(fileSrc).not.toContain('—');
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
@@ -543,7 +548,7 @@ describe('CustomerAdsHubPanel', () => {
   it('covers live AI panel, canAnalyze=false gating, multi-channel attribution & share-bar sum, connected Google Mode B, and independent MER/COD badges', () => {
     const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
     const todayIso = new Date().toISOString();
-    const baseOverview = {
+    const baseOverview: AdsOverviewPayload = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       datePreset: 'last_7d' as const,
       since: '2026-11-26',
@@ -555,7 +560,7 @@ describe('CustomerAdsHubPanel', () => {
       hasMixedCurrencies: false,
       fxRates: { VND: 1 },
       syncedAt: todayIso,
-      fromCache: false,
+      cached: false,
       connectedProviders: ['facebook_ads' as const, 'youtube_ads' as const],
       blended: {
         spend: 10_000_000,
@@ -587,6 +592,7 @@ describe('CustomerAdsHubPanel', () => {
           spend: 9_960_000,
           impressions: 190_000,
           clicks: 3_800,
+          reach: 112_000,
           ctr: 2.0,
           cpc: 2_621,
           cpm: 52_421,
@@ -604,6 +610,7 @@ describe('CustomerAdsHubPanel', () => {
           spend: 40_000,
           impressions: 10_000,
           clicks: 200,
+          reach: 8_000,
           ctr: 2.0,
           cpc: 200,
           cpm: 4_000,
@@ -683,6 +690,7 @@ describe('CustomerAdsHubPanel', () => {
           messagingConversations: 200,
           costPerMessagingConversation: 49_800,
           health: 'good' as const,
+          healthReasons: [],
         },
         {
           id: 'cmp_gg_1',
@@ -708,6 +716,7 @@ describe('CustomerAdsHubPanel', () => {
           messagingConversations: 0,
           costPerMessagingConversation: null,
           health: 'good' as const,
+          healthReasons: [],
         },
       ],
       daily: [
@@ -871,7 +880,23 @@ describe('CustomerAdsHubPanel', () => {
     expect(googleHtml).not.toContain('tin nhắn Ads');
     expect(googleHtml).not.toContain('Bấm để đối soát Page');
 
-    // 5. Independent MER filtered & partial COD badges
+    const tiktokHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        overview: {
+          ...baseOverview,
+          platform: 'tiktok_ads' as const,
+          pages: [],
+          campaigns: [],
+          blended: { ...baseOverview.blended, messagingConversations: 0 },
+        },
+        platform: 'tiktok_ads',
+      }),
+    );
+    expect(tiktokHtml).toContain('Hiệu suất phân phối (TikTok Ads)');
+    expect(tiktokHtml).not.toContain('tin nhắn Ads');
+
+    // 5. Independent MER filtered & partial COD badges in both Mode A and Mode B
     const partialPosConfig = {
       ...cfg,
       pancakeSync: {
@@ -925,6 +950,29 @@ describe('CustomerAdsHubPanel', () => {
     );
     expect(filteredPosHtml).toContain('Đang bật bộ lọc');
     expect(filteredPosHtml).toContain('Chưa chín COD');
+
+    const modeAUnfilteredPosHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        overview: baseOverview,
+        config: partialPosConfig,
+        platform: 'all',
+      }),
+    );
+    expect(modeAUnfilteredPosHtml).toContain('MER &amp; POAS (Pancake POS)');
+    expect(modeAUnfilteredPosHtml).toContain('Chưa chín COD');
+    expect(modeAUnfilteredPosHtml).not.toContain('· Đang lọc');
+
+    const modeAFilteredPosHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        overview: { ...baseOverview, accountId: 'act_fb_1' },
+        config: partialPosConfig,
+        platform: 'all',
+      }),
+    );
+    expect(modeAFilteredPosHtml).toContain('Tạm ẩn MER do bộ lọc');
+    expect(modeAFilteredPosHtml).toContain('Chưa chín COD');
 
     // Canonical helper consistency
     expect(isSpendingCampaign(baseOverview.campaigns[0])).toBe(true);

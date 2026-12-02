@@ -666,7 +666,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       setOptimizerConfig(res.config);
       setKpiModalOpen(false);
-      setAnalysisResult(null);
+      invalidateInlineAnalysis();
       setNotice('Đã lưu cấu hình KPI 3 mức và Hồ sơ Giá vốn.');
       return true;
     } catch {
@@ -675,7 +675,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     } finally {
       setSavingKpiConfig(false);
     }
-  }, [canManage]);
+  }, [canManage, invalidateInlineAnalysis]);
 
   const connectPancakePos = useCallback(async (input: { apiKey: string; shopId?: string }): Promise<boolean> => {
     const adsApi = getAdsApi();
@@ -700,6 +700,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setPancakeStatus(res.summary);
       setPancakeShops([]);
       if (res.config) setOptimizerConfig(res.config);
+      invalidateInlineAnalysis();
       setNotice(`Đã kết nối Pancake POS (${res.summary.shopName || res.summary.shopId}) ở chế độ chỉ đọc.`);
       void loadData(false);
       return true;
@@ -709,7 +710,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     } finally {
       setPancakeBusy(false);
     }
-  }, [canManage, datePreset, loadData]);
+  }, [canManage, datePreset, invalidateInlineAnalysis, loadData]);
 
   const syncPancakePos = useCallback(async (applyToEconomics: boolean): Promise<void> => {
     const adsApi = getAdsApi();
@@ -724,7 +725,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       setPancakeStatus(res.summary);
       setOptimizerConfig(res.config);
-      setAnalysisResult(null);
+      invalidateInlineAnalysis();
       setNotice(
         applyToEconomics
           ? `Đã đồng bộ ${res.snapshot.confirmedOrders} đơn Pancake POS và cập nhật AOV/hoàn COD vào mục tiêu.`
@@ -736,7 +737,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     } finally {
       setPancakeBusy(false);
     }
-  }, [canAnalyze, datePreset, loadData]);
+  }, [canAnalyze, datePreset, invalidateInlineAnalysis, loadData]);
 
   const disconnectPancakePos = useCallback(async (): Promise<void> => {
     const adsApi = getAdsApi();
@@ -754,13 +755,14 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setPancakeStatus(res.summary);
       setOptimizerConfig(res.config);
       setPancakeShops([]);
+      invalidateInlineAnalysis();
       setNotice('Đã ngắt kết nối Pancake POS và xóa API Key cục bộ.');
     } catch {
       setPancakeError('Không ngắt được kết nối Pancake POS.');
     } finally {
       setPancakeBusy(false);
     }
-  }, [canManage]);
+  }, [canManage, invalidateInlineAnalysis]);
 
   const toggleWatchSchedule = useCallback(async (
     id: AdsScheduleTemplateId,
@@ -1360,7 +1362,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Khung chuẩn hóa đa kênh (Chờ OAuth máy chủ)</h3>
                 <span className="v2-ads__meta-chip">
                   <StatusIcon className="v2-ads__chip-icon" />
-                  Đa kênh mốc MKT {optimizerConfig.economics.targetMarketingCostPct}%
+                  Đa kênh mốc MKT {targetCirPct}%
                 </span>
               </div>
               <p>
@@ -1617,6 +1619,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                       <button
                         type="button"
                         className="v2-button v2-button--primary v2-ads__reset-btn"
+                        disabled={analyzingAi}
                         onClick={() => openOptimizerFor(selectedCampaignIds)}
                       >
                         <SparkIcon className="v2-ads__btn-icon" />
@@ -1773,24 +1776,42 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             </td>
                             <td className="is-num v2-ads__col-decision">
                               <div className="v2-ads__metric-stack">
-                                <strong>{camp.messagingConversations.toLocaleString('vi-VN')} tin</strong>
-                                <small>
-                                  {mappedPage && mappedPage.phoneCaptureRate !== null
-                                    ? `Page ${mappedPage.phoneCaptureRate.toFixed(1)}% SĐT`
-                                    : (camp.pageId ? 'Chưa có SĐT' : 'Chưa gán Page')}
-                                </small>
+                                {camp.provider === 'facebook_ads' ? (
+                                  <>
+                                    <strong>{camp.messagingConversations.toLocaleString('vi-VN')} tin</strong>
+                                    <small>
+                                      {mappedPage && mappedPage.phoneCaptureRate !== null
+                                        ? `Page ${mappedPage.phoneCaptureRate.toFixed(1)}% SĐT`
+                                        : (camp.pageId ? 'Chưa có SĐT' : 'Chưa gán Page')}
+                                    </small>
+                                  </>
+                                ) : (
+                                  <>
+                                    <strong>{camp.clicks.toLocaleString('vi-VN')} click</strong>
+                                    <small>{camp.impressions.toLocaleString('vi-VN')} hiển thị</small>
+                                  </>
+                                )}
                               </div>
                             </td>
                             <td className="is-num v2-ads__col-decision">
                               <div className="v2-ads__metric-stack">
-                                <span>{formatAdsMetricCost(camp.costPerMessagingConversation, reportingCurrency)}</span>
-                                {mappedPage && mappedPage.costPerPhoneLead !== null ? (
-                                  <small>
-                                    SĐT: {formatAdsMetricCost(mappedPage.costPerPhoneLead, reportingCurrency)}
-                                  </small>
-                                ) : showNativeCost ? (
-                                  <small>{formatAdsMetricCost(camp.originalCostPerMessagingConversation!, campOriginCurrency)}</small>
-                                ) : null}
+                                {camp.provider === 'facebook_ads' ? (
+                                  <>
+                                    <span>{formatAdsMetricCost(camp.costPerMessagingConversation, reportingCurrency)}</span>
+                                    {mappedPage && mappedPage.costPerPhoneLead !== null ? (
+                                      <small>
+                                        SĐT: {formatAdsMetricCost(mappedPage.costPerPhoneLead, reportingCurrency)}
+                                      </small>
+                                    ) : showNativeCost ? (
+                                      <small>{formatAdsMetricCost(camp.originalCostPerMessagingConversation!, campOriginCurrency)}</small>
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  <>
+                                    <span>CPC {formatAdsMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)}</span>
+                                    <small>CTR {camp.ctr.toFixed(2)}%</small>
+                                  </>
+                                )}
                               </div>
                             </td>
                             {showTechColumns && (
@@ -1811,6 +1832,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                               <button
                                 type="button"
                                 className="v2-button v2-button--ghost v2-ads__row-ai-btn"
+                                disabled={analyzingAi}
                                 onClick={() => openOptimizerFor([camp.id])}
                               >
                                 <SparkIcon className="v2-ads__btn-icon" />

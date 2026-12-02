@@ -335,7 +335,7 @@ export function AdsAiCommandView({
       <div className="v2-ads__goal-row">
         <div className="v2-ads__goal-meta">
           <span>
-            Giá / SĐT {phoneCir.capSource === 'cir_formula' ? `(Trần ${phoneCir.targetMarketingCostPct}%)` : '(Mục tiêu)'}
+            Giá / SĐT {phoneCir.capSource === 'cir_formula' ? `(Trần ${targetCirPct}%)` : '(Mục tiêu)'}
           </span>
           <strong>
             {formatMetricCost(cppActual, 'VND')}
@@ -347,7 +347,7 @@ export function AdsAiCommandView({
         </div>
         <span className="v2-ads__goal-note">
           {phoneCir.capSource === 'cir_formula'
-            ? `Cách B: AOV ${formatCurrency(phoneCir.avgOrderValueVnd, 'VND')} x Chốt ${phoneCir.phoneCloseRatePct}% x ${phoneCir.targetMarketingCostPct}%`
+            ? `Cách B: AOV ${formatCurrency(phoneCir.avgOrderValueVnd, 'VND')} x Chốt ${phoneCir.phoneCloseRatePct}% x ${targetCirPct}%`
             : 'Chưa nhập AOV & % chốt SĐT · Bấm Chỉnh mục tiêu để tự tính trần 15%'}
         </span>
       </div>
@@ -361,7 +361,7 @@ export function AdsAiCommandView({
             {hasEstimatedCir ? (
               <>
                 {phoneCir.estimatedMarketingCostPct!.toFixed(1)}%
-                <small> / &le; {phoneCir.targetMarketingCostPct}%</small>
+                <small> / &le; {targetCirPct}%</small>
               </>
             ) : (
               <>
@@ -559,8 +559,8 @@ export function AdsAiCommandView({
                   <span className="v2-ads__kpi-tile-sub">
                     {summary.economics.orderSource === 'pancake_pos'
                       ? (overviewIsFiltered
-                        ? `${summary.economics.confirmedOrdersUsed} đơn POS · Tạm ẩn MER do bộ lọc`
-                        : `${summary.economics.confirmedOrdersUsed} đơn POS · Chưa đủ chi tiêu/doanh thu để tính MER`)
+                        ? `${summary.economics.confirmedOrdersUsed} đơn POS · Tạm ẩn MER do bộ lọc${summary.economics.dataCoverageStatus === 'partial' ? ' · Chưa chín COD' : ''}`
+                        : `${summary.economics.confirmedOrdersUsed} đơn POS · Chưa đủ chi tiêu/doanh thu để tính MER${summary.economics.dataCoverageStatus === 'partial' ? ' · Chưa chín COD' : ''}`)
                       : `Để chi phí Ads nằm trong mốc ${targetCirPct}%`}
                   </span>
                 </>
@@ -920,7 +920,7 @@ export function AdsAiCommandView({
                       <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
                     </div>
                     <div>
-                      <small>DS cần (mốc {phoneCir.targetMarketingCostPct}%)</small>
+                      <small>DS cần (mốc {targetCirPct}%)</small>
                       <strong>
                         {phoneCir.requiredRevenueAtTargetCirVnd !== null
                           ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
@@ -952,7 +952,7 @@ export function AdsAiCommandView({
                       <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
                     </div>
                     <div>
-                      <small>DS cần (mốc {phoneCir.targetMarketingCostPct}%)</small>
+                      <small>DS cần (mốc {targetCirPct}%)</small>
                       <strong>
                         {phoneCir.requiredRevenueAtTargetCirVnd !== null
                           ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
@@ -1004,7 +1004,7 @@ export function AdsAiCommandView({
             <section className="v2-ads__panel v2-ads__ai-goals-card" aria-label="Tiến độ mục tiêu KPI">
               <div className="v2-ads__ai-card-head">
                 <span className="v2-ads__kpi-label">
-                  Mục tiêu KPI (Mốc MKT {phoneCir.targetMarketingCostPct}%)
+                  Mục tiêu KPI (Mốc MKT {targetCirPct}%)
                 </span>
                 <button
                   type="button"
