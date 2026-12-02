@@ -61,8 +61,9 @@ export const MAX_TITLE_CHARS = 160;
 export const MAX_DETAIL_CHARS = 800;
 export const MAX_TOOL_OBSERVATIONS_PER_TURN = 12;
 
-/** Raw text is pre-capped before redaction; anything past it would be clipped away anyway. */
-const PRE_REDACT_CAP = 4000;
+/** Hard memory ceiling to avoid OOM on multi-MB blobs while still redacting whole turns intact. */
+const PRE_REDACT_CAP = 64_000;
+const MEMORY_TOOL_LABELS = new Set(['memory_search', 'memory_timeline', 'memory_get']);
 const MAX_ID_CHARS = 128;
 const MAX_AGENT_CHARS = 64;
 const SEARCH_DEFAULT_LIMIT = 8;
@@ -144,10 +145,11 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-/** Redact → collapse → clip → redact again (clipping must never expose a partial secret). */
+/** Redact FULL text → collapse → clip → redact again (clipping never splits a secret/PII token). */
 function safeText(raw: unknown, max: number): string {
-  const capped = String(raw ?? '').slice(0, PRE_REDACT_CAP);
-  const first = collapse(redactSensitiveText(capped).text);
+  const full = String(raw ?? '');
+  const bounded = full.length > PRE_REDACT_CAP ? full.slice(0, PRE_REDACT_CAP) : full;
+  const first = collapse(redactSensitiveText(bounded).text);
   return redactSensitiveText(clip(first, max)).text;
 }
 
@@ -283,12 +285,15 @@ export class EpisodicStore {
     const workspaceId = optionalId(input.workspaceId);
     const createdAt = this.nowFn().toISOString();
 
+    // Redact full request/reply BEFORE slicing so boundary cuts can never leave partial PII/secrets.
+    const safeRequest = redactSensitiveText(request).text;
+    const safeReply = redactSensitiveText(reply).text;
     const drafts: Array<{ kind: EpisodicKind; title: string; detail: string; outcome: SessionOutcome }> = [
       {
         kind: 'turn',
-        title: safeText(firstLine(request) || 'Lượt làm việc', MAX_TITLE_CHARS),
+        title: safeText(firstLine(safeRequest) || 'Lượt làm việc', MAX_TITLE_CHARS),
         detail: safeText(
-          `Yêu cầu: ${request.slice(0, 600)}\nTrả lời: ${reply.slice(0, 1200)}`,
+          `Yêu cầu: ${safeRequest.slice(0, 600)}\nTrả lời: ${safeReply.slice(0, 1200)}`,
           MAX_DETAIL_CHARS,
         ),
         outcome,
@@ -298,6 +303,8 @@ export class EpisodicStore {
       if (!step || typeof step !== 'object') continue;
       const isError = step.status === 'error';
       const label = String(step.label ?? '').trim() || 'tool';
+      // Skip self-referential memory lookup steps to prevent episodic feedback noise.
+      if (!isError && MEMORY_TOOL_LABELS.has(label)) continue;
       const status = String(step.status ?? '').trim() || 'unknown';
       drafts.push({
         kind: isError ? 'error' : 'tool',
@@ -359,7 +366,7 @@ export class EpisodicStore {
     });
   }
 
-  /** Delete oldest rows (and their FTS entries) down to `MAX_OBSERVATIONS` once over `PRUNE_TRIGGER`. */
+  /** Delete oldest rows (and their FTS entries) down to `MAX_OBSERVATIONS` once over `PRUNE_TRIGGER`. Must be called inside an active transaction. */
   private pruneIfNeeded(): void {
     const total = Number(this.db.get<{ c: number }>('SELECT COUNT(*) AS c FROM agent_observations')?.c ?? 0);
     if (total <= PRUNE_TRIGGER) return;
@@ -368,14 +375,12 @@ export class EpisodicStore {
       MAX_OBSERVATIONS - 1,
     );
     if (!cutoff) return;
-    this.db.transaction(() => {
-      this.db.run(
-        `DELETE FROM agent_observations_fts
-         WHERE obs_id IN (SELECT id FROM agent_observations WHERE seq < ?)`,
-        cutoff.seq,
-      );
-      this.db.run('DELETE FROM agent_observations WHERE seq < ?', cutoff.seq);
-    });
+    this.db.run(
+      `DELETE FROM agent_observations_fts
+       WHERE obs_id IN (SELECT id FROM agent_observations WHERE seq < ?)`,
+      cutoff.seq,
+    );
+    this.db.run('DELETE FROM agent_observations WHERE seq < ?', cutoff.seq);
   }
 
   /**

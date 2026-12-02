@@ -443,4 +443,38 @@ describe('executeMemoryTool fail-closed dispatch', () => {
     const { json } = await call(deps, 'memory_timeline', { anchor_id: fx.turn[0].id });
     expect(json.error).toBe('memory tool failed');
   });
+
+  it('blocks cloud-mirrored selective-knowledge graph nodes from bypassing KnowledgeStore eligibility', async () => {
+    const fx = makeFixture();
+    const deps: MemoryToolDeps = {
+      ...fx.deps,
+      graphSearcher: {
+        searchLocal: () => [
+          {
+            id: 'mirror-1',
+            title: 'Quy chuẩn đã bị thu hồi',
+            nodeType: 'wiki',
+            snippet: 'Trạng thái: active (stale mirror)',
+            source: 'graph',
+          },
+        ],
+        getLocalNode: (id) =>
+          id === 'mirror-1'
+            ? {
+                id,
+                title: 'Quy chuẩn đã bị thu hồi',
+                nodeType: 'wiki',
+                content: 'Trạng thái: active (stale mirror)',
+                metadata: { kind: 'selective-knowledge', canonicalId: 'kn-old' },
+              }
+            : null,
+      },
+    };
+    const searchRes = await call(deps, 'memory_search', { query: 'quy chuẩn' });
+    expect((searchRes.json.items as Json[]).some((i) => i.id === 'graph:mirror-1')).toBe(false);
+
+    const getRes = await call(deps, 'memory_get', { ids: ['graph:mirror-1'] });
+    expect(getRes.json.items).toEqual([]);
+    expect(getRes.json.refused).toEqual([{ id: 'graph:mirror-1', reason: 'knowledge_mirror' }]);
+  });
 });

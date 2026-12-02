@@ -212,6 +212,9 @@ function formatFrontmatter(fields: Record<string, unknown>): string {
   return `${lines.join('\n')}\n`;
 }
 
+const GENERATED_LINKS_START = '<!-- izzi-links:start -->';
+const GENERATED_LINKS_END = '<!-- izzi-links:end -->';
+
 /** Render a `GraphNode` into an Obsidian-compatible Markdown note with YAML frontmatter. */
 export function renderGraphNodeMarkdown(
   node: GraphNode,
@@ -234,7 +237,7 @@ export function renderGraphNodeMarkdown(
   const linked = (opts.linkedTitles ?? []).filter(Boolean);
   const linkSection =
     linked.length > 0
-      ? `\n\n## Liên kết\n${linked.map((t) => `- [[${t}]]`).join('\n')}\n`
+      ? `\n\n${GENERATED_LINKS_START}\n## Liên kết\n${linked.map((t) => `- [[${t}]]`).join('\n')}\n${GENERATED_LINKS_END}\n`
       : '\n';
 
   return `${fm}${heading}${body}${linkSection}`;
@@ -249,11 +252,24 @@ export interface ParsedVaultMarkdown {
   wikilinks: string[];
 }
 
+/** Linear-time O(n) code-fence stripper (immune to ReDoS / unterminated fences). */
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = String(markdown ?? '').split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join('\n');
+}
+
 /** Extract unique Obsidian `[[Target]]` / `[[Target|Alias]]` targets outside code blocks. */
 export function extractMarkdownWikilinks(markdown: string, maxLinks = 40): string[] {
-  const scrubbed = String(markdown ?? '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]+`/g, ' ');
+  const scrubbed = stripFencedCodeBlocks(markdown).replace(/`[^`\n]+`/g, ' ');
   const re = /\[\[([^\[\]\n|#]+?)(?:#[^\[\]\n|]*)?(?:\|[^\[\]\n]*)?\]\]/g;
   const out: string[] = [];
   const seen = new Set<string>();
@@ -270,7 +286,35 @@ export function extractMarkdownWikilinks(markdown: string, maxLinks = 40): strin
   return out;
 }
 
-/** Parse YAML-subset JSON-scalar frontmatter + body from a vault `.md` file safely. */
+/** Strip ONLY the app-generated link footer (never user-authored `## Liên kết` prose). */
+function stripGeneratedLinkFooter(body: string): string {
+  const startIdx = body.lastIndexOf(GENERATED_LINKS_START);
+  if (startIdx >= 0) {
+    const endIdx = body.indexOf(GENERATED_LINKS_END, startIdx);
+    if (endIdx >= 0) {
+      const before = body.slice(0, startIdx).trimEnd();
+      const after = body.slice(endIdx + GENERATED_LINKS_END.length).trim();
+      return after ? `${before}\n\n${after}` : before;
+    }
+  }
+  // Backward-compat for legacy files rendered before markers: strip trailing `## Liên kết`
+  // ONLY when every non-empty line after it is a generated `- [[...]]` bullet at EOF.
+  const linkMarker = '\n\n## Liên kết\n';
+  const linkIdx = body.lastIndexOf(linkMarker);
+  if (linkIdx >= 0) {
+    const tail = body
+      .slice(linkIdx + linkMarker.length)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (tail.length > 0 && tail.every((l) => /^- \[\[[^\]]+\]\]$/.test(l))) {
+      return body.slice(0, linkIdx).trimEnd();
+    }
+  }
+  return body.trimEnd();
+}
+
+/** Parse YAML-subset frontmatter (including multi-line YAML lists like tags) + body safely. */
 export function parseVaultMarkdown(raw: string): ParsedVaultMarkdown {
   const normalized = String(raw ?? '').replace(/\r\n?/g, '\n');
   const frontmatter: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -281,12 +325,34 @@ export function parseVaultMarkdown(raw: string): ParsedVaultMarkdown {
     if (endIdx !== -1) {
       const fmBlock = normalized.slice(4, endIdx);
       body = normalized.slice(endIdx + 5).replace(/^\n+/, '');
+      let activeListKey: string | null = null;
       for (const line of fmBlock.split('\n')) {
+        // Handle multi-line YAML sequence items (e.g. `tags:\n  - foo\n  - bar`).
+        if (activeListKey && /^\s+-\s+/.test(line)) {
+          const rawItem = line.replace(/^\s+-\s+/, '').trim();
+          if (rawItem) {
+            let itemVal: unknown = rawItem.replace(/^['"]|['"]$/g, '');
+            try {
+              itemVal = JSON.parse(rawItem);
+            } catch {
+              // Keep trimmed unquoted scalar.
+            }
+            const arr = frontmatter[activeListKey];
+            if (Array.isArray(arr)) arr.push(itemVal);
+          }
+          continue;
+        }
+        activeListKey = null;
         const sep = line.indexOf(':');
         if (sep <= 0) continue;
         const key = line.slice(0, sep).trim();
         if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
         const rawVal = line.slice(sep + 1).trim();
+        if (rawVal === '') {
+          frontmatter[key] = [];
+          activeListKey = key;
+          continue;
+        }
         try {
           frontmatter[key] = JSON.parse(rawVal);
         } catch {
@@ -296,10 +362,7 @@ export function parseVaultMarkdown(raw: string): ParsedVaultMarkdown {
     }
   }
 
-  // Strip generated trailing "## Liên kết" block when reading back body for cloud PATCH.
-  const linkMarker = '\n\n## Liên kết\n';
-  const linkIdx = body.lastIndexOf(linkMarker);
-  const cleanBody = linkIdx >= 0 ? body.slice(0, linkIdx).trimEnd() : body.trimEnd();
+  const cleanBody = stripGeneratedLinkFooter(body);
 
   let title = typeof frontmatter.title === 'string' ? frontmatter.title.trim() : '';
   if (!title) {

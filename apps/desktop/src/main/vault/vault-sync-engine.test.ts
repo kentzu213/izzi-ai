@@ -353,7 +353,7 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
-  it('ingests brand-new local .md notes 2-way to cloud (blocking secrets) and turns [[wikilinks]] into cloud graph links', async () => {
+  it('keeps untracked local notes private by default, respects sensitivity:local, and ingests opted-in notes + [[wikilinks]] without silent overwrite', async () => {
     const fx = makeFixture([
       {
         id: 'n-existing',
@@ -369,19 +369,43 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     try {
       await fx.engine.syncNow();
 
-      // Create 1 clean local note with a [[wikilink]] and 1 secret-bearing local note.
+      // Create 1 plain private note, 1 explicit sensitivity:local note, 1 explicit sensitivity:shareable note, and 1 secret note.
       fs.mkdirSync(path.join(fx.dir, 'notes'), { recursive: true });
+      const freshPath = path.join(fx.dir, 'notes', 'obsidian-fresh.md');
+      const freshContent = [
+        '---',
+        'sensitivity: "shareable"',
+        'aliases: ["FreshNote"]',
+        'tags:',
+        '  - obsidian',
+        '  - local-first',
+        '---',
+        '# Ghi chú mới từ Obsidian',
+        '',
+        'Tham khảo [[Kiến trúc Local-First]] để tối ưu sync.',
+        '',
+        '## Liên kết',
+        'Ghi chú riêng của người dùng sau heading Liên kết.',
+        '',
+      ].join('\n');
+      fs.writeFileSync(freshPath, freshContent, 'utf8');
       fs.writeFileSync(
-        path.join(fx.dir, 'notes', 'obsidian-fresh.md'),
-        '# Ghi chú mới từ Obsidian\n\nTham khảo [[Kiến trúc Local-First]] để tối ưu sync.\n',
+        path.join(fx.dir, 'notes', 'private-unmarked.md'),
+        '# Ghi chú riêng tư mặc định\n\nKhông được tự đẩy lên cloud khi chưa bật opt-in.\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fx.dir, 'notes', 'explicit-local.md'),
+        '---\nsensitivity: "local"\n---\n# Giữ cục bộ\n\nKhông bao giờ đẩy cloud.\n',
         'utf8',
       );
       fs.writeFileSync(
         path.join(fx.dir, 'notes', 'obsidian-secret.md'),
-        '# Không được đẩy\n\nKey: sk-proj-1234567890abcdefghijklmnop\n',
+        '---\nsensitivity: "shareable"\n---\n# Không được đẩy\n\nKey: sk-proj-1234567890abcdefghijklmnop\n',
         'utf8',
       );
 
+      // Default mode (pushNewLocalNotes: false): ONLY explicit sensitivity:shareable clean note uploads!
       const s1 = await fx.engine.syncNow();
       expect(fx.createNode).toHaveBeenCalledTimes(1);
       expect(s1.blockedSecrets).toContain('notes/obsidian-secret.md');
@@ -390,10 +414,35 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
       expect(fx.createLink).toHaveBeenCalledWith('cloud-2', 'n-existing', 'liên kết');
       expect(fx.engine.getLocalNode('cloud-2')?.title).toBe('Ghi chú mới từ Obsidian');
 
-      // Second sync is idempotent: neither node nor link is duplicated.
+      // Second sync MUST be idempotent and MUST NOT overwrite the user-authored file (custom frontmatter + user heading preserved!).
       await fx.engine.syncNow();
       expect(fx.createNode).toHaveBeenCalledTimes(1);
       expect(fx.createLink).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(freshPath, 'utf8')).toBe(freshContent);
+
+      // Even when opt-in pushNewLocalNotes is turned ON, explicit sensitivity:local MUST stay local while unmarked pushes.
+      fx.engine.setPushNewLocalNotes(true);
+      await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(2);
+      expect(fx.createNode.mock.calls[1][0].title).toBe('Ghi chú riêng tư mặc định');
+    } finally {
+      fx.close();
+    }
+  });
+
+  it('aborts new-note cloud push loop immediately on 401/quota failure instead of storming requests', async () => {
+    const fx = makeFixture();
+    fx.engine.setPushNewLocalNotes(true);
+    fx.createNode.mockResolvedValue({ error: 'http 401 unauthorized' } as any);
+    try {
+      await fx.engine.syncNow();
+      fs.mkdirSync(path.join(fx.dir, 'notes'), { recursive: true });
+      for (let i = 0; i < 5; i += 1) {
+        fs.writeFileSync(path.join(fx.dir, 'notes', `note-${i}.md`), `# Ghi chú ${i}\n\nNội dung sạch ${i}.`, 'utf8');
+      }
+      const status = await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(1);
+      expect(status.lastError).toContain('401');
     } finally {
       fx.close();
     }

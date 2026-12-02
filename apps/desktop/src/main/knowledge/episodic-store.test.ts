@@ -307,6 +307,23 @@ describe('EpisodicStore — recent / timeline / getByIds', () => {
     expect(store.getByIds(ids)).toHaveLength(20);
     expect(store.getByIds([])).toEqual([]);
   });
+
+  it('redacts PII crossing the 600-char request boundary and skips self-referential memory_* tool steps', () => {
+    const { store } = makeStore();
+    const prefix = 'a'.repeat(590);
+    const rows = store.recordTurn({
+      agentId: 'socrates',
+      request: `${prefix} nguyenvana@gmail.com trailing`,
+      reply: 'Đã hoàn tất kiểm tra đơn hàng và xác nhận quy chuẩn đóng gói.',
+      steps: [
+        { label: 'memory_search', status: 'done' },
+        { label: 'read_file', status: 'done', detail: 'ok' },
+      ],
+    });
+    expect(rows).toHaveLength(2); // turn + read_file (memory_search skipped)
+    expect(rows[0].detail).not.toContain('nguyenvana');
+    expect(rows[0].detail).not.toContain('gmail.com');
+  });
 });
 
 describe('EpisodicStore — bounded retention', () => {

@@ -288,10 +288,24 @@ describe('AgentRecallContextProvider', () => {
           id: 'n1',
           title: 'Quy chuẩn đóng gói hộp cứng',
           nodeType: 'note',
+          source: 'graph' as const,
           snippet: 'Luôn bọc xốp nổ 2 lớp trước khi dán tem vận đơn.',
           updatedAt: '2026-12-02T09:00:00Z',
         },
+        {
+          id: 'n-mirror',
+          title: 'Bản sao tri thức đã thu hồi',
+          nodeType: 'wiki',
+          source: 'graph' as const,
+          snippet: 'Không được rò qua graph hints.',
+          updatedAt: '2026-12-02T09:00:00Z',
+        },
       ]);
+      const getLocalNode = vi.fn((id: string) =>
+        id === 'n-mirror'
+          ? { id, title: 'Bản sao tri thức đã thu hồi', nodeType: 'wiki', metadata: { kind: 'selective-knowledge', canonicalId: 'kn-retracted' } }
+          : { id, title: 'Quy chuẩn đóng gói hộp cứng', nodeType: 'note' },
+      );
       const listAgentMemories = vi.fn(() => [
         { id: 'm1', kind: 'preference', content: 'Luôn trả lời ngắn gọn bằng tiếng Việt', pinned: true, updatedAt: '2026-12-02T09:00:00Z' },
         { id: 'm2', kind: 'fact', content: 'Hộp cứng dùng carton 5 lớp', pinned: false, updatedAt: '2026-12-02T09:00:00Z' },
@@ -304,7 +318,7 @@ describe('AgentRecallContextProvider', () => {
         5 * 60_000,
         undefined,
         {
-          graphSearcher: () => ({ searchLocal }),
+          graphSearcher: () => ({ searchLocal, getLocalNode }),
           agentMemoryReader: () => ({ listAgentMemories }),
         },
       );
@@ -317,6 +331,7 @@ describe('AgentRecallContextProvider', () => {
 
       expect(briefing).toContain('Ghi chú liên quan (MyGraph Local)');
       expect(briefing).toContain('Quy chuẩn đóng gói hộp cứng');
+      expect(briefing).not.toContain('Bản sao tri thức đã thu hồi');
       expect(briefing).toContain('Ghi chú đã ghim (Agent Memory)');
       expect(briefing).toContain('Luôn trả lời ngắn gọn bằng tiếng Việt');
       expect(briefing).toContain('Hộp cứng dùng carton 5 lớp');

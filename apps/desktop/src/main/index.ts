@@ -42,7 +42,8 @@ import { LocalServiceManager } from './extensions/local-service-manager';
 import { AgentService } from './agent/agent-service';
 import { ProviderSettingsStore } from './agent/provider-settings-store';
 import { SecretStore } from './agent/secret-store';
-import { CustomOpenAIProvider } from './agent/custom-openai-provider';
+import { CustomOpenAIProvider, resolveChatCompletionsUrl } from './agent/custom-openai-provider';
+import { isOfficialIzziApiUrl, modelSupportsTools } from './agent/izzi-request-headers';
 import { runHostAgentTurn } from './agent/host-agent';
 import { AgentPermissionStore, isPermissionMode, type PermissionMode } from './agent/agent-permissions';
 import { buildLocalCockpitConfig, healLocalCockpitKey, resolveLocalCockpitKey } from './agent/local-cockpit-connection';
@@ -96,6 +97,7 @@ import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
 import { redactSensitiveText } from '../shared/secret-pii-gate';
+import { AGENT_IDS_NOT_READING_PROFILE } from '../shared/agent-profile-types';
 import { QuickCaptureMiniController } from './quick-capture-window';
 import { registerMarketingIpc } from './marketing/marketing-ipc';
 import { MarketingWorkspaceService } from './marketing/marketing-workspace';
@@ -710,6 +712,7 @@ function setupIPC() {
   vaultSyncEngine = new VaultSyncEngine(dbManager.getWorkDb(), graphClient, knowledgeStore, {
     vaultDir: dbManager.getSetting('vault.dir') || undefined,
     enabled: dbManager.getSetting('vault.enabled') !== 'false',
+    pushNewLocalNotes: dbManager.getSetting('vault.pushNewLocalNotes') === 'true',
   });
   registerKnowledgeIpc(knowledgeStore, () => {
     recallProvider.invalidate();
@@ -1565,15 +1568,21 @@ function setupIPC() {
     ) => {
       const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
       const startedAt = new Date().toISOString();
+      const dockerAgentId = (payload?.id ?? '').trim().toLowerCase();
+      // S4 isolation: agents on AGENT_IDS_NOT_READING_PROFILE (e.g. Hermes third-party container)
+      // must NOT receive local knowledge, graph hints, or pinned memories.
+      const allowDockerRecall = dockerAgentId.length > 0 && !AGENT_IDS_NOT_READING_PROFILE.includes(dockerAgentId);
       let memoryBriefing = '';
-      try {
-        memoryBriefing = await recallProvider.getBriefing({
-          scopeKey: payload?.id || 'hermes',
-          queryText: message,
-          agentId: payload?.id,
-        });
-      } catch {
-        // Best-effort recall; never block Docker agent chat.
+      if (allowDockerRecall) {
+        try {
+          memoryBriefing = await recallProvider.getBriefing({
+            scopeKey: payload?.id || 'docker-agent',
+            queryText: message,
+            agentId: payload?.id,
+          });
+        } catch {
+          // Best-effort recall; never block Docker agent chat.
+        }
       }
       // Stream the live process to the renderer; collect it for graph capture.
       const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
@@ -2103,13 +2112,16 @@ function setupIPC() {
       const permStore = new AgentPermissionStore(dbManager);
       const permMode = permStore.getMode();
       const startedAt = new Date().toISOString();
+      const hostCanUseTools =
+        (permMode === 'agent' || permMode === 'agent-full') &&
+        (!isOfficialIzziApiUrl(resolveChatCompletionsUrl(cfg.baseUrl)) || modelSupportsTools(cfg.selectedModel));
       let memoryBriefing = '';
       try {
         memoryBriefing = await recallProvider.getBriefing({
           scopeKey: 'host-agent',
           queryText: message,
           agentId: 'host-agent',
-          hasMemoryTools: permMode === 'agent' || permMode === 'agent-full',
+          hasMemoryTools: hostCanUseTools,
         });
       } catch {
         // Best-effort recall; never block customProvider chat.

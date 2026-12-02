@@ -380,10 +380,12 @@ export class IzziAgent {
     const baseSystem = typeof payload.systemPrompt === 'string' ? payload.systemPrompt : '';
     let system = baseSystem;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
+    // Deny-by-default: only named, non-excluded interactive persona agents receive MyGraph recall
+    // (internal single-shot callers like Care selectFacts, Sales Coach, Ads Optimizer omit agentId).
     const allowRecall =
-      !normalizedAgentId ||
-      (!AGENT_IDS_NOT_READING_PROFILE.includes(normalizedAgentId) &&
-        normalizedAgentId !== DIRECTOR_AGENT.id.toLowerCase());
+      normalizedAgentId.length > 0 &&
+      !AGENT_IDS_NOT_READING_PROFILE.includes(normalizedAgentId) &&
+      normalizedAgentId !== DIRECTOR_AGENT.id.toLowerCase();
     const canUseMemoryTools = Boolean(
       payload.enableTools && allowRecall && this.memoryToolDeps && modelSupportsTools(model),
     );
@@ -515,10 +517,10 @@ export class IzziAgent {
             }
           } catch (err) {
             ok = false;
-            resultStr = JSON.stringify({ error: (err as Error).message });
-            // Concise, redacted detail so L1/L2 records WHY the tool failed (never secrets/PII).
+            // Concise, redacted detail for both the model and L1/L2 step logs (never raw secrets/PII).
             const redacted = redactSensitiveText(String((err as Error)?.message ?? '')).text.trim().slice(0, 120);
             if (redacted) errorDetail = redacted;
+            resultStr = JSON.stringify({ error: errorDetail });
           }
           emit?.({
             turnId,

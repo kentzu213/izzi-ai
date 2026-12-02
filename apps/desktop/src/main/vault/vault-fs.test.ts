@@ -80,4 +80,30 @@ describe('vault-fs', () => {
     ].join('\n'));
     expect(parsed.wikilinks).toEqual(['Bản đồ tri thức', 'Quy trình chốt đơn']);
   });
+
+  it('parses multi-line YAML tags and preserves user-authored ## Liên kết prose while stripping marked footers', () => {
+    const raw = [
+      '---',
+      'title: "Ghi chú Obsidian"',
+      'tags:',
+      '  - alpha',
+      '  - beta',
+      '---',
+      '# Ghi chú Obsidian',
+      '',
+      'Nội dung chính.',
+      '',
+      '## Liên kết',
+      'Đoạn văn người dùng tự viết không được xóa.',
+      '',
+      '<!-- izzi-links:start -->',
+      '## Liên kết',
+      '- [[Auto Link]]',
+      '<!-- izzi-links:end -->',
+    ].join('\n');
+    const parsed = parseVaultMarkdown(raw);
+    expect(parsed.tags).toEqual(['alpha', 'beta']);
+    expect(parsed.body).toContain('Đoạn văn người dùng tự viết không được xóa.');
+    expect(parsed.body).not.toContain('[[Auto Link]]');
+  });
 });

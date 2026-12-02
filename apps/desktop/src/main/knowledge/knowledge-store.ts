@@ -1056,7 +1056,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     if (block.outcome === 'failed') return;
     if (!block.decisions || block.decisions.length === 0) return;
     const topicBase = slugifyTopic(block.featureSpec || block.specsTouched[0] || raw.agentId);
-    const workspaceId = 'default';
+    const workspaceId = raw.workspaceId?.trim() || 'default';
     // Near-duplicate guard: skip decisions whose folded title already exists (including retracted,
     // so an explicitly retracted decision does not reappear as a zombie candidate).
     let knownTitles: Set<string>;

@@ -54,7 +54,14 @@ export interface GraphSearcher {
   searchLocal(query: string, limit?: number): VaultSearchHit[];
   getLocalNode?(
     id: string,
-  ): { id: string; title: string; nodeType: string; content?: string; updatedAt?: string } | null;
+  ): {
+    id: string;
+    title: string;
+    nodeType: string;
+    content?: string;
+    metadata?: Record<string, unknown>;
+    updatedAt?: string;
+  } | null;
 }
 
 export interface AgentMemoryReader {
@@ -183,17 +190,29 @@ function clean(raw: unknown, maxLen: number): string {
 const LOCAL_ID_RE = /^(?:kn|obs)-[A-Za-z0-9-]{1,64}$/;
 /** Externally sourced ids (graph cache, agent memories). */
 const EXTERNAL_ID_RE = /^(?:graph|mem):[A-Za-z0-9._:-]{1,80}$/;
+const SECRET_ID_PREFIX_RE = /(?:^|[:._-])(?:sk-|izzi-|eyJ|AKIA|ghp_|gho_|xox[baprs]-)/;
 
 /**
- * Ids are echoed back verbatim for lookups. Local hex ids are shape-checked (a
- * random hex run can resemble a phone number, which must not drop the record);
- * external ids must also survive redaction unchanged, or they are dropped.
+ * Ids are echoed back verbatim for lookups. Local hex ids and strict external
+ * graph/mem ids are shape-checked without running phone regexes over numeric
+ * UUIDs/ids, while still rejecting any secret-like prefix or control chars.
  */
 function safeId(raw: string): string | null {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > ID_MAX_CHARS) return null;
   if (LOCAL_ID_RE.test(raw)) return raw;
   if (!EXTERNAL_ID_RE.test(raw)) return null;
-  return clean(raw, ID_MAX_CHARS) === raw ? raw : null;
+  if (SECRET_ID_PREFIX_RE.test(raw)) return null;
+  return raw;
+}
+
+/** True when a cloud-mirrored local graph node represents a `KnowledgeStore` record (must not bypass eligibility). */
+function isKnowledgeMirrorNode(node: { metadata?: Record<string, unknown> } | null | undefined): boolean {
+  const meta = node?.metadata;
+  if (!meta || typeof meta !== 'object') return false;
+  return (
+    (Object.hasOwn(meta, 'kind') && meta.kind === 'selective-knowledge') ||
+    (Object.hasOwn(meta, 'canonicalId') && typeof meta.canonicalId === 'string' && meta.canonicalId.length > 0)
+  );
 }
 
 function estTokens(...parts: string[]): number {
@@ -270,6 +289,9 @@ function knowledgeRefusal(rec: KnowledgeRecord | null, scope: MemoryToolScope): 
   if (scope.workspaceId && rec.workspaceId !== null && rec.workspaceId !== scope.workspaceId) {
     return 'out_of_scope';
   }
+  if ((rec.scope === 'project' || rec.scope === 'task') && rec.agent !== null && rec.agent !== (scope.agentId ?? null)) {
+    return 'out_of_scope';
+  }
   if (rec.scope === 'role' && rec.agent !== (scope.agentId ?? null)) return 'out_of_scope';
   return null;
 }
@@ -326,10 +348,15 @@ function searchEpisodic(deps: MemoryToolDeps, query: string, limit: number, scop
 
 function searchGraph(deps: MemoryToolDeps, query: string, limit: number): IndexItem[] {
   if (!deps.graphSearcher) return [];
-  // Knowledge-sourced vault hits bypass the KnowledgeStore eligibility gate — skip them.
+  // Skip both direct knowledge hits AND cloud-mirrored selective-knowledge nodes so
+  // retracted/expired/conflicting KnowledgeStore items can never bypass eligibility.
   return deps.graphSearcher
     .searchLocal(query, limit)
-    .filter((hit) => hit && hit.source === 'graph')
+    .filter((hit) => {
+      if (!hit || hit.source !== 'graph') return false;
+      const node = deps.graphSearcher?.getLocalNode?.(hit.id);
+      return !isKnowledgeMirrorNode(node);
+    })
     .slice(0, limit)
     .flatMap((hit) => {
       const id = safeId(`graph:${hit.id}`);
@@ -529,6 +556,7 @@ function resolveGraph(deps: MemoryToolDeps, id: string, textMax: number): GetIte
   if (!deps.graphSearcher?.getLocalNode) return 'source_unavailable';
   const node = deps.graphSearcher.getLocalNode(id.slice('graph:'.length));
   if (!node) return 'not_found';
+  if (isKnowledgeMirrorNode(node)) return 'knowledge_mirror';
   return {
     id,
     source: 'graph',

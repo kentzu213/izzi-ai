@@ -196,6 +196,7 @@ function isLiveProfileOrPrivateNode(node: Pick<GraphNode, 'nodeType' | 'metadata
 export class VaultSyncEngine {
   private vaultDir: string;
   private enabled: boolean;
+  private pushNewLocalNotes: boolean;
   private syncing = false;
   private lastSyncAt: string | null = null;
   private lastError: string | null = null;
@@ -205,17 +206,23 @@ export class VaultSyncEngine {
   private watchTimer: NodeJS.Timeout | null = null;
   private suppressWatchUntil = 0;
   private resyncPending = false;
+  private writtenBySyncPaths = new Set<string>();
   private lastRecall: UnifiedRecallResult | null = null;
 
   constructor(
     private readonly db: WorkDb,
     private readonly cloud: VaultCloudClient,
     private readonly knowledge: KnowledgeStore,
-    opts: { vaultDir?: string; enabled?: boolean } = {},
+    opts: { vaultDir?: string; enabled?: boolean; pushNewLocalNotes?: boolean } = {},
   ) {
     ensureVaultCacheSchema(this.db);
     this.vaultDir = path.resolve(opts.vaultDir || defaultVaultDirectory());
     this.enabled = opts.enabled !== false;
+    this.pushNewLocalNotes = opts.pushNewLocalNotes === true;
+  }
+
+  setPushNewLocalNotes(enabled: boolean): void {
+    this.pushNewLocalNotes = enabled;
   }
 
   getVaultDir(): string {
@@ -244,8 +251,6 @@ export class VaultSyncEngine {
       fs.mkdirSync(this.vaultDir, { recursive: true });
       this.watcher = fs.watch(this.vaultDir, { recursive: true }, (_event, filename) => {
         if (!filename) return;
-        // Ignore our own writes: during a sync and briefly after it finishes.
-        if (this.syncing || Date.now() < this.suppressWatchUntil) return;
         const rel = String(filename).replace(/\\/g, '/');
         if (
           !rel.endsWith('.md') ||
@@ -258,6 +263,14 @@ export class VaultSyncEngine {
         ) {
           return;
         }
+        // Ignore our own writes; record user edits made during sync so resync runs right after.
+        if (this.syncing) {
+          if (!this.writtenBySyncPaths.has(rel.toLowerCase())) {
+            this.resyncPending = true;
+          }
+          return;
+        }
+        if (Date.now() < this.suppressWatchUntil) return;
         if (this.watchTimer) clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
           if (this.syncing) {
@@ -525,9 +538,8 @@ export class VaultSyncEngine {
             : (node.updatedAt || '') !== prevEntry.remoteUpdatedAt && renderedHash !== prevEntry.localSha256;
 
           if (localChanged && !remoteChanged) {
-            // Only local changed → check secret/PII gate before pushing to cloud!
-            const findings = scanSensitiveContent(localDisk);
-            if (evaluateSensitivePolicy(findings) === 'block') {
+            // Only local changed → strict fail-closed secret/PII gate (blocks BOTH warn and block findings).
+            if (containsSensitiveMaterial(localDisk)) {
               this.blockedSecrets.push(relPath);
               reconciledNodes.push(node);
               continue;
@@ -563,6 +575,7 @@ export class VaultSyncEngine {
               // Keep the server-issued timestamp; never invent a client-clock value.
               remoteUpdatedAt: node.updatedAt || prevEntry.remoteUpdatedAt,
               remoteContentSha256: remoteContentHash(updatedNode, linkedTitles),
+              userAuthored: true,
               nodeType: updatedNode.nodeType,
               sensitivity: 'shareable',
             };
@@ -572,8 +585,18 @@ export class VaultSyncEngine {
               pendingWikilinks.push({ sourceId: updatedNode.id, targets: parsed.wikilinks });
             }
             continue;
+          } else if (!localChanged && !remoteChanged) {
+            // Neither side changed: keep the exact local bytes untouched (preserves custom Obsidian frontmatter/formatting).
+            reconciledNodes.push(node);
+            continue;
           } else if (localChanged && remoteChanged) {
             // 3-way conflict → preserve local edits in sibling conflict file, never silently overwrite!
+            const ts = new Date().toISOString().replace(/[:.]/g, '-');
+            const conflictRel = relPath.replace(/\.md$/i, `.conflict-${ts}.md`);
+            writeFileAtomic(safeChild(syncVaultDir, conflictRel), localDisk);
+            if (!this.conflicts.includes(conflictRel)) this.conflicts.push(conflictRel);
+          } else if (remoteChanged && prevEntry.userAuthored && localHash !== renderedHash) {
+            // Remote changed over a user-authored file (custom frontmatter/properties): back up before refresh!
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
             const conflictRel = relPath.replace(/\.md$/i, `.conflict-${ts}.md`);
             writeFileAtomic(safeChild(syncVaultDir, conflictRel), localDisk);
@@ -592,6 +615,7 @@ export class VaultSyncEngine {
         }
 
         // Write/refresh canonical file from cloud state (skipped when bytes are already identical).
+        this.writtenBySyncPaths.add(relPath.toLowerCase());
         writeIfChanged(absPath, rendered);
         manifest.entries[node.id] = {
           nodeId: node.id,
@@ -599,6 +623,7 @@ export class VaultSyncEngine {
           localSha256: renderedHash,
           remoteUpdatedAt: node.updatedAt || node.createdAt || '',
           remoteContentSha256: remoteHash,
+          userAuthored: false,
           nodeType: node.nodeType || 'note',
           sensitivity: 'shareable',
           readOnly: node.nodeType === 'agent-session',
@@ -607,13 +632,34 @@ export class VaultSyncEngine {
         reconciledNodes.push(node);
       }
 
-      // Step 3b: True 2-way Obsidian parity — ingest brand-new local `.md` files created in
-      // notes/, topics/, or wiki/ (fail-closed secret/PII gate) and sync local `[[wikilink]]` edges.
+      // Step 3b: Opt-in 2-way Obsidian parity — ingest brand-new local `.md` files created in
+      // notes/, topics/, or wiki/ (only when opt-in or explicitly marked `sensitivity: shareable`,
+      // always gated by `containsSensitiveMaterial`) and sync local `[[wikilink]]` edges.
       const ingested = await this.pushNewLocalVaultNotes(syncVaultDir, manifest, reconciledNodes, pendingWikilinks);
       if (ingested > 0) manifestDirty = true;
 
       if (pendingWikilinks.length > 0 && typeof this.cloud.createLink === 'function') {
-        await this.syncLocalWikilinks(pendingWikilinks, reconciledNodes, reconciledLinks);
+        const linkedSourceIds = await this.syncLocalWikilinks(pendingWikilinks, reconciledNodes, reconciledLinks);
+        // Recompute remoteContentSha256 after link creation so the next sync does not see a spurious remote edit.
+        if (linkedSourceIds.size > 0) {
+          const updatedTitleById = new Map<string, string>(reconciledNodes.map((n) => [n.id, n.title]));
+          const updatedNodeById = new Map<string, GraphNode>(reconciledNodes.map((n) => [n.id, n]));
+          for (const sourceId of linkedSourceIds) {
+            const entry = manifest.entries[sourceId];
+            const sourceNode = updatedNodeById.get(sourceId);
+            if (!entry || !sourceNode) continue;
+            const nextLinkedTitles = Array.from(
+              new Set(
+                reconciledLinks
+                  .filter((l) => l.sourceId === sourceId || l.targetId === sourceId)
+                  .map((l) => updatedTitleById.get(l.sourceId === sourceId ? l.targetId : l.sourceId))
+                  .filter((t): t is string => Boolean(t)),
+              ),
+            ).sort((a, b) => a.localeCompare(b));
+            entry.remoteContentSha256 = remoteContentHash(sourceNode, nextLinkedTitles);
+            manifestDirty = true;
+          }
+        }
       }
 
       // Step 4: Refresh local SQLite cache + FTS5 when cloud returned nodes (preserve cache if offline!).
@@ -648,6 +694,7 @@ export class VaultSyncEngine {
         }
       }
       this.suppressWatchUntil = Date.now() + WATCH_SUPPRESS_AFTER_SYNC_MS;
+      this.writtenBySyncPaths.clear();
       this.syncing = false;
       if (this.resyncPending && this.enabled) {
         this.resyncPending = false;
@@ -663,8 +710,17 @@ export class VaultSyncEngine {
 
   /**
    * Scan user-authored editable vault folders (`notes/`, `topics/`, `wiki/`) for brand-new
-   * `.md` files not yet tracked in `manifest.entries`, verify via secret/PII gate, and push
-   * them to Cloud MyGraph so local Obsidian notes sync 2-way cleanly.
+   * `.md` files not yet tracked in `manifest.entries`, verify opt-in + strict secret/PII gate,
+   * and push them to Cloud MyGraph so local Obsidian notes sync 2-way safely.
+   *
+   * Privacy & safety guarantees:
+   *  - Default-off (`pushNewLocalNotes === false`): untracked local files stay strictly local
+   *    UNLESS the note itself explicitly opts in with frontmatter `sensitivity: shareable`.
+   *  - Explicit `sensitivity: local` ALWAYS blocks cloud upload, even when `pushNewLocalNotes` is on.
+   *  - Skips any file carrying app-generated `id` or `node_type` frontmatter (prevents resurrecting
+   *    cloud-deleted nodes after manifest loss).
+   *  - Counts attempts (not only successes) toward `MAX_NEW_PER_SYNC` and stops immediately on
+   *    auth/quota/rate-limit errors to prevent request storms.
    */
   private async pushNewLocalVaultNotes(
     vaultRoot: string,
@@ -684,11 +740,19 @@ export class VaultSyncEngine {
     ];
 
     let createdCount = 0;
+    let attempts = 0;
+    let abortPush = false;
     const MAX_NEW_PER_SYNC = 25;
+    const FATAL_PUSH_ERROR_RE = /\b(401|402|403|429)\b|unauthorized|forbidden|quota|rate.?limit/i;
 
     for (const { folder, nodeType, color } of editableFolders) {
-      if (createdCount >= MAX_NEW_PER_SYNC) break;
-      const absFolder = safeChild(vaultRoot, folder);
+      if (attempts >= MAX_NEW_PER_SYNC || abortPush) break;
+      let absFolder: string;
+      try {
+        absFolder = safeChild(vaultRoot, folder);
+      } catch {
+        continue;
+      }
       if (!fs.existsSync(absFolder)) continue;
 
       let entries: fs.Dirent[];
@@ -699,7 +763,7 @@ export class VaultSyncEngine {
       }
 
       for (const entry of entries) {
-        if (createdCount >= MAX_NEW_PER_SYNC) break;
+        if (attempts >= MAX_NEW_PER_SYNC || abortPush) break;
         if (!entry.isFile() || entry.isSymbolicLink()) continue;
         if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.md')) continue;
         if (entry.name.includes('.conflict-')) continue;
@@ -707,9 +771,10 @@ export class VaultSyncEngine {
         const relPath = `${folder}/${entry.name}`;
         if (trackedPaths.has(relPath.toLowerCase())) continue;
 
-        const absPath = safeChild(vaultRoot, relPath);
+        let absPath: string;
         let raw: string;
         try {
+          absPath = safeChild(vaultRoot, relPath);
           const stat = fs.statSync(absPath);
           if (stat.size === 0 || stat.size > 256 * 1024) continue;
           raw = fs.readFileSync(absPath, 'utf8');
@@ -717,20 +782,39 @@ export class VaultSyncEngine {
           continue;
         }
 
-        const findings = scanSensitiveContent(raw);
-        if (evaluateSensitivePolicy(findings) === 'block') {
+        const parsed = parseVaultMarkdown(raw);
+        // Never resurrect a cloud-deleted app-rendered file if the manifest was lost,
+        // and never duplicate a file referencing a tracked node id.
+        if (
+          typeof parsed.frontmatter.id === 'string' && parsed.frontmatter.id.trim().length > 0
+        ) {
+          continue;
+        }
+        if (
+          (typeof parsed.frontmatter.nodeType === 'string' && parsed.frontmatter.nodeType.trim().length > 0) ||
+          (typeof parsed.frontmatter.node_type === 'string' && parsed.frontmatter.node_type.trim().length > 0)
+        ) {
+          continue;
+        }
+
+        const sensitivityRaw =
+          typeof parsed.frontmatter.sensitivity === 'string'
+            ? parsed.frontmatter.sensitivity.trim().toLowerCase()
+            : '';
+        // Privacy invariant: explicit `sensitivity: local` ALWAYS stays local;
+        // when `pushNewLocalNotes` is off (default), ONLY explicit `sensitivity: shareable` uploads.
+        if (sensitivityRaw === 'local') continue;
+        if (!this.pushNewLocalNotes && sensitivityRaw !== 'shareable') continue;
+
+        if (containsSensitiveMaterial(raw)) {
           if (!this.blockedSecrets.includes(relPath)) this.blockedSecrets.push(relPath);
           continue;
         }
 
-        const parsed = parseVaultMarkdown(raw);
-        // Never duplicate a file whose frontmatter already references a tracked node id.
-        if (typeof parsed.frontmatter.id === 'string' && Object.hasOwn(manifest.entries, parsed.frontmatter.id)) {
-          continue;
-        }
         const title = (parsed.title || entry.name.replace(/\.md$/i, '')).trim().slice(0, 160);
         if (!title) continue;
 
+        attempts += 1;
         const created = await this.cloud.createNode({
           title,
           nodeType,
@@ -742,7 +826,12 @@ export class VaultSyncEngine {
           },
         });
         if ('error' in created || !created.id) {
-          this.lastError = `Push failed for ${relPath}: ${'error' in created ? created.error : 'createNode failed'}`;
+          const errStr = 'error' in created ? created.error : 'createNode failed';
+          this.lastError = `Push failed for ${relPath}: ${errStr}`;
+          if (FATAL_PUSH_ERROR_RE.test(errStr)) {
+            abortPush = true;
+            break;
+          }
           continue;
         }
 
@@ -752,6 +841,7 @@ export class VaultSyncEngine {
           localSha256: sha256Hex(raw),
           remoteUpdatedAt: created.updatedAt || created.createdAt || '',
           remoteContentSha256: remoteContentHash(created, []),
+          userAuthored: true,
           nodeType: created.nodeType || nodeType,
           sensitivity: 'shareable',
         };
@@ -767,13 +857,14 @@ export class VaultSyncEngine {
     return createdCount;
   }
 
-  /** Best-effort 2-way `[[wikilink]]` → Cloud `user_links` creation matching node titles. */
+  /** Best-effort 2-way `[[wikilink]]` → Cloud `user_links` creation matching node titles. Returns source node IDs that gained new links. */
   private async syncLocalWikilinks(
     pending: ReadonlyArray<{ sourceId: string; targets: string[] }>,
     nodes: readonly GraphNode[],
     links: GraphLink[],
-  ): Promise<void> {
-    if (typeof this.cloud.createLink !== 'function') return;
+  ): Promise<Set<string>> {
+    const updatedSources = new Set<string>();
+    if (typeof this.cloud.createLink !== 'function') return updatedSources;
     const idByFoldedTitle = new Map<string, string>();
     for (const n of nodes) {
       const folded = foldRecallText(n.title).trim();
@@ -795,12 +886,15 @@ export class VaultSyncEngine {
           if (created && !('error' in created) && created.id) {
             links.push(created);
             existingPairs.add(pair);
+            updatedSources.add(item.sourceId);
+            updatedSources.add(targetId);
           }
         } catch {
           // Best-effort link sync; never abort vault sync on edge failure.
         }
       }
     }
+    return updatedSources;
   }
 
   private async pushShareableKnowledge(): Promise<void> {

@@ -14,6 +14,13 @@ export interface VaultManifestEntry {
    * sync. Detects real remote edits without trusting server vs client clocks.
    */
   remoteContentSha256?: string;
+  /**
+   * True when the file bytes on disk were authored by the user (ingested or locally
+   * edited) rather than rendered by the app codec; a later cloud refresh must back up
+   * a sibling `.conflict-*.md` copy before overwriting so custom frontmatter/properties
+   * are never silently lost.
+   */
+  userAuthored?: boolean;
   nodeType: string;
   sensitivity: 'local' | 'shareable';
   readOnly?: boolean;

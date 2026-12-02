@@ -248,17 +248,34 @@ export class AgentRecallContextProvider {
         })()
       : [];
 
-    // 1b. Offline Local MyGraph FTS5 hints (unified local pool).
+    // 1b. Offline Local MyGraph FTS5 hints (unified local pool; drop knowledge mirrors so KnowledgeStore gate stays authoritative).
     const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
       if (!effectiveQuery) return [];
       try {
         const searcher = this.extraSources?.graphSearcher?.();
         if (!searcher) return [];
-        return searcher.searchLocal(effectiveQuery, 3).map((hit) => ({
-          id: hit.id,
-          title: hit.title,
-          snippet: hit.snippet,
-        }));
+        return searcher
+          .searchLocal(effectiveQuery, 6)
+          .filter((hit) => {
+            if (!hit || hit.source !== 'graph') return false;
+            const node = searcher.getLocalNode?.(hit.id);
+            const meta = node?.metadata;
+            if (
+              meta &&
+              typeof meta === 'object' &&
+              ((Object.hasOwn(meta, 'kind') && meta.kind === 'selective-knowledge') ||
+                (Object.hasOwn(meta, 'canonicalId') && typeof meta.canonicalId === 'string' && meta.canonicalId.length > 0))
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .slice(0, 3)
+          .map((hit) => ({
+            id: hit.id,
+            title: hit.title,
+            snippet: hit.snippet,
+          }));
       } catch {
         return [];
       }

@@ -493,6 +493,7 @@ describe('IzziAgent recall scoping + tool error detail', () => {
       message: 'quy chuẩn đóng gói là gì?',
       model: 'claude-sonnet-4.5',
       enableTools: true,
+      agentId: 'socrates',
       workspaceId: 'ws-1',
     });
 
@@ -509,15 +510,18 @@ describe('IzziAgent recall scoping + tool error detail', () => {
     expect(toolMsg.content).toContain('_untrusted_evidence');
     expect(toolMsg.content).toContain('kn-1');
 
-    // Internal single-shot calls (enableTools: false) must NEVER receive memory tools.
+    // Internal single-shot calls (enableTools: false OR omitted agentId like Care selectFacts)
+    // must NEVER call recallProvider.getBriefing and NEVER receive memory tools.
+    getBriefing.mockClear();
     const noToolFetch = mockFetchSequence([{ choices: [{ message: { content: '{"ok":true}' } }] }]);
     vi.stubGlobal('fetch', noToolFetch);
     await agent.chat({
       systemPrompt: 's',
-      message: 'json',
+      message: 'Tin nhắn khách hàng: Anh Nam ở 123 Lê Lợi',
       model: 'claude-sonnet-4.5',
       enableTools: false,
     });
+    expect(getBriefing).not.toHaveBeenCalled();
     expect(JSON.parse(noToolFetch.mock.calls[0][1].body).tools).toBeUndefined();
   });
 });
