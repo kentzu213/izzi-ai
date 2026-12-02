@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "source": {
     "repository": "AgentPacks/socrates (local package)",
-    "revision": "2ea616c013e5c04d5aa3fc408de30b4ae5ca6f85",
+    "revision": "66041a0937308e2622b2c37066e337caef700c16",
     "license": "Proprietary (izzi)",
     "licenseFile": "LICENSE",
     "licenseSha256": "30e842db0ef3d8d9aba3abf304a4e6b15a092417881b99565699a64804a7b019"
@@ -13,7 +13,7 @@
       "version": "1.0.0",
       "capabilityId": "deep-review",
       "relativePath": "skills/socratic-deep-inquiry/SKILL.md",
-      "sha256": "f2c47da7aedf4e9fa3cf84a504a38b5b87671b93081bb714549f1dea27435fd2",
+      "sha256": "e5c11935b9122ac496826611867bba02c8c10f6313aa7e50246feaade5cbb5b0",
       "matchTerms": [
         "phản biện",
         "kiểm chứng",

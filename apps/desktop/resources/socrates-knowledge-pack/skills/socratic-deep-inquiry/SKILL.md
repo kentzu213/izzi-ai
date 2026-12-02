@@ -14,11 +14,11 @@ Read a reference only when the step needs it (index at the end).
 
 | Mode | Calls | Searches | Lenses | Words | Read first |
 |---|---|---|---|---|---|
-| M0 Quick check | 6 | 0-1 | 0 | 250 | nothing |
-| M1 Standard review | 15 | 4 | 1 | 400 | `source-grading.md` if searching |
-| M2 Deep inquiry | 35 | 8 | 3 | 700 | lessons digest, `question-bank.md`, `hypothesis-ledger.md`, `critique-protocol.md` |
-| M3 Research dossier | 50 | 12 | 2 | 1,500 | lessons digest, `source-grading.md`, `mode-playbooks.md` (M3) |
-| M4 Arbitration | 20 | 4 | 2 | 500 | lessons digest, `critique-protocol.md` (M4), `hypothesis-ledger.md` |
+| M0 Quick check | 6 | 0-1 | 0 | 450 | nothing |
+| M1 Standard review | 15 | 4 | 1 | 720 | `source-grading.md` if searching |
+| M2 Deep inquiry | 35 | 8 | 3 | 1,250 | lessons digest, `question-bank.md`, `hypothesis-ledger.md`, `critique-protocol.md` |
+| M3 Research dossier | 50 | 12 | 2 | 2,700 | lessons digest, `source-grading.md`, `mode-playbooks.md` (M3) |
+| M4 Arbitration | 20 | 4 | 2 | 900 | lessons digest, `critique-protocol.md` (M4), `hypothesis-ledger.md` |
 
 Pick the lowest mode that settles the decision; first handoff line `Mode: Mx (reason)`; escalate one level
 once at most, saying why. Calls count every tool call. Deep research tools: M3 only, on an explicit depth request.
