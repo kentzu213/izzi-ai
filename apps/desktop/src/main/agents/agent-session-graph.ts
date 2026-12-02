@@ -46,6 +46,10 @@ export interface AgentSessionInput {
   finishedAt: string;
   /** Optional explicit outcome override (e.g. `'failed'` for failed tool turns). */
   outcome?: SessionOutcome;
+  /** Optional workspace scope for local episodic/knowledge stores. */
+  workspaceId?: string;
+  /** Optional chat session scope for local episodic store. */
+  sessionId?: string;
   /** The assistant message id for this turn — used as a stable task/source id. */
   turnId?: string;
 }

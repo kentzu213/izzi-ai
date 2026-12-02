@@ -22,7 +22,14 @@ import {
   buildExtensionTools,
   executeExtensionTool,
   type ExtensionToolHost,
+  type OpenAiTool,
 } from './extension-tools';
+import {
+  MEMORY_TOOLS,
+  executeMemoryTool,
+  isMemoryTool,
+  type MemoryToolDeps,
+} from './memory-tools';
 import { createStreamCollector, type AgentTurnEvent } from '../../shared/agent-turn-events';
 import type { SessionRecorder } from './agent-session-recorder';
 import type { AgentRecallContextProvider } from './session-distiller';
@@ -326,6 +333,8 @@ export class IzziAgent {
     private readonly toolHost?: ExtensionToolHost,
     /** Optional L4–L5 recall provider injecting bounded read-only memory context. */
     private readonly recallProvider?: AgentRecallContextProvider,
+    /** Optional read-only 3-step memory tools (memory_search / timeline / get). */
+    private readonly memoryToolDeps?: MemoryToolDeps,
   ) {}
 
   /** Resolve a credential without ever exposing it outside the main process. */
@@ -363,6 +372,11 @@ export class IzziAgent {
     const key = await this.resolveKey();
     if (!key) return { reply: '', error: 'no-key' };
 
+    // Legacy SmartRouter aliases become the gateway's canonical route; explicit ids
+    // such as claude-sonnet-4.5 pass through unchanged.
+    const model = normalizeIzziAgentModel(payload.model);
+    const maxTokens = resolveIzziAgentMaxTokens(payload.maxTokens);
+
     const baseSystem = typeof payload.systemPrompt === 'string' ? payload.systemPrompt : '';
     let system = baseSystem;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
@@ -370,6 +384,9 @@ export class IzziAgent {
       !normalizedAgentId ||
       (!AGENT_IDS_NOT_READING_PROFILE.includes(normalizedAgentId) &&
         normalizedAgentId !== DIRECTOR_AGENT.id.toLowerCase());
+    const canUseMemoryTools = Boolean(
+      payload.enableTools && allowRecall && this.memoryToolDeps && modelSupportsTools(model),
+    );
     if (this.recallProvider && allowRecall) {
       try {
         const briefing = await this.recallProvider.getBriefing({
@@ -377,6 +394,7 @@ export class IzziAgent {
           queryText: message,
           agentId: payload.agentId,
           workspaceId: payload.workspaceId,
+          ...(canUseMemoryTools ? { hasMemoryTools: true } : {}),
         });
         if (briefing) {
           system = baseSystem ? `${baseSystem}\n\n${briefing}` : briefing;
@@ -385,10 +403,6 @@ export class IzziAgent {
         // Recall is strictly best-effort and must never fail a chat turn.
       }
     }
-    // Legacy SmartRouter aliases become the gateway's canonical route; explicit ids
-    // such as claude-sonnet-4.5 pass through unchanged.
-    const model = normalizeIzziAgentModel(payload.model);
-    const maxTokens = resolveIzziAgentMaxTokens(payload.maxTokens);
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
     if (
       requestedIdempotencyKey
@@ -419,9 +433,13 @@ export class IzziAgent {
       { role: 'user', content: buildUserContent(message, images) },
     ];
 
-    // Opt-in tool exposure: only when requested AND a bridge is present.
+    // Opt-in tool exposure: combine installed extension tools + read-only memory tools.
     const toolIndex = payload.enableTools && this.toolHost ? buildExtensionTools(this.toolHost) : null;
-    const tools = toolIndex && toolIndex.tools.length > 0 && modelSupportsTools(model) ? toolIndex.tools : null;
+    const combinedTools: OpenAiTool[] = [
+      ...(toolIndex ? toolIndex.tools : []),
+      ...(canUseMemoryTools ? MEMORY_TOOLS : []),
+    ];
+    const tools = combinedTools.length > 0 && modelSupportsTools(model) ? combinedTools : null;
 
     const streaming = shouldStreamModel(model);
 
@@ -456,7 +474,7 @@ export class IzziAgent {
         const toolCalls = msg?.tool_calls;
 
         // No tools available or model returned a final answer → done.
-        if (!tools || !toolIndex || !Array.isArray(toolCalls) || toolCalls.length === 0) {
+        if (!tools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
           const content = msg?.content;
           return typeof content === 'string' && content.length > 0
             ? {
@@ -481,8 +499,20 @@ export class IzziAgent {
           let ok = true;
           let errorDetail = 'lỗi';
           try {
-            const result = await executeExtensionTool(this.toolHost!, toolIndex, toolName, args);
-            resultStr = JSON.stringify(result ?? null);
+            if (isMemoryTool(toolName) && canUseMemoryTools && this.memoryToolDeps) {
+              const objArgs = args && typeof args === 'object' && !Array.isArray(args)
+                ? (args as Record<string, unknown>)
+                : {};
+              resultStr = await executeMemoryTool(this.memoryToolDeps, toolName, objArgs, {
+                workspaceId: payload.workspaceId,
+                agentId: payload.agentId,
+              });
+            } else if (toolIndex && this.toolHost) {
+              const result = await executeExtensionTool(this.toolHost, toolIndex, toolName, args);
+              resultStr = JSON.stringify(result ?? null);
+            } else {
+              throw new Error(`Unknown tool: ${toolName}`);
+            }
           } catch (err) {
             ok = false;
             resultStr = JSON.stringify({ error: (err as Error).message });
@@ -589,6 +619,7 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
           : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
         steps,
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
+        ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
         startedAt,
         finishedAt: new Date().toISOString(),
         turnId,

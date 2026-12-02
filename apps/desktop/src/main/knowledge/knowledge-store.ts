@@ -340,8 +340,8 @@ export class KnowledgeStore implements SessionCandidateHook {
   /**
    * Whether an artifact/test record's file still matches its SHA-256.
    * `memo` (per operation) checks each record at most once; the cross-call
-   * stat cache is only trusted for files untouched for > 1.5s, so a file
-   * mutated just now is always re-hashed.
+   * stat cache is only trusted for files untouched for > 2.5s (covering 2s
+   * FAT/exFAT mtime granularity), so a file mutated just now is always re-hashed.
    */
   private sourceCurrent(row: KnowledgeRow, memo?: Map<string, boolean>): boolean {
     if (row.source_type !== 'artifact' && row.source_type !== 'test') return true;
@@ -375,6 +375,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       now - stat.mtimeMs > FILE_HASH_FRESH_WINDOW_MS &&
       now - cached.cachedAt < FILE_HASH_CACHE_TTL_MS
     ) {
+      // Refresh recency so eviction is true LRU rather than FIFO.
+      this.fileHashCache.delete(filePath);
+      this.fileHashCache.set(filePath, cached);
       return cached.ok;
     }
 

@@ -245,6 +245,29 @@ export interface ParsedVaultMarkdown {
   title: string;
   body: string;
   tags: string[];
+  /** Unique `[[wikilink]]` targets extracted from the note body (excluding code fences/inline code). */
+  wikilinks: string[];
+}
+
+/** Extract unique Obsidian `[[Target]]` / `[[Target|Alias]]` targets outside code blocks. */
+export function extractMarkdownWikilinks(markdown: string, maxLinks = 40): string[] {
+  const scrubbed = String(markdown ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ');
+  const re = /\[\[([^\[\]\n|#]+?)(?:#[^\[\]\n|]*)?(?:\|[^\[\]\n]*)?\]\]/g;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scrubbed)) !== null) {
+    const raw = m[1].trim();
+    if (!raw || raw.length > 160) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(raw);
+    if (out.length >= maxLinks) break;
+  }
+  return out;
 }
 
 /** Parse YAML-subset JSON-scalar frontmatter + body from a vault `.md` file safely. */
@@ -295,7 +318,8 @@ export function parseVaultMarkdown(raw: string): ParsedVaultMarkdown {
     }
   }
 
-  return { frontmatter, title, body: cleanBody, tags };
+  const wikilinks = extractMarkdownWikilinks(cleanBody);
+  return { frontmatter, title, body: cleanBody, tags, wikilinks };
 }
 
 /** Render an active `KnowledgeRecord` into `knowledge/<scope>/<id>.md`. */

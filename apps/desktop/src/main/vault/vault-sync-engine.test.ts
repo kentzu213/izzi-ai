@@ -49,11 +49,19 @@ function makeFixture(initialNodes: GraphNode[] = []) {
     return created;
   });
 
+  const cloudLinks: Array<{ id: string; sourceId: string; targetId: string; label?: string }> = [];
+  const createLink = vi.fn(async (sourceId: string, targetId: string, label?: string) => {
+    const link = { id: `link-${cloudLinks.length + 1}`, sourceId, targetId, label };
+    cloudLinks.push(link);
+    return link;
+  });
+
   const cloud: VaultCloudClient = {
     listNodes: vi.fn(async () => [...cloudNodes]),
-    listLinks: vi.fn(async () => []),
+    listLinks: vi.fn(async () => [...cloudLinks]),
     createNode,
     updateNode,
+    createLink,
     recallMemory: vi.fn(async () => ({
       status: 'ok' as const,
       sessions: [],
@@ -84,7 +92,7 @@ function makeFixture(initialNodes: GraphNode[] = []) {
   };
 
   const engine = new VaultSyncEngine(workDb, cloud, knowledge, { vaultDir: dir, enabled: true });
-  return { dir, close, knowledge, cloud, cloudNodes, updateNode, createNode, engine };
+  return { dir, close, knowledge, cloud, cloudNodes, cloudLinks, updateNode, createNode, createLink, engine };
 }
 
 describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () => {
@@ -340,6 +348,52 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
       expect(fs.existsSync(conflictAbs)).toBe(true);
       expect(fs.readFileSync(conflictAbs, 'utf8')).toContain('Bản viết tay quan trọng');
       expect(fs.readFileSync(noteFile, 'utf8')).toContain('Nội dung trên cloud');
+    } finally {
+      fx.close();
+    }
+  });
+
+  it('ingests brand-new local .md notes 2-way to cloud (blocking secrets) and turns [[wikilinks]] into cloud graph links', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-existing',
+        title: 'Kiến trúc Local-First',
+        nodeType: 'wiki',
+        color: '#5ca7ff',
+        content: '# Kiến trúc Local-First\n\nGốc.',
+        createdAt: '2026-11-26T09:00:00Z',
+        updatedAt: '2026-11-26T09:00:00Z',
+      },
+    ]);
+
+    try {
+      await fx.engine.syncNow();
+
+      // Create 1 clean local note with a [[wikilink]] and 1 secret-bearing local note.
+      fs.mkdirSync(path.join(fx.dir, 'notes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fx.dir, 'notes', 'obsidian-fresh.md'),
+        '# Ghi chú mới từ Obsidian\n\nTham khảo [[Kiến trúc Local-First]] để tối ưu sync.\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fx.dir, 'notes', 'obsidian-secret.md'),
+        '# Không được đẩy\n\nKey: sk-proj-1234567890abcdefghijklmnop\n',
+        'utf8',
+      );
+
+      const s1 = await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(1);
+      expect(s1.blockedSecrets).toContain('notes/obsidian-secret.md');
+      expect(s1.localNodes).toBe(2);
+      expect(fx.createLink).toHaveBeenCalledTimes(1);
+      expect(fx.createLink).toHaveBeenCalledWith('cloud-2', 'n-existing', 'liên kết');
+      expect(fx.engine.getLocalNode('cloud-2')?.title).toBe('Ghi chú mới từ Obsidian');
+
+      // Second sync is idempotent: neither node nor link is duplicated.
+      await fx.engine.syncNow();
+      expect(fx.createNode).toHaveBeenCalledTimes(1);
+      expect(fx.createLink).toHaveBeenCalledTimes(1);
     } finally {
       fx.close();
     }

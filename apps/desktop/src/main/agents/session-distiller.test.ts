@@ -143,6 +143,38 @@ describe('DistilledSessionCapturer', () => {
     expect(res.ok).toBe(false);
     expect(fallback.capture).not.toHaveBeenCalled();
   });
+
+  it('persists substantive turns to local EpisodicStore even when cloud is unauthorized', async () => {
+    const transport = makeTransport({
+      captureMemorySession: vi.fn().mockResolvedValue({ status: 'unauthorized', error: 'unauthorized' }),
+    });
+    const recordTurn = vi.fn();
+    const capturer = new DistilledSessionCapturer(transport, undefined, () => true, { recordTurn });
+
+    const res = await capturer.capture({
+      agentId: 'host-agent',
+      agentName: 'Host Agent',
+      workspaceId: 'ws-alpha',
+      sessionId: 'sess-1',
+      turnId: 'turn-42',
+      request: 'Kiểm tra nguyên nhân build desktop bị lỗi tsc trên Windows',
+      reply: 'Quyết định: sửa import type và chạy lại pnpm build.',
+      steps: [{ id: 's1', kind: 'tool', label: 'run_command', status: 'error', detail: 'TS2307' }],
+      startedAt: '2026-12-02T10:00:00Z',
+      finishedAt: '2026-12-02T10:01:00Z',
+    });
+
+    expect(res.ok).toBe(false);
+    expect(recordTurn).toHaveBeenCalledTimes(1);
+    expect(recordTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: 'host-agent',
+        workspaceId: 'ws-alpha',
+        sessionId: 'sess-1',
+        turnId: 'turn-42',
+      }),
+    );
+  });
 });
 
 describe('AgentRecallContextProvider', () => {
@@ -243,5 +275,65 @@ describe('AgentRecallContextProvider', () => {
     provider.invalidate();
     await provider.getBriefing({ scopeKey: 's2', queryText: 'mygraph' });
     expect(transport.recallMemory).toHaveBeenCalledTimes(6);
+  });
+
+  it('unifies local graph hints + pinned/query-matching agent memories + memory tool hint and uses 30s TTL on unauthorized', async () => {
+    vi.useFakeTimers();
+    try {
+      const recallMemory = vi
+        .fn()
+        .mockResolvedValue({ status: 'unauthorized', sessions: [], insights: [], procedures: [] });
+      const searchLocal = vi.fn(() => [
+        {
+          id: 'n1',
+          title: 'Quy chuẩn đóng gói hộp cứng',
+          nodeType: 'note',
+          snippet: 'Luôn bọc xốp nổ 2 lớp trước khi dán tem vận đơn.',
+          updatedAt: '2026-12-02T09:00:00Z',
+        },
+      ]);
+      const listAgentMemories = vi.fn(() => [
+        { id: 'm1', kind: 'preference', content: 'Luôn trả lời ngắn gọn bằng tiếng Việt', pinned: true, updatedAt: '2026-12-02T09:00:00Z' },
+        { id: 'm2', kind: 'fact', content: 'Hộp cứng dùng carton 5 lớp', pinned: false, updatedAt: '2026-12-02T09:00:00Z' },
+        { id: 'm3', kind: 'fact', content: 'Lịch nghỉ tết âm lịch', pinned: false, updatedAt: '2026-12-02T09:00:00Z' },
+      ]);
+
+      const provider = new AgentRecallContextProvider(
+        { recallMemory },
+        () => true,
+        5 * 60_000,
+        undefined,
+        {
+          graphSearcher: () => ({ searchLocal }),
+          agentMemoryReader: () => ({ listAgentMemories }),
+        },
+      );
+
+      const briefing = await provider.getBriefing({
+        scopeKey: 'host-agent',
+        queryText: 'đóng gói hộp cứng',
+        hasMemoryTools: true,
+      });
+
+      expect(briefing).toContain('Ghi chú liên quan (MyGraph Local)');
+      expect(briefing).toContain('Quy chuẩn đóng gói hộp cứng');
+      expect(briefing).toContain('Ghi chú đã ghim (Agent Memory)');
+      expect(briefing).toContain('Luôn trả lời ngắn gọn bằng tiếng Việt');
+      expect(briefing).toContain('Hộp cứng dùng carton 5 lớp');
+      expect(briefing).not.toContain('Lịch nghỉ tết âm lịch');
+      expect(briefing).toContain('memory_search → memory_timeline → memory_get');
+
+      // Unauthorized cloud response must use short 30s degraded TTL, not 5m TTL.
+      expect(recallMemory).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(30_001);
+      await provider.getBriefing({
+        scopeKey: 'host-agent',
+        queryText: 'đóng gói hộp cứng',
+        hasMemoryTools: true,
+      });
+      expect(recallMemory).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

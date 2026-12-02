@@ -180,4 +180,36 @@ describe('runHostAgentTurn production fallback', () => {
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     expect(body.reasoning_effort).toBe('low');
   });
+
+  it('appends memoryBriefing to the system message when provided', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        'data: {"choices":[{"delta":{"content":"BRIEFING_OK"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await runHostAgentTurn({
+      config: {
+        baseUrl: 'http://127.0.0.1:2455/v1',
+        authType: 'bearer',
+        selectedModel: 'gpt-5.4',
+      },
+      apiKey: 'test-key',
+      message: 'kiểm tra bộ nhớ',
+      history: [],
+      images: [],
+      mode: 'agent',
+      turnId: 'turn-mem',
+      memoryBriefing: '<<<MYGRAPH_MEMORY_test>>>\n- [decision] Dùng SQLite WAL\n<<<END_MYGRAPH_MEMORY_test>>>',
+      requestApproval: async () => 'deny',
+    });
+
+    expect(result).toEqual({ reply: 'BRIEFING_OK' });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body.messages[0].role).toBe('system');
+    expect(body.messages[0].content).toContain('<<<MYGRAPH_MEMORY_test>>>');
+    expect(body.messages[0].content).toContain('Dùng SQLite WAL');
+  });
 });

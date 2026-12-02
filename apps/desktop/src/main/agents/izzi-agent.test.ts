@@ -433,6 +433,93 @@ describe('IzziAgent recall scoping + tool error detail', () => {
     expect(errorStep.step.detail).not.toContain('boss@company.com');
     expect(errorStep.step.detail.length).toBeLessThanOrEqual(120);
   });
+
+  it('exposes read-only MEMORY_TOOLS when enableTools is true even without running extensions, and executes memory_search', async () => {
+    const fetchMock = mockFetchSequence([
+      {
+        choices: [
+          {
+            message: {
+              content: '',
+              tool_calls: [
+                {
+                  id: 'mem-1',
+                  function: { name: 'memory_search', arguments: '{"query":"đóng gói"}' },
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { choices: [{ message: { content: 'Đã kiểm tra bộ nhớ: bọc xốp 2 lớp.' } }] },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+    const getBriefing = vi.fn(async () => '');
+    const memoryDeps = {
+      knowledgeStore: {
+        recall: vi.fn(() => [
+          {
+            id: 'kn-1',
+            kind: 'playbook',
+            scope: 'workspace',
+            workspaceId: 'ws-1',
+            agent: null,
+            topicKey: 'dong-goi',
+            title: 'Quy chuẩn đóng gói',
+            summary: 'Bọc xốp 2 lớp trước khi gửi',
+            state: 'active',
+            expired: false,
+            sourceCurrent: true,
+            conflicts: [],
+            createdAt: '2026-12-02T09:00:00Z',
+            updatedAt: '2026-12-02T09:00:00Z',
+          },
+        ]),
+        get: vi.fn(() => null),
+      },
+      episodicStore: {
+        search: vi.fn(() => []),
+        timeline: vi.fn(() => []),
+        getByIds: vi.fn(() => []),
+      },
+    } as any;
+
+    // Empty toolHost (0 extensions) — memory tools must still work seamlessly.
+    const emptyHost = { getAllExtensions: () => [], executeCommand: vi.fn() };
+    const agent = new IzziAgent(auth, emptyHost, { getBriefing } as any, memoryDeps);
+
+    const res = await agent.chat({
+      systemPrompt: 's',
+      message: 'quy chuẩn đóng gói là gì?',
+      model: 'claude-sonnet-4.5',
+      enableTools: true,
+      workspaceId: 'ws-1',
+    });
+
+    expect(res.reply).toBe('Đã kiểm tra bộ nhớ: bọc xốp 2 lớp.');
+    expect(getBriefing).toHaveBeenCalledWith(expect.objectContaining({ hasMemoryTools: true }));
+    const body0 = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body0.tools.map((t: any) => t.function.name)).toEqual([
+      'memory_search',
+      'memory_timeline',
+      'memory_get',
+    ]);
+    const body1 = JSON.parse(fetchMock.mock.calls[1][1].body);
+    const toolMsg = body1.messages.find((m: any) => m.role === 'tool');
+    expect(toolMsg.content).toContain('_untrusted_evidence');
+    expect(toolMsg.content).toContain('kn-1');
+
+    // Internal single-shot calls (enableTools: false) must NEVER receive memory tools.
+    const noToolFetch = mockFetchSequence([{ choices: [{ message: { content: '{"ok":true}' } }] }]);
+    vi.stubGlobal('fetch', noToolFetch);
+    await agent.chat({
+      systemPrompt: 's',
+      message: 'json',
+      model: 'claude-sonnet-4.5',
+      enableTools: false,
+    });
+    expect(JSON.parse(noToolFetch.mock.calls[0][1].body).tools).toBeUndefined();
+  });
 });
 
 describe('readIzziAgentHttpError', () => {

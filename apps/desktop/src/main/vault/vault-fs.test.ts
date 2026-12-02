@@ -65,5 +65,19 @@ describe('vault-fs', () => {
     expect(parsed.tags).toEqual(['mygraph', 'l5']);
     expect(parsed.body).toContain('[[Vault Manifest]]');
     expect(parsed.body).not.toContain('## Liên kết');
+    expect(parsed.wikilinks).toEqual(['Vault Manifest']);
+  });
+
+  it('extracts [[wikilink]] targets with aliases/headings while ignoring fenced and inline code', () => {
+    const parsed = parseVaultMarkdown([
+      '# Ghi chú mới',
+      '',
+      'Liên kết tới [[Bản đồ tri thức|Alias]] và [[Quy trình chốt đơn#Bước 1]] và [[bản đồ tri thức]].',
+      'Bỏ qua `[[Code Inline]]` và:',
+      '```ts',
+      'const x = "[[Inside Code Fence]]";',
+      '```',
+    ].join('\n'));
+    expect(parsed.wikilinks).toEqual(['Bản đồ tri thức', 'Quy trình chốt đơn']);
   });
 });

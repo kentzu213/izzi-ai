@@ -36,6 +36,7 @@ import {
   scanSensitiveContent,
 } from '../../shared/secret-pii-gate';
 import { KNOWLEDGE_SCOPES } from '../../shared/knowledge-types';
+import { foldRecallText } from '../../shared/memory-loop-types';
 import type { KnowledgeStore } from '../knowledge/knowledge-store';
 import {
   parseVaultMarkdown,
@@ -60,6 +61,12 @@ export interface VaultCloudClient {
     id: string,
     patch: Partial<GraphNode> & { isPublic?: boolean },
   ): Promise<{ ok: true } | { error: string }>;
+  createLink?(
+    sourceId: string,
+    targetId: string,
+    label?: string,
+    color?: string,
+  ): Promise<GraphLink | { error: string }>;
   recallMemory(opts?: { limit?: number }): Promise<UnifiedRecallResult>;
 }
 
@@ -197,6 +204,7 @@ export class VaultSyncEngine {
   private watcher: fs.FSWatcher | null = null;
   private watchTimer: NodeJS.Timeout | null = null;
   private suppressWatchUntil = 0;
+  private resyncPending = false;
   private lastRecall: UnifiedRecallResult | null = null;
 
   constructor(
@@ -252,6 +260,10 @@ export class VaultSyncEngine {
         }
         if (this.watchTimer) clearTimeout(this.watchTimer);
         this.watchTimer = setTimeout(() => {
+          if (this.syncing) {
+            this.resyncPending = true;
+            return;
+          }
           void this.syncNow();
         }, 1000);
       });
@@ -329,6 +341,39 @@ export class VaultSyncEngine {
         updatedAt: r.updated_at,
       };
     });
+  }
+
+  /** Instant offline-first read of a single cached graph node by id. */
+  getLocalNode(id: string): GraphNode | null {
+    const clean = typeof id === 'string' ? id.trim() : '';
+    if (!clean) return null;
+    const r = this.db.get<LocalNodeRow>('SELECT * FROM local_graph_nodes WHERE id = ?', clean);
+    if (!r) return null;
+    let metadata: Record<string, unknown> | undefined;
+    if (r.metadata_json) {
+      try {
+        const parsed = JSON.parse(r.metadata_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        metadata = undefined;
+      }
+    }
+    return {
+      id: r.id,
+      title: r.title,
+      nodeType: r.node_type,
+      color: r.color,
+      ...(r.content !== null ? { content: r.content } : {}),
+      ...(r.url !== null ? { url: r.url } : {}),
+      ...(r.topic_id !== null ? { topicId: r.topic_id } : {}),
+      ...(r.x !== null ? { x: r.x } : {}),
+      ...(r.y !== null ? { y: r.y } : {}),
+      ...(metadata ? { metadata } : {}),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
   }
 
   /** Instant offline-first read of cached graph links. */
@@ -452,6 +497,8 @@ export class VaultSyncEngine {
 
       // Step 3: Reconcile each cloud node against local `.md` using 3-way SHA-256 manifest.
       const reconciledNodes: GraphNode[] = [];
+      const reconciledLinks: GraphLink[] = [...cloudLinks];
+      const pendingWikilinks: Array<{ sourceId: string; targets: string[] }> = [];
       for (const node of cloudNodes) {
         if (isLiveProfileOrPrivateNode(node)) continue; // Live.md local-only never crosses vault sync
 
@@ -521,6 +568,9 @@ export class VaultSyncEngine {
             };
             manifestDirty = true;
             reconciledNodes.push(updatedNode);
+            if (parsed.wikilinks.length > 0) {
+              pendingWikilinks.push({ sourceId: updatedNode.id, targets: parsed.wikilinks });
+            }
             continue;
           } else if (localChanged && remoteChanged) {
             // 3-way conflict → preserve local edits in sibling conflict file, never silently overwrite!
@@ -557,16 +607,25 @@ export class VaultSyncEngine {
         reconciledNodes.push(node);
       }
 
+      // Step 3b: True 2-way Obsidian parity — ingest brand-new local `.md` files created in
+      // notes/, topics/, or wiki/ (fail-closed secret/PII gate) and sync local `[[wikilink]]` edges.
+      const ingested = await this.pushNewLocalVaultNotes(syncVaultDir, manifest, reconciledNodes, pendingWikilinks);
+      if (ingested > 0) manifestDirty = true;
+
+      if (pendingWikilinks.length > 0 && typeof this.cloud.createLink === 'function') {
+        await this.syncLocalWikilinks(pendingWikilinks, reconciledNodes, reconciledLinks);
+      }
+
       // Step 4: Refresh local SQLite cache + FTS5 when cloud returned nodes (preserve cache if offline!).
-      if (reconciledNodes.length > 0 || cloudLinks.length > 0) {
-        this.replaceLocalCache(reconciledNodes, cloudLinks);
+      if (reconciledNodes.length > 0 || reconciledLinks.length > 0) {
+        this.replaceLocalCache(reconciledNodes, reconciledLinks);
       }
 
       // Step 5: Project active KnowledgeStore records + L4 Insights + L5 Procedures + Index.md.
       if (recall.status === 'ok') {
         this.lastRecall = recall;
       }
-      this.projectKnowledgeAndMemory(recall.status === 'ok' ? recall : (this.lastRecall ?? recall));
+      this.projectKnowledgeAndMemory(recall.status === 'ok' ? recall : (this.lastRecall ?? recall), syncVaultDir);
 
       manifest.lastSyncAt = new Date().toISOString();
       manifestDirty = true;
@@ -575,7 +634,7 @@ export class VaultSyncEngine {
       this.lastError = err instanceof Error ? err.message : 'Vault sync error';
       // Local-first guarantee: still project active KnowledgeStore records to disk when offline.
       try {
-        this.projectLocalKnowledgeNow();
+        this.projectLocalKnowledgeNow(syncVaultDir);
       } catch {
         // Ignore secondary disk error; primary sync error already recorded.
       }
@@ -590,9 +649,158 @@ export class VaultSyncEngine {
       }
       this.suppressWatchUntil = Date.now() + WATCH_SUPPRESS_AFTER_SYNC_MS;
       this.syncing = false;
+      if (this.resyncPending && this.enabled) {
+        this.resyncPending = false;
+        if (this.watchTimer) clearTimeout(this.watchTimer);
+        this.watchTimer = setTimeout(() => {
+          void this.syncNow();
+        }, WATCH_SUPPRESS_AFTER_SYNC_MS);
+      }
     }
 
     return this.getStatus();
+  }
+
+  /**
+   * Scan user-authored editable vault folders (`notes/`, `topics/`, `wiki/`) for brand-new
+   * `.md` files not yet tracked in `manifest.entries`, verify via secret/PII gate, and push
+   * them to Cloud MyGraph so local Obsidian notes sync 2-way cleanly.
+   */
+  private async pushNewLocalVaultNotes(
+    vaultRoot: string,
+    manifest: VaultManifest,
+    reconciledNodes: GraphNode[],
+    pendingWikilinks: Array<{ sourceId: string; targets: string[] }>,
+  ): Promise<number> {
+    const trackedPaths = new Set<string>();
+    for (const entry of Object.values(manifest.entries)) {
+      if (entry?.relativePath) trackedPaths.add(entry.relativePath.replace(/\\/g, '/').toLowerCase());
+    }
+
+    const editableFolders: Array<{ folder: string; nodeType: string; color: string }> = [
+      { folder: 'notes', nodeType: 'note', color: '#5ca7ff' },
+      { folder: 'topics', nodeType: 'topic', color: '#7c4dff' },
+      { folder: 'wiki', nodeType: 'wiki', color: '#45d982' },
+    ];
+
+    let createdCount = 0;
+    const MAX_NEW_PER_SYNC = 25;
+
+    for (const { folder, nodeType, color } of editableFolders) {
+      if (createdCount >= MAX_NEW_PER_SYNC) break;
+      const absFolder = safeChild(vaultRoot, folder);
+      if (!fs.existsSync(absFolder)) continue;
+
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absFolder, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (createdCount >= MAX_NEW_PER_SYNC) break;
+        if (!entry.isFile() || entry.isSymbolicLink()) continue;
+        if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.md')) continue;
+        if (entry.name.includes('.conflict-')) continue;
+
+        const relPath = `${folder}/${entry.name}`;
+        if (trackedPaths.has(relPath.toLowerCase())) continue;
+
+        const absPath = safeChild(vaultRoot, relPath);
+        let raw: string;
+        try {
+          const stat = fs.statSync(absPath);
+          if (stat.size === 0 || stat.size > 256 * 1024) continue;
+          raw = fs.readFileSync(absPath, 'utf8');
+        } catch {
+          continue;
+        }
+
+        const findings = scanSensitiveContent(raw);
+        if (evaluateSensitivePolicy(findings) === 'block') {
+          if (!this.blockedSecrets.includes(relPath)) this.blockedSecrets.push(relPath);
+          continue;
+        }
+
+        const parsed = parseVaultMarkdown(raw);
+        // Never duplicate a file whose frontmatter already references a tracked node id.
+        if (typeof parsed.frontmatter.id === 'string' && Object.hasOwn(manifest.entries, parsed.frontmatter.id)) {
+          continue;
+        }
+        const title = (parsed.title || entry.name.replace(/\.md$/i, '')).trim().slice(0, 160);
+        if (!title) continue;
+
+        const created = await this.cloud.createNode({
+          title,
+          nodeType,
+          color,
+          content: parsed.body,
+          metadata: {
+            ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
+            vault: { path: relPath },
+          },
+        });
+        if ('error' in created || !created.id) {
+          this.lastError = `Push failed for ${relPath}: ${'error' in created ? created.error : 'createNode failed'}`;
+          continue;
+        }
+
+        manifest.entries[created.id] = {
+          nodeId: created.id,
+          relativePath: relPath,
+          localSha256: sha256Hex(raw),
+          remoteUpdatedAt: created.updatedAt || created.createdAt || '',
+          remoteContentSha256: remoteContentHash(created, []),
+          nodeType: created.nodeType || nodeType,
+          sensitivity: 'shareable',
+        };
+        trackedPaths.add(relPath.toLowerCase());
+        reconciledNodes.push(created);
+        createdCount += 1;
+        if (parsed.wikilinks.length > 0) {
+          pendingWikilinks.push({ sourceId: created.id, targets: parsed.wikilinks });
+        }
+      }
+    }
+
+    return createdCount;
+  }
+
+  /** Best-effort 2-way `[[wikilink]]` → Cloud `user_links` creation matching node titles. */
+  private async syncLocalWikilinks(
+    pending: ReadonlyArray<{ sourceId: string; targets: string[] }>,
+    nodes: readonly GraphNode[],
+    links: GraphLink[],
+  ): Promise<void> {
+    if (typeof this.cloud.createLink !== 'function') return;
+    const idByFoldedTitle = new Map<string, string>();
+    for (const n of nodes) {
+      const folded = foldRecallText(n.title).trim();
+      if (folded && !idByFoldedTitle.has(folded)) {
+        idByFoldedTitle.set(folded, n.id);
+      }
+    }
+    const existingPairs = new Set<string>(links.map((l) => `${l.sourceId}|${l.targetId}`));
+
+    for (const item of pending) {
+      for (const rawTarget of item.targets) {
+        const folded = foldRecallText(rawTarget).trim();
+        const targetId = idByFoldedTitle.get(folded);
+        if (!targetId || targetId === item.sourceId) continue;
+        const pair = `${item.sourceId}|${targetId}`;
+        if (existingPairs.has(pair)) continue;
+        try {
+          const created = await this.cloud.createLink(item.sourceId, targetId, 'liên kết');
+          if (created && !('error' in created) && created.id) {
+            links.push(created);
+            existingPairs.add(pair);
+          }
+        } catch {
+          // Best-effort link sync; never abort vault sync on edge failure.
+        }
+      }
+    }
   }
 
   private async pushShareableKnowledge(): Promise<void> {
@@ -673,16 +881,17 @@ export class VaultSyncEngine {
    * retracted/superseded canonical records (`kn-*.md`), and refresh `Index.md`.
    * Works 100% offline with sub-5ms latency so Obsidian sees updates immediately.
    */
-  projectLocalKnowledgeNow(): void {
+  projectLocalKnowledgeNow(vaultDirOverride?: string): void {
     if (!this.enabled) return;
-    fs.mkdirSync(this.vaultDir, { recursive: true });
+    const targetDir = vaultDirOverride || this.vaultDir;
+    fs.mkdirSync(targetDir, { recursive: true });
     const activeRecords = this.knowledge.list({ state: 'active' });
     const activeByScope = new Map<string, Set<string>>();
 
     for (const rec of activeRecords) {
       const fileName = `${rec.id}.md`;
       const rel = `knowledge/${rec.scope}/${fileName}`;
-      writeIfChanged(safeChild(this.vaultDir, rel), renderKnowledgeRecordMarkdown(rec));
+      writeIfChanged(safeChild(targetDir, rel), renderKnowledgeRecordMarkdown(rec));
       const set = activeByScope.get(rec.scope) ?? new Set<string>();
       set.add(fileName);
       activeByScope.set(rec.scope, set);
@@ -691,7 +900,7 @@ export class VaultSyncEngine {
     // Prune generated canonical files (`kn-<hex>.md`) whose records were retracted or superseded.
     // Never touches user-authored markdown files with other naming patterns.
     for (const scope of KNOWLEDGE_SCOPES) {
-      const scopeDir = safeChild(this.vaultDir, `knowledge/${scope}`);
+      const scopeDir = safeChild(targetDir, `knowledge/${scope}`);
       if (!fs.existsSync(scopeDir)) continue;
       const keep = activeByScope.get(scope) ?? new Set<string>();
       let entries: fs.Dirent[];
@@ -704,7 +913,7 @@ export class VaultSyncEngine {
         if (!entry.isFile() || !/^kn-[a-f0-9]+\.md$/i.test(entry.name)) continue;
         if (!keep.has(entry.name)) {
           try {
-            fs.unlinkSync(safeChild(this.vaultDir, `knowledge/${scope}/${entry.name}`));
+            fs.unlinkSync(safeChild(targetDir, `knowledge/${scope}/${entry.name}`));
           } catch {
             // Ignore concurrent deletion.
           }
@@ -712,14 +921,15 @@ export class VaultSyncEngine {
       }
     }
 
-    this.writeIndexMarkdown(activeRecords, this.lastRecall);
+    this.writeIndexMarkdown(activeRecords, this.lastRecall, targetDir);
   }
 
   private writeIndexMarkdown(
     activeRecords: ReturnType<KnowledgeStore['list']>,
     recall: UnifiedRecallResult | null,
+    vaultDirOverride?: string,
   ): void {
-    const indexPath = safeChild(this.vaultDir, 'Index.md');
+    const indexPath = safeChild(vaultDirOverride || this.vaultDir, 'Index.md');
     let preservedMemoryTail: string | null = null;
     if (!recall && fs.existsSync(indexPath)) {
       try {
@@ -770,23 +980,24 @@ export class VaultSyncEngine {
     writeFileAtomic(indexPath, `${headLines.concat(tailLines).join('\n')}\n`);
   }
 
-  private projectKnowledgeAndMemory(recall: UnifiedRecallResult): void {
+  private projectKnowledgeAndMemory(recall: UnifiedRecallResult, vaultDirOverride?: string): void {
+    const targetDir = vaultDirOverride || this.vaultDir;
     for (const ins of recall.insights.filter((i) => i.validTo === null)) {
       const rel = `insights/${ins.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeIfChanged(safeChild(this.vaultDir, rel), renderInsightMarkdown(ins));
+      writeIfChanged(safeChild(targetDir, rel), renderInsightMarkdown(ins));
     }
 
     for (const proc of recall.procedures.filter((p) => p.validTo === null)) {
       const rel = `insights/${proc.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeIfChanged(safeChild(this.vaultDir, rel), renderProcedureMarkdown(proc));
+      writeIfChanged(safeChild(targetDir, rel), renderProcedureMarkdown(proc));
     }
 
     for (const sess of recall.sessions.filter((s) => s.validTo === null).slice(0, 20)) {
       const rel = `sessions/${sess.id.replace(/[^a-zA-Z0-9_-]/g, '-')}.md`;
-      writeIfChanged(safeChild(this.vaultDir, rel), renderSessionMarkdown(sess));
+      writeIfChanged(safeChild(targetDir, rel), renderSessionMarkdown(sess));
     }
 
-    this.projectLocalKnowledgeNow();
+    this.projectLocalKnowledgeNow(targetDir);
   }
 
   /**

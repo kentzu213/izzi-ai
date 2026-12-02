@@ -103,11 +103,11 @@ export interface TurnDistillInput {
 /** Common Vietnamese (diacritic-folded) + English function words dropped from recall queries. */
 const RECALL_STOPWORDS: ReadonlySet<string> = new Set<string>([
   // Vietnamese. Folded homographs with common content meanings
-  // (tu/tủ, anh/ảnh, chi/chi phí, ban/bàn, vi/ví, da/da, cung/cung cấp, toi/tối, minh/Minh, long/lòng)
-  // are deliberately NOT listed.
-  'va', 'la', 'cua', 'cho', 'voi', 'cac', 'nhung', 'mot', 'nay', 'kia', 'thi', 'ma', 'de', 'khi',
-  'trong', 'tren', 'duoi', 'duoc', 'khong', 'chua', 'dang', 'se', 'nhu', 've',
-  'den', 'rang', 'hoac', 'neu', 'bi', 'gi', 'nao', 'sao', 'nhe', 'oi', 'roi',
+  // (tu/tủ, anh/ảnh, chi/chi phí, ban/bàn, vi/ví, da/da, cung/cung cấp, toi/tối, minh/Minh, long/lòng,
+  //  dang/đăng, ma/mã, ve/vé, cho/chợ, den/đèn) are deliberately NOT listed.
+  'va', 'la', 'cua', 'voi', 'cac', 'nhung', 'mot', 'nay', 'kia', 'thi', 'de', 'khi',
+  'trong', 'tren', 'duoi', 'duoc', 'khong', 'chua', 'se', 'nhu',
+  'rang', 'hoac', 'neu', 'bi', 'gi', 'nao', 'sao', 'nhe', 'oi', 'roi',
   'hay', 'lam', 'giup', 'xin', 'vui', 'em',
   // English
   'the', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'is', 'are', 'was', 'were',

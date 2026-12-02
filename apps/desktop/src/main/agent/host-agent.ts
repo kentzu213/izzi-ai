@@ -139,6 +139,8 @@ export interface HostAgentTurnOptions {
   signal?: AbortSignal;
   /** Drain any user "steering" messages queued mid-turn; injected before the next round. */
   pollInjection?: () => string | undefined;
+  /** Optional read-only MyGraph/Vault recall briefing appended safely to the system prompt. */
+  memoryBriefing?: string;
 }
 
 function buildUserContent(message: string, images: string[]): unknown {
@@ -288,9 +290,12 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
   const supportsTools = !isOfficialIzziApiUrl(url) || modelSupportsTools(model);
   const tools = [...HOST_TOOLS, UPDATE_PLAN_TOOL, ...(opts.extraTools && opts.extraTools.length ? opts.extraTools : [])];
 
-  const systemContent = workingDir
+  const baseSystemContent = workingDir
     ? `${SYSTEM_PROMPT}\n\nYour working directory is: ${workingDir}. Use it as the default location for commands and as the base for relative file paths.${buildEnvNote()}`
     : `${SYSTEM_PROMPT}${buildEnvNote()}`;
+  const systemContent = opts.memoryBriefing?.trim()
+    ? `${baseSystemContent}\n\n${opts.memoryBriefing.trim()}`
+    : baseSystemContent;
 
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: systemContent },

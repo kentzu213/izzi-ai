@@ -83,10 +83,19 @@ import {
   AgentRecallContextProvider,
   DistilledSessionCapturer,
 } from './agents/session-distiller';
+import {
+  MEMORY_TOOLS,
+  classifyMemoryToolRisk,
+  executeMemoryTool,
+  isMemoryTool,
+  type MemoryToolDeps,
+} from './agents/memory-tools';
+import { EpisodicStore } from './knowledge/episodic-store';
 import { KnowledgeStore } from './knowledge/knowledge-store';
 import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
+import { redactSensitiveText } from '../shared/secret-pii-gate';
 import { QuickCaptureMiniController } from './quick-capture-window';
 import { registerMarketingIpc } from './marketing/marketing-ipc';
 import { MarketingWorkspaceService } from './marketing/marketing-workspace';
@@ -657,16 +666,19 @@ function setupIPC() {
   scheduleService = new ScheduleService(dbManager);
   registerScheduleIpc(scheduleService);
 
-  // ── Local-First Selective Knowledge Store & Obsidian Markdown Vault ──
-  const knowledgeStore = new KnowledgeStore(dbManager.getWorkDb());
+  // ── Local-First Selective Knowledge Store, Episodic Observations & Obsidian Markdown Vault ──
+  const workDb = dbManager.getWorkDb();
+  const knowledgeStore = new KnowledgeStore(workDb);
+  const episodicStore = new EpisodicStore(workDb);
 
-  // Agent-side write/read loop (L4–L5 + Local Selective Knowledge): distill substantive
-  // turns with secret/PII redaction into POST /api/aibase/memory/session + feed Local
-  // KnowledgeStore candidates. Legacy raw transcript write to user_nodes stays OFF by default.
+  // Agent-side write/read loop (L1–L5 + Local Selective Knowledge): distill substantive
+  // turns with secret/PII redaction into local EpisodicStore + POST /api/aibase/memory/session
+  // + Local KnowledgeStore candidates. Legacy raw transcript write to user_nodes stays OFF by default.
   const distilledCapturer = new DistilledSessionCapturer(
     graphClient,
     new AgentSessionCapturer(graphClient),
     () => dbManager.getSetting('memory.loopCaptureEnabled') !== 'false',
+    episodicStore,
   );
   distilledCapturer.addCandidateHook(knowledgeStore);
 
@@ -675,7 +687,20 @@ function setupIPC() {
     () => dbManager.getSetting('memory.recallEnabled') !== 'false',
     5 * 60 * 1000,
     knowledgeStore,
+    {
+      graphSearcher: () => vaultSyncEngine,
+      agentMemoryReader: () => dbManager,
+    },
   );
+  const memoryToolDeps: MemoryToolDeps = {
+    knowledgeStore,
+    episodicStore,
+    graphSearcher: {
+      searchLocal: (query, limit) => vaultSyncEngine?.searchLocal(query, limit) ?? [],
+      getLocalNode: (id) => vaultSyncEngine?.getLocalNode(id) ?? null,
+    },
+    agentMemoryReader: dbManager,
+  };
   const sessionRecorder = new SessionRecorder(new AgentSessionCapturer(graphClient), dbManager, {
     captureToGraph: () => dbManager.getSetting(AGENT_SESSION_GRAPH_CAPTURE_SETTING) === 'on',
     distilledSink: distilledCapturer,
@@ -738,6 +763,7 @@ function setupIPC() {
         extensionLoader.executeCommand(extensionId, commandId, ...args),
     },
     recallProvider,
+    memoryToolDeps,
   );
   // Agent profiles (MyGraph agent memory, S2): on request, one short profile per agent distilled from the
   // account's own chat history and marketing outcomes, kept on this machine until the owner approves it.
@@ -1539,23 +1565,43 @@ function setupIPC() {
     ) => {
       const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
       const startedAt = new Date().toISOString();
+      let memoryBriefing = '';
+      try {
+        memoryBriefing = await recallProvider.getBriefing({
+          scopeKey: payload?.id || 'hermes',
+          queryText: message,
+          agentId: payload?.id,
+        });
+      } catch {
+        // Best-effort recall; never block Docker agent chat.
+      }
       // Stream the live process to the renderer; collect it for graph capture.
       const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
+      const streamOpts = {
+        ...(turnId ? { onEvent: collector.onEvent, turnId } : {}),
+        ...(memoryBriefing ? { systemContext: memoryBriefing } : {}),
+      };
       const result = await dockerAgentService.chat(
         payload,
         message,
-        turnId ? { onEvent: collector.onEvent, turnId } : undefined,
+        Object.keys(streamOpts).length > 0 ? streamOpts : undefined,
       );
 
-      if (payload?.id && result.ok && typeof result.reply === 'string' && result.reply.length > 0) {
+      const steps = collector.steps();
+      const hasReply = result.ok && typeof result.reply === 'string' && result.reply.length > 0;
+      const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
+      if (payload?.id && (hasReply || failedToolRun)) {
         sessionRecorder.record({
           agentId: payload.id,
           agentName: payload.agentName || payload.id,
           model: 'hermes',
           reasoningEffort: payload.reasoningEffort,
           request: message,
-          reply: result.reply,
-          steps: collector.steps(),
+          reply: hasReply
+            ? result.reply!
+            : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
+          steps,
+          ...(failedToolRun ? { outcome: 'failed' as const } : {}),
           startedAt,
           finishedAt: new Date().toISOString(),
           turnId,
@@ -2056,6 +2102,18 @@ function setupIPC() {
       // streaming text path below (reads images, answers, no host access).
       const permStore = new AgentPermissionStore(dbManager);
       const permMode = permStore.getMode();
+      const startedAt = new Date().toISOString();
+      let memoryBriefing = '';
+      try {
+        memoryBriefing = await recallProvider.getBriefing({
+          scopeKey: 'host-agent',
+          queryText: message,
+          agentId: 'host-agent',
+          hasMemoryTools: permMode === 'agent' || permMode === 'agent-full',
+        });
+      } catch {
+        // Best-effort recall; never block customProvider chat.
+      }
       if (permMode === 'agent' || permMode === 'agent-full') {
         const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
         // Auto-Post tools: enabled by the manual flag OR by installing the Social
@@ -2066,6 +2124,8 @@ function setupIPC() {
         const controller = new AbortController();
         const control = { controller, queue: [] as string[] };
         if (turnId) activeAgentTurns.set(turnId, control);
+        const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
+        const extraTools = [...MEMORY_TOOLS, ...(autopostClient ? AUTOPOST_TOOLS : [])];
         const result = await runHostAgentTurn({
           config: cfg,
           apiKey: key,
@@ -2078,13 +2138,22 @@ function setupIPC() {
           signal: controller.signal,
           pollInjection: () => control.queue.shift(),
           redact: (t) => secrets.redact(t),
-          extraTools: autopostClient ? AUTOPOST_TOOLS : undefined,
-          executeExtra: autopostClient
-            ? async (name, args) => (isAutopostTool(name) ? executeAutopostTool(autopostClient, name, args) : undefined)
-            : undefined,
-          classifyExtraRisk: autopostClient
-            ? (name) => (isAutopostTool(name) ? classifyAutopostRisk(name) : undefined)
-            : undefined,
+          memoryBriefing: memoryBriefing || undefined,
+          extraTools,
+          executeExtra: async (name, args) => {
+            if (isMemoryTool(name)) {
+              return executeMemoryTool(memoryToolDeps, name, args, { agentId: 'host-agent' });
+            }
+            if (autopostClient && isAutopostTool(name)) {
+              return executeAutopostTool(autopostClient, name, args);
+            }
+            return undefined;
+          },
+          classifyExtraRisk: (name) => {
+            if (isMemoryTool(name)) return classifyMemoryToolRisk(name);
+            if (autopostClient && isAutopostTool(name)) return classifyAutopostRisk(name);
+            return undefined;
+          },
           // The agent's live plan → real tasks on the Replay board (Todo/In-Progress/
           // Done). Written to the shared agent_tasks table + pushed live via the
           // 'agent:stream' task_upsert channel the board already listens on.
@@ -2114,7 +2183,7 @@ function setupIPC() {
               }
             });
           },
-          emit: (evt) => event.sender.send('agentStream:event', evt),
+          emit: collector.onEvent,
           requestApproval: async (req) => {
             if (!win || win.isDestroyed()) return 'deny';
             const r = await dialog.showMessageBox(win, {
@@ -2131,13 +2200,35 @@ function setupIPC() {
           },
         });
         if (turnId) activeAgentTurns.delete(turnId);
+        const steps = collector.steps();
+        const hasReply = !result.error && typeof result.reply === 'string' && result.reply.trim().length > 0;
+        const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
+        if (hasReply || failedToolRun) {
+          sessionRecorder.record({
+            agentId: 'host-agent',
+            agentName: 'Host Agent',
+            model: cfg.selectedModel,
+            request: message,
+            reply: hasReply
+              ? result.reply
+              : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
+            steps,
+            ...(failedToolRun ? { outcome: 'failed' as const } : {}),
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            turnId,
+          });
+        }
         return result.error ? { error: result.error } : { reply: result.reply };
       }
 
       const provider = new CustomOpenAIProvider(cfg, key, (t) => secrets.redact(t));
+      const chatHistory = memoryBriefing
+        ? [{ role: 'system' as const, content: memoryBriefing }, ...history]
+        : history;
       let reply = '';
       try {
-        for await (const chunk of provider.streamChat({ sessionId: '', message, history, images })) {
+        for await (const chunk of provider.streamChat({ sessionId: '', message, history: chatHistory, images })) {
           if (chunk.type === 'assistant_delta' && chunk.delta) {
             reply += chunk.delta;
             if (turnId) event.sender.send('agentStream:event', { turnId, kind: 'delta', text: chunk.delta });
@@ -2145,6 +2236,18 @@ function setupIPC() {
         }
       } catch (err) {
         return { error: secrets.redact(err instanceof Error ? err.message : String(err)) };
+      }
+      if (reply.trim().length > 0) {
+        sessionRecorder.record({
+          agentId: 'host-agent',
+          agentName: 'Host Agent',
+          model: cfg.selectedModel,
+          request: message,
+          reply,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          turnId,
+        });
       }
       return { reply };
     },

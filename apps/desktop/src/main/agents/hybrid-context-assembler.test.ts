@@ -95,6 +95,25 @@ describe('HybridContextAssembler (Slice A)', () => {
     expect(briefing).not.toContain('Bài học xung đột');
   });
 
+  it('folds unified local graph hints, pinned agent_memories, and progressive-disclosure tool hint inside the nonce fence', () => {
+    const briefing = assembleHybridAgentBriefing({
+      localRecords: [],
+      cloudRecall: null,
+      graphHints: [{ id: 'g-1', title: 'Bản đồ sản phẩm Etsy', snippet: 'Tranh sơn mài Hòn Đỏ 28x20' }],
+      pinnedMemories: [{ id: 'm-1', kind: 'preference', content: 'Luôn trả lời ngắn gọn bằng tiếng Việt' }],
+      hasMemoryTools: true,
+      nonce: 'abc123def456',
+      maxChars: 1200,
+    });
+    expect(briefing).toContain('<<<MYGRAPH_MEMORY_abc123def456>>>');
+    expect(briefing).toContain('memory_search → memory_timeline → memory_get');
+    expect(briefing).toContain('Ghi chú đã ghim (Agent Memory)');
+    expect(briefing).toContain('Luôn trả lời ngắn gọn bằng tiếng Việt');
+    expect(briefing).toContain('Ghi chú liên quan (MyGraph Local)');
+    expect(briefing).toContain('Bản đồ sản phẩm Etsy');
+    expect(briefing.length).toBeLessThanOrEqual(1200);
+  });
+
   it('never emits orphan section headers or exceeds a tight maxChars budget', () => {
     const long = (prefix: string) => `${prefix} ${'nội dung dài '.repeat(40)}`;
     const cloudRecall = {

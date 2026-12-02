@@ -39,6 +39,8 @@ export interface ChatStreamOptions {
   onEvent?: (evt: AgentTurnEvent) => void;
   /** Correlates emitted events to the renderer's assistant message. */
   turnId?: string;
+  /** Optional read-only MyGraph/Vault recall briefing sent as system context. */
+  systemContext?: string;
 }
 
 /** Minimal agent metadata passed from the renderer (no registry import in main). */
@@ -541,15 +543,28 @@ export class DockerAgentService {
     const url = `http://127.0.0.1:${payload.defaultPort}/v1/chat/completions`;
 
     if (stream?.onEvent && stream.turnId) {
-      return this.chatStreaming(url, key, message, stream.onEvent, stream.turnId, payload.images);
+      return this.chatStreaming(
+        url,
+        key,
+        message,
+        stream.onEvent,
+        stream.turnId,
+        payload.images,
+        stream.systemContext,
+      );
     }
+
+    const requestMessages: Array<{ role: 'system' | 'user'; content: unknown }> = [
+      ...(stream?.systemContext?.trim() ? [{ role: 'system' as const, content: stream.systemContext.trim() }] : []),
+      { role: 'user', content: buildUserContent(message, payload.images) },
+    ];
 
     try {
       const res = await axios.post(
         url,
         {
           model: 'hermes-agent',
-          messages: [{ role: 'user', content: buildUserContent(message, payload.images) }],
+          messages: requestMessages,
           stream: false,
         },
         {
@@ -583,13 +598,18 @@ export class DockerAgentService {
     onEvent: (evt: AgentTurnEvent) => void,
     turnId: string,
     images?: string[],
+    systemContext?: string,
   ): Promise<DockerChatResult> {
+    const requestMessages: Array<{ role: 'system' | 'user'; content: unknown }> = [
+      ...(systemContext?.trim() ? [{ role: 'system' as const, content: systemContext.trim() }] : []),
+      { role: 'user', content: buildUserContent(message, images) },
+    ];
     try {
       const res = await axios.post(
         url,
         {
           model: 'hermes-agent',
-          messages: [{ role: 'user', content: buildUserContent(message, images) }],
+          messages: requestMessages,
           stream: true,
         },
         {

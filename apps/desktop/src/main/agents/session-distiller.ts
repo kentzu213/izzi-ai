@@ -24,17 +24,20 @@
 
 import {
   extractWorkBlockFromTurn,
+  recallFoldedTokens,
   recallQueryTokens,
   type CaptureSessionResult,
   type SessionMemoryWriteInput,
   type UnifiedRecallResult,
 } from '../../shared/memory-loop-types';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
+import type { EpisodicStore } from '../knowledge/episodic-store';
 import type { AgentSessionCapturer, AgentSessionInput } from './agent-session-graph';
 import {
   assembleHybridAgentBriefing,
   type LocalKnowledgeRecallReader,
 } from './hybrid-context-assembler';
+import type { AgentMemoryReader, GraphSearcher } from './memory-tools';
 
 export interface MemoryLoopTransport {
   captureMemorySession(input: SessionMemoryWriteInput): Promise<CaptureSessionResult>;
@@ -68,6 +71,7 @@ export class DistilledSessionCapturer {
     private readonly transport: MemoryLoopTransport,
     private readonly fallbackGraph?: Pick<AgentSessionCapturer, 'capture'>,
     private readonly isCaptureEnabled: () => boolean = () => true,
+    private readonly episodicStore?: Pick<EpisodicStore, 'recordTurn'>,
   ) {}
 
   addCandidateHook(hook: SessionCandidateHook): void {
@@ -91,6 +95,24 @@ export class DistilledSessionCapturer {
 
       if (!workBlock) {
         return { ok: true, via: 'skipped', reason: 'trivial-turn' };
+      }
+
+      // Persist local L1–L2 episodic observations (100% offline, redacted inside EpisodicStore).
+      if (this.episodicStore) {
+        try {
+          this.episodicStore.recordTurn({
+            turnId: input.turnId,
+            sessionId: input.sessionId,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            request: input.request,
+            reply: input.reply,
+            outcome: workBlock.outcome,
+            steps: input.steps,
+          });
+        } catch {
+          // Never allow local episodic store failures to block capture.
+        }
       }
 
       // Notify local selective knowledge inbox (Slice 2) — always best-effort.
@@ -148,11 +170,17 @@ interface RecallCacheEntry {
   expiresAt: number;
 }
 
+export interface RecallExtraSources {
+  graphSearcher?: () => GraphSearcher | null | undefined;
+  agentMemoryReader?: () => AgentMemoryReader | null | undefined;
+}
+
 /**
- * Cached, opt-in recall briefing provider for desktop agents (`IzziAgent` and
- * `AgentService`). Caches per (scope, workspace, agent, featureSpec, query)
- * briefing for `ttlMs` so multi-turn chats don't hit `/recall` on every message,
- * while a different question in the same scope still gets fresh recall.
+ * Cached, opt-in recall briefing provider for desktop agents (`IzziAgent`,
+ * `AgentService`, `HostAgent`, and Docker agents). Caches per (scope, workspace,
+ * session, agent, featureSpec, hasMemoryTools, maxChars, query) briefing for
+ * `ttlMs` so multi-turn chats don't hit `/recall` on every message, while a
+ * different question in the same scope still gets fresh recall.
  */
 export class AgentRecallContextProvider {
   private cache = new Map<string, RecallCacheEntry>();
@@ -162,6 +190,7 @@ export class AgentRecallContextProvider {
     private readonly isRecallEnabled: () => boolean = () => true,
     private readonly ttlMs = 5 * 60 * 1000,
     private readonly localKnowledge?: LocalKnowledgeRecallReader,
+    private readonly extraSources?: RecallExtraSources,
   ) {}
 
   async getBriefing(opts: {
@@ -170,19 +199,24 @@ export class AgentRecallContextProvider {
     featureSpec?: string;
     workspaceId?: string;
     agentId?: string;
+    sessionId?: string;
+    hasMemoryTools?: boolean;
     maxChars?: number;
   }): Promise<string> {
     if (!this.isRecallEnabled()) return '';
 
     const scopeKey = opts.scopeKey || 'default';
     const maxChars = opts.maxChars ?? 3200;
+    const hasMemoryTools = Boolean(opts.hasMemoryTools);
     // Security: redact secrets & PII upfront so neither in-memory cache keys nor outbound recall params carry raw PII.
     const safeQueryText = opts.queryText ? redactSensitiveText(opts.queryText).text : opts.queryText;
     const key = JSON.stringify([
       scopeKey,
       opts.workspaceId ?? '',
+      opts.sessionId ?? '',
       opts.agentId ?? '',
       opts.featureSpec ?? '',
+      hasMemoryTools,
       maxChars,
       normalizedQueryKey(safeQueryText),
     ]);
@@ -196,6 +230,8 @@ export class AgentRecallContextProvider {
     }
     if (cached) this.cache.delete(key);
 
+    const effectiveQuery = safeQueryText || opts.featureSpec || '';
+
     // 1. Local Selective Knowledge (sub-2ms, works 100% offline).
     const localRecords = this.localKnowledge
       ? (() => {
@@ -203,7 +239,7 @@ export class AgentRecallContextProvider {
             return this.localKnowledge.recall({
               workspaceId: opts.workspaceId,
               agent: opts.agentId,
-              query: safeQueryText || opts.featureSpec,
+              query: effectiveQuery || undefined,
               limit: 6,
             });
           } catch {
@@ -211,6 +247,52 @@ export class AgentRecallContextProvider {
           }
         })()
       : [];
+
+    // 1b. Offline Local MyGraph FTS5 hints (unified local pool).
+    const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
+      if (!effectiveQuery) return [];
+      try {
+        const searcher = this.extraSources?.graphSearcher?.();
+        if (!searcher) return [];
+        return searcher.searchLocal(effectiveQuery, 3).map((hit) => ({
+          id: hit.id,
+          title: hit.title,
+          snippet: hit.snippet,
+        }));
+      } catch {
+        return [];
+      }
+    })();
+
+    // 1c. Pinned + query-relevant `agent_memories` (unified local pool).
+    const pinnedMemories: Array<{ id: string; kind: string; content: string }> = (() => {
+      try {
+        const reader = this.extraSources?.agentMemoryReader?.();
+        if (!reader) return [];
+        const all = reader.listAgentMemories(opts.sessionId);
+        if (!all.length) return [];
+        const qTokens = effectiveQuery ? recallQueryTokens(effectiveQuery) : [];
+        const selected: Array<{ id: string; kind: string; content: string }> = [];
+        for (const m of all) {
+          if (selected.length >= 3) break;
+          const content = (m.content ?? '').trim();
+          if (!content) continue;
+          if (m.pinned) {
+            selected.push({ id: m.id, kind: m.kind, content });
+            continue;
+          }
+          if (qTokens.length > 0) {
+            const mTokens = new Set(recallFoldedTokens(content));
+            if (qTokens.some((t) => mTokens.has(t))) {
+              selected.push({ id: m.id, kind: m.kind, content });
+            }
+          }
+        }
+        return selected;
+      } catch {
+        return [];
+      }
+    })();
 
     // 2. Cloud L4–L5 Recall (best-effort; offline failure still preserves local briefing).
     let cloudRecall: UnifiedRecallResult | null = null;
@@ -228,6 +310,9 @@ export class AgentRecallContextProvider {
     const briefing = assembleHybridAgentBriefing({
       localRecords,
       cloudRecall,
+      graphHints,
+      pinnedMemories,
+      hasMemoryTools,
       maxChars,
     });
     this.cache.delete(key);
@@ -236,7 +321,10 @@ export class AgentRecallContextProvider {
       if (oldest === undefined) break;
       this.cache.delete(oldest);
     }
-    const degradedCloud = cloudRecall === null || cloudRecall.status === 'error';
+    const degradedCloud =
+      cloudRecall === null ||
+      cloudRecall.status === 'error' ||
+      cloudRecall.status === 'unauthorized';
     this.cache.set(key, {
       scopeKey,
       briefing,

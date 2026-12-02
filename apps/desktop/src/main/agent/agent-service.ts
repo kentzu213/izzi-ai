@@ -362,6 +362,7 @@ export class AgentService extends EventEmitter {
             scopeKey: input.sessionId,
             queryText: input.message,
             agentId: 'izzi-main',
+            sessionId: input.sessionId,
           });
           if (briefing) {
             history.unshift({ role: 'system', content: briefing });
@@ -440,6 +441,7 @@ export class AgentService extends EventEmitter {
             sessionId: event.memory.sessionId ?? input.sessionId,
             sourceMessageId: event.memory.sourceMessageId ?? input.assistantMessage.id,
           });
+          this.recallProvider?.invalidate(input.sessionId);
           this.emitStream({
             requestId: input.requestId,
             sessionId: input.sessionId,
@@ -468,6 +470,7 @@ export class AgentService extends EventEmitter {
             this.sessionRecorder.record({
               agentId: 'izzi-main',
               agentName: 'Izzi Assistant',
+              sessionId: input.sessionId,
               request: input.message,
               reply: assistantReplyText,
               startedAt,
@@ -502,6 +505,7 @@ export class AgentService extends EventEmitter {
           this.sessionRecorder.record({
             agentId: 'izzi-main',
             agentName: 'Izzi Assistant',
+            sessionId: input.sessionId,
             request: input.message,
             reply: assistantReplyText,
             startedAt,
