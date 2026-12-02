@@ -27,6 +27,7 @@ import {
   recallQueryTokens,
   type SessionOutcome,
 } from '../../shared/memory-loop-types';
+import { buildLocalConceptVector, cosineSimilarity } from './semantic-index';
 
 export type EpisodicKind = 'turn' | 'tool' | 'error';
 
@@ -429,12 +430,26 @@ export class EpisodicStore {
       if (!candidates.has(row.id)) candidates.set(row.id, { row, ftsHit: false });
     }
 
+    const queryVec = buildLocalConceptVector(query);
+    const hasSemanticSignal = queryVec.some((v) => v !== 0);
+
     return [...candidates.values()]
       .map(({ row, ftsHit }) => {
         const folded = foldedScore(row, queryTokens);
-        return { row, score: folded + (ftsHit ? FTS_HIT_BONUS : 0), folded, ftsHit };
+        const sem = hasSemanticSignal
+          ? cosineSimilarity(queryVec, buildLocalConceptVector(`${row.title}\n${row.detail}`))
+          : 0;
+        const semHit = sem >= 0.34;
+        const semBonus = semHit ? sem * 3.2 : 0;
+        return {
+          row,
+          score: folded + (ftsHit ? FTS_HIT_BONUS : 0) + semBonus,
+          folded,
+          ftsHit,
+          semHit,
+        };
       })
-      .filter((c) => c.folded > 0 || c.ftsHit)
+      .filter((c) => c.folded > 0 || c.ftsHit || c.semHit)
       .sort((a, b) => b.score - a.score || Number(b.row.seq) - Number(a.row.seq))
       .slice(0, limit)
       .map((c) => toObservation(c.row));

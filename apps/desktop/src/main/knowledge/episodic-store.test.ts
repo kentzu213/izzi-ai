@@ -260,6 +260,25 @@ describe('EpisodicStore — search', () => {
     expect(hits[0].title).toBe('Cập nhật chính sách giao hàng');
     expect(hits).toHaveLength(2);
   });
+
+  it('retrieves paraphrased Vietnamese observations via semantic concept fallback even with zero lexical overlap', () => {
+    const { store } = makeStore();
+    store.recordTurn({
+      agentId: 'ops-agent',
+      request: 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc',
+      reply: 'Đã lưu hướng dẫn lót carton 5 lớp cho bưu cục.',
+    });
+    store.recordTurn({
+      agentId: 'ops-agent',
+      request: 'Lên lịch bảo trì máy chủ SQLite',
+      reply: 'Chạy vacuum vào chủ nhật định kỳ.',
+    });
+
+    const semanticHits = store.search('khách sợ hàng vỡ khi ship');
+    expect(semanticHits).toHaveLength(1);
+    expect(semanticHits[0].title).toContain('đóng gói hộp cứng');
+    expect(store.search('công thức nấu phở bò')).toEqual([]);
+  });
 });
 
 describe('EpisodicStore — recent / timeline / getByIds', () => {

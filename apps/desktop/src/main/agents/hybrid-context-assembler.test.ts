@@ -233,4 +233,61 @@ describe('HybridContextAssembler (Slice A)', () => {
       close();
     }
   });
+
+  it('renders clearly labeled local provisional candidates while filtering out low-confidence or sensitive items', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db));
+      store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Luôn kiểm tra tồn kho trước khi chạy quảng cáo',
+        summary: 'Tạm tắt chiến dịch khi số lượng hàng dưới 5 chiếc.',
+        topicKey: 'ads:stock-check',
+        source: { type: 'inference', uri: 'izzi://session/turn-99' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.8,
+        sensitivity: 'local',
+      });
+
+      const offlineProvider = new AgentRecallContextProvider(
+        { recallMemory: vi.fn().mockRejectedValue(new Error('offline')) },
+        () => true,
+        60_000,
+        store,
+      );
+
+      const briefing = await offlineProvider.getBriefing({
+        scopeKey: 'ads-1',
+        workspaceId: 'shop-1',
+        queryText: 'tồn kho quảng cáo',
+      });
+      expect(briefing).toContain('### Đề xuất tạm thời (Chờ duyệt · chỉ tham khảo cục bộ)');
+      expect(briefing).toContain('[tạm thời · lesson] Luôn kiểm tra tồn kho trước khi chạy quảng cáo');
+      // Candidate remains unpromoted in the canonical store.
+      expect(store.list({ state: 'active' })).toHaveLength(0);
+      expect(store.list({ state: 'candidate' })).toHaveLength(1);
+
+      // Direct assembler call also rejects low-confidence and PII-bearing provisional candidates.
+      const filtered = assembleHybridAgentBriefing({
+        provisionalRecords: [
+          {
+            ...store.list({ state: 'candidate' })[0],
+            confidence: 0.4,
+            title: 'Low confidence should drop',
+          },
+          {
+            ...store.list({ state: 'candidate' })[0],
+            confidence: 0.9,
+            summary: 'Gọi 0912345678 hoặc sk-proj-1234567890abcdefghijklmnop',
+          },
+        ],
+      });
+      expect(filtered).toBe('');
+    } finally {
+      close();
+    }
+  });
 });

@@ -232,7 +232,7 @@ export class AgentRecallContextProvider {
 
     const effectiveQuery = safeQueryText || opts.featureSpec || '';
 
-    // 1. Local Selective Knowledge (sub-2ms, works 100% offline).
+    // 1. Local Selective Knowledge (sub-2ms Hybrid RRF, works 100% offline).
     const localRecords = this.localKnowledge
       ? (() => {
           try {
@@ -247,6 +247,23 @@ export class AgentRecallContextProvider {
           }
         })()
       : [];
+
+    // 1a. High-confidence local-only provisional candidates (explicitly labeled, never shareable).
+    const provisionalRecords =
+      this.localKnowledge?.recallProvisional && effectiveQuery
+        ? (() => {
+            try {
+              return this.localKnowledge.recallProvisional!({
+                workspaceId: opts.workspaceId,
+                agent: opts.agentId,
+                query: effectiveQuery,
+                limit: 2,
+              });
+            } catch {
+              return [];
+            }
+          })()
+        : [];
 
     // 1b. Offline Local MyGraph FTS5 hints (unified local pool; drop knowledge mirrors so KnowledgeStore gate stays authoritative).
     const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
@@ -326,6 +343,7 @@ export class AgentRecallContextProvider {
 
     const briefing = assembleHybridAgentBriefing({
       localRecords,
+      provisionalRecords,
       cloudRecall,
       graphHints,
       pinnedMemories,

@@ -191,6 +191,51 @@ export function ReviewInboxPanel({
     }
   }
 
+  async function handlePromoteAllLocal() {
+    if (!knowledgeApi?.promoteBatch || candidates.length === 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await knowledgeApi.promoteBatch({
+        ids: candidates.map((c) => c.id),
+        sensitivity: 'local',
+      });
+      if (!res.ok) {
+        setNotice({ text: res.error || 'Không duyệt hàng loạt được.', warn: true });
+      } else {
+        const promotedCount = res.promoted?.length ?? 0;
+        const skippedCount = res.skipped?.length ?? 0;
+        setNotice({
+          text: `Đã duyệt nhanh ${promotedCount} mục vào Local Vault (chỉ trên máy này)${skippedCount > 0 ? ` · bỏ qua ${skippedCount} mục` : ''}.`,
+          warn: skippedCount > 0,
+        });
+      }
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePruneStale() {
+    if (!knowledgeApi?.pruneStaleCandidates) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await knowledgeApi.pruneStaleCandidates({ maxAgeDays: 30 });
+      if (!res.ok) {
+        setNotice({ text: res.error || 'Không dọn được mục chờ duyệt cũ.', warn: true });
+      } else {
+        const count = res.pruned ?? 0;
+        setNotice({
+          text: count > 0 ? `Đã dọn ${count} mục chờ duyệt quá 30 ngày.` : 'Không có mục chờ duyệt nào quá 30 ngày.',
+        });
+      }
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCapture(e: React.FormEvent) {
     e.preventDefault();
     if (!knowledgeApi?.capture || !capTitle.trim() || !capSummary.trim()) return;
@@ -363,6 +408,32 @@ export function ReviewInboxPanel({
 
       {tab === 'inbox' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {candidates.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              {knowledgeApi?.promoteBatch && (
+                <button
+                  type="button"
+                  className="ri-btn ri-btn--accent"
+                  disabled={busy}
+                  onClick={() => void handlePromoteAllLocal()}
+                  title="Duyệt tất cả mục đang hiển thị vào bộ nhớ cục bộ (không tự đẩy lên Cloud)"
+                >
+                  ✓ Duyệt tất cả ({candidates.length} · Chỉ máy này)
+                </button>
+              )}
+              {knowledgeApi?.pruneStaleCandidates && (
+                <button
+                  type="button"
+                  className="ri-btn"
+                  disabled={busy}
+                  onClick={() => void handlePruneStale()}
+                  title="Tự động thu hồi các mục chờ duyệt chưa xử lý quá 30 ngày"
+                >
+                  Dọn mục cũ (&gt;30 ngày)
+                </button>
+              )}
+            </div>
+          )}
           {candidates.length === 0 ? (
             <div className="ri-empty">
               Không có mục chờ duyệt. Khi bạn chat với Agent hoặc nhập Obsidian, các quyết định/bài học mới sẽ xuất hiện tại đây trước khi vào đồ thị.

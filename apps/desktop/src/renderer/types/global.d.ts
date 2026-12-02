@@ -174,6 +174,15 @@ declare global {
   interface ElectronKnowledgeApi {
     capture: (input: KnowledgeCaptureInput) => Promise<{ ok: boolean; record?: KnowledgeRecord; error?: string }>;
     promote: (input: KnowledgePromoteInput) => Promise<{ ok: boolean; record?: KnowledgeRecord; error?: string }>;
+    promoteBatch?: (input: {
+      ids: string[];
+      sensitivity?: KnowledgeSensitivity;
+    }) => Promise<{
+      ok: boolean;
+      promoted?: KnowledgeRecord[];
+      skipped?: Array<{ id: string; reason: string }>;
+      error?: string;
+    }>;
     supersede: (input: {
       oldId: string;
       newId: string;
@@ -184,6 +193,22 @@ declare global {
       id: string;
       actor?: string;
       reason: string;
+    }) => Promise<{ ok: boolean; record?: KnowledgeRecord; error?: string }>;
+    retractBatch?: (input: {
+      ids: string[];
+      reason?: string;
+    }) => Promise<{
+      ok: boolean;
+      retracted?: KnowledgeRecord[];
+      skipped?: Array<{ id: string; reason: string }>;
+      error?: string;
+    }>;
+    pruneStaleCandidates?: (input?: {
+      maxAgeDays?: number;
+    }) => Promise<{ ok: boolean; pruned?: number; ids?: string[]; error?: string }>;
+    renewReview?: (input: {
+      id: string;
+      nextReviewAfter: string;
     }) => Promise<{ ok: boolean; record?: KnowledgeRecord; error?: string }>;
     list: (filter?: {
       state?: KnowledgeState;

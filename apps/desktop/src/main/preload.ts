@@ -628,8 +628,12 @@ const electronAPI = {
   knowledge: {
     capture: (input: unknown) => ipcRenderer.invoke('knowledge:capture', input),
     promote: (input: unknown) => ipcRenderer.invoke('knowledge:promote', input),
+    promoteBatch: (input: unknown) => ipcRenderer.invoke('knowledge:promoteBatch', input),
     supersede: (input: unknown) => ipcRenderer.invoke('knowledge:supersede', input),
     retract: (input: unknown) => ipcRenderer.invoke('knowledge:retract', input),
+    retractBatch: (input: unknown) => ipcRenderer.invoke('knowledge:retractBatch', input),
+    pruneStaleCandidates: (input?: unknown) => ipcRenderer.invoke('knowledge:pruneStaleCandidates', input),
+    renewReview: (input: unknown) => ipcRenderer.invoke('knowledge:renewReview', input),
     list: (filter?: unknown) => ipcRenderer.invoke('knowledge:list', filter),
     recall: (opts?: unknown) => ipcRenderer.invoke('knowledge:recall', opts),
     search: (query: string, limit?: number) => ipcRenderer.invoke('knowledge:search', query, limit),

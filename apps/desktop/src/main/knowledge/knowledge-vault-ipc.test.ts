@@ -36,6 +36,10 @@ function makeEvent(url: string, hasParent = false): IpcMainInvokeEvent {
 
 describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
   const captureSpy = vi.fn();
+  const promoteBatchSpy = vi.fn(() => ({ promoted: [{ id: 'kn-1' }], skipped: [] }));
+  const retractBatchSpy = vi.fn(() => ({ retracted: [{ id: 'kn-1' }], skipped: [] }));
+  const pruneStaleSpy = vi.fn(() => ({ pruned: 1, ids: ['kn-old'] }));
+  const renewReviewSpy = vi.fn(() => ({ id: 'kn-1', reviewAfter: '2027-01-01T00:00:00.000Z' }));
   const listSpy = vi.fn(() => []);
   const syncSpy = vi.fn();
   const importMdSpy = vi.fn();
@@ -43,6 +47,10 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
   beforeEach(() => {
     handlers.clear();
     captureSpy.mockReset();
+    promoteBatchSpy.mockReset().mockReturnValue({ promoted: [{ id: 'kn-1' }], skipped: [] });
+    retractBatchSpy.mockReset().mockReturnValue({ retracted: [{ id: 'kn-1' }], skipped: [] });
+    pruneStaleSpy.mockReset().mockReturnValue({ pruned: 1, ids: ['kn-old'] });
+    renewReviewSpy.mockReset().mockReturnValue({ id: 'kn-1', reviewAfter: '2027-01-01T00:00:00.000Z' });
     listSpy.mockReset().mockReturnValue([]);
     syncSpy.mockReset();
     importMdSpy.mockReset();
@@ -50,8 +58,12 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     const fakeStore = {
       capture: captureSpy,
       promote: vi.fn(),
+      promoteBatch: promoteBatchSpy,
       supersede: vi.fn(),
       retract: vi.fn(),
+      retractBatch: retractBatchSpy,
+      pruneStaleCandidates: pruneStaleSpy,
+      renewReview: renewReviewSpy,
       list: listSpy,
       recall: vi.fn(() => []),
       search: vi.fn(() => []),
@@ -59,10 +71,10 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
         total: 0,
         candidate: 0,
         active: 0,
-        superseded: 0,
-        retracted: 0,
         shareable: 0,
         conflicts: 0,
+        expired: 0,
+        events: 0,
       })),
     } as unknown as KnowledgeStore;
 
@@ -123,5 +135,57 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
 
     await handlers.get('vault:sync')!(trusted);
     expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces sender trust and forces user reviewer on Slice 3 batch/prune/renew IPC channels', async () => {
+    const evilEvent = makeEvent('https://evil.example.com/phish');
+    const trusted = makeEvent('http://localhost:5173/#mygraph');
+
+    expect(await handlers.get('knowledge:promoteBatch')!(evilEvent, { ids: ['kn-1'] })).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(await handlers.get('knowledge:retractBatch')!(evilEvent, { ids: ['kn-1'] })).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(await handlers.get('knowledge:pruneStaleCandidates')!(evilEvent, { maxAgeDays: 30 })).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(
+      await handlers.get('knowledge:renewReview')!(evilEvent, {
+        id: 'kn-1',
+        nextReviewAfter: '2027-01-01T00:00:00.000Z',
+      }),
+    ).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(promoteBatchSpy).not.toHaveBeenCalled();
+    expect(retractBatchSpy).not.toHaveBeenCalled();
+    expect(pruneStaleSpy).not.toHaveBeenCalled();
+    expect(renewReviewSpy).not.toHaveBeenCalled();
+
+    // Trusted renderer batch-promote defaults to local and forces reviewer: 'user'.
+    const promoted = await handlers.get('knowledge:promoteBatch')!(trusted, { ids: ['kn-1'] });
+    expect(promoted).toMatchObject({ ok: true });
+    expect(promoteBatchSpy).toHaveBeenCalledWith(['kn-1'], {
+      reviewer: 'user',
+      basis: 'user_approval',
+      sensitivity: 'local',
+    });
+
+    await handlers.get('knowledge:retractBatch')!(trusted, { ids: ['kn-1'], reason: 'dọn' });
+    expect(retractBatchSpy).toHaveBeenCalledWith(['kn-1'], 'user', 'dọn');
+
+    await handlers.get('knowledge:pruneStaleCandidates')!(trusted, { maxAgeDays: 45 });
+    expect(pruneStaleSpy).toHaveBeenCalledWith(45, 'user');
+
+    await handlers.get('knowledge:renewReview')!(trusted, {
+      id: 'kn-1',
+      nextReviewAfter: '2027-01-01T00:00:00.000Z',
+    });
+    expect(renewReviewSpy).toHaveBeenCalledWith('kn-1', '2027-01-01T00:00:00.000Z', 'user');
   });
 });

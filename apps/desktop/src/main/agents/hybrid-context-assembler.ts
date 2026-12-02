@@ -25,6 +25,12 @@ export interface LocalKnowledgeRecallReader {
     query?: string;
     limit?: number;
   }): KnowledgeRecord[];
+  recallProvisional?(opts?: {
+    workspaceId?: string;
+    agent?: string;
+    query?: string;
+    limit?: number;
+  }): KnowledgeRecord[];
 }
 
 export interface SalesKnowledgeQuery {
@@ -97,6 +103,8 @@ function dedupeKey(text: string): string {
  */
 export function assembleHybridAgentBriefing(input: {
   localRecords?: readonly KnowledgeRecord[];
+  /** Optional high-confidence local-only provisional candidates (never shareable, clearly labeled). */
+  provisionalRecords?: readonly KnowledgeRecord[];
   cloudRecall?: UnifiedRecallResult | null;
   /** Optional offline MyGraph FTS5 hits (unified local graph pool). */
   graphHints?: ReadonlyArray<{ id: string; title: string; snippet: string }>;
@@ -109,6 +117,12 @@ export function assembleHybridAgentBriefing(input: {
 }): string {
   const maxChars = Math.max(400, Math.min(input.maxChars ?? 3200, 8000));
   const localEligible = (input.localRecords ?? []).filter(isEligibleActiveRecord);
+  const provisionalEligible = (input.provisionalRecords ?? []).filter(
+    (rec) =>
+      rec.state === 'candidate' &&
+      rec.confidence >= 0.7 &&
+      !containsSensitiveMaterial({ title: rec.title, summary: rec.summary }),
+  );
   const cloud = input.cloudRecall;
   const insights = cloud?.status === 'ok' ? cloud.insights.filter((i) => i.validTo === null) : [];
   const procedures = cloud?.status === 'ok' ? cloud.procedures.filter((p) => p.validTo === null) : [];
@@ -118,6 +132,7 @@ export function assembleHybridAgentBriefing(input: {
 
   if (
     localEligible.length === 0 &&
+    provisionalEligible.length === 0 &&
     insights.length === 0 &&
     procedures.length === 0 &&
     sessions.length === 0 &&
@@ -217,6 +232,15 @@ export function assembleHybridAgentBriefing(input: {
       const title = sanitizeRecalledLine(g.title, 90);
       const snippet = sanitizeRecalledLine(g.snippet, 150);
       return title ? [`- ${title}${snippet && snippet !== title ? `: ${snippet}` : ''}`] : [];
+    }),
+  );
+
+  pushSection(
+    '### Đề xuất tạm thời (Chờ duyệt · chỉ tham khảo cục bộ)',
+    provisionalEligible.slice(0, 2).flatMap((rec) => {
+      const title = sanitizeRecalledLine(rec.title, 90);
+      const summary = sanitizeRecalledLine(rec.summary, 160);
+      return title || summary ? [`- [tạm thời · ${rec.kind}] ${title}: ${summary}`] : [];
     }),
   );
 

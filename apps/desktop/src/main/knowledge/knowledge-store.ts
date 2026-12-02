@@ -58,6 +58,11 @@ import {
 } from '../../shared/memory-loop-types';
 import type { AgentSessionInput } from '../agents/agent-session-graph';
 import type { SessionCandidateHook } from '../agents/session-distiller';
+import {
+  MIN_SEMANTIC_COSINE,
+  SemanticIndex,
+  computeRrfScores,
+} from './semantic-index';
 
 const SCOPE_SET = new Set<string>(KNOWLEDGE_SCOPES);
 const KIND_SET = new Set<string>(KNOWLEDGE_KINDS);
@@ -218,6 +223,21 @@ export function ensureKnowledgeSchema(db: WorkDb): void {
       topic_key,
       kind
     );
+
+    -- Separate mutable tables for usage reinforcement & review renewals so
+    -- knowledge_evidence_immutable on knowledge_records remains 100% intact.
+    CREATE TABLE IF NOT EXISTS knowledge_usage (
+      record_id TEXT PRIMARY KEY REFERENCES knowledge_records(id),
+      access_count INTEGER NOT NULL DEFAULT 0,
+      last_accessed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_review_extensions (
+      record_id TEXT PRIMARY KEY REFERENCES knowledge_records(id),
+      extended_review_after TEXT NOT NULL,
+      renewed_by TEXT NOT NULL,
+      renewed_at TEXT NOT NULL
+    );
   `);
 }
 
@@ -307,14 +327,86 @@ function slugifyTopic(raw: string): string {
     .slice(0, 64) || 'general';
 }
 
+const BATCH_MAX_IDS = 50;
+const PROVISIONAL_MAX_AGE_DAYS = 14;
+const PROVISIONAL_MIN_CONFIDENCE = 0.7;
+
 export class KnowledgeStore implements SessionCandidateHook {
   private readonly fileHashCache = new Map<string, FileHashCacheEntry>();
+  private readonly semanticIndex: SemanticIndex;
 
   constructor(
     private readonly db: WorkDb,
     private readonly nowFn: () => Date = () => new Date(),
   ) {
     ensureKnowledgeSchema(this.db);
+    this.semanticIndex = new SemanticIndex(this.db, this.nowFn);
+  }
+
+  private getReviewExtensions(): Map<string, string> {
+    const out = new Map<string, string>();
+    const rows = this.db.all<{ record_id: string; extended_review_after: string }>(
+      `SELECT record_id, extended_review_after FROM knowledge_review_extensions`,
+    );
+    for (const r of rows) out.set(r.record_id, r.extended_review_after);
+    return out;
+  }
+
+  private getReviewExtensionFor(id: string): string | null {
+    const row = this.db.get<{ extended_review_after: string }>(
+      `SELECT extended_review_after FROM knowledge_review_extensions WHERE record_id = ?`,
+      id,
+    );
+    return row?.extended_review_after ?? null;
+  }
+
+  private effectiveReviewAfterIso(row: KnowledgeRow, extendedIso?: string | null): string {
+    if (!extendedIso) return row.review_after;
+    const baseMs = Date.parse(row.review_after);
+    const extMs = Date.parse(extendedIso);
+    if (Number.isFinite(extMs) && (!Number.isFinite(baseMs) || extMs > baseMs)) {
+      return extendedIso;
+    }
+    return row.review_after;
+  }
+
+  private getUsageCounts(): Map<string, number> {
+    const out = new Map<string, number>();
+    const rows = this.db.all<{ record_id: string; access_count: number }>(
+      `SELECT record_id, access_count FROM knowledge_usage`,
+    );
+    for (const r of rows) out.set(r.record_id, Number(r.access_count ?? 0));
+    return out;
+  }
+
+  private recordAccess(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const now = this.nowIso();
+    try {
+      this.db.transaction(() => {
+        for (const id of ids) {
+          this.db.run(
+            `INSERT INTO knowledge_usage(record_id, access_count, last_accessed_at)
+             VALUES (?, 1, ?)
+             ON CONFLICT(record_id) DO UPDATE SET
+               access_count = access_count + 1,
+               last_accessed_at = excluded.last_accessed_at`,
+            id,
+            now,
+          );
+        }
+      });
+    } catch {
+      // Usage reinforcement is best-effort and must never fail recall.
+    }
+  }
+
+  /** Optional online neural embedding hook (stores alongside offline local-concept-v1 vector). */
+  setExternalEmbedding(recordId: string, model: string, vector: readonly number[]): boolean {
+    const row = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', recordId);
+    if (!row || row.state !== 'active') return false;
+    if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) return false;
+    return this.semanticIndex.upsertExternal(recordId, model, vector, `${row.title}\n${row.topic_key}\n${row.summary}`);
   }
 
   private nowIso(): string {
@@ -453,13 +545,17 @@ export class KnowledgeStore implements SessionCandidateHook {
         conflictIdsById.set(r.id, allIds.filter((id) => id !== r.id));
       }
     }
-    return rows.map((row) => this.toRecord(row, conflictIdsById.get(row.id), memo));
+    const extensions = this.getReviewExtensions();
+    return rows.map((row) =>
+      this.toRecord(row, conflictIdsById.get(row.id), memo, extensions.get(row.id) ?? null),
+    );
   }
 
   private toRecord(
     row: KnowledgeRow,
     precomputedConflicts?: string[],
     memo: Map<string, boolean> = new Map(),
+    precomputedReviewExt?: string | null,
   ): KnowledgeRecord {
     const nowMs = this.nowFn().getTime();
     let relations: KnowledgeRelation[] = [];
@@ -475,6 +571,8 @@ export class KnowledgeStore implements SessionCandidateHook {
       uri: row.source_uri,
       ...(row.source_sha256 ? { sha256: row.source_sha256 } : {}),
     };
+    const ext = precomputedReviewExt !== undefined ? precomputedReviewExt : this.getReviewExtensionFor(row.id);
+    const effectiveReviewAfter = this.effectiveReviewAfterIso(row, ext);
 
     return {
       id: row.id,
@@ -491,11 +589,11 @@ export class KnowledgeStore implements SessionCandidateHook {
       evidence: row.evidence,
       confidence: row.confidence,
       sensitivity: row.sensitivity,
-      reviewAfter: row.review_after,
+      reviewAfter: effectiveReviewAfter,
       relations,
       state: row.state,
       sourceCurrent: this.sourceCurrent(row, memo),
-      expired: Date.parse(row.review_after) <= nowMs,
+      expired: Date.parse(effectiveReviewAfter) <= nowMs,
       conflicts: precomputedConflicts ?? this.conflictsFor(row, memo),
       cloudNodeId: row.cloud_node_id,
       createdAt: row.created_at,
@@ -651,6 +749,8 @@ export class KnowledgeStore implements SessionCandidateHook {
         topicKey,
         input.kind,
       );
+
+      this.semanticIndex.upsertLocal(id, `${title}\n${topicKey}\n${summary}`);
 
       this.insertEvent('captured', {
         actor: author,
@@ -842,6 +942,133 @@ export class KnowledgeStore implements SessionCandidateHook {
     );
   }
 
+  /**
+   * Batch-promote multiple candidate records inside one transaction, enforcing
+   * the exact same authority & secret/PII gates per item. Bounded to 50 IDs.
+   */
+  promoteBatch(
+    ids: readonly string[],
+    input: Omit<KnowledgePromoteInput, 'id'>,
+  ): { promoted: KnowledgeRecord[]; skipped: Array<{ id: string; reason: string }> } {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))).slice(
+      0,
+      BATCH_MAX_IDS,
+    );
+    const promoted: KnowledgeRecord[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    this.db.transaction(() => {
+      for (const id of uniqueIds) {
+        try {
+          promoted.push(this.promote({ ...input, id }));
+        } catch (err) {
+          skipped.push({ id, reason: err instanceof Error ? err.message : 'promote failed' });
+        }
+      }
+    });
+    return { promoted, skipped };
+  }
+
+  /** Batch-retract multiple candidate or active records inside one transaction. Bounded to 50 IDs. */
+  retractBatch(
+    ids: readonly string[],
+    actor: string,
+    reason: string,
+  ): { retracted: KnowledgeRecord[]; skipped: Array<{ id: string; reason: string }> } {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))).slice(
+      0,
+      BATCH_MAX_IDS,
+    );
+    const retracted: KnowledgeRecord[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    this.db.transaction(() => {
+      for (const id of uniqueIds) {
+        try {
+          retracted.push(this.retract(id, actor, reason));
+        } catch (err) {
+          skipped.push({ id, reason: err instanceof Error ? err.message : 'retract failed' });
+        }
+      }
+    });
+    return { retracted, skipped };
+  }
+
+  /**
+   * Auto-retract stale unreviewed `candidate` records older than `maxAgeDays` (default 30d)
+   * with full audit events so the Review Inbox stays clean without deleting history.
+   */
+  pruneStaleCandidates(maxAgeDays = 30, actor = 'system'): { pruned: number; ids: string[] } {
+    const days = Math.max(1, Math.min(365, Math.trunc(maxAgeDays)));
+    const cutoffMs = this.nowFn().getTime() - days * DAY_MS;
+    const candidates = this.db.all<KnowledgeRow>(
+      `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at ASC`,
+    );
+    const staleIds = candidates
+      .filter((row) => {
+        const createdMs = Date.parse(row.created_at);
+        return Number.isFinite(createdMs) && createdMs <= cutoffMs;
+      })
+      .map((row) => row.id);
+
+    const prunedIds: string[] = [];
+    if (staleIds.length === 0) return { pruned: 0, ids: [] };
+    this.db.transaction(() => {
+      for (const id of staleIds) {
+        try {
+          this.retract(id, actor, `Auto-pruned stale candidate (> ${days} days unreviewed)`);
+          prunedIds.push(id);
+        } catch {
+          // Skip individual failures safely.
+        }
+      }
+    });
+    return { pruned: prunedIds.length, ids: prunedIds };
+  }
+
+  /**
+   * Renew an active record's `review_after` horizon cleanly via `knowledge_review_extensions`
+   * + append-only `knowledge_events` without mutating immutable evidence fields.
+   */
+  renewReview(id: string, nextReviewAfter: string, actor = 'user'): KnowledgeRecord {
+    const cleanActor = requiredText(actor, 'actor', 120);
+    const nextMs = parseIsoUtc(nextReviewAfter);
+    const nowMs = this.nowFn().getTime();
+    if (nextMs <= nowMs) {
+      throw new KnowledgeValidationError('nextReviewAfter must be in the future');
+    }
+    const nextIso = new Date(nextMs).toISOString();
+
+    return this.db.transaction(() => {
+      const row = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', id);
+      if (!row) throw new KnowledgeNotFoundError('knowledge record not found');
+      if (row.state !== 'active') {
+        throw new KnowledgeValidationError('only active records can be renewed');
+      }
+      const now = this.nowIso();
+      const existingExt = this.getReviewExtensionFor(id);
+      const effectiveNextIso =
+        existingExt && Date.parse(existingExt) > nextMs ? existingExt : nextIso;
+      this.db.run(
+        `INSERT INTO knowledge_review_extensions(record_id, extended_review_after, renewed_by, renewed_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(record_id) DO UPDATE SET
+           extended_review_after = excluded.extended_review_after,
+           renewed_by = excluded.renewed_by,
+           renewed_at = excluded.renewed_at`,
+        id,
+        effectiveNextIso,
+        cleanActor,
+        now,
+      );
+      this.insertEvent('renewed', {
+        actor: cleanActor,
+        recordId: id,
+        workspaceId: row.workspace_id,
+        detail: { nextReviewAfter: effectiveNextIso },
+      });
+      return this.toRecord(row, undefined, new Map(), effectiveNextIso);
+    });
+  }
+
   get(id: string): KnowledgeRecord | null {
     const row = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', id);
     return row ? this.toRecord(row) : null;
@@ -892,8 +1119,11 @@ export class KnowledgeStore implements SessionCandidateHook {
   }
 
   /**
-   * Effective retrieval: strictly `active`, `sourceCurrent`, unexpired, and
-   * conflict-free on each `topic_key`, ordered by scope priority then query overlap.
+   * Effective retrieval: strictly `active`, `sourceCurrent`, unexpired (honoring
+   * `knowledge_review_extensions`), and conflict-free on each `topic_key`.
+   * When a query is supplied, fuses Vietnamese/English lexical relevance +
+   * `SemanticIndex` cosine similarity via Reciprocal Rank Fusion (RRF), reinforced
+   * by confidence, recency, scope priority, and `knowledge_usage` access frequency.
    */
   recall(opts: {
     workspaceId?: string;
@@ -905,8 +1135,11 @@ export class KnowledgeStore implements SessionCandidateHook {
     const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 5), 20));
     const includeShared = opts.includeShared !== false;
     const nowMs = this.nowFn().getTime();
-    const queryTokens = new Set(recallQueryTokens(opts.query ?? ''));
+    const rawQuery = (opts.query ?? '').trim();
+    const queryTokens = new Set(recallQueryTokens(rawQuery));
     const memo = new Map<string, boolean>();
+    const extensions = this.getReviewExtensions();
+    const usageCounts = this.getUsageCounts();
 
     const activeRows = this.db.all<KnowledgeRow>(
       `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY created_at DESC, id ASC`,
@@ -914,7 +1147,8 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     const eligible = activeRows.filter((row) => {
       if (!this.sourceCurrent(row, memo)) return false;
-      if (Date.parse(row.review_after) <= nowMs) return false;
+      const effectiveReview = this.effectiveReviewAfterIso(row, extensions.get(row.id) ?? null);
+      if (Date.parse(effectiveReview) <= nowMs) return false;
       if (row.scope === 'project' || row.scope === 'task') {
         return (
           (!opts.workspaceId || row.workspace_id === opts.workspaceId) &&
@@ -950,17 +1184,66 @@ export class KnowledgeStore implements SessionCandidateHook {
       if (top.length === 1) winners.push(top[0]);
     }
 
-    // Relevance first, then scope priority, then recency. Without a query every
-    // score is 0, so ordering stays scope priority → newest (previous behavior).
-    const ranked = winners
-      .map((row) => ({ row, score: this.relevanceScore(row, queryTokens, nowMs) }))
-      .filter((entry) => queryTokens.size === 0 || entry.score > 0)
-      .sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        const pDiff = SCOPE_PRIORITY[a.row.scope] - SCOPE_PRIORITY[b.row.scope];
-        if (pDiff !== 0) return pDiff;
-        return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
-      });
+    let ranked: Array<{ row: KnowledgeRow; score: number }>;
+    if (queryTokens.size === 0) {
+      // No query: deterministic scope priority → newest.
+      ranked = winners
+        .map((row) => ({ row, score: 0 }))
+        .sort((a, b) => {
+          const pDiff = SCOPE_PRIORITY[a.row.scope] - SCOPE_PRIORITY[b.row.scope];
+          if (pDiff !== 0) return pDiff;
+          return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
+        });
+    } else {
+      // Hybrid RRF: Lexical Vietnamese/English ranking + Semantic concept/embedding cosine ranking.
+      const lexById = new Map<string, number>();
+      const lexEntries: Array<{ id: string; score: number }> = [];
+      for (const row of winners) {
+        const ls = this.relevanceScore(row, queryTokens, nowMs);
+        lexById.set(row.id, ls);
+        if (ls > 0) lexEntries.push({ id: row.id, score: ls });
+      }
+      lexEntries.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+
+      const semHits = this.semanticIndex.rankCandidates(
+        rawQuery,
+        winners.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
+        { minCosine: MIN_SEMANTIC_COSINE },
+      );
+      const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
+
+      const rrfScores = computeRrfScores(
+        lexEntries.map((e) => e.id),
+        semHits.map((h) => h.id),
+      );
+
+      ranked = winners
+        .filter((row) => (lexById.get(row.id) ?? 0) > 0 || (semById.get(row.id) ?? 0) >= MIN_SEMANTIC_COSINE)
+        .map((row) => {
+          const lex = lexById.get(row.id) ?? 0;
+          const sem = semById.get(row.id) ?? 0;
+          const rrf = rrfScores.get(row.id) ?? 0;
+          const confidence = Math.max(0, Math.min(1, row.confidence));
+          const createdMs = Date.parse(row.created_at);
+          const ageDays = Number.isFinite(createdMs) ? Math.max(0, (nowMs - createdMs) / DAY_MS) : 0;
+          const accessCount = usageCounts.get(row.id) ?? 0;
+          const usageMultiplier = Math.min(1.35, 1 + 0.12 * Math.log1p(accessCount));
+          // Combine rank-fused RRF with continuous lexical+semantic signal so exact matches stay sharp.
+          const combined =
+            (rrf * 100 + lex * 0.35 + sem * 2.0) *
+            (0.55 + 0.45 * confidence) *
+            (0.85 + 0.15 * Math.exp(-ageDays / 60)) *
+            SCOPE_SCORE_MULTIPLIER[row.scope] *
+            usageMultiplier;
+          return { row, score: combined };
+        })
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          const pDiff = SCOPE_PRIORITY[a.row.scope] - SCOPE_PRIORITY[b.row.scope];
+          if (pDiff !== 0) return pDiff;
+          return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
+        });
+    }
 
     const selectedRows: KnowledgeRow[] = [];
     let chars = 0;
@@ -971,7 +1254,82 @@ export class KnowledgeStore implements SessionCandidateHook {
       chars += sz;
       if (selectedRows.length >= limit) break;
     }
+    if (queryTokens.size > 0 && selectedRows.length > 0) {
+      this.recordAccess(selectedRows.map((r) => r.id));
+    }
     return this.toRecordsBatch(selectedRows, memo);
+  }
+
+  /**
+   * Read-only local provisional recall: surfaces up to `limit` (default 2, max 3)
+   * recent high-confidence (`>= 0.70`, `<= 14 days`) non-sensitive `candidate` items
+   * that match the query and do NOT conflict with any active record on the same topic.
+   * Strictly local-only: NEVER marks items active, NEVER eligible for cloud push.
+   */
+  recallProvisional(opts: {
+    workspaceId?: string;
+    agent?: string;
+    query?: string;
+    limit?: number;
+  } = {}): KnowledgeRecord[] {
+    const rawQuery = (opts.query ?? '').trim();
+    const queryTokens = new Set(recallQueryTokens(rawQuery));
+    if (queryTokens.size === 0) return [];
+    const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 2), 3));
+    const nowMs = this.nowFn().getTime();
+    const maxAgeMs = PROVISIONAL_MAX_AGE_DAYS * DAY_MS;
+
+    const activeTopicRows = opts.workspaceId
+      ? this.db.all<{ topic_key: string }>(
+          `SELECT DISTINCT topic_key FROM knowledge_records
+           WHERE state = 'active' AND (workspace_id = ? OR workspace_id IS NULL)`,
+          opts.workspaceId,
+        )
+      : this.db.all<{ topic_key: string }>(
+          `SELECT DISTINCT topic_key FROM knowledge_records WHERE state = 'active'`,
+        );
+    const activeTopics = new Set(activeTopicRows.map((r) => r.topic_key));
+    const candidates = this.db.all<KnowledgeRow>(
+      `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at DESC, id ASC LIMIT 200`,
+    );
+
+    const eligible = candidates.filter((row) => {
+      if (row.confidence < PROVISIONAL_MIN_CONFIDENCE) return false;
+      if (activeTopics.has(row.topic_key)) return false;
+      const createdMs = Date.parse(row.created_at);
+      if (!Number.isFinite(createdMs) || nowMs - createdMs > maxAgeMs) return false;
+      if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) return false;
+      if (row.scope === 'project' || row.scope === 'task') {
+        return (
+          (!opts.workspaceId || row.workspace_id === opts.workspaceId) &&
+          (row.agent === null || (opts.agent !== undefined && row.agent === opts.agent))
+        );
+      }
+      if (row.scope === 'role') return opts.agent !== undefined && row.agent === opts.agent;
+      return row.scope === 'user' || row.scope === 'policy-reference';
+    });
+    if (eligible.length === 0) return [];
+
+    const semHits = this.semanticIndex.rankCandidates(
+      rawQuery,
+      eligible.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
+      { minCosine: 0.3 },
+    );
+    const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
+
+    const ranked = eligible
+      .map((row) => {
+        const lex = this.relevanceScore(row, queryTokens, nowMs);
+        const sem = semById.get(row.id) ?? 0;
+        const score = lex > 0 || sem >= 0.3 ? (lex + sem * 2.5) * 0.6 : 0;
+        return { row, score };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || Date.parse(b.row.created_at) - Date.parse(a.row.created_at))
+      .slice(0, limit)
+      .map((entry) => entry.row);
+
+    return this.toRecordsBatch(ranked);
   }
 
   /**
@@ -1057,18 +1415,19 @@ export class KnowledgeStore implements SessionCandidateHook {
     if (!block.decisions || block.decisions.length === 0) return;
     const topicBase = slugifyTopic(block.featureSpec || block.specsTouched[0] || raw.agentId);
     const workspaceId = raw.workspaceId?.trim() || 'default';
-    // Near-duplicate guard: skip decisions whose folded title already exists (including retracted,
-    // so an explicitly retracted decision does not reappear as a zombie candidate).
+    // Near-duplicate guard: skip decisions whose folded title OR semantic vector already exists
+    // (including retracted, so an explicitly retracted decision does not reappear as a zombie candidate).
     let knownTitles: Set<string>;
+    let existingDocs: Array<{ id: string; text: string }>;
     try {
-      knownTitles = new Set(
-        this.db
-          .all<{ title: string }>(
-            `SELECT title FROM knowledge_records WHERE workspace_id = ? AND state IN ('candidate', 'active', 'retracted')`,
-            workspaceId,
-          )
-          .map((r) => normalizedTitleKey(r.title)),
+      const rows = this.db.all<{ id: string; title: string; topic_key: string; summary: string }>(
+        `SELECT id, title, topic_key, summary FROM knowledge_records
+         WHERE workspace_id = ? AND state IN ('candidate', 'active', 'retracted')
+         ORDER BY created_at DESC LIMIT 200`,
+        workspaceId,
       );
+      knownTitles = new Set(rows.map((r) => normalizedTitleKey(r.title)));
+      existingDocs = rows.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` }));
     } catch {
       return;
     }
@@ -1083,15 +1442,22 @@ export class KnowledgeStore implements SessionCandidateHook {
       const title = safeDecision.slice(0, 150);
       const titleKey = normalizedTitleKey(title);
       if (!titleKey || knownTitles.has(titleKey)) continue;
+      const candidateTopicKey = `${topicBase}:${slugifyTopic(title).slice(0, 32)}`;
+      if (
+        existingDocs.length > 0 &&
+        this.semanticIndex.findNearDuplicate(`${title}\n${candidateTopicKey}\n${safeSummary}`, existingDocs, 0.92)
+      ) {
+        continue;
+      }
       try {
-        this.capture({
+        const created = this.capture({
           scope: 'project',
           workspaceId,
           agent: raw.agentId && AGENT_RE.test(raw.agentId) ? raw.agentId : null,
           kind: 'decision',
           title,
           summary: safeSummary,
-          topicKey: `${topicBase}:${slugifyTopic(title).slice(0, 32)}`,
+          topicKey: candidateTopicKey,
           source: {
             type: 'inference',
             uri: `izzi://session/${raw.turnId || raw.finishedAt || 'turn'}`,
@@ -1102,6 +1468,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           sensitivity: 'local',
         });
         knownTitles.add(titleKey);
+        existingDocs.push({ id: created.id, text: `${title}\n${candidateTopicKey}\n${safeSummary}` });
       } catch {
         // Best-effort — validation rejection (e.g. residual PII) safely skips capture.
       }

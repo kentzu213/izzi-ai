@@ -391,4 +391,260 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       close();
     }
   });
+
+  it('retrieves paraphrased Vietnamese active records via Hybrid RRF and reinforces usage without mutating immutable evidence', () => {
+    const { store, db, close } = makeStore();
+    try {
+      const pack = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'procedure',
+        title: 'Quy chuẩn đóng gói hộp cứng xốp nổ chống sốc',
+        summary: 'Lót carton 5 lớp và kiểm tra góc trước khi bàn giao bưu cục.',
+        topicKey: 'ops:packaging-standard',
+        source: { type: 'user', uri: 'user://ops/packaging' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 0.95,
+      });
+      const pricing = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Chiến lược định giá và chiết khấu đơn sỉ',
+        summary: 'Giữ biên lợi nhuận tối thiểu 35 phần trăm cho khách sỉ.',
+        topicKey: 'ops:pricing-policy',
+        source: { type: 'user', uri: 'user://ops/pricing' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 0.95,
+      });
+      store.promote({ id: pack.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+      store.promote({ id: pricing.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+
+      // Paraphrased query with zero shared surface tokens hits packaging via semantic RRF.
+      const hits = store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship' });
+      expect(hits.length).toBeGreaterThanOrEqual(1);
+      expect(hits[0].id).toBe(pack.id);
+
+      // Access counter in auxiliary `knowledge_usage` increments on recall while `knowledge_evidence_immutable` stays enforced.
+      store.recall({ workspaceId: 'shop-1', query: 'khách sợ hàng vỡ khi ship' });
+      const usageRow = db
+        .prepare('SELECT access_count FROM knowledge_usage WHERE record_id = ?')
+        .get(pack.id) as { access_count: number } | undefined;
+      expect(usageRow?.access_count).toBe(2);
+      expect(() =>
+        db.prepare(`UPDATE knowledge_records SET title = 'tampered' WHERE id = ?`).run(pack.id),
+      ).toThrow(/immutable/i);
+    } finally {
+      close();
+    }
+  });
+
+  it('renews expired active records via knowledge_review_extensions without mutating immutable review_after', () => {
+    let nowIso = '2026-11-01T10:00:00.000Z';
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db), () => new Date(nowIso));
+      const rec = store.capture({
+        scope: 'task',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Chính sách bảo hành sản phẩm gỗ',
+        summary: 'Bảo hành kết cấu gỗ 24 tháng và hỗ trợ sửa chữa tại nhà.',
+        topicKey: 'policy:warranty',
+        source: { type: 'user', uri: 'user://policy/warranty' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        reviewAfter: '2026-11-10T10:00:00.000Z',
+      });
+      store.promote({ id: rec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+
+      // Advance clock past review_after → expired and excluded from recall().
+      nowIso = '2026-11-15T10:00:00.000Z';
+      expect(store.get(rec.id)?.expired).toBe(true);
+      expect(store.recall({ workspaceId: 'shop-1', query: 'bảo hành' })).toEqual([]);
+
+      // Reject past renewal dates.
+      expect(() => store.renewReview(rec.id, '2026-11-14T10:00:00.000Z', 'user')).toThrow(KnowledgeValidationError);
+
+      // Renew into the future → immediately active & recallable again without touching immutable `review_after`.
+      const renewed = store.renewReview(rec.id, '2027-02-01T10:00:00.000Z', 'user');
+      expect(renewed.expired).toBe(false);
+      expect(renewed.reviewAfter).toBe('2027-02-01T10:00:00.000Z');
+      expect(store.recall({ workspaceId: 'shop-1', query: 'bảo hành' }).map((r) => r.id)).toEqual([rec.id]);
+
+      // A later renewal with an earlier future date never shortens the existing extension.
+      const kept = store.renewReview(rec.id, '2026-12-01T10:00:00.000Z', 'user');
+      expect(kept.reviewAfter).toBe('2027-02-01T10:00:00.000Z');
+
+      // Base column in knowledge_records remains untouched (immutable).
+      const rawRow = db.prepare('SELECT review_after FROM knowledge_records WHERE id = ?').get(rec.id) as {
+        review_after: string;
+      };
+      expect(rawRow.review_after).toBe('2026-11-10T10:00:00.000Z');
+    } finally {
+      close();
+    }
+  });
+
+  it('surfaces recent high-confidence candidates via recallProvisional while keeping recall() and cloud export strictly active-only', () => {
+    let nowIso = '2026-12-01T10:00:00.000Z';
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db), () => new Date(nowIso));
+
+      // High-confidence recent candidate on a free topic.
+      const goodCand = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Luôn kiểm tra tồn kho trước khi chạy quảng cáo',
+        summary: 'Tạm dừng chiến dịch nếu tồn kho dưới 5 sản phẩm để tránh hủy đơn.',
+        topicKey: 'ads:stock-guard',
+        source: { type: 'inference', uri: 'izzi://session/turn-10' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.78,
+        sensitivity: 'local',
+      });
+
+      // Low-confidence candidate (must be excluded from provisional recall).
+      store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Thử nghiệm quảng cáo khung giờ khuya',
+        summary: 'Chưa đủ dữ liệu tồn kho quảng cáo.',
+        topicKey: 'ads:late-night',
+        source: { type: 'inference', uri: 'izzi://session/turn-11' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.45,
+        sensitivity: 'local',
+      });
+
+      // Active topic that must suppress any candidate on the same topicKey.
+      const activeRec = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Ngân sách quảng cáo chuẩn tháng 12',
+        summary: 'Giữ ngân sách quảng cáo cố định 2 triệu mỗi ngày.',
+        topicKey: 'ads:budget',
+        source: { type: 'user', uri: 'user://ads/budget' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'local',
+      });
+      store.promote({ id: activeRec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+      store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Đề xuất đổi ngân sách quảng cáo',
+        summary: 'Tăng ngân sách quảng cáo lên 5 triệu.',
+        topicKey: 'ads:budget',
+        source: { type: 'inference', uri: 'izzi://session/turn-12' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.85,
+        sensitivity: 'local',
+      });
+
+      // recall() and listShareableActive() stay strictly active-only.
+      expect(store.recall({ workspaceId: 'shop-1', query: 'tồn kho quảng cáo' }).map((r) => r.id)).not.toContain(goodCand.id);
+      expect(store.listShareableActive()).toEqual([]);
+
+      // recallProvisional() returns ONLY the high-confidence non-conflicting candidate.
+      const prov = store.recallProvisional({ workspaceId: 'shop-1', query: 'tồn kho quảng cáo' });
+      expect(prov.map((r) => r.id)).toEqual([goodCand.id]);
+      expect(prov[0].state).toBe('candidate');
+
+      // After 20 days (> 14d window), the candidate ages out of provisional recall.
+      nowIso = '2026-12-21T10:00:00.000Z';
+      expect(store.recallProvisional({ workspaceId: 'shop-1', query: 'tồn kho quảng cáo' })).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+
+  it('supports promoteBatch, retractBatch, and pruneStaleCandidates with full authority and audit events', () => {
+    let nowIso = '2026-10-01T10:00:00.000Z';
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db), () => new Date(nowIso));
+      const stale = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'lesson',
+        title: 'Ghi chú cũ quá 30 ngày chưa duyệt',
+        summary: 'Ghi chú tạm từ tháng 10 chưa ai duyệt.',
+        topicKey: 'old:note',
+        source: { type: 'inference', uri: 'izzi://session/old-1' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.75,
+      });
+
+      nowIso = '2026-11-20T10:00:00.000Z';
+      const fresh1 = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Chuẩn phản hồi khách hỏi giá trong 5 phút',
+        summary: 'Ưu tiên gửi bảng giá đối chiếu ngay khi khách hỏi.',
+        topicKey: 'care:sla',
+        source: { type: 'inference', uri: 'izzi://session/fresh-1' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.8,
+      });
+      const fresh2 = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-1',
+        kind: 'decision',
+        title: 'Kiểm tra mã vận đơn trước khi đóng ca',
+        summary: 'Đối chiếu danh sách vận đơn cuối ngày.',
+        topicKey: 'ops:waybill',
+        source: { type: 'inference', uri: 'izzi://session/fresh-2' },
+        author: 'orchestrator',
+        evidence: 'derived',
+        confidence: 0.8,
+      });
+
+      // Prune candidates older than 30 days → only `stale` is auto-retracted.
+      const pruned = store.pruneStaleCandidates(30, 'system');
+      expect(pruned.pruned).toBe(1);
+      expect(pruned.ids).toEqual([stale.id]);
+      expect(store.get(stale.id)?.state).toBe('retracted');
+
+      // Non-user reviewer cannot batch-promote inference records.
+      const denied = store.promoteBatch([fresh1.id], {
+        reviewer: 'orchestrator',
+        basis: 'user_approval',
+        sensitivity: 'local',
+      });
+      expect(denied.promoted).toHaveLength(0);
+      expect(denied.skipped).toHaveLength(1);
+
+      // User batch-promote succeeds and handles missing IDs safely.
+      const approved = store.promoteBatch([fresh1.id, fresh2.id, 'kn-missing'], {
+        reviewer: 'user',
+        basis: 'user_approval',
+        sensitivity: 'local',
+      });
+      expect(approved.promoted.map((r) => r.id)).toEqual([fresh1.id, fresh2.id]);
+      expect(approved.skipped.map((s) => s.id)).toEqual(['kn-missing']);
+
+      // Batch-retract cleans up both active items with audit events.
+      const retracted = store.retractBatch([fresh1.id, fresh2.id], 'user', 'Dọn sạch bản test');
+      expect(retracted.retracted).toHaveLength(2);
+      expect(store.list({ state: 'active' })).toHaveLength(0);
+    } finally {
+      close();
+    }
+  });
 });

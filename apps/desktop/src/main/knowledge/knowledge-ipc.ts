@@ -109,6 +109,85 @@ export function registerKnowledgeIpc(
   ipcMain.handle('knowledge:stats', (e) =>
     isTrustedRendererSender(e)
       ? store.getStats()
-      : { total: 0, candidate: 0, active: 0, superseded: 0, retracted: 0, shareable: 0, conflicts: 0 },
+      : { total: 0, candidate: 0, active: 0, shareable: 0, conflicts: 0, expired: 0, events: 0 },
+  );
+
+  ipcMain.handle(
+    'knowledge:promoteBatch',
+    (e, input: { ids: string[]; sensitivity?: KnowledgeSensitivity }) => {
+      if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+      if (!input || !Array.isArray(input.ids)) {
+        return { ok: false, error: 'invalid ids' };
+      }
+      try {
+        const sensitivity: KnowledgeSensitivity =
+          input.sensitivity === 'shareable' ? 'shareable' : 'local';
+        const result = store.promoteBatch(input.ids, {
+          reviewer: 'user',
+          basis: 'user_approval',
+          sensitivity,
+        });
+        if (result.promoted.length > 0) onMutated?.();
+        return { ok: true, ...result };
+      } catch (err) {
+        return { ok: false, error: errMsg(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'knowledge:retractBatch',
+    (e, input: { ids: string[]; reason?: string }) => {
+      if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+      if (!input || !Array.isArray(input.ids)) {
+        return { ok: false, error: 'invalid ids' };
+      }
+      try {
+        const reason =
+          typeof input.reason === 'string' && input.reason.trim()
+            ? input.reason.trim()
+            : 'Batch rejected in Review Inbox';
+        const result = store.retractBatch(input.ids, 'user', reason);
+        if (result.retracted.length > 0) onMutated?.();
+        return { ok: true, ...result };
+      } catch (err) {
+        return { ok: false, error: errMsg(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'knowledge:pruneStaleCandidates',
+    (e, input?: { maxAgeDays?: number }) => {
+      if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+      try {
+        const maxAgeDays =
+          typeof input?.maxAgeDays === 'number' && Number.isFinite(input.maxAgeDays)
+            ? input.maxAgeDays
+            : 30;
+        const result = store.pruneStaleCandidates(maxAgeDays, 'user');
+        if (result.pruned > 0) onMutated?.();
+        return { ok: true, ...result };
+      } catch (err) {
+        return { ok: false, error: errMsg(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'knowledge:renewReview',
+    (e, input: { id: string; nextReviewAfter: string }) => {
+      if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+      if (!input || typeof input.id !== 'string' || typeof input.nextReviewAfter !== 'string') {
+        return { ok: false, error: 'invalid renewReview input' };
+      }
+      try {
+        const record = store.renewReview(input.id, input.nextReviewAfter, 'user');
+        onMutated?.();
+        return { ok: true, record };
+      } catch (err) {
+        return { ok: false, error: errMsg(err) };
+      }
+    },
   );
 }

@@ -671,6 +671,11 @@ function setupIPC() {
   // ── Local-First Selective Knowledge Store, Episodic Observations & Obsidian Markdown Vault ──
   const workDb = dbManager.getWorkDb();
   const knowledgeStore = new KnowledgeStore(workDb);
+  try {
+    knowledgeStore.pruneStaleCandidates(30);
+  } catch {
+    // Best-effort startup hygiene: stale candidate pruning must never block app boot.
+  }
   const episodicStore = new EpisodicStore(workDb);
 
   // Agent-side write/read loop (L1–L5 + Local Selective Knowledge): distill substantive
