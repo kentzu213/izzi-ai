@@ -459,6 +459,49 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
+  it('skips unreadable/directory/symlinked tracked files without aborting sync and respects sensitivity:local on tracked edits', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-bad',
+        title: 'Bi thay bang thu muc',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: '# Bi thay bang thu muc\n\nGốc.',
+        createdAt: '2026-12-02T08:00:00Z',
+        updatedAt: '2026-12-02T08:00:00Z',
+      },
+      {
+        id: 'n-local',
+        title: 'Ghi chu chuyen local',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: '# Ghi chu chuyen local\n\nGốc.',
+        createdAt: '2026-12-02T08:00:00Z',
+        updatedAt: '2026-12-02T08:00:00Z',
+      },
+    ]);
+    try {
+      await fx.engine.syncNow();
+      const badFile = fs.readdirSync(path.join(fx.dir, 'notes')).find((f) => f.includes('bi-thay-bang-thu-muc'))!;
+      const localFile = fs.readdirSync(path.join(fx.dir, 'notes')).find((f) => f.includes('ghi-chu-chuyen-local'))!;
+      const badAbs = path.join(fx.dir, 'notes', badFile);
+      const localAbs = path.join(fx.dir, 'notes', localFile);
+
+      // Replace tracked file with a directory (simulates EISDIR / unreadable symlink target) AND mark sibling sensitivity:local.
+      fs.rmSync(badAbs, { force: true });
+      fs.mkdirSync(badAbs);
+      const editedLocal = fs.readFileSync(localAbs, 'utf8').replace('sensitivity: "shareable"', 'sensitivity: "local"') + '\nSửa cục bộ.\n';
+      fs.writeFileSync(localAbs, editedLocal, 'utf8');
+
+      const status = await fx.engine.syncNow();
+      expect(status.lastError).toBeNull();
+      expect(status.localNodes).toBe(2);
+      expect(fx.updateNode).not.toHaveBeenCalled();
+    } finally {
+      fx.close();
+    }
+  });
+
   it('aborts new-note cloud push loop immediately on 401/quota failure instead of storming requests', async () => {
     const fx = makeFixture();
     fx.engine.setPushNewLocalNotes(true);

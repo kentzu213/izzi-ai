@@ -203,6 +203,24 @@ function buildOutgoingTitleMap(
   return outgoing;
 }
 
+type VaultFileReadResult =
+  | { kind: 'missing' }
+  | { kind: 'ok'; content: string }
+  | { kind: 'skip' };
+
+/** Read a regular non-symlink vault file safely; returns `'skip'` on symlinks, dirs, or locked/unreadable files. */
+function readRegularVaultFile(absPath: string): VaultFileReadResult {
+  try {
+    const stat = fs.lstatSync(absPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return { kind: 'skip' };
+    return { kind: 'ok', content: fs.readFileSync(absPath, 'utf8') };
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return { kind: 'missing' };
+    return { kind: 'skip' };
+  }
+}
+
 function isLiveProfileOrPrivateNode(node: Pick<GraphNode, 'nodeType' | 'metadata'>): boolean {
   if (node.nodeType === 'live-profile' || node.nodeType === 'live-section') return true;
   const m = node.metadata;
@@ -514,16 +532,16 @@ export class VaultSyncEngine {
         ),
       ]);
 
+      // Filter live-profile/private nodes upfront so Step 3 and Step 3c hash outgoing titles from the exact same node set.
+      const syncableCloudNodes = cloudNodes.filter((n) => !isLiveProfileOrPrivateNode(n));
       // Build deterministic, sorted outgoing-link title map for Obsidian backlinks & stable content hashing.
-      const outgoingTitles = buildOutgoingTitleMap(cloudNodes, cloudLinks);
+      const outgoingTitles = buildOutgoingTitleMap(syncableCloudNodes, cloudLinks);
 
       // Step 3: Reconcile each cloud node against local `.md` using 3-way SHA-256 manifest.
       const reconciledNodes: GraphNode[] = [];
       const reconciledLinks: GraphLink[] = [...cloudLinks];
       const pendingWikilinks: Array<{ sourceId: string; targets: string[] }> = [];
-      for (const node of cloudNodes) {
-        if (isLiveProfileOrPrivateNode(node)) continue; // Live.md local-only never crosses vault sync
-
+      for (const node of syncableCloudNodes) {
         const prevEntry = Object.hasOwn(manifest.entries, node.id) ? manifest.entries[node.id] : undefined;
         const relPath = prevEntry?.relativePath || relativePathForNode(node);
         let absPath: string;
@@ -541,9 +559,15 @@ export class VaultSyncEngine {
         const renderedHash = sha256Hex(rendered);
         const remoteHash = remoteContentHash(node, linkedTitles);
 
-        const fileExists = fs.existsSync(absPath);
+        const localRead = readRegularVaultFile(absPath);
+        if (localRead.kind === 'skip') {
+          // Symlink, directory, or temporarily locked file: skip cleanly without aborting the rest of sync.
+          reconciledNodes.push(node);
+          continue;
+        }
+        const fileExists = localRead.kind === 'ok';
         if (fileExists && prevEntry && !prevEntry.readOnly) {
-          const localDisk = fs.readFileSync(absPath, 'utf8');
+          const localDisk = localRead.content;
           const localHash = sha256Hex(localDisk);
           const localChanged = localHash !== prevEntry.localSha256;
           // Content hash, not timestamps: server `updatedAt` vs client clock must never fake a remote edit.
@@ -629,7 +653,7 @@ export class VaultSyncEngine {
         } else if (fileExists && !prevEntry && node.nodeType !== 'agent-session') {
           // Untracked local file at target path (e.g. manifest lost/corrupt or prior mid-sync crash):
           // if its bytes differ from cloud, preserve local edits in a sibling `.conflict-*.md` first!
-          const localDisk = fs.readFileSync(absPath, 'utf8');
+          const localDisk = localRead.content;
           if (sha256Hex(localDisk) !== renderedHash) {
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
             const conflictRel = relPath.replace(/\.md$/i, `.conflict-${ts}.md`);
