@@ -1,0 +1,23 @@
+{
+  "name": "socrates",
+  "displayName": "Socrates",
+  "version": "1.0.0",
+  "description": "Independent evidence reviewer and deep-inquiry specialist for consequential or contested decisions: frames root questions, tests competing hypotheses with graded evidence, arbitrates disagreements and returns calibrated verdicts with reusable lesson proposals. Read-only; root/orchestrator owns the final decision and all memory writes.",
+  "license": "Proprietary (izzi)",
+  "engine": {
+    "runtime": "hermes"
+  },
+  "persona": {
+    "soulFile": "SOUL.md",
+    "defaultLanguage": "vi"
+  },
+  "agent": {
+    "soul": "SOUL.md",
+    "skills": [
+      "socratic-deep-inquiry"
+    ],
+    "tools": []
+  },
+  "exposure": "operator-only",
+  "capabilityId": "deep-review"
+}

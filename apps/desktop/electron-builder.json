@@ -45,6 +45,10 @@
     {
       "from": "resources/ads-optimizer-skills",
       "to": "ads-optimizer-skills"
+    },
+    {
+      "from": "resources/hermes-bundles",
+      "to": "hermes-bundles"
     }
   ],
 
