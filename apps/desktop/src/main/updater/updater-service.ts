@@ -350,6 +350,15 @@ export class UpdaterService extends EventEmitter {
       // Published release strictly newer than current version found.
       this.clearDraftRetry();
 
+      // Surface the resolved new version to Settings immediately before electron-updater's
+      // second HTTP round-trip so the user sees availableVersion right away and never loses it on a download hiccup.
+      this.setState({
+        state: 'available',
+        version: this.appVersion,
+        availableVersion: resolution.version,
+        checkedAt: new Date().toISOString(),
+      });
+
       try {
         this.adapter.setFeedURL({
           provider: 'generic',
@@ -361,6 +370,7 @@ export class UpdaterService extends EventEmitter {
         this.setState({
           state: 'error',
           version: this.appVersion,
+          availableVersion: resolution.version,
           error: updaterErrorMessage(err),
           checkedAt: new Date().toISOString(),
         });
@@ -379,13 +389,15 @@ export class UpdaterService extends EventEmitter {
         void checkResult.downloadPromise.catch(() => undefined);
       }
     } catch (err: unknown) {
-      if (isNoPublishedUpdateError(err)) {
+      if (isNoPublishedUpdateError(err) && !this.state.availableVersion) {
         this.setState({ state: 'idle', version: this.appVersion, checkedAt: new Date().toISOString() });
         return;
       }
       this.setState({
         state: 'error',
         version: this.appVersion,
+        availableVersion: this.state.availableVersion,
+        progress: this.state.progress,
         error: updaterErrorMessage(err),
         checkedAt: new Date().toISOString(),
       });
@@ -416,8 +428,16 @@ export class UpdaterService extends EventEmitter {
       return;
     }
 
-    // If retrying from an error before update metadata was resolved, re-run check() which auto-downloads.
-    if (this.state.state === 'error' && !this.hasPreparedUpdateInfo) {
+    // Wait for an in-flight check (which already auto-downloads when a release is found)
+    // instead of calling downloadUpdate() before electron-updater has prepared update metadata.
+    if (this.checkInFlight) {
+      await this.checkInFlight;
+      return;
+    }
+
+    // If retrying from an error or clicking Download before update metadata was resolved,
+    // re-run check() which resolves the pinned feed and auto-downloads.
+    if (!this.hasPreparedUpdateInfo) {
       await this.check();
       return;
     }
@@ -504,7 +524,11 @@ export class UpdaterService extends EventEmitter {
     this.adapter.allowDowngrade = false;
 
     this.adapter.on('checking-for-update', () => {
-      if (this.state.state === 'downloading' || this.state.state === 'downloaded') {
+      if (
+        this.state.state === 'available'
+        || this.state.state === 'downloading'
+        || this.state.state === 'downloaded'
+      ) {
         return;
       }
       this.setState({
@@ -558,7 +582,7 @@ export class UpdaterService extends EventEmitter {
     });
 
     this.adapter.on('error', (error: Error) => {
-      if (isNoPublishedUpdateError(error)) {
+      if (isNoPublishedUpdateError(error) && !this.state.availableVersion) {
         if (this.state.state === 'downloaded') {
           this.setState({ ...this.state, checkedAt: new Date().toISOString() });
           return;

@@ -566,8 +566,33 @@ export const useAgentWorkspaceStore = create<AgentWorkspaceState>((set, get) => 
 
   checkForUpdates: async () => {
     if (!window.electronAPI?.updater) return;
-    const updaterState = await window.electronAPI.updater.check();
-    set({ updaterState });
+    const current = get().updaterState;
+    if (current.state !== 'downloading' && current.state !== 'downloaded') {
+      set({
+        updaterState: {
+          ...current,
+          state: 'checking',
+          error: undefined,
+        },
+      });
+    }
+    try {
+      const updaterState = await window.electronAPI.updater.check();
+      set({ updaterState });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Không kiểm tra được cập nhật.';
+      const latest = get().updaterState;
+      if (latest.state !== 'downloading' && latest.state !== 'downloaded') {
+        set({
+          updaterState: {
+            ...latest,
+            state: 'error',
+            error: message,
+            checkedAt: new Date().toISOString(),
+          },
+        });
+      }
+    }
   },
 
   downloadUpdate: async () => {

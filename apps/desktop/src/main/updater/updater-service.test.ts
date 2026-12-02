@@ -497,4 +497,76 @@ describe('UpdaterService', () => {
       error: 'unexpected resolver failure',
     });
   });
+
+  it('surfaces resolved availableVersion immediately, avoids premature downloadUpdate, and preserves availableVersion on transient adapter failure', async () => {
+    let releaseAdapter!: () => void;
+    const missingManifestAfterResolve = Object.assign(
+      new Error('Cannot find latest.yml in the latest release artifacts: HttpError: 404'),
+      { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' },
+    );
+
+    class DeferredFailingAdapter extends FakeUpdaterAdapter {
+      async checkForUpdates(): Promise<void> {
+        this.checkForUpdatesCalls += 1;
+        this.emit('checking-for-update');
+        await new Promise<void>((resolve) => {
+          releaseAdapter = resolve;
+        });
+        this.emit('error', missingManifestAfterResolve);
+        throw missingManifestAfterResolve;
+      }
+    }
+
+    const adapter = new DeferredFailingAdapter();
+    const service = new UpdaterService({
+      adapter,
+      appVersion: '1.14.0-beta.143',
+      packaged: true,
+      mockMode: false,
+      directoryPackage: false,
+      updateConfigAvailable: true,
+      githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
+      resolveRelease: vi.fn(async (): Promise<GitHubReleaseResolution> => ({
+        status: 'update_available',
+        tag: 'v1.14.0-beta.146',
+        version: '1.14.0-beta.146',
+        feedUrl: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.146/',
+        source: 'github_api',
+        skippedIncompleteNewerCount: 1,
+      })),
+    });
+
+    const states: Array<{ state: string; availableVersion?: string }> = [];
+    service.on('state-changed', (next) => {
+      states.push({ state: next.state, availableVersion: next.availableVersion });
+    });
+
+    const checkPromise = service.check();
+    // Wait a microtask tick so resolveRelease completes and adapter.checkForUpdates() starts.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Even after adapter emitted 'checking-for-update', Settings immediately sees state='available' + availableVersion.
+    expect(service.getState()).toMatchObject({
+      state: 'available',
+      version: '1.14.0-beta.143',
+      availableVersion: '1.14.0-beta.146',
+    });
+
+    // Clicking Download while checkForUpdates is still in-flight awaits check instead of calling downloadUpdate() prematurely.
+    const downloadPromise = service.download();
+    expect(adapter.downloadUpdateCalls).toBe(0);
+
+    releaseAdapter();
+    await Promise.all([checkPromise, downloadPromise]);
+
+    expect(adapter.downloadUpdateCalls).toBe(0);
+    // Transient manifest fetch failure does NOT wipe out the already-resolved availableVersion back to idle.
+    expect(service.getState()).toMatchObject({
+      state: 'error',
+      version: '1.14.0-beta.143',
+      availableVersion: '1.14.0-beta.146',
+    });
+    expect(states).toContainEqual({ state: 'available', availableVersion: '1.14.0-beta.146' });
+  });
 });

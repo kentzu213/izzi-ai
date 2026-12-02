@@ -509,7 +509,7 @@ export async function resolveLatestPublishedGitHubRelease(
           };
         }
       }
-      apiFailure = 'Unexpected GitHub releases API response format.';
+      apiFailure = apiFailure ?? 'Unexpected GitHub releases API response format.';
     } else {
       apiFailure = `GitHub releases API returned HTTP ${res.status}`;
     }

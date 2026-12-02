@@ -446,7 +446,7 @@ export function AdsAiCommandView({
                       ? ch.costPerPhoneLead * vndMultiplier
                       : null;
                     const chCppTone =
-                      !isConnected || attributionIncomplete || chCppVnd === null
+                      !isConnected || overallInsufficient || attributionIncomplete || chCppVnd === null
                         ? ''
                         : chCppVnd <= phoneCir.goodCostPerPhoneCapVnd
                           ? 'v2-ads__text-good'
@@ -507,6 +507,7 @@ export function AdsAiCommandView({
                           <button
                             type="button"
                             className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                            aria-label={isConnected ? `Mở báo cáo ${ch.label}` : `Xem cấu trúc ${ch.label}`}
                             onClick={() => onSelectPlatform(ch.provider)}
                           >
                             {isConnected ? 'Mở báo cáo' : 'Xem cấu trúc'}
