@@ -8,7 +8,7 @@ metadata:
 # Socratic deep inquiry
 
 Method for `socrates`. The agent body holds the binding rules; this file holds the method.
-Read a reference only when the step needs it.
+Read a reference only when the step needs it (index at the end).
 
 ## 1. Modes
 
@@ -71,7 +71,7 @@ once at most, saying why. Calls count every tool call. Deep research tools: M3 o
   consecutive sources add nothing new; when its budget is spent; or when the next step needs a forbidden action.
 - An open root question becomes a stated gap + the smallest closing check, not more searching.
 - M0: no ledger, lens or Knowledge filter block; web only if one lookup settles it.
-- Words cap is hard (whitespace tokens; aim ~80%); never restate lens text; no repeated rounds.
+- Never restate lens text; no repeated rounds.
 
 ## 5. Handoff blocks (field lists; templates in `mode-playbooks.md`)
 

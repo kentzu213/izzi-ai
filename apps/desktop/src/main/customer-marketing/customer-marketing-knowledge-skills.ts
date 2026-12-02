@@ -53,8 +53,8 @@ const MARKETING_SKILLS_PACK: TrustedKnowledgePack = {
 const SOCRATES_PACK: TrustedKnowledgePack = {
   directory: 'socrates-knowledge-pack',
   repository: 'AgentPacks/socrates (local package)',
-  revision: '1b49735169dafc9569857130fdd1185b0bc7e832',
-  registrySha256: 'd005f4dd9bec70c50210246dc498cc7260e216c9b6e7cd7c4feaee96cbdd9b9f',
+  revision: '2ea616c013e5c04d5aa3fc408de30b4ae5ca6f85',
+  registrySha256: '134eb17d13dec803da5829d602a162df1b904e4ee5d7dbfe77398dcc88595f95',
   license: 'Proprietary (izzi)',
   licenseSha256: '30e842db0ef3d8d9aba3abf304a4e6b15a092417881b99565699a64804a7b019',
   licenseTextPrefix: 'Proprietary (izzi).',
@@ -114,8 +114,8 @@ const TRUSTED_SKILL_PINS: ReadonlyMap<string, TrustedSkillPin> = new Map([
     pack: SOCRATES_PACK,
     version: '1.0.0',
     capabilityId: 'deep-review',
-    fileSha256: '5404b7ee185ef1dc1b11c158a3ef306edec3fd775cb396461379f88f7c7fc9a8',
-    bodySha256: 'd9a45d36bad83f8326abf0a745bc33d08fcc1a84801c8f1cf807197331771a84',
+    fileSha256: 'f2c47da7aedf4e9fa3cf84a504a38b5b87671b93081bb714549f1dea27435fd2',
+    bodySha256: '0dc11897a9898b38926a99243dcd1db3218c07873c7efb6309a9fcc7a294ce09',
   }],
 ]);
 
