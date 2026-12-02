@@ -34,7 +34,7 @@ import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import type { EpisodicStore } from '../knowledge/episodic-store';
 import type { AgentSessionCapturer, AgentSessionInput } from './agent-session-graph';
 import {
-  assembleHybridAgentBriefing,
+  assembleHybridAgentBriefingWithMeta,
   type LocalKnowledgeRecallReader,
 } from './hybrid-context-assembler';
 import type { AgentMemoryReader, GraphSearcher } from './memory-tools';
@@ -47,6 +47,10 @@ export interface MemoryLoopTransport {
     limit?: number;
     timeoutMs?: number;
   }): Promise<UnifiedRecallResult>;
+  recordProcedureRun?(
+    procedureId: string,
+    outcome: 'success' | 'failure',
+  ): Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface SessionCandidateHook {
@@ -124,6 +128,30 @@ export class DistilledSessionCapturer {
         }
       }
 
+      // Closed-loop L5 procedural feedback: report real turn outcome for procedures
+      // actually injected into this turn's briefing (substantive success/failed turns only,
+      // capped to max 3 procedures/turn, strictly best-effort and fail-closed).
+      if (
+        typeof this.transport.recordProcedureRun === 'function' &&
+        (workBlock.outcome === 'success' || workBlock.outcome === 'failed') &&
+        Array.isArray(input.usedProcedureIds) &&
+        input.usedProcedureIds.length > 0
+      ) {
+        const procOutcome: 'success' | 'failure' = workBlock.outcome === 'failed' ? 'failure' : 'success';
+        const validIds = Array.from(
+          new Set(
+            input.usedProcedureIds
+              .map((id) => (typeof id === 'string' ? id.trim() : ''))
+              .filter((id) => id.startsWith('proc--') && id.length <= 128 && !/[\s/\\?#]/.test(id)),
+          ),
+        ).slice(0, 3);
+        if (validIds.length > 0) {
+          await Promise.allSettled(
+            validIds.map((id) => this.transport.recordProcedureRun!(id, procOutcome)),
+          );
+        }
+      }
+
       const res = await this.transport.captureMemorySession(workBlock);
       if (res.status === 'written' || res.status === 'queued') {
         return { ok: true, via: 'memory-loop', nodeId: res.nodeId };
@@ -168,6 +196,7 @@ interface RecallCacheEntry {
   scopeKey: string;
   briefing: string;
   hadExternalContext: boolean;
+  injectedProcedureIds: string[];
   expiresAt: number;
 }
 
@@ -234,8 +263,10 @@ export class AgentRecallContextProvider {
     sessionId?: string;
     hasMemoryTools?: boolean;
     maxChars?: number;
-  }): Promise<{ briefing: string; hadExternalContext: boolean }> {
-    if (!this.isRecallEnabled()) return { briefing: '', hadExternalContext: false };
+  }): Promise<{ briefing: string; hadExternalContext: boolean; injectedProcedureIds: string[] }> {
+    if (!this.isRecallEnabled()) {
+      return { briefing: '', hadExternalContext: false, injectedProcedureIds: [] };
+    }
 
     const scopeKey = opts.scopeKey || 'default';
     const maxChars = opts.maxChars ?? 3200;
@@ -268,7 +299,11 @@ export class AgentRecallContextProvider {
       this.cache.delete(key);
       this.cache.set(key, cached);
       this.lastExternalByScope.set(scopeKey, cached.hadExternalContext);
-      return { briefing: cached.briefing, hadExternalContext: cached.hadExternalContext };
+      return {
+        briefing: cached.briefing,
+        hadExternalContext: cached.hadExternalContext,
+        injectedProcedureIds: cached.injectedProcedureIds.slice(),
+      };
     }
     if (cached) this.cache.delete(key);
 
@@ -391,7 +426,7 @@ export class AgentRecallContextProvider {
       }
     })();
 
-    const briefing = assembleHybridAgentBriefing({
+    const { briefing, injectedProcedureIds } = assembleHybridAgentBriefingWithMeta({
       localRecords,
       provisionalRecords,
       cloudRecall,
@@ -424,9 +459,10 @@ export class AgentRecallContextProvider {
       scopeKey,
       briefing,
       hadExternalContext,
+      injectedProcedureIds,
       expiresAt: now + (briefing && !degradedCloud && !degradedNeural ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
-    return { briefing, hadExternalContext };
+    return { briefing, hadExternalContext, injectedProcedureIds: injectedProcedureIds.slice() };
   }
 
   /** Whether the most recent briefing for `scopeKey` carried cloud insights/sessions or graph hints. */

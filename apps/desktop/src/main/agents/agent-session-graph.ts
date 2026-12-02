@@ -54,6 +54,8 @@ export interface AgentSessionInput {
   turnId?: string;
   /** True when this turn's auto-briefing contained cloud insights/sessions or graph hints (caps distilled confidence at 0.45). */
   briefingHadExternalContext?: boolean;
+  /** IDs of current L5 procedures actually rendered into this turn's briefing (used for closed-loop run outcome feedback). */
+  usedProcedureIds?: string[];
 }
 
 const MAX_TITLE = 80;

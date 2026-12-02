@@ -247,4 +247,42 @@ export function registerKnowledgeIpc(
       return { ok: false, error: errMsg(err) };
     }
   });
+
+  ipcMain.handle('knowledge:localHealth', (e, input?: { maxAgeDays?: number }) => {
+    if (!isTrustedRendererSender(e)) return null;
+    try {
+      const maxAgeDays =
+        typeof input?.maxAgeDays === 'number' && Number.isFinite(input.maxAgeDays)
+          ? input.maxAgeDays
+          : 30;
+      return store.getLocalGraphHealth(maxAgeDays);
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('knowledge:runLocalCurator', (e, input?: { maxAgeDays?: number }) => {
+    if (!isTrustedRendererSender(e)) {
+      return { ok: false, stalePruned: 0, duplicatesRetracted: 0, orphanAuxCleaned: 0, error: 'untrusted-sender' };
+    }
+    try {
+      const maxAgeDays =
+        typeof input?.maxAgeDays === 'number' && Number.isFinite(input.maxAgeDays)
+          ? input.maxAgeDays
+          : 30;
+      const result = store.runLocalCurator({ maxAgeDays, actor: 'system-curator' });
+      if (result.stalePruned > 0 || result.duplicatesRetracted > 0 || result.orphanAuxCleaned > 0) {
+        onMutated?.();
+      }
+      return result;
+    } catch (err) {
+      return {
+        ok: false,
+        stalePruned: 0,
+        duplicatesRetracted: 0,
+        orphanAuxCleaned: 0,
+        error: errMsg(err),
+      };
+    }
+  });
 }

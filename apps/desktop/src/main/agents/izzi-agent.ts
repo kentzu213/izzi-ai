@@ -416,19 +416,28 @@ export class IzziAgent {
         };
         const recallMeta = this.recallProvider.getBriefingWithMeta
           ? await this.recallProvider.getBriefingWithMeta(recallOpts)
-          : { briefing: await this.recallProvider.getBriefing(recallOpts), hadExternalContext: true };
+          : {
+              briefing: await this.recallProvider.getBriefing(recallOpts),
+              hadExternalContext: true,
+              injectedProcedureIds: [],
+            };
         if (payload.turnId) {
           this.rememberTurnExternalTaint(payload.turnId, recallMeta.hadExternalContext || hasPriorHistory);
+          this.rememberTurnInjectedProcedures(payload.turnId, recallMeta.injectedProcedureIds ?? []);
         }
         if (recallMeta.briefing) {
           system = baseSystem ? `${baseSystem}\n\n${recallMeta.briefing}` : recallMeta.briefing;
         }
       } catch {
         // Recall is strictly best-effort and must never fail a chat turn.
-        if (payload.turnId) this.rememberTurnExternalTaint(payload.turnId, true);
+        if (payload.turnId) {
+          this.rememberTurnExternalTaint(payload.turnId, true);
+          this.rememberTurnInjectedProcedures(payload.turnId, []);
+        }
       }
     } else if (payload.turnId) {
       this.rememberTurnExternalTaint(payload.turnId, hasPriorHistory);
+      this.rememberTurnInjectedProcedures(payload.turnId, []);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
     if (
@@ -599,6 +608,7 @@ export class IzziAgent {
   }
 
   private turnExternalTaint = new Map<string, boolean>();
+  private turnInjectedProcedureIds = new Map<string, string[]>();
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
     this.turnExternalTaint.delete(turnId);
@@ -609,6 +619,23 @@ export class IzziAgent {
     this.turnExternalTaint.set(turnId, hadExternal);
   }
 
+  private rememberTurnInjectedProcedures(turnId: string, procedureIds: readonly string[]): void {
+    this.turnInjectedProcedureIds.delete(turnId);
+    const clean = Array.from(
+      new Set(
+        procedureIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => id.startsWith('proc--') && id.length <= 128 && !/[\s/\\?#]/.test(id)),
+      ),
+    ).slice(0, 3);
+    if (clean.length === 0) return;
+    if (this.turnInjectedProcedureIds.size >= 256) {
+      const oldest = this.turnInjectedProcedureIds.keys().next().value;
+      if (oldest !== undefined) this.turnInjectedProcedureIds.delete(oldest);
+    }
+    this.turnInjectedProcedureIds.set(turnId, clean);
+  }
+
   /**
    * Race-free per-turn lookup of whether the briefing for `turnId` carried non-canonical/external
    * context (cloud, graph, provisional, pinned). Defaults fail-closed (`true`) if unknown.
@@ -617,6 +644,14 @@ export class IzziAgent {
     if (!turnId || !this.turnExternalTaint.has(turnId)) return true;
     const val = this.turnExternalTaint.get(turnId)!;
     this.turnExternalTaint.delete(turnId);
+    return val;
+  }
+
+  /** Consume the L5 procedure IDs actually rendered into `turnId`'s briefing (for closed-loop feedback). */
+  consumeTurnInjectedProcedures(turnId: string): string[] {
+    if (!turnId || !this.turnInjectedProcedureIds.has(turnId)) return [];
+    const val = this.turnInjectedProcedureIds.get(turnId)!;
+    this.turnInjectedProcedureIds.delete(turnId);
     return val;
   }
 }
@@ -655,6 +690,15 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
     // Record the finished turn into the unified surfaces (my-graph + Replay tasks).
     const steps = collector.steps();
     const hasReply = typeof result.reply === 'string' && result.reply.length > 0;
+    // Consume per-turn recall metadata unconditionally so early-error turns never leak map entries.
+    const briefingHadExternalContext =
+      typeof agent.consumeTurnBriefingExternalTaint === 'function'
+        ? agent.consumeTurnBriefingExternalTaint(turnId)
+        : undefined;
+    const usedProcedureIds =
+      typeof agent.consumeTurnInjectedProcedures === 'function'
+        ? agent.consumeTurnInjectedProcedures(turnId)
+        : [];
     // A turn that ran tools but then failed is still worth remembering (L1/L2), with a redacted summary.
     const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
     if (recorder && payload?.agentId && (hasReply || failedToolRun)) {
@@ -669,9 +713,8 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
         steps,
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
         ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
-        ...(typeof agent.consumeTurnBriefingExternalTaint === 'function'
-          ? { briefingHadExternalContext: agent.consumeTurnBriefingExternalTaint(turnId) }
-          : {}),
+        ...(briefingHadExternalContext !== undefined ? { briefingHadExternalContext } : {}),
+        ...(usedProcedureIds.length > 0 ? { usedProcedureIds } : {}),
         startedAt,
         finishedAt: new Date().toISOString(),
         turnId,

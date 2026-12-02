@@ -624,6 +624,10 @@ const electronAPI = {
       ipcRenderer.invoke('memory:recall', opts),
     captureSession: (input: unknown) => ipcRenderer.invoke('memory:captureSession', input),
     deleteSession: (nodeId: string) => ipcRenderer.invoke('memory:deleteSession', nodeId),
+    cloudHealth: () => ipcRenderer.invoke('memory:cloudHealth'),
+    curateCloud: () => ipcRenderer.invoke('memory:curateCloud'),
+    listProcedures: (limit?: number) => ipcRenderer.invoke('memory:listProcedures', limit),
+    deleteProcedure: (procedureId: string) => ipcRenderer.invoke('memory:deleteProcedure', procedureId),
   },
   knowledge: {
     capture: (input: unknown) => ipcRenderer.invoke('knowledge:capture', input),
@@ -643,6 +647,10 @@ const electronAPI = {
       ipcRenderer.invoke('knowledge:configureEmbeddings', input),
     syncEmbeddings: (input?: { limit?: number }) =>
       ipcRenderer.invoke('knowledge:syncEmbeddings', input),
+    localHealth: (input?: { maxAgeDays?: number }) =>
+      ipcRenderer.invoke('knowledge:localHealth', input),
+    runLocalCurator: (input?: { maxAgeDays?: number }) =>
+      ipcRenderer.invoke('knowledge:runLocalCurator', input),
   },
   vault: {
     status: () => ipcRenderer.invoke('vault:status'),

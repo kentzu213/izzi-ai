@@ -60,16 +60,69 @@ export interface InsightNodeView {
   validTo: string | null;
 }
 
-/** L5 learned procedure returned by `/api/aibase/memory/recall`. */
+/** L5 learned procedure returned by `/api/aibase/memory/recall` or `/api/aibase/procedures/list`. */
 export interface ProcedureNodeView {
   id: string;
   intent: string;
   steps: string[];
   tools: string[];
   featureSpec: string | null;
+  stats?: { runCount: number; successCount: number };
   createdAt: string;
   validFrom: string;
   validTo: string | null;
+}
+
+/** L6 Cloud MyGraph health audit payload from `GET /api/aibase/memory/health`. */
+export interface CloudGraphHealthSummary {
+  healthScore: number;
+  counts: {
+    sessionsTotal: number;
+    sessionsCurrent: number;
+    insightsTotal: number;
+    insightsCurrent: number;
+    proceduresTotal: number;
+    proceduresCurrent: number;
+    orphanCount: number;
+    duplicateCount: number;
+    contradictionCount: number;
+    failingProcedureCount: number;
+  };
+  contradictions: Array<{
+    insightAId: string;
+    insightBId: string;
+    reason: 'numeric_conflict' | 'negation_conflict';
+    sharedTokens: string[];
+  }>;
+  failingProcedures: Array<{
+    procedureId: string;
+    intent: string;
+    runCount: number;
+    successCount: number;
+    reliability: number;
+  }>;
+}
+
+export interface CloudHealthResult {
+  status: 'ok' | 'disabled' | 'unauthorized' | 'error';
+  health?: CloudGraphHealthSummary;
+  error?: string;
+}
+
+export interface CloudCurateResult {
+  status: 'curated' | 'clean' | 'disabled' | 'unauthorized' | 'rate_limited' | 'error';
+  duplicateInsightsSuperseded: number;
+  duplicateProceduresSuperseded: number;
+  danglingProceduresClosed: number;
+  healthBefore?: CloudGraphHealthSummary;
+  healthAfter?: CloudGraphHealthSummary;
+  error?: string;
+}
+
+export interface ProcedureListResult {
+  status: 'ok' | 'disabled' | 'unauthorized' | 'error';
+  procedures: ProcedureNodeView[];
+  error?: string;
 }
 
 /** Unified L5 recall payload across all three memory layers. */
@@ -236,6 +289,12 @@ export function parseInsightNode(raw: unknown): InsightNodeView | null {
   };
 }
 
+function ownFiniteNumber(obj: Record<string, unknown>, key: string, fallback = 0): number {
+  if (!Object.hasOwn(obj, key)) return fallback;
+  const v = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
 export function parseProcedureNode(raw: unknown): ProcedureNodeView | null {
   const obj = asRecord(raw);
   if (obj === null) return null;
@@ -246,6 +305,14 @@ export function parseProcedureNode(raw: unknown): ProcedureNodeView | null {
   const validFrom = ownString(obj, 'validFrom') ?? createdAt;
   const validToRaw = Object.hasOwn(obj, 'validTo') ? obj.validTo : null;
   const featureSpecRaw = ownString(obj, 'featureSpec');
+  const statsRaw = Object.hasOwn(obj, 'stats') ? asRecord(obj.stats) : null;
+  const stats =
+    statsRaw !== null
+      ? {
+          runCount: Math.max(0, Math.trunc(ownFiniteNumber(statsRaw, 'runCount', 0))),
+          successCount: Math.max(0, Math.trunc(ownFiniteNumber(statsRaw, 'successCount', 0))),
+        }
+      : undefined;
 
   return {
     id,
@@ -253,10 +320,134 @@ export function parseProcedureNode(raw: unknown): ProcedureNodeView | null {
     steps: ownProcedureSteps(obj),
     tools: ownStringArray(obj, 'tools'),
     featureSpec: featureSpecRaw && featureSpecRaw.trim().length > 0 ? featureSpecRaw.trim() : null,
+    ...(stats ? { stats } : {}),
     createdAt,
     validFrom,
     validTo: typeof validToRaw === 'string' ? validToRaw : null,
   };
+}
+
+export function parseCloudGraphHealth(raw: unknown): CloudGraphHealthSummary | null {
+  const obj = asRecord(raw);
+  if (obj === null) return null;
+  const countsObj = Object.hasOwn(obj, 'counts') ? asRecord(obj.counts) : null;
+  if (countsObj === null) return null;
+
+  const healthScore = Math.max(0, Math.min(100, Math.round(ownFiniteNumber(obj, 'healthScore', 0))));
+  const contradictionsRaw =
+    Object.hasOwn(obj, 'contradictions') && Array.isArray(obj.contradictions) ? obj.contradictions : [];
+  const contradictions: CloudGraphHealthSummary['contradictions'] = [];
+  for (const item of contradictionsRaw.slice(0, 20)) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const insightAId = ownString(rec, 'insightAId');
+    const insightBId = ownString(rec, 'insightBId');
+    const reason = ownString(rec, 'reason');
+    if (
+      !insightAId ||
+      !insightBId ||
+      (reason !== 'numeric_conflict' && reason !== 'negation_conflict')
+    ) {
+      continue;
+    }
+    contradictions.push({
+      insightAId,
+      insightBId,
+      reason,
+      sharedTokens: ownStringArray(rec, 'sharedTokens').slice(0, 8),
+    });
+  }
+
+  const failingRaw =
+    Object.hasOwn(obj, 'failingProcedures') && Array.isArray(obj.failingProcedures)
+      ? obj.failingProcedures
+      : [];
+  const failingProcedures: CloudGraphHealthSummary['failingProcedures'] = [];
+  for (const item of failingRaw.slice(0, 20)) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const procedureId = ownString(rec, 'procedureId');
+    const intent = ownString(rec, 'intent');
+    if (!procedureId || !intent) continue;
+    failingProcedures.push({
+      procedureId,
+      intent: intent.slice(0, 120),
+      runCount: Math.max(0, Math.trunc(ownFiniteNumber(rec, 'runCount', 0))),
+      successCount: Math.max(0, Math.trunc(ownFiniteNumber(rec, 'successCount', 0))),
+      reliability: Math.max(0, Math.min(1, ownFiniteNumber(rec, 'reliability', 0))),
+    });
+  }
+
+  return {
+    healthScore,
+    counts: {
+      sessionsTotal: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'sessionsTotal', 0))),
+      sessionsCurrent: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'sessionsCurrent', 0))),
+      insightsTotal: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'insightsTotal', 0))),
+      insightsCurrent: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'insightsCurrent', 0))),
+      proceduresTotal: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'proceduresTotal', 0))),
+      proceduresCurrent: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'proceduresCurrent', 0))),
+      orphanCount: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'orphanCount', 0))),
+      duplicateCount: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'duplicateCount', 0))),
+      contradictionCount: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'contradictionCount', 0))),
+      failingProcedureCount: Math.max(0, Math.trunc(ownFiniteNumber(countsObj, 'failingProcedureCount', 0))),
+    },
+    contradictions,
+    failingProcedures,
+  };
+}
+
+export function parseCloudCurateResult(raw: unknown): CloudCurateResult {
+  const obj = asRecord(raw);
+  if (obj === null) {
+    return {
+      status: 'error',
+      duplicateInsightsSuperseded: 0,
+      duplicateProceduresSuperseded: 0,
+      danglingProceduresClosed: 0,
+      error: 'Invalid response',
+    };
+  }
+  const status = ownString(obj, 'status');
+  if (status === 'disabled') {
+    return {
+      status: 'disabled',
+      duplicateInsightsSuperseded: 0,
+      duplicateProceduresSuperseded: 0,
+      danglingProceduresClosed: 0,
+    };
+  }
+  if (status !== 'curated' && status !== 'clean') {
+    return {
+      status: 'error',
+      duplicateInsightsSuperseded: 0,
+      duplicateProceduresSuperseded: 0,
+      danglingProceduresClosed: 0,
+      error: ownString(obj, 'error') ?? 'Curation failed',
+    };
+  }
+  const healthBefore = Object.hasOwn(obj, 'healthBefore') ? parseCloudGraphHealth(obj.healthBefore) : null;
+  const healthAfter = Object.hasOwn(obj, 'healthAfter') ? parseCloudGraphHealth(obj.healthAfter) : null;
+  return {
+    status,
+    duplicateInsightsSuperseded: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'duplicateInsightsSuperseded', 0))),
+    duplicateProceduresSuperseded: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'duplicateProceduresSuperseded', 0))),
+    danglingProceduresClosed: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'danglingProceduresClosed', 0))),
+    ...(healthBefore ? { healthBefore } : {}),
+    ...(healthAfter ? { healthAfter } : {}),
+  };
+}
+
+export function parseProcedureListPayload(raw: unknown): ProcedureListResult {
+  const obj = asRecord(raw);
+  if (obj === null) return { status: 'error', procedures: [], error: 'Invalid response' };
+  const status = ownString(obj, 'status');
+  if (status === 'disabled') return { status: 'disabled', procedures: [] };
+  const rawList = Object.hasOwn(obj, 'procedures') && Array.isArray(obj.procedures) ? obj.procedures : [];
+  const procedures = rawList
+    .map(parseProcedureNode)
+    .filter((p): p is ProcedureNodeView => p !== null);
+  return { status: 'ok', procedures };
 }
 
 export function parseUnifiedRecallPayload(raw: unknown): UnifiedRecallResult {

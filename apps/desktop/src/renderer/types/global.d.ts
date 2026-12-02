@@ -169,6 +169,10 @@ declare global {
     }) => Promise<UnifiedRecallResult>;
     captureSession?: (input: SessionMemoryWriteInput) => Promise<CaptureSessionResult>;
     deleteSession?: (nodeId: string) => Promise<{ ok: boolean; error?: string }>;
+    cloudHealth?: () => Promise<import('../../shared/memory-loop-types').CloudHealthResult>;
+    curateCloud?: () => Promise<import('../../shared/memory-loop-types').CloudCurateResult>;
+    listProcedures?: (limit?: number) => Promise<import('../../shared/memory-loop-types').ProcedureListResult>;
+    deleteProcedure?: (procedureId: string) => Promise<{ ok: boolean; error?: string }>;
   }
 
   interface ElectronKnowledgeApi {
@@ -238,6 +242,12 @@ declare global {
     syncEmbeddings?: (input?: {
       limit?: number;
     }) => Promise<import('../../shared/knowledge-types').NeuralEmbeddingSyncResult>;
+    localHealth?: (input?: {
+      maxAgeDays?: number;
+    }) => Promise<import('../../shared/knowledge-types').LocalKnowledgeHealthSummary | null>;
+    runLocalCurator?: (input?: {
+      maxAgeDays?: number;
+    }) => Promise<import('../../shared/knowledge-types').LocalCuratorResult>;
   }
 
   interface ElectronVaultApi {

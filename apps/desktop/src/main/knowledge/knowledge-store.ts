@@ -44,6 +44,8 @@ import {
   type KnowledgeSourceType,
   type KnowledgeState,
   type KnowledgeStats,
+  type LocalCuratorResult,
+  type LocalKnowledgeHealthSummary,
 } from '../../shared/knowledge-types';
 import {
   containsSensitiveMaterial,
@@ -1851,6 +1853,252 @@ export class KnowledgeStore implements SessionCandidateHook {
       conflicts: all.filter((r) => r.state === 'active' && r.conflicts.length > 0).length,
       expired: all.filter((r) => r.state === 'active' && r.expired).length,
       events: Number(eventsRow?.cnt ?? 0),
+    };
+  }
+
+  /**
+   * Find stale unreviewed `inference` candidate IDs older than `maxAgeDays` (clock-skew safe).
+   */
+  private findStaleInferenceCandidateIds(maxAgeDays = 30): string[] {
+    const days = Math.max(1, Math.min(365, Math.trunc(maxAgeDays)));
+    const nowMs = this.nowFn().getTime();
+    const cutoffMs = nowMs - days * DAY_MS;
+    const candidates = this.db.all<KnowledgeRow>(
+      `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at ASC`,
+    );
+    const futureSkewThreshold = nowMs + 5 * 60 * 1000;
+    if (
+      candidates.some((row) => {
+        const ms = Date.parse(row.created_at);
+        return Number.isFinite(ms) && ms > futureSkewThreshold;
+      })
+    ) {
+      return [];
+    }
+    return candidates
+      .filter((row) => {
+        if (row.source_type !== 'inference') return false;
+        const createdMs = Date.parse(row.created_at);
+        return Number.isFinite(createdMs) && createdMs <= cutoffMs;
+      })
+      .map((row) => row.id);
+  }
+
+  /**
+   * Find near-duplicate pending `inference` candidate IDs within the SAME `(workspace_id, scope, kind)`
+   * partition. Keeps the higher-confidence / newer candidate and returns the redundant duplicate IDs.
+   * Strict semantic safety: requires `isLexicalNearDuplicate(..., 0.92)` + identical NFC polarity/antonym
+   * signature (distinguishes `dùng`/`dừng`, `bật`/`tắt`, `trước`/`sau`, `enable`/`disable`, `before`/`after`)
+   * + ordered bigram Jaccard >= 0.85. NEVER touches `active` or human-authored candidates.
+   */
+  private findDuplicateInferenceCandidateIds(): string[] {
+    const rows = this.db.all<KnowledgeRow>(
+      `SELECT * FROM knowledge_records
+       WHERE state = 'candidate' AND source_type = 'inference'
+       ORDER BY confidence DESC, created_at DESC, id DESC
+       LIMIT 200`,
+    );
+    if (rows.length < 2) return [];
+
+    const polarityTokens = new Set([
+      'không', 'chưa', 'đừng', 'dừng', 'ngừng', 'cấm', 'tránh', 'tắt', 'bật', 'hủy', 'bỏ',
+      'dùng', 'trước', 'sau', 'tăng', 'giảm', 'mở', 'đóng', 'thêm', 'xóa', 'giữ',
+      'never', 'not', 'dont', 'cannot', 'cant', 'avoid', 'prohibit', 'forbid', 'stop',
+      'start', 'disable', 'enable', 'allow', 'deny', 'disallow', 'before', 'after',
+      'remove', 'drop', 'add', 'keep', 'always', 'only', 'must',
+    ]);
+    const cmpAscii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    const nfcTokens = (text: string): string[] =>
+      (text.normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2);
+    const polaritySig = (text: string): string => {
+      const cleaned = text
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/['’]/g, '')
+        .replace(/không\s+(?:gian|khí|trung|phận|quân|ảnh|lưu)(?=$|[^\p{L}\p{N}])/gu, ' ');
+      const toks = cleaned.match(/[\p{L}\p{N}]+/gu) ?? [];
+      const hits = new Set<string>();
+      for (let i = 0; i < toks.length; i++) {
+        if (polarityTokens.has(toks[i])) hits.add(toks[i]);
+        else if (toks[i] === 'khong' && i + 1 < toks.length) hits.add('không');
+      }
+      return Array.from(hits).sort(cmpAscii).join('|');
+    };
+    const bigrams = (toks: readonly string[]): Set<string> => {
+      const s = new Set<string>();
+      for (let i = 0; i + 1 < toks.length; i++) s.add(`${toks[i]}\u0000${toks[i + 1]}`);
+      return s;
+    };
+    const jaccard = (a: ReadonlySet<string>, b: ReadonlySet<string>): number => {
+      if (a.size === 0 || b.size === 0) return 0;
+      let hit = 0;
+      for (const t of a) if (b.has(t)) hit += 1;
+      const union = a.size + b.size - hit;
+      return union > 0 ? hit / union : 0;
+    };
+
+    const meta = rows.map((row) => {
+      const toks = nfcTokens(row.title);
+      return {
+        row,
+        partition: `${row.workspace_id ?? ''}\u0000${row.scope}\u0000${row.kind}`,
+        polarity: polaritySig(row.title),
+        bigrams: bigrams(toks),
+        tokenCount: toks.length,
+      };
+    });
+
+    const dupes = new Set<string>();
+    for (let i = 0; i < meta.length; i++) {
+      if (dupes.has(meta[i].row.id) || meta[i].tokenCount < 3) continue;
+      for (let j = i + 1; j < meta.length; j++) {
+        if (dupes.has(meta[j].row.id) || meta[j].tokenCount < 3) continue;
+        if (meta[i].partition !== meta[j].partition) continue;
+        if (meta[i].polarity !== meta[j].polarity) continue;
+        if (!isLexicalNearDuplicate(meta[i].row.title, meta[j].row.title, 0.92)) continue;
+        if (jaccard(meta[i].bigrams, meta[j].bigrams) < 0.85) continue;
+        dupes.add(meta[j].row.id);
+      }
+    }
+    return Array.from(dupes);
+  }
+
+  /** Count dead/orphaned rows in auxiliary tables referencing missing or inactive records. */
+  private countOrphanAuxRows(): number {
+    const deadSql = (table: string) =>
+      `SELECT COUNT(*) AS cnt FROM ${table}
+       WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`;
+    const tables = ['knowledge_embeddings', 'knowledge_usage', 'knowledge_review_extensions', 'knowledge_fts'];
+    let total = 0;
+    for (const tbl of tables) {
+      try {
+        const row = this.db.get<{ cnt: number }>(deadSql(tbl));
+        total += Number(row?.cnt ?? 0);
+      } catch {
+        // Optional auxiliary table absent — ignore safely.
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Strictly read-only L6 Local Knowledge Graph health audit (works 100% offline).
+   * Deterministic healthScore in [0, 100]; zero mutations.
+   */
+  getLocalGraphHealth(maxStaleDays = 30): LocalKnowledgeHealthSummary {
+    const stats = this.getStats();
+    const staleCandidates = this.findStaleInferenceCandidateIds(maxStaleDays).length;
+    const duplicateCandidates = this.findDuplicateInferenceCandidateIds().length;
+    const orphanAuxRows = this.countOrphanAuxRows();
+
+    const conflictPenalty = Math.min(30, stats.conflicts * 12);
+    const expiredPenalty = Math.min(20, stats.expired * 6);
+    const duplicatePenalty = Math.min(20, duplicateCandidates * 5);
+    const stalePenalty = Math.min(15, staleCandidates * 3);
+    const orphanPenalty = Math.min(15, orphanAuxRows > 0 ? Math.min(15, Math.ceil(orphanAuxRows / 2) * 3) : 0);
+    const healthScore = Math.max(
+      0,
+      Math.min(100, 100 - conflictPenalty - expiredPenalty - duplicatePenalty - stalePenalty - orphanPenalty),
+    );
+
+    return {
+      healthScore,
+      total: stats.total,
+      active: stats.active,
+      candidate: stats.candidate,
+      shareable: stats.shareable,
+      conflicts: stats.conflicts,
+      expired: stats.expired,
+      staleCandidates,
+      duplicateCandidates,
+      orphanAuxRows,
+    };
+  }
+
+  /**
+   * Idempotent Local L6 Self-Curator (works 100% offline):
+   *  1. Auto-retracts stale unreviewed `inference` candidates older than `maxAgeDays` (default 30d).
+   *  2. Auto-retracts strict near-duplicate pending `inference` candidates (capped at 50/run).
+   *  3. Cleans dead/orphaned rows in `knowledge_embeddings`, `knowledge_usage`,
+   *     `knowledge_review_extensions`, and `knowledge_fts` (syncing in-memory vector cache).
+   * NEVER deletes `knowledge_records` or `knowledge_events`, NEVER touches `active` records,
+   * and NEVER auto-resolves active contradictions.
+   */
+  runLocalCurator(opts: { maxAgeDays?: number; actor?: string } = {}): LocalCuratorResult {
+    const maxAgeDays =
+      typeof opts.maxAgeDays === 'number' && Number.isFinite(opts.maxAgeDays)
+        ? Math.max(1, Math.min(365, Math.trunc(opts.maxAgeDays)))
+        : 30;
+    const actor = requiredText(opts.actor || 'system-curator', 'actor', 120);
+    const healthBefore = this.getLocalGraphHealth(maxAgeDays);
+
+    const pruneRes = this.pruneStaleCandidates(maxAgeDays, actor);
+    const stalePruned = pruneRes.pruned;
+
+    const dupIds = this.findDuplicateInferenceCandidateIds().slice(0, 50);
+    let duplicatesRetracted = 0;
+    if (dupIds.length > 0) {
+      this.db.transaction(() => {
+        for (const id of dupIds) {
+          try {
+            this.retract(id, actor, 'Auto-deduplicated near-identical candidate (L6 local curator)');
+            duplicatesRetracted += 1;
+          } catch {
+            // Skip individual failures safely.
+          }
+        }
+      });
+    }
+
+    let orphanAuxCleaned = 0;
+    this.db.transaction(() => {
+      const deadEmbeddingRows = this.db.all<{ record_id: string }>(
+        `SELECT DISTINCT record_id FROM knowledge_embeddings
+         WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
+      );
+      for (const row of deadEmbeddingRows) {
+        this.semanticIndex.deleteRecord(row.record_id);
+      }
+      orphanAuxCleaned += deadEmbeddingRows.length;
+
+      const auxTables = ['knowledge_usage', 'knowledge_review_extensions', 'knowledge_fts'];
+      for (const tbl of auxTables) {
+        try {
+          const before = this.db.get<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM ${tbl}
+             WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
+          );
+          const count = Number(before?.cnt ?? 0);
+          if (count > 0) {
+            this.db.run(
+              `DELETE FROM ${tbl}
+               WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
+            );
+            orphanAuxCleaned += count;
+          }
+        } catch {
+          // Optional auxiliary table absent — ignore safely.
+        }
+      }
+
+      if (stalePruned > 0 || duplicatesRetracted > 0 || orphanAuxCleaned > 0) {
+        this.insertEvent('curated', {
+          actor,
+          recordId: null,
+          workspaceId: null,
+          detail: { stalePruned, duplicatesRetracted, orphanAuxCleaned },
+        });
+      }
+    });
+
+    const healthAfter = this.getLocalGraphHealth(maxAgeDays);
+    return {
+      ok: true,
+      stalePruned,
+      duplicatesRetracted,
+      orphanAuxCleaned,
+      healthBefore,
+      healthAfter,
     };
   }
 

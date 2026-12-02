@@ -43,10 +43,16 @@ import type {
 } from '../../shared/graph-types';
 import { buildUniverseSeed, parseNodeDetail, type UniverseNodeDetail } from '../../shared/universe-adapter';
 import {
+  parseCloudCurateResult,
+  parseCloudGraphHealth,
+  parseProcedureListPayload,
   parseSessionMemoryNode,
   parseUnifiedRecallPayload,
   sanitizeSessionPayload,
   type CaptureSessionResult,
+  type CloudCurateResult,
+  type CloudHealthResult,
+  type ProcedureListResult,
   type SessionMemoryNodeView,
   type SessionMemoryWriteInput,
   type UnifiedRecallResult,
@@ -445,6 +451,166 @@ export class GraphClient {
     } catch (err) {
       this.logFailure('memory.deleteSession', undefined, shortError(err));
       return { ok: false, error: 'network error' };
+    }
+  }
+
+  /**
+   * POST /api/aibase/procedures/procedure/:id/run — close the L5 procedural feedback loop
+   * by reporting whether an injected procedure succeeded or failed on a substantive turn.
+   * Strict `proc--` prefix validation before any network call; fail-closed & best-effort.
+   */
+  async recordProcedureRun(
+    procedureId: string,
+    outcome: 'success' | 'failure',
+  ): Promise<{ ok: boolean; error?: string }> {
+    const id = typeof procedureId === 'string' ? procedureId.trim() : '';
+    if (!id.startsWith('proc--') || id.length > 128 || /[\s/\\?#]/.test(id)) {
+      return { ok: false, error: 'Invalid procedure id' };
+    }
+    if (outcome !== 'success' && outcome !== 'failure') {
+      return { ok: false, error: 'Invalid outcome' };
+    }
+
+    const token = await this.auth.getAccessToken();
+    if (token == null) return { ok: false, error: 'unauthorized' };
+
+    try {
+      const res = await fetch(
+        `${IZZI_API_BASE}/api/aibase/procedures/procedure/${encodeURIComponent(id)}/run`,
+        {
+          method: 'POST',
+          headers: this.authHeaders(token),
+          body: JSON.stringify({ outcome }),
+          signal: AbortSignal.timeout(5_000),
+        },
+      );
+      if (res.status === 401) return { ok: false, error: 'unauthorized' };
+      if (!res.ok) {
+        const message = await this.readBackendError(res);
+        this.logFailure('procedures.recordRun', res.status);
+        return { ok: false, error: message };
+      }
+      return { ok: true };
+    } catch (err) {
+      this.logFailure('procedures.recordRun', undefined, shortError(err));
+      return { ok: false, error: 'network error' };
+    }
+  }
+
+  /** GET /api/aibase/procedures/list — owner-scoped L5 learned procedures list. */
+  async listProcedures(limit?: number): Promise<ProcedureListResult> {
+    const token = await this.auth.getAccessToken();
+    if (token == null) return { status: 'unauthorized', procedures: [] };
+
+    const lim =
+      typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+        ? Math.min(Math.trunc(limit), 100)
+        : 40;
+    try {
+      const res = await fetch(`${IZZI_API_BASE}/api/aibase/procedures/list?limit=${lim}`, {
+        headers: this.authHeaders(token),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 401) return { status: 'unauthorized', procedures: [] };
+      if (!res.ok) {
+        this.logFailure('procedures.list', res.status);
+        return { status: 'error', procedures: [], error: await this.readBackendError(res) };
+      }
+      return parseProcedureListPayload(await res.json());
+    } catch (err) {
+      this.logFailure('procedures.list', undefined, shortError(err));
+      return { status: 'error', procedures: [], error: 'network error' };
+    }
+  }
+
+  /** DELETE /api/aibase/procedures/procedure/:id — owner-scoped delete of one L5 procedure. */
+  async deleteProcedure(procedureId: string): Promise<{ ok: boolean; error?: string }> {
+    const id = typeof procedureId === 'string' ? procedureId.trim() : '';
+    if (!id.startsWith('proc--') || id.length > 128 || /[\s/\\?#]/.test(id)) {
+      return { ok: false, error: 'Invalid procedure id' };
+    }
+
+    const token = await this.auth.getAccessToken();
+    if (token == null) return { ok: false, error: 'unauthorized' };
+
+    try {
+      const res = await fetch(
+        `${IZZI_API_BASE}/api/aibase/procedures/procedure/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+          headers: this.authHeaders(token),
+          signal: AbortSignal.timeout(8_000),
+        },
+      );
+      if (res.status === 401) return { ok: false, error: 'unauthorized' };
+      if (!res.ok) {
+        const message = await this.readBackendError(res);
+        this.logFailure('procedures.delete', res.status);
+        return { ok: false, error: message };
+      }
+      return { ok: true };
+    } catch (err) {
+      this.logFailure('procedures.delete', undefined, shortError(err));
+      return { ok: false, error: 'network error' };
+    }
+  }
+
+  /** GET /api/aibase/memory/health — L6 read-only Cloud MyGraph health audit. */
+  async getMemoryHealth(): Promise<CloudHealthResult> {
+    const token = await this.auth.getAccessToken();
+    if (token == null) return { status: 'unauthorized' };
+
+    try {
+      const res = await fetch(`${IZZI_API_BASE}/api/aibase/memory/health`, {
+        headers: this.authHeaders(token),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 401) return { status: 'unauthorized' };
+      if (!res.ok) {
+        this.logFailure('memory.health', res.status);
+        return { status: 'error', error: await this.readBackendError(res) };
+      }
+      const data = await res.json();
+      const status = ownValue(data, 'status');
+      if (status === 'disabled') return { status: 'disabled' };
+      const health = parseCloudGraphHealth(ownValue(data, 'health'));
+      if (!health) return { status: 'error', error: 'Invalid health payload' };
+      return { status: 'ok', health };
+    } catch (err) {
+      this.logFailure('memory.health', undefined, shortError(err));
+      return { status: 'error', error: 'network error' };
+    }
+  }
+
+  /** POST /api/aibase/memory/curate — L6 on-demand non-destructive Cloud curation. */
+  async curateMemory(): Promise<CloudCurateResult> {
+    const empty = (status: CloudCurateResult['status'], error?: string): CloudCurateResult => ({
+      status,
+      duplicateInsightsSuperseded: 0,
+      duplicateProceduresSuperseded: 0,
+      danglingProceduresClosed: 0,
+      ...(error ? { error } : {}),
+    });
+
+    const token = await this.auth.getAccessToken();
+    if (token == null) return empty('unauthorized', 'unauthorized');
+
+    try {
+      const res = await fetch(`${IZZI_API_BASE}/api/aibase/memory/curate`, {
+        method: 'POST',
+        headers: this.authHeaders(token),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (res.status === 401) return empty('unauthorized', 'unauthorized');
+      if (res.status === 429) return empty('rate_limited', 'Quá nhiều yêu cầu tối ưu liên tiếp, thử lại sau ít phút.');
+      if (!res.ok) {
+        this.logFailure('memory.curate', res.status);
+        return empty('error', await this.readBackendError(res));
+      }
+      return parseCloudCurateResult(await res.json());
+    } catch (err) {
+      this.logFailure('memory.curate', undefined, shortError(err));
+      return empty('error', 'network error');
     }
   }
 

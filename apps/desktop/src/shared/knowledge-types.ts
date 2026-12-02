@@ -156,3 +156,26 @@ export interface NeuralEmbeddingSyncResult {
   circuitOpen?: boolean;
   error?: string;
 }
+
+export interface LocalKnowledgeHealthSummary {
+  healthScore: number; // 0..100 deterministic local graph health
+  total: number;
+  active: number;
+  candidate: number;
+  shareable: number;
+  conflicts: number;
+  expired: number;
+  staleCandidates: number;
+  duplicateCandidates: number;
+  orphanAuxRows: number;
+}
+
+export interface LocalCuratorResult {
+  ok: boolean;
+  stalePruned: number;
+  duplicatesRetracted: number;
+  orphanAuxCleaned: number;
+  healthBefore?: LocalKnowledgeHealthSummary;
+  healthAfter?: LocalKnowledgeHealthSummary;
+  error?: string;
+}

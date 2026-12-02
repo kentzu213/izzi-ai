@@ -63,6 +63,33 @@ export function registerGraphIpc(client: GraphClient): void {
       ? client.deleteMemorySession(nodeId)
       : { ok: false, error: 'untrusted-sender' },
   );
+  // L5–L6 Cloud health audit, non-destructive curation, and learned procedure management.
+  ipcMain.handle('memory:cloudHealth', (e) =>
+    isTrustedRendererSender(e)
+      ? client.getMemoryHealth()
+      : { status: 'unauthorized' as const, error: 'untrusted-sender' },
+  );
+  ipcMain.handle('memory:curateCloud', (e) =>
+    isTrustedRendererSender(e)
+      ? client.curateMemory()
+      : {
+          status: 'unauthorized' as const,
+          duplicateInsightsSuperseded: 0,
+          duplicateProceduresSuperseded: 0,
+          danglingProceduresClosed: 0,
+          error: 'untrusted-sender',
+        },
+  );
+  ipcMain.handle('memory:listProcedures', (e, limit?: number) =>
+    isTrustedRendererSender(e)
+      ? client.listProcedures(limit)
+      : { status: 'unauthorized' as const, procedures: [], error: 'untrusted-sender' },
+  );
+  ipcMain.handle('memory:deleteProcedure', (e, procedureId: string) =>
+    isTrustedRendererSender(e)
+      ? client.deleteProcedure(procedureId)
+      : { ok: false, error: 'untrusted-sender' },
+  );
 }
 
 /**

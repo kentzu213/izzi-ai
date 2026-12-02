@@ -104,6 +104,12 @@ function dedupeKey(text: string): string {
  *  3. Cloud L5 Learned Procedures
  *  4. Recent Cloud Episodic Sessions (only if budget permits)
  */
+export interface HybridBriefingResult {
+  briefing: string;
+  /** IDs of current L5 procedures whose summary actually rendered inside `maxChars`. */
+  injectedProcedureIds: string[];
+}
+
 export function assembleHybridAgentBriefing(input: {
   localRecords?: readonly KnowledgeRecord[];
   /** Optional high-confidence local-only provisional candidates (never shareable, clearly labeled). */
@@ -118,6 +124,23 @@ export function assembleHybridAgentBriefing(input: {
   maxChars?: number;
   nonce?: string;
 }): string {
+  return assembleHybridAgentBriefingWithMeta(input).briefing;
+}
+
+export function assembleHybridAgentBriefingWithMeta(input: {
+  localRecords?: readonly KnowledgeRecord[];
+  /** Optional high-confidence local-only provisional candidates (never shareable, clearly labeled). */
+  provisionalRecords?: readonly KnowledgeRecord[];
+  cloudRecall?: UnifiedRecallResult | null;
+  /** Optional offline MyGraph FTS5 hits (unified local graph pool). */
+  graphHints?: ReadonlyArray<{ id: string; title: string; snippet: string }>;
+  /** Optional pinned/recent `agent_memories` entries. */
+  pinnedMemories?: ReadonlyArray<{ id: string; kind: string; content: string }>;
+  /** When true, adds a concise 1-line hint for pull-based memory_search/timeline/get tools. */
+  hasMemoryTools?: boolean;
+  maxChars?: number;
+  nonce?: string;
+}): HybridBriefingResult {
   const maxChars = Math.max(400, Math.min(input.maxChars ?? 3200, 8000));
   const localEligible = (input.localRecords ?? []).filter(isEligibleActiveRecord);
   const provisionalEligible = (input.provisionalRecords ?? []).filter(
@@ -142,7 +165,7 @@ export function assembleHybridAgentBriefing(input: {
     graphHints.length === 0 &&
     pinnedMemories.length === 0
   ) {
-    return '';
+    return { briefing: '', injectedProcedureIds: [] };
   }
 
   const nonce = input.nonce || randomBytes(6).toString('hex');
@@ -164,23 +187,28 @@ export function assembleHybridAgentBriefing(input: {
    * Append a section only if at least one of its items fits. The header, every
    * item, the trailing blank line and the end fence are all charged against
    * `maxChars`, so the output never exceeds the budget or leaves an orphan header.
+   * Returns the accepted indices (in input order) so callers can track rendered IDs.
    */
-  const pushSection = (header: string, items: readonly string[]): void => {
+  const pushSection = (header: string, items: readonly string[]): number[] => {
     // Each joined line costs its length + 1 newline; reserve the blank line + end fence.
     let projected = lines.join('\n').length + 1 + header.length + 1 + 1 + endFence.length;
     const accepted: string[] = [];
+    const acceptedIndices: number[] = [];
     const acceptedKeys = new Set<string>();
-    for (const item of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
       const key = dedupeKey(item);
       if (!key || seen.has(key) || acceptedKeys.has(key)) continue;
       if (projected + 1 + item.length > maxChars) continue;
       projected += 1 + item.length;
       accepted.push(item);
+      acceptedIndices.push(idx);
       acceptedKeys.add(key);
     }
-    if (accepted.length === 0) return;
+    if (accepted.length === 0) return [];
     for (const key of acceptedKeys) seen.add(key);
     lines.push(header, ...accepted, '');
+    return acceptedIndices;
   };
 
   pushSection(
@@ -200,18 +228,22 @@ export function assembleHybridAgentBriefing(input: {
     }),
   );
 
-  pushSection(
+  const procedureEntries = procedures.slice(0, 3).flatMap((proc) => {
+    const intent = sanitizeRecalledLine(proc.intent, 120);
+    const steps = proc.steps
+      .slice(0, 4)
+      .map((s) => sanitizeRecalledLine(s, 70))
+      .filter(Boolean)
+      .join(' -> ');
+    return intent ? [{ id: proc.id, line: `- ${intent}${steps ? `: ${steps}` : ''}` }] : [];
+  });
+  const acceptedProcIndices = pushSection(
     '### Quy trình đã học (L5)',
-    procedures.slice(0, 3).flatMap((proc) => {
-      const intent = sanitizeRecalledLine(proc.intent, 120);
-      const steps = proc.steps
-        .slice(0, 4)
-        .map((s) => sanitizeRecalledLine(s, 70))
-        .filter(Boolean)
-        .join(' -> ');
-      return intent ? [`- ${intent}${steps ? `: ${steps}` : ''}`] : [];
-    }),
+    procedureEntries.map((entry) => entry.line),
   );
+  const injectedProcedureIds = acceptedProcIndices
+    .map((idx) => procedureEntries[idx]?.id)
+    .filter((id): id is string => typeof id === 'string' && id.startsWith('proc--'));
 
   pushSection(
     '### Phiên gần đây',
@@ -247,9 +279,9 @@ export function assembleHybridAgentBriefing(input: {
     }),
   );
 
-  if (seen.size === 0) return '';
+  if (seen.size === 0) return { briefing: '', injectedProcedureIds: [] };
   lines.push(endFence);
-  return lines.join('\n').trim();
+  return { briefing: lines.join('\n').trim(), injectedProcedureIds };
 }
 
 /**

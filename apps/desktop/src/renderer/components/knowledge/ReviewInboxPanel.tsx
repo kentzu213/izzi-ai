@@ -19,12 +19,17 @@ import type {
   KnowledgeKind,
   KnowledgeRecord,
   KnowledgeStats,
+  LocalKnowledgeHealthSummary,
   NeuralEmbeddingStatus,
 } from '../../../shared/knowledge-types';
-import { foldRecallText } from '../../../shared/memory-loop-types';
+import {
+  foldRecallText,
+  type CloudHealthResult,
+  type ProcedureNodeView,
+} from '../../../shared/memory-loop-types';
 import type { VaultSearchHit, VaultSyncStatus } from '../../../shared/vault-sync-types';
 
-type TabKey = 'inbox' | 'active' | 'search' | 'capture';
+type TabKey = 'inbox' | 'active' | 'l56' | 'search' | 'capture';
 
 function slugifyTopicInput(raw: string): string {
   const folded = foldRecallText(raw)
@@ -59,6 +64,7 @@ export function ReviewInboxPanel({
 }: ReviewInboxPanelProps): React.ReactElement | null {
   const knowledgeApi = window.electronAPI?.knowledge;
   const vaultApi = window.electronAPI?.vault;
+  const memoryApi = window.electronAPI?.memory;
 
   const [uncontrolledOpen, setUncontrolledOpen] = useState(embedded);
   const open = embedded ? true : (controlledOpen ?? uncontrolledOpen);
@@ -80,6 +86,10 @@ export function ReviewInboxPanel({
   const [embeddingStatus, setEmbeddingStatus] = useState<NeuralEmbeddingStatus | null>(null);
   const [candidates, setCandidates] = useState<KnowledgeRecord[]>([]);
   const [activeRecords, setActiveRecords] = useState<KnowledgeRecord[]>([]);
+  const [localHealth, setLocalHealth] = useState<LocalKnowledgeHealthSummary | null>(null);
+  const [cloudHealth, setCloudHealth] = useState<CloudHealthResult | null>(null);
+  const [procedures, setProcedures] = useState<ProcedureNodeView[]>([]);
+  const [proceduresStatus, setProceduresStatus] = useState<string | null>(null);
 
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<VaultSearchHit[]>([]);
@@ -129,6 +139,30 @@ export function ReviewInboxPanel({
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [refresh]);
+
+  const refreshL56 = useCallback(async () => {
+    try {
+      const [lh, ch, pr] = await Promise.all([
+        knowledgeApi?.localHealth ? knowledgeApi.localHealth() : Promise.resolve(null),
+        memoryApi?.cloudHealth ? memoryApi.cloudHealth() : Promise.resolve(null),
+        memoryApi?.listProcedures ? memoryApi.listProcedures(40) : Promise.resolve(null),
+      ]);
+      if (lh) setLocalHealth(lh);
+      if (ch) setCloudHealth(ch);
+      if (pr) {
+        setProceduresStatus(pr.status);
+        setProcedures(Array.isArray(pr.procedures) ? pr.procedures.filter((p) => p.validTo === null) : []);
+      }
+    } catch {
+      // best-effort L5–L6 UI refresh
+    }
+  }, [knowledgeApi, memoryApi]);
+
+  useEffect(() => {
+    if (open && tab === 'l56') {
+      void refreshL56();
+    }
+  }, [open, tab, refreshL56]);
 
   useEffect(() => {
     if (!open || tab !== 'search' || !vaultApi?.search) return;
@@ -423,6 +457,76 @@ export function ReviewInboxPanel({
     }
   }
 
+  async function handleRunLocalCurator() {
+    if (!knowledgeApi?.runLocalCurator) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await knowledgeApi.runLocalCurator({ maxAgeDays: 30 });
+      if (res.ok) {
+        const total = res.stalePruned + res.duplicatesRetracted + res.orphanAuxCleaned;
+        setNotice({
+          text:
+            total > 0
+              ? `L6 Local Curator: dọn ${res.stalePruned} mục cũ, gộp ${res.duplicatesRetracted} mục trùng, làm sạch ${res.orphanAuxCleaned} chỉ mục dư (${res.healthBefore?.healthScore ?? '-'} → ${res.healthAfter?.healthScore ?? '-'}/100).`
+              : `Đồ thị tri thức Local đã sạch (${res.healthAfter?.healthScore ?? 100}/100).`,
+        });
+        await Promise.all([refresh(), refreshL56()]);
+      } else {
+        setNotice({ text: res.error || 'Không thể chạy L6 Local Curator.', warn: true });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunCloudCurator() {
+    if (!memoryApi?.curateCloud) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await memoryApi.curateCloud();
+      if (res.status === 'curated') {
+        setNotice({
+          text: `L6 Cloud Curator: đóng ${res.duplicateInsightsSuperseded} bài học trùng, ${res.duplicateProceduresSuperseded} quy trình trùng, ${res.danglingProceduresClosed} bản treo (${res.healthBefore?.healthScore ?? '-'} → ${res.healthAfter?.healthScore ?? '-'}/100).`,
+        });
+        await refreshL56();
+      } else if (res.status === 'clean') {
+        setNotice({
+          text: `Đồ thị Cloud MyGraph đã sạch (${res.healthAfter?.healthScore ?? 100}/100).`,
+        });
+        await refreshL56();
+      } else if (res.status === 'disabled') {
+        setNotice({ text: 'Tính năng L6 Cloud Curator hiện đang tắt trên máy chủ.', warn: true });
+      } else if (res.status === 'unauthorized') {
+        setNotice({ text: 'Hãy đăng nhập tài khoản Izzi để tối ưu Cloud MyGraph.', warn: true });
+      } else {
+        setNotice({ text: res.error || 'Không thể tối ưu Cloud MyGraph lúc này.', warn: true });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteProcedure(proc: ProcedureNodeView) {
+    if (!memoryApi?.deleteProcedure) return;
+    const confirmed = window.confirm(`Xóa quy trình L5 "${proc.intent}" khỏi MyGraph?`);
+    if (!confirmed) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await memoryApi.deleteProcedure(proc.id);
+      if (res.ok) {
+        setNotice({ text: 'Đã xóa quy trình L5 khỏi MyGraph.' });
+        await refreshL56();
+      } else {
+        setNotice({ text: res.error || 'Không xóa được quy trình L5.', warn: true });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!open && !embedded) {
     if (hideLauncher) return null;
     return (
@@ -523,6 +627,15 @@ export function ReviewInboxPanel({
           onClick={() => setTab('active')}
         >
           Đã duyệt ({stats?.active ?? activeRecords.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'l56'}
+          className={`ri-tab ${tab === 'l56' ? 'is-active' : ''}`}
+          onClick={() => setTab('l56')}
+        >
+          L5–L6
         </button>
         <button
           type="button"
@@ -674,6 +787,131 @@ export function ReviewInboxPanel({
               </article>
             ))
           )}
+        </div>
+      )}
+
+      {tab === 'l56' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <article className="ri-card">
+            <div className="ri-card__meta">
+              <span>L6 Local Self-Curator</span>
+              <span>Offline SQLite</span>
+              {localHealth && (
+                <span style={{ color: localHealth.healthScore >= 85 ? '#34d399' : '#f59e0b' }}>
+                  Sức khỏe: {localHealth.healthScore}/100
+                </span>
+              )}
+            </div>
+            <h3 className="ri-card__title">Đồ thị tri thức cục bộ (Local Vault)</h3>
+            {localHealth ? (
+              <p className="ri-card__body">
+                {localHealth.active} đã duyệt · {localHealth.candidate} chờ duyệt · {localHealth.staleCandidates} cũ (&gt;30 ngày) ·{' '}
+                {localHealth.duplicateCandidates} đề xuất trùng · {localHealth.orphanAuxRows} chỉ mục dư ·{' '}
+                {localHealth.conflicts} xung đột · {localHealth.expired} hết hạn.
+              </p>
+            ) : (
+              <p className="ri-card__body">Đang kiểm tra sức khỏe đồ thị Local…</p>
+            )}
+            <div className="ri-card__actions">
+              {knowledgeApi?.runLocalCurator && (
+                <button
+                  type="button"
+                  className="ri-btn ri-btn--accent"
+                  disabled={busy}
+                  onClick={() => void handleRunLocalCurator()}
+                >
+                  Tự dọn &amp; tối ưu Local (L6)
+                </button>
+              )}
+            </div>
+          </article>
+
+          <article className="ri-card">
+            <div className="ri-card__meta">
+              <span>L6 Cloud MyGraph Curator</span>
+              {cloudHealth?.status === 'ok' && cloudHealth.health && (
+                <span style={{ color: cloudHealth.health.healthScore >= 85 ? '#34d399' : '#f59e0b' }}>
+                  Sức khỏe: {cloudHealth.health.healthScore}/100
+                </span>
+              )}
+            </div>
+            <h3 className="ri-card__title">Đồ thị MyGraph Cloud (L4–L6)</h3>
+            {cloudHealth?.status === 'ok' && cloudHealth.health ? (
+              <p className="ri-card__body">
+                {cloudHealth.health.counts.sessionsCurrent} phiên · {cloudHealth.health.counts.insightsCurrent} bài học L4 ·{' '}
+                {cloudHealth.health.counts.proceduresCurrent} quy trình L5 · {cloudHealth.health.counts.duplicateCount} trùng ·{' '}
+                {cloudHealth.health.counts.contradictionCount} mâu thuẫn · {cloudHealth.health.counts.failingProcedureCount} quy trình yếu.
+              </p>
+            ) : cloudHealth?.status === 'unauthorized' ? (
+              <p className="ri-card__body">Đăng nhập tài khoản Izzi để xem sức khỏe &amp; tối ưu Cloud MyGraph.</p>
+            ) : cloudHealth?.status === 'disabled' ? (
+              <p className="ri-card__body">Vòng lặp bộ nhớ Cloud hiện đang tắt trên máy chủ.</p>
+            ) : (
+              <p className="ri-card__body">Chưa kết nối được Cloud MyGraph (Local vẫn hoạt động 100% offline).</p>
+            )}
+            <div className="ri-card__actions">
+              {memoryApi?.curateCloud && cloudHealth?.status === 'ok' && (
+                <button
+                  type="button"
+                  className="ri-btn ri-btn--primary"
+                  disabled={busy}
+                  onClick={() => void handleRunCloudCurator()}
+                >
+                  Tối ưu Cloud (L6)
+                </button>
+              )}
+              <button type="button" className="ri-btn" disabled={busy} onClick={() => void refreshL56()}>
+                Làm mới
+              </button>
+            </div>
+          </article>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <h3 className="ri-card__title" style={{ marginTop: 2 }}>
+              Quy trình đã học (L5 · {procedures.length})
+            </h3>
+            {proceduresStatus === 'unauthorized' ? (
+              <div className="ri-empty">Đăng nhập tài khoản Izzi để xem các quy trình L5 đã học.</div>
+            ) : procedures.length === 0 ? (
+              <div className="ri-empty">
+                Chưa có quy trình L5 nào. Khi Agent hoàn thành lặp lại cùng một quy trình (&gt;= 2 phiên thành công), hệ thống sẽ tự đúc kết và cập nhật độ tin cậy sau mỗi lượt chạy.
+              </div>
+            ) : (
+              procedures.map((proc) => {
+                const runs = proc.stats?.runCount ?? 0;
+                const okRuns = proc.stats?.successCount ?? 0;
+                const rate = runs > 0 ? Math.round((okRuns / runs) * 100) : null;
+                const failing = runs >= 3 && okRuns / runs < 0.5;
+                return (
+                  <article key={proc.id} className="ri-card">
+                    <div className="ri-card__meta">
+                      <span>L5 Procedure</span>
+                      {proc.featureSpec && <span>spec: {proc.featureSpec}</span>}
+                      <span style={{ color: failing ? '#f87171' : runs > 0 ? '#34d399' : '#94a3b8' }}>
+                        {runs > 0 ? `Tin cậy: ${okRuns}/${runs} (${rate}%)` : 'Chưa chạy'}
+                      </span>
+                    </div>
+                    <h4 className="ri-card__title">{proc.intent}</h4>
+                    {proc.steps.length > 0 && (
+                      <p className="ri-card__body">{proc.steps.slice(0, 4).join(' → ')}</p>
+                    )}
+                    <div className="ri-card__actions">
+                      {memoryApi?.deleteProcedure && (
+                        <button
+                          type="button"
+                          className="ri-btn ri-btn--danger"
+                          disabled={busy}
+                          onClick={() => void handleDeleteProcedure(proc)}
+                        >
+                          Xóa
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
         </div>
       )}
 
