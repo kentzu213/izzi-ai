@@ -13,13 +13,10 @@ import {
 import type {
   CustomerCapability,
   CustomerCapabilityKnowledge,
+  CustomerKnowledgeSkillLicense,
 } from '../../shared/customer-marketing-types';
 
 const REGISTRY_FILE = 'registry.json';
-const EXPECTED_REPOSITORY = 'https://github.com/coreyhaines31/marketingskills';
-const EXPECTED_REVISION = '692b76118c6b379f89c0fba987a228a40f58b418';
-const EXPECTED_REGISTRY_SHA256 = 'add5f2009e82e908b05056ff77504ec3356f2421df015cb4ae29feb79ff472c9';
-const EXPECTED_LICENSE_SHA256 = 'b70d71e24e40fce5da8f4b6f9cd862096a048e433db7f3c8cac5e348e6d34591';
 const MAX_REGISTRY_BYTES = 64 * 1024;
 const MAX_LICENSE_BYTES = 64 * 1024;
 const MAX_SKILL_BYTES = 128 * 1024;
@@ -31,7 +28,45 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const REVISION_PATTERN = /^[a-f0-9]{40}$/;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
+interface TrustedKnowledgePack {
+  directory: string;
+  repository: string;
+  revision: string;
+  registrySha256: string;
+  license: CustomerKnowledgeSkillLicense;
+  licenseSha256: string;
+  licenseTextPrefix: string;
+}
+
+// Each vendored pack is pinned as a whole: its registry bytes select the pack,
+// and every skill pin below names the one pack it may come from.
+const MARKETING_SKILLS_PACK: TrustedKnowledgePack = {
+  directory: 'customer-marketing-skills',
+  repository: 'https://github.com/coreyhaines31/marketingskills',
+  revision: '692b76118c6b379f89c0fba987a228a40f58b418',
+  registrySha256: 'add5f2009e82e908b05056ff77504ec3356f2421df015cb4ae29feb79ff472c9',
+  license: 'MIT',
+  licenseSha256: 'b70d71e24e40fce5da8f4b6f9cd862096a048e433db7f3c8cac5e348e6d34591',
+  licenseTextPrefix: 'MIT License\n',
+};
+
+const SOCRATES_PACK: TrustedKnowledgePack = {
+  directory: 'socrates-knowledge-pack',
+  repository: 'AgentPacks/socrates (local package)',
+  revision: '1b49735169dafc9569857130fdd1185b0bc7e832',
+  registrySha256: 'd005f4dd9bec70c50210246dc498cc7260e216c9b6e7cd7c4feaee96cbdd9b9f',
+  license: 'Proprietary (izzi)',
+  licenseSha256: '30e842db0ef3d8d9aba3abf304a4e6b15a092417881b99565699a64804a7b019',
+  licenseTextPrefix: 'Proprietary (izzi).',
+};
+
+const TRUSTED_KNOWLEDGE_PACKS: readonly TrustedKnowledgePack[] = [
+  MARKETING_SKILLS_PACK,
+  SOCRATES_PACK,
+];
+
 interface TrustedSkillPin {
+  pack: TrustedKnowledgePack;
   version: string;
   capabilityId: string;
   fileSha256: string;
@@ -40,34 +75,47 @@ interface TrustedSkillPin {
 
 const TRUSTED_SKILL_PINS: ReadonlyMap<string, TrustedSkillPin> = new Map([
   ['video', {
+    pack: MARKETING_SKILLS_PACK,
     version: '2.0.1',
     capabilityId: 'video-studio',
     fileSha256: '322ff36c8a0fdf7ffeb482fcf2190857c81e21514d99bce7b6c56d654edeb1ae',
     bodySha256: 'f8cc286de9dc737e9d1f42cb011ae00213b4c1ff71e63bdb2a8623d88942197b',
   }],
   ['ai-seo', {
+    pack: MARKETING_SKILLS_PACK,
     version: '2.0.1',
     capabilityId: 'seo-workspace',
     fileSha256: 'a757abe9e8863ee7f4288041982cd30f4efa0b6efade2b8cd0fbd915dff2d928',
     bodySha256: 'ef998ccb96b7175656de9f3b8d08e581c875683c0c6d80e82248139ce1889a27',
   }],
   ['social', {
+    pack: MARKETING_SKILLS_PACK,
     version: '2.0.0',
     capabilityId: 'social-workflows',
     fileSha256: '7a7a43a82cde2c0819b5e2530953b0bb6da1ddc20a74281afede587a7ba92461',
     bodySha256: '39dfbc7073ab5818104de55d2e24f2a09318ac262e4acb605c14de058d403180',
   }],
   ['content-strategy', {
+    pack: MARKETING_SKILLS_PACK,
     version: '2.0.0',
     capabilityId: 'content-studio',
     fileSha256: '0611532b2a0dce8d0d5b783c99bba10d13a6d5fd7eecd829974012f74ea33258',
     bodySha256: 'fbfb5e56a732983339ca2413bad77371f66117649aff11ef8e096b999efcf27e',
   }],
   ['marketing-ideas', {
+    pack: MARKETING_SKILLS_PACK,
     version: '2.0.0',
     capabilityId: 'strategy-planning',
     fileSha256: 'f197b9f091c04ed0e20a41e443a8610848af543e5facdd17fa36d6953fa719a9',
     bodySha256: 'bd5ff39ecc45e433a8c85aef2ac4b62081ae0bc8dcc992c23e35dced1b9fb739',
+  }],
+  // Operator-only deep review method; gated by the server catalog's `deep-review` capability.
+  ['socratic-deep-inquiry', {
+    pack: SOCRATES_PACK,
+    version: '1.0.0',
+    capabilityId: 'deep-review',
+    fileSha256: '5404b7ee185ef1dc1b11c158a3ef306edec3fd775cb396461379f88f7c7fc9a8',
+    bodySha256: 'd9a45d36bad83f8326abf0a745bc33d08fcc1a84801c8f1cf807197331771a84',
   }],
 ]);
 
@@ -103,7 +151,7 @@ interface SkillRegistry {
   source: {
     repository: string;
     revision: string;
-    license: 'MIT';
+    license: CustomerKnowledgeSkillLicense;
     licenseFile: 'LICENSE';
     licenseSha256: string;
   };
@@ -115,7 +163,7 @@ export interface CustomerMarketingKnowledgeSkill {
   version: string;
   capabilityId: string;
   description: string;
-  license: 'MIT';
+  license: CustomerKnowledgeSkillLicense;
   sourceRepository: string;
   sourceRevision: string;
   sha256: string;
@@ -124,14 +172,21 @@ export interface CustomerMarketingKnowledgeSkill {
   body: string;
 }
 
-export function resolveCustomerMarketingKnowledgeSkillsRoot(input: {
+interface KnowledgeRootInput {
   isPackaged: boolean;
   appPath: string;
   resourcesPath: string;
-}): string {
+}
+
+function resolveKnowledgePackRoot(input: KnowledgeRootInput, directory: string): string {
   return input.isPackaged
-    ? join(input.resourcesPath, 'customer-marketing-skills')
-    : join(input.appPath, 'resources', 'customer-marketing-skills');
+    ? join(input.resourcesPath, directory)
+    : join(input.appPath, 'resources', directory);
+}
+
+/** Fixed developer or packaged roots of every trusted pack, in selection order. */
+export function resolveCustomerMarketingKnowledgePackRoots(input: KnowledgeRootInput): string[] {
+  return TRUSTED_KNOWLEDGE_PACKS.map((pack) => resolveKnowledgePackRoot(input, pack.directory));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,17 +251,17 @@ function readBoundedFile(
   }
 }
 
-function parseRegistry(value: unknown): SkillRegistry | null {
+function parseRegistry(value: unknown, pack: TrustedKnowledgePack): SkillRegistry | null {
   if (!isRecord(value) || !hasExactKeys(value, REGISTRY_KEYS)) return null;
   if (value.schemaVersion !== 1 || !isRecord(value.source)) return null;
   if (!hasExactKeys(value.source, SOURCE_KEYS)) return null;
   const source = value.source;
   if (
-    source.repository !== EXPECTED_REPOSITORY
-    || source.revision !== EXPECTED_REVISION
+    source.repository !== pack.repository
+    || source.revision !== pack.revision
     || typeof source.revision !== 'string'
     || !REVISION_PATTERN.test(source.revision)
-    || source.license !== 'MIT'
+    || source.license !== pack.license
     || source.licenseFile !== 'LICENSE'
     || typeof source.licenseSha256 !== 'string'
     || !SHA256_PATTERN.test(source.licenseSha256)
@@ -223,7 +278,7 @@ function parseRegistry(value: unknown): SkillRegistry | null {
     if (
       !isTrimmedText(raw.id, 64)
       || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(raw.id)
-      || !TRUSTED_SKILL_PINS.has(raw.id)
+      || TRUSTED_SKILL_PINS.get(raw.id)?.pack !== pack
       || !isTrimmedText(raw.version, 64)
       || !SEMVER_PATTERN.test(raw.version)
       || TRUSTED_SKILL_PINS.get(raw.id)?.version !== raw.version
@@ -265,7 +320,7 @@ function parseRegistry(value: unknown): SkillRegistry | null {
     source: {
       repository: source.repository,
       revision: source.revision,
-      license: 'MIT',
+      license: pack.license,
       licenseFile: 'LICENSE',
       licenseSha256: source.licenseSha256,
     },
@@ -294,6 +349,7 @@ function parseYamlScalar(value: string): string | null {
 function parseSkillMarkdown(
   bytes: Buffer,
   expected: RegistrySkill,
+  license: CustomerKnowledgeSkillLicense,
 ): { description: string; body: string } | null {
   let text: string;
   try {
@@ -351,7 +407,7 @@ function parseSkillMarkdown(
   const body = lines.slice(closingIndex + 1).join('\n').trim();
   if (
     topLevel.get('name') !== expected.id
-    || topLevel.get('license') && topLevel.get('license') !== 'MIT'
+    || topLevel.get('license') && topLevel.get('license') !== license
     || metadata.get('version') !== expected.version
     || !description
     || !isTrimmedText(description, 1_024)
@@ -366,14 +422,17 @@ export function loadCustomerMarketingKnowledgeSkills(
   rootDirectory: string,
 ): CustomerMarketingKnowledgeSkill[] {
   const registryBytes = readBoundedFile(rootDirectory, REGISTRY_FILE, MAX_REGISTRY_BYTES);
-  if (!registryBytes || sha256(registryBytes) !== EXPECTED_REGISTRY_SHA256) return [];
+  if (!registryBytes) return [];
+  const registrySha256 = sha256(registryBytes);
+  const pack = TRUSTED_KNOWLEDGE_PACKS.find((item) => item.registrySha256 === registrySha256);
+  if (!pack) return [];
   let rawRegistry: unknown;
   try {
     rawRegistry = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(registryBytes));
   } catch {
     return [];
   }
-  const registry = parseRegistry(rawRegistry);
+  const registry = parseRegistry(rawRegistry, pack);
   if (!registry) return [];
   const licenseBytes = readBoundedFile(
     rootDirectory,
@@ -382,17 +441,17 @@ export function loadCustomerMarketingKnowledgeSkills(
   );
   if (
     !licenseBytes
-    || registry.source.licenseSha256 !== EXPECTED_LICENSE_SHA256
-    || sha256(licenseBytes) !== EXPECTED_LICENSE_SHA256
+    || registry.source.licenseSha256 !== pack.licenseSha256
+    || sha256(licenseBytes) !== pack.licenseSha256
   ) return [];
   const licenseText = new TextDecoder('utf-8').decode(licenseBytes);
-  if (!licenseText.startsWith('MIT License\n')) return [];
+  if (!licenseText.startsWith(pack.licenseTextPrefix)) return [];
 
   const result: CustomerMarketingKnowledgeSkill[] = [];
   for (const registered of registry.skills) {
     const bytes = readBoundedFile(rootDirectory, registered.relativePath, MAX_SKILL_BYTES);
     if (!bytes || sha256(bytes) !== registered.sha256) continue;
-    const parsed = parseSkillMarkdown(bytes, registered);
+    const parsed = parseSkillMarkdown(bytes, registered, pack.license);
     if (!parsed) continue;
     result.push({
       id: registered.id,
@@ -430,9 +489,9 @@ function isTrustedKnowledgeSkill(skill: CustomerMarketingKnowledgeSkill): boolea
     && pin?.capabilityId === skill.capabilityId
     && pin.version === skill.version
     && isTrimmedText(skill.description, 1_024)
-    && skill.license === 'MIT'
-    && skill.sourceRepository === EXPECTED_REPOSITORY
-    && skill.sourceRevision === EXPECTED_REVISION
+    && skill.license === pin.pack.license
+    && skill.sourceRepository === pin.pack.repository
+    && skill.sourceRevision === pin.pack.revision
     && skill.sha256 === pin.fileSha256
     && Array.isArray(skill.matchTerms)
     && skill.matchTerms.length > 0

@@ -167,7 +167,7 @@ import {
 } from './customer-marketing/customer-marketing-voice-studio-runtime';
 import {
   loadCustomerMarketingKnowledgeSkills,
-  resolveCustomerMarketingKnowledgeSkillsRoot,
+  resolveCustomerMarketingKnowledgePackRoots,
 } from './customer-marketing/customer-marketing-knowledge-skills';
 import { runCustomerMarketingPageSpeedAudit } from './customer-marketing/customer-marketing-pagespeed';
 import { LiveProfileStore } from './memory-trace/live-profile-store';
@@ -328,8 +328,8 @@ function getBuildAssetPath(fileName: string): string {
   return path.join(app.getAppPath(), 'build', fileName);
 }
 
-function getCustomerMarketingKnowledgeSkillsRoot(): string {
-  return resolveCustomerMarketingKnowledgeSkillsRoot({
+function getCustomerMarketingKnowledgePackRoots(): string[] {
+  return resolveCustomerMarketingKnowledgePackRoots({
     isPackaged: app.isPackaged,
     appPath: app.getAppPath(),
     resourcesPath: process.resourcesPath,
@@ -968,7 +968,7 @@ function setupIPC() {
       killSwitchFilePath: path.join(app.getPath('userData'), 'marketing-kill-switch'),
     }),
     repairVoiceStudioRuntime,
-    () => loadCustomerMarketingKnowledgeSkills(getCustomerMarketingKnowledgeSkillsRoot()),
+    () => getCustomerMarketingKnowledgePackRoots().flatMap((root) => loadCustomerMarketingKnowledgeSkills(root)),
     (input) => runCustomerMarketingPageSpeedAudit(input),
     {
       status: () => customerMarketingCanaryController.status(),
