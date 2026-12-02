@@ -351,27 +351,43 @@ export function ReviewInboxPanel({
 
   async function handleToggleNeural() {
     if (!knowledgeApi?.configureEmbeddings || !embeddingStatus) return;
+    if (embeddingStatus.endpointKind === 'invalid') {
+      setNotice({
+        text: 'Endpoint Neural Embedding hiện không hợp lệ (chỉ chấp nhận api.izziapi.com hoặc localhost/127.0.0.1).',
+        warn: true,
+      });
+      return;
+    }
     const nextEnabled = !embeddingStatus.enabled;
+    // Explicit consent step before enabling remote billed embeddings (Claude P2-2).
+    if (nextEnabled && embeddingStatus.endpointKind === 'izzi') {
+      const agreed = window.confirm(
+        `Bật Neural Embedding (${embeddingStatus.model})?\n\n` +
+          '• Tri thức Cloud (shareable) và câu truy vấn tìm kiếm (đã lọc PII, chặn bí mật) sẽ được gửi tới api.izziapi.com/v1/embeddings (tính phí token embedding theo tài khoản Izzi).\n' +
+          '• Tri thức Local (chỉ trên máy này) vẫn giữ nguyên trên máy, không gửi lên Cloud.',
+      );
+      if (!agreed) return;
+    }
     setBusy(true);
     setNotice(null);
     try {
       const res = await knowledgeApi.configureEmbeddings({ enabled: nextEnabled });
       if (res.ok && res.status) {
         setEmbeddingStatus(res.status);
-        setNotice({
-          text: nextEnabled
-            ? `Đã bật Neural Embedding (${res.status.model}): tri thức Cloud (shareable) và câu truy vấn tìm kiếm (đã lọc PII, chặn bí mật) được gửi tới ${res.status.endpointKind === 'local' ? 'endpoint local' : 'api.izziapi.com/v1/embeddings'}.`
-            : 'Đã tắt Neural Embedding (chỉ dùng Tier A offline local-concept-v4).',
-        });
-        if (nextEnabled && knowledgeApi.syncEmbeddings) {
+        const dest = res.status.endpointKind === 'local' ? 'endpoint local' : 'api.izziapi.com/v1/embeddings';
+        const baseNotice = nextEnabled
+          ? `Đã bật Neural Embedding (${res.status.model}): tri thức Cloud (shareable) & truy vấn tìm kiếm (đã lọc PII, chặn bí mật) gửi tới ${dest}.`
+          : 'Đã tắt Neural Embedding (chỉ dùng Tier A offline local-concept-v4).';
+        setNotice({ text: baseNotice });
+        if (nextEnabled && res.status.enabled && knowledgeApi.syncEmbeddings) {
           const syncRes = await knowledgeApi.syncEmbeddings();
           if (syncRes.ok && syncRes.embedded > 0) {
             setNotice({
-              text: `Đã tạo vector Neural cho ${syncRes.embedded}/${syncRes.attempted} tri thức.`,
+              text: `${baseNotice} Đã tạo vector cho ${syncRes.embedded}/${syncRes.attempted} tri thức.`,
             });
           } else if (!syncRes.ok && syncRes.error) {
             setNotice({
-              text: `Đã bật Neural Embedding; đồng bộ tạm hoãn (${syncRes.error}), vẫn dùng Tier A offline.`,
+              text: `${baseNotice} Đồng bộ tạm hoãn (${syncRes.error}), vẫn dùng Tier A offline.`,
               warn: true,
             });
           }

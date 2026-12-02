@@ -412,12 +412,12 @@ function normalizedConflictStem(title: string): string {
 }
 
 /**
- * Plausible unaccented Vietnamese syllable pattern (rejects repeated vowel pairs like `ii`/`aa`
- * so technical acronyms like `PII`, `ROAS`, `JWT`, `LRU`, `POS`, `CPM`, `API`, `CRM`, `SQL`
- * remain anchors while mixed-case Vietnamese words like `THANH`, `QUY`, `LONG` cannot).
+ * Plausible unaccented Vietnamese syllable pattern (rejects `aa`/`ee`/`ii` so `PII` stays an
+ * anchor while preserving unaccented `ưu` syllables like `BUU`, `LUU`, `HUU`, `CUU`, plus
+ * `THANH`, `QUY`, `LONG`; `ROAS`, `JWT`, `LRU`, `POS`, `CPM`, `API`, `CRM`, `SQL` remain anchors).
  */
 const VI_SYLLABLE_RE =
-  /^(?!.*(?:aa|ee|ii|uu))(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?[aeiouy]+(?:ch|ng|nh|[cmnpt])?$/;
+  /^(?!.*(?:aa|ee|ii))(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?[aeiouy]+(?:ch|ng|nh|[cmnpt])?$/;
 
 /**
  * Identify true technical/ASCII identifiers (e.g. `sqlite`, `vietqr`, `obsidian`, `roas`,

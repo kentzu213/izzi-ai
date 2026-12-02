@@ -7,11 +7,11 @@
  *  - Group B (10 queries): Paraphrased Vietnamese with PROGRAMMATICALLY ENFORCED
  *                          ZERO shared folded tokens against target title+summary!
  *  - Group C (8 queries):  English & mixed VI/EN technical recall
- *  - Group D (22 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
+ *  - Group D (23 traps):   Unrelated queries + Vietnamese homograph traps INCLUDING
  *                          all 4 adversarial counterexamples (`quy trình nấu phở bò`,
  *                          `sinh tố thanh long`, `ghi chú cuộc họp`, `đánh giá bán hàng`),
- *                          2 ALL-CAPS traps, and 2 mixed-case traps (`sinh tố THANH long`,
- *                          `QUY trình nấu phở bò`)
+ *                          2 ALL-CAPS traps, and 3 mixed-case traps (`sinh tố THANH long`,
+ *                          `QUY trình nấu phở bò`, `tu van LUU tru anh ca nhan`)
  *  - Group E (10 cases):   Non-tautological cross-slice integration checks (graph starvation,
  *                          conflict/expiry consistency, active-vs-active numeric stem conflict,
  *                          multi-workspace isolation, L1 24h multi-draft same-turnId dedup)
@@ -19,7 +19,7 @@
  *                          allow-list blocking google_search / facebook_inbox / read_file /
  *                          memory_get / tainted & undefined cloud briefing / extension-origin
  *                          spoofing, instant opt-out cache key, orphan cleanup)
- *  - Group G (Scale):      Real 2,000-active-record MIXED (1,000 user + 1,000 inference)
+ *  - Group G (Scale):      Real 2,000-active-record MIXED (999 user + 1,001 inference)
  *                          recall latency & zero-conflict benchmark
  *  - Group H (Tier B):     Novel-domain Tier B neural embedding evaluation (4 unseen-domain
  *                          paraphrases where Tier A = 0/4 + 2 neural traps = 0% FP)
@@ -371,6 +371,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         'QUY TRÌNH NẤU PHỞ BÒ GIA TRUYỀN',
         'sinh tố THANH long đỏ mát lạnh',
         'QUY trình nấu phở bò gia truyền',
+        'tu van LUU tru anh du lich gia dinh',
       ];
 
       let trapFalsePositives = 0;
@@ -719,7 +720,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         recordF(id, found?.confidence === 0.45);
       }
 
-      // ── Group G: Real 2,000-active-record MIXED (1,000 user + 1,000 inference) scale benchmark ──
+      // ── Group G: Real 2,000-active-record MIXED (999 user + 1,001 inference) scale benchmark ──
       const scaleDbObj = createNodeSqliteDatabase();
       let scaleMedianMs = 0;
       let scaleTopHitCorrect = false;

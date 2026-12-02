@@ -291,6 +291,12 @@ export class NeuralEmbeddingClient {
     // fetch, and JSON parsing so a hung key mint or slow server can never stall chat turns (F-3).
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    const tripOnce = (kind: 'auth' | 'transient') => {
+      if (settled) return;
+      settled = true;
+      this.tripCircuit(kind);
+    };
     const deadlinePromise = new Promise<'timeout'>((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -305,7 +311,7 @@ export class NeuralEmbeddingClient {
       if (endpoint.kind === 'izzi') {
         const key = await this.resolveIzziKey(endpoint.url);
         if (!key) {
-          this.tripCircuit('transient');
+          tripOnce('transient');
           return null;
         }
         headers.Authorization = `Bearer ${key}`;
@@ -321,9 +327,9 @@ export class NeuralEmbeddingClient {
       });
       if (!res.ok) {
         if (res.status === 401 || res.status === 402 || res.status === 403) {
-          this.tripCircuit('auth');
+          tripOnce('auth');
         } else {
-          this.tripCircuit('transient');
+          tripOnce('transient');
         }
         return null;
       }
@@ -332,42 +338,45 @@ export class NeuralEmbeddingClient {
       };
       const items = parsed?.data;
       if (!Array.isArray(items) || items.length !== inputs.length) {
-        this.tripCircuit('transient');
+        tripOnce('transient');
         return null;
       }
       const vectors = new Array<Float32Array | null>(inputs.length).fill(null);
       for (const item of items) {
         if (!item || typeof item !== 'object') {
-          this.tripCircuit('transient');
+          tripOnce('transient');
           return null;
         }
         const idx = typeof item.index === 'number' && Number.isInteger(item.index) ? item.index : -1;
         if (idx < 0 || idx >= inputs.length || vectors[idx] !== null) {
-          this.tripCircuit('transient');
+          tripOnce('transient');
           return null;
         }
         const vec = l2NormalizeFloat32(item.embedding as number[]);
         if (!vec) {
-          this.tripCircuit('transient');
+          tripOnce('transient');
           return null;
         }
         vectors[idx] = vec;
       }
       if (vectors.some((v) => v === null)) {
-        this.tripCircuit('transient');
+        tripOnce('transient');
         return null;
       }
-      this.recordSuccess();
+      if (!settled) {
+        settled = true;
+        this.recordSuccess();
+      }
       return { model, vectors: vectors as Float32Array[] };
     })().catch(() => {
-      this.tripCircuit('transient');
+      tripOnce('transient');
       return null;
     });
 
     try {
       const outcome = await Promise.race([workPromise, deadlinePromise]);
       if (outcome === 'timeout') {
-        this.tripCircuit('transient');
+        tripOnce('transient');
         return null;
       }
       return outcome;
