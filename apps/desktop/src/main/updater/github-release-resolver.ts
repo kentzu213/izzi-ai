@@ -14,6 +14,7 @@ export interface ParsedSemver {
 export interface GitHubReleaseAsset {
   name?: unknown;
   size?: unknown;
+  state?: unknown;
 }
 
 export interface GitHubReleaseRecord {
@@ -59,7 +60,7 @@ export interface ResolveGitHubReleaseOptions {
 const GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]+$/;
 const SEMVER_TAG_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
 const DEFAULT_TIMEOUT_MS = 12_000;
-const DEFAULT_MAX_ATOM_PROBES = 6;
+const DEFAULT_MAX_ATOM_PROBES = 12;
 
 function isValidSlug(value: string): boolean {
   return value.length > 0 && value !== '.' && value !== '..' && GITHUB_SLUG_RE.test(value);
@@ -206,7 +207,12 @@ export function hasRequiredPlatformAssets(
   manifestFilename: string,
 ): boolean {
   const namedAssets = assets
-    .filter((asset) => typeof asset?.name === 'string' && typeof asset?.size === 'number' && asset.size > 0)
+    .filter((asset) =>
+      typeof asset?.name === 'string'
+      && typeof asset?.size === 'number'
+      && asset.size > 0
+      && (asset.state === undefined || asset.state === 'uploaded'),
+    )
     .map((asset) => String(asset.name));
 
   if (!namedAssets.includes(manifestFilename)) {
@@ -278,7 +284,18 @@ async function fetchWithTimeout(
     (timer as NodeJS.Timeout).unref();
   }
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    const mergedHeaders = new Headers(init.headers);
+    if (!mergedHeaders.has('cache-control')) {
+      mergedHeaders.set('Cache-Control', 'no-cache');
+    }
+    const reqInit: RequestInit & { cache?: string } = {
+      ...init,
+      headers: mergedHeaders,
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    };
+    return await fetchImpl(url, reqInit);
   } catch (err: unknown) {
     if (controller.signal.aborted) {
       throw new Error(`ETIMEDOUT: Request timed out after ${timeoutMs}ms`);
@@ -439,6 +456,7 @@ export async function resolveLatestPublishedGitHubRelease(
 
         // If a stable user's repo has >30 recent prereleases pushing the latest stable off page 1,
         // query `/releases/latest` explicitly before declaring up to date.
+        let stableLatestApiFailed = false;
         if (!best && !allowPrerelease) {
           const latestRes = await fetchWithTimeout(
             fetchImpl,
@@ -463,27 +481,33 @@ export async function resolveLatestPublishedGitHubRelease(
             );
             best = latestEval.best;
             skippedIncompleteNewerCount += latestEval.skippedIncompleteNewerCount;
+          } else if (latestRes.status !== 404) {
+            // Rate-limit (403/429) or 5xx on /releases/latest: fall through to Tier 2 Atom fallback.
+            apiFailure = `GitHub latest release API returned HTTP ${latestRes.status}`;
+            stableLatestApiFailed = true;
           }
         }
 
-        if (best && compareSemver(best.parsed, currentParsed) > 0) {
+        if (!stableLatestApiFailed) {
+          if (best && compareSemver(best.parsed, currentParsed) > 0) {
+            return {
+              status: 'update_available',
+              tag: best.tag,
+              version: best.parsed.normalized,
+              feedUrl: buildPinnedReleaseFeedUrl(options.owner, options.repo, best.tag),
+              source: 'github_api',
+              skippedIncompleteNewerCount,
+            };
+          }
+
           return {
-            status: 'update_available',
-            tag: best.tag,
-            version: best.parsed.normalized,
-            feedUrl: buildPinnedReleaseFeedUrl(options.owner, options.repo, best.tag),
+            status: 'up_to_date',
+            latestTag: best?.tag,
+            latestVersion: best?.parsed.normalized,
             source: 'github_api',
             skippedIncompleteNewerCount,
           };
         }
-
-        return {
-          status: 'up_to_date',
-          latestTag: best?.tag,
-          latestVersion: best?.parsed.normalized,
-          source: 'github_api',
-          skippedIncompleteNewerCount,
-        };
       }
       apiFailure = 'Unexpected GitHub releases API response format.';
     } else {

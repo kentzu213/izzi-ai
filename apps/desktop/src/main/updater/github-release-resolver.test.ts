@@ -309,6 +309,65 @@ describe('github-release-resolver', () => {
     }
   });
 
+  it('rejects half-uploaded assets (state !== uploaded), enforces credentials:omit + cache:no-store, and falls back to Atom when /releases/latest returns 403', async () => {
+    const seenInits: RequestInit[] = [];
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      if (init) seenInits.push(init);
+      const url = String(input);
+      if (url.endsWith('/releases?per_page=30')) {
+        return jsonResponse([
+          {
+            tag_name: 'v1.14.0-beta.143',
+            draft: false,
+            prerelease: true,
+            assets: [
+              { name: 'latest.yml', size: 377, state: 'uploaded' },
+              { name: 'Izzi-AI-1.14.0-beta.143-win-x64.exe', size: 186_000_000, state: 'starter' },
+            ],
+          },
+        ]);
+      }
+      if (url.endsWith('/releases/latest')) {
+        return jsonResponse({ message: 'rate limit' }, 403);
+      }
+      if (url.endsWith('/releases.atom')) {
+        return textResponse(
+          '<feed><entry><link rel="alternate" href="https://github.com/kentzu213/izzi-ai/releases/tag/v1.15.0"/></entry></feed>',
+          200,
+        );
+      }
+      if (url.includes('v1.15.0/latest.yml')) {
+        return textResponse('', 200, { 'content-length': '377' });
+      }
+      return textResponse('Not Found', 404);
+    });
+
+    // Half-uploaded beta.143 (.exe has state:'starter') must be skipped cleanly
+    const betaRes = await resolveLatestPublishedGitHubRelease({
+      owner: 'kentzu213',
+      repo: 'izzi-ai',
+      currentVersion: '1.14.0-beta.141',
+      platform: 'win32',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(betaRes).toMatchObject({ status: 'up_to_date', skippedIncompleteNewerCount: 1 });
+    expect(seenInits.every((i) => i.credentials === 'omit' && i.cache === 'no-store')).toBe(true);
+
+    // Stable user hitting 403 on /releases/latest must fall through to Tier 2 Atom fallback and find v1.15.0
+    const stableRes = await resolveLatestPublishedGitHubRelease({
+      owner: 'kentzu213',
+      repo: 'izzi-ai',
+      currentVersion: '1.14.0',
+      platform: 'win32',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(stableRes).toMatchObject({
+      status: 'update_available',
+      tag: 'v1.15.0',
+      source: 'github_atom',
+    });
+  });
+
   it('maps platform manifest filenames consistently with electron-updater', () => {
     expect(getPlatformManifestFilename('win32', 'x64')).toBe('latest.yml');
     expect(getPlatformManifestFilename('darwin', 'arm64')).toBe('latest-mac.yml');

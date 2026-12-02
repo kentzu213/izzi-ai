@@ -337,25 +337,17 @@ describe('UpdaterService', () => {
     });
   });
 
-  it('preserves downloaded state when a subsequent Settings navigation re-checks and no newer release exists', async () => {
+  it('preserves downloaded state without overwriting a ready installer when Settings navigation re-checks', async () => {
     const adapter = new FakeUpdaterAdapter();
     adapter.nextVersion = '1.14.0-beta.142';
-    const resolveRelease = vi.fn()
-      .mockResolvedValueOnce({
-        status: 'update_available',
-        tag: 'v1.14.0-beta.142',
-        version: '1.14.0-beta.142',
-        feedUrl: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.142/',
-        source: 'github_api',
-        skippedIncompleteNewerCount: 0,
-      } satisfies GitHubReleaseResolution)
-      .mockResolvedValueOnce({
-        status: 'up_to_date',
-        latestTag: 'v1.14.0-beta.142',
-        latestVersion: '1.14.0-beta.142',
-        source: 'github_api',
-        skippedIncompleteNewerCount: 0,
-      } satisfies GitHubReleaseResolution);
+    const resolveRelease = vi.fn().mockResolvedValue({
+      status: 'update_available',
+      tag: 'v1.14.0-beta.142',
+      version: '1.14.0-beta.142',
+      feedUrl: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.142/',
+      source: 'github_api',
+      skippedIncompleteNewerCount: 0,
+    } satisfies GitHubReleaseResolution);
 
     const service = new UpdaterService({
       adapter,
@@ -371,12 +363,10 @@ describe('UpdaterService', () => {
     await service.check();
     expect(service.getState()).toMatchObject({ state: 'downloaded', availableVersion: '1.14.0-beta.142', progress: 100 });
 
-    // Navigating to Settings triggers check() again — must NOT wipe the downloaded state!
+    // Navigating to Settings triggers check() again; must preserve ready installer without starting a destructive overwrite.
     await service.check();
     expect(adapter.checkForUpdatesCalls).toBe(1);
-    expect(resolveRelease).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      currentVersion: '1.14.0-beta.142',
-    }));
+    expect(resolveRelease).toHaveBeenCalledTimes(1);
     expect(service.getState()).toMatchObject({ state: 'downloaded', availableVersion: '1.14.0-beta.142', progress: 100 });
   });
 
@@ -441,7 +431,7 @@ describe('UpdaterService', () => {
     expect(recoverService.getState().state).toBe('downloaded');
   });
 
-  it('schedules a clean periodic background check and stops all timers on stop()', async () => {
+  it('caps draft retries at maxDraftRetryAttempts, recovers cleanly from resolver/setFeedURL throws, and stops all timers on stop()', async () => {
     vi.useFakeTimers();
     try {
       const adapter = new FakeUpdaterAdapter();
@@ -462,22 +452,49 @@ describe('UpdaterService', () => {
         githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
         resolveRelease,
         draftRetryDelayMs: 5_000,
+        maxDraftRetryAttempts: 2,
       });
 
-      service.startPeriodicChecks(60_000);
       await service.check();
       expect(resolveRelease).toHaveBeenCalledTimes(1);
 
-      // Draft retry fires after 5s because skippedIncompleteNewerCount=1
+      // Draft retry fires twice (maxDraftRetryAttempts=2), then stops instead of polling forever.
       await vi.advanceTimersByTimeAsync(5_000);
       expect(resolveRelease).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(resolveRelease).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(resolveRelease).toHaveBeenCalledTimes(3);
 
-      // Stop clears both periodic interval and draft retry timer cleanly
+      // Periodic timer runs and stops cleanly.
+      service.startPeriodicChecks(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(resolveRelease).toHaveBeenCalledTimes(4);
       service.stop();
       await vi.advanceTimersByTimeAsync(180_000);
-      expect(resolveRelease).toHaveBeenCalledTimes(2);
+      expect(resolveRelease).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
     }
+
+    // Thrown error from resolveRelease or setFeedURL never leaves state stuck at 'checking'.
+    const throwingAdapter = new FakeUpdaterAdapter();
+    const throwingService = new UpdaterService({
+      adapter: throwingAdapter,
+      appVersion: '1.14.0-beta.141',
+      packaged: true,
+      mockMode: false,
+      directoryPackage: false,
+      updateConfigAvailable: true,
+      githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
+      resolveRelease: vi.fn(async () => {
+        throw new Error('unexpected resolver failure');
+      }),
+    });
+    await expect(throwingService.check()).resolves.toBeUndefined();
+    expect(throwingService.getState()).toMatchObject({
+      state: 'error',
+      error: 'unexpected resolver failure',
+    });
   });
 });

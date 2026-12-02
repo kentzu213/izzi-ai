@@ -47,10 +47,12 @@ interface UpdaterServiceOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   draftRetryDelayMs?: number;
+  maxDraftRetryAttempts?: number;
 }
 
 const DEFAULT_PERIODIC_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const DEFAULT_DRAFT_RETRY_DELAY_MS = 3 * 60 * 1000;
+const DEFAULT_MAX_DRAFT_RETRY_ATTEMPTS = 3;
 
 function isTruthy(value: string | undefined): boolean {
   return value === '1' || value === 'true';
@@ -151,11 +153,13 @@ export class UpdaterService extends EventEmitter {
   private readonly platform: NodeJS.Platform;
   private readonly arch: string;
   private readonly draftRetryDelayMs: number;
+  private readonly maxDraftRetryAttempts: number;
   private state: DesktopUpdaterState;
   private checkInFlight: Promise<void> | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
   private draftRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private draftRetryScheduledForVersion: string | null = null;
+  private draftRetryBaselineVersion: string | null = null;
+  private draftRetryAttempts = 0;
   private hasPreparedUpdateInfo = false;
 
   constructor(options?: UpdaterServiceOptions) {
@@ -179,6 +183,7 @@ export class UpdaterService extends EventEmitter {
     this.platform = options?.platform ?? process.platform;
     this.arch = options?.arch ?? process.arch;
     this.draftRetryDelayMs = options?.draftRetryDelayMs ?? DEFAULT_DRAFT_RETRY_DELAY_MS;
+    this.maxDraftRetryAttempts = options?.maxDraftRetryAttempts ?? DEFAULT_MAX_DRAFT_RETRY_ATTEMPTS;
     this.state = {
       state: 'idle',
       version: this.appVersion,
@@ -202,7 +207,7 @@ export class UpdaterService extends EventEmitter {
     }
     const safeInterval = Math.max(60_000, intervalMs);
     this.periodicTimer = setInterval(() => {
-      void this.check();
+      void this.check().catch(() => undefined);
     }, safeInterval);
     if (typeof this.periodicTimer === 'object' && typeof this.periodicTimer.unref === 'function') {
       this.periodicTimer.unref();
@@ -280,81 +285,88 @@ export class UpdaterService extends EventEmitter {
       return;
     }
 
-    const wasDownloaded = this.state.state === 'downloaded';
-    const downloadedVersion = wasDownloaded ? this.state.availableVersion : undefined;
+    // Never overwrite an already-downloaded, verified installer on disk with a new mid-flight download.
+    // Once the user restarts into this version, the new version immediately picks up any newer release.
+    if (this.state.state === 'downloaded') {
+      this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+      return;
+    }
+
+    this.hasPreparedUpdateInfo = false;
 
     // When configured with a GitHub repo and adapter supports setFeedURL, resolve the highest
     // published & asset-complete release first so draft/failed tags never head-of-line block users.
     if (this.githubConfig && typeof this.adapter.setFeedURL === 'function') {
-      if (!wasDownloaded) {
+      this.setState({
+        state: 'checking',
+        version: this.appVersion,
+        checkedAt: new Date().toISOString(),
+      });
+
+      let resolution: GitHubReleaseResolution;
+      try {
+        resolution = await this.resolveRelease({
+          owner: this.githubConfig.owner,
+          repo: this.githubConfig.repo,
+          currentVersion: this.appVersion,
+          platform: this.platform,
+          arch: this.arch,
+          fetchImpl: resolveRuntimeFetch(),
+        });
+      } catch (err: unknown) {
         this.setState({
-          state: 'checking',
+          state: 'error',
           version: this.appVersion,
+          error: updaterErrorMessage(err),
           checkedAt: new Date().toISOString(),
         });
+        return;
       }
-
-      const baselineVersion = downloadedVersion ?? this.appVersion;
-      const resolution = await this.resolveRelease({
-        owner: this.githubConfig.owner,
-        repo: this.githubConfig.repo,
-        currentVersion: baselineVersion,
-        platform: this.platform,
-        arch: this.arch,
-        fetchImpl: resolveRuntimeFetch(),
-      });
 
       if (resolution.status === 'up_to_date') {
         if (resolution.skippedIncompleteNewerCount > 0) {
-          this.scheduleDraftRetry(baselineVersion);
+          this.scheduleDraftRetry(this.appVersion);
         } else {
           this.clearDraftRetry();
         }
-        if (wasDownloaded) {
-          this.setState({ ...this.state, checkedAt: new Date().toISOString() });
-        } else {
-          this.setState({
-            state: 'idle',
-            version: this.appVersion,
-            checkedAt: new Date().toISOString(),
-          });
-        }
+        this.setState({
+          state: 'idle',
+          version: this.appVersion,
+          checkedAt: new Date().toISOString(),
+        });
         return;
       }
 
       if (resolution.status === 'error') {
-        if (wasDownloaded) {
-          // Keep the already-downloaded installer ready to restart even if a later check is offline.
-          this.setState({ ...this.state, checkedAt: new Date().toISOString() });
-        } else {
-          this.setState({
-            state: 'error',
-            version: this.appVersion,
-            error: updaterErrorMessage(resolution.message),
-            checkedAt: new Date().toISOString(),
-          });
-        }
+        this.setState({
+          state: 'error',
+          version: this.appVersion,
+          error: updaterErrorMessage(resolution.message),
+          checkedAt: new Date().toISOString(),
+        });
         return;
       }
 
-      // Published release strictly newer than current (or already-downloaded) version found!
-      if (resolution.skippedIncompleteNewerCount > 0) {
-        this.scheduleDraftRetry(resolution.version);
-      } else {
-        this.clearDraftRetry();
-      }
+      // Published release strictly newer than current version found.
+      this.clearDraftRetry();
 
-      this.adapter.setFeedURL({
-        provider: 'generic',
-        url: resolution.feedUrl,
-        channel: 'latest',
-        useMultipleRangeRequest: false,
-      });
+      try {
+        this.adapter.setFeedURL({
+          provider: 'generic',
+          url: resolution.feedUrl,
+          channel: 'latest',
+          useMultipleRangeRequest: false,
+        });
+      } catch (err: unknown) {
+        this.setState({
+          state: 'error',
+          version: this.appVersion,
+          error: updaterErrorMessage(err),
+          checkedAt: new Date().toISOString(),
+        });
+        return;
+      }
       this.adapter.allowDowngrade = false;
-    } else if (wasDownloaded) {
-      // Without a pre-check resolver, never wipe an already-downloaded update when Settings mounts.
-      this.setState({ ...this.state, checkedAt: new Date().toISOString() });
-      return;
     }
 
     this.adapter.autoDownload = true;
@@ -367,10 +379,6 @@ export class UpdaterService extends EventEmitter {
         void checkResult.downloadPromise.catch(() => undefined);
       }
     } catch (err: unknown) {
-      if (wasDownloaded) {
-        this.setState({ ...this.state, checkedAt: new Date().toISOString() });
-        return;
-      }
       if (isNoPublishedUpdateError(err)) {
         this.setState({ state: 'idle', version: this.appVersion, checkedAt: new Date().toISOString() });
         return;
@@ -428,33 +436,49 @@ export class UpdaterService extends EventEmitter {
     }
   }
 
-  quitAndInstall(): void {
-    if (!this.enabled) return;
+  quitAndInstall(): boolean {
+    if (!this.enabled) return false;
     if (this.mockMode) {
       this.setState({
         state: 'idle',
         version: this.state.availableVersion ?? this.appVersion,
         checkedAt: new Date().toISOString(),
       });
-      return;
+      return true;
     }
 
-    if (this.state.state === 'downloaded') {
+    if (this.state.state === 'downloaded' && this.adapter) {
       this.stop();
-      this.adapter?.quitAndInstall(true, true);
+      try {
+        this.adapter.quitAndInstall(true, true);
+        return true;
+      } catch (err: unknown) {
+        this.setState({
+          state: 'error',
+          version: this.appVersion,
+          availableVersion: this.state.availableVersion,
+          progress: this.state.progress,
+          error: updaterErrorMessage(err),
+          checkedAt: new Date().toISOString(),
+        });
+        return false;
+      }
     }
+    return false;
   }
 
   private scheduleDraftRetry(baselineVersion: string): void {
-    if (this.draftRetryScheduledForVersion === baselineVersion && this.draftRetryTimer) {
+    if (this.draftRetryBaselineVersion !== baselineVersion) {
+      this.draftRetryBaselineVersion = baselineVersion;
+      this.draftRetryAttempts = 0;
+    }
+    if (this.draftRetryTimer || this.draftRetryAttempts >= this.maxDraftRetryAttempts) {
       return;
     }
-    this.clearDraftRetry();
-    this.draftRetryScheduledForVersion = baselineVersion;
+    this.draftRetryAttempts += 1;
     this.draftRetryTimer = setTimeout(() => {
       this.draftRetryTimer = null;
-      this.draftRetryScheduledForVersion = null;
-      void this.check();
+      void this.check().catch(() => undefined);
     }, Math.max(1_000, this.draftRetryDelayMs));
     if (typeof this.draftRetryTimer === 'object' && typeof this.draftRetryTimer.unref === 'function') {
       this.draftRetryTimer.unref();
@@ -466,7 +490,8 @@ export class UpdaterService extends EventEmitter {
       clearTimeout(this.draftRetryTimer);
       this.draftRetryTimer = null;
     }
-    this.draftRetryScheduledForVersion = null;
+    this.draftRetryBaselineVersion = null;
+    this.draftRetryAttempts = 0;
   }
 
   private bindAdapter(): void {

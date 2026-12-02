@@ -2179,12 +2179,16 @@ function setupIPC() {
   });
 
   ipcMain.handle('updater:quitAndInstall', async () => {
-    if (updaterService.getState().state === 'downloaded') {
+    const canInstall = updaterService.getState().state === 'downloaded';
+    if (canInstall) {
       // Ensure window-close tray interception never blocks NSIS/Squirrel quit-and-install.
       isQuitting = true;
     }
-    updaterService.quitAndInstall();
-    return { success: true };
+    const launched = updaterService.quitAndInstall();
+    if (!launched && canInstall) {
+      isQuitting = false;
+    }
+    return { success: launched };
   });
 }
 
