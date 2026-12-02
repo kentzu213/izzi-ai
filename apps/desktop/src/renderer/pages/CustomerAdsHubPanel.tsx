@@ -10,7 +10,6 @@ import {
   type AdsProvider,
   type AdsStatusPayload,
   type UnifiedAdAccount,
-  type UnifiedAdCampaign,
 } from '../../shared/marketing-ads-types';
 import {
   ADS_KPI_STATUS_META,
@@ -38,7 +37,7 @@ import {
   StatusIcon,
   TrendUpIcon,
 } from '../components/AppIcons';
-import { AdsAiCommandView } from './AdsAiCommandView';
+import { AdsAiCommandView, isSpendingCampaign } from './AdsAiCommandView';
 import { AdsDailyTrendChart } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
@@ -281,10 +280,6 @@ function mergePageOptions(prev: PageOption[], incoming: PageOption[]): PageOptio
     .sort((a, b) => a.pageName.localeCompare(b.pageName, 'vi'));
 }
 
-function isSpendingCampaign(campaign: UnifiedAdCampaign): boolean {
-  return campaign.spend > 0 || campaign.messagingConversations > 0 || campaign.impressions > 0;
-}
-
 export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelProps) {
   const [datePreset, setDatePreset] = useState<AdsDatePreset>('last_7d');
   const [platform, setPlatform] = useState<AdsProvider | 'all'>('all');
@@ -407,9 +402,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       return;
     }
     const seq = ++seqRef.current;
-    if (forceRefresh) {
+    if (forceRefresh || hasOverviewRef.current) {
       setRefreshing(true);
-    } else if (!hasOverviewRef.current) {
+    } else {
       setLoading(true);
     }
     setError(null);
@@ -603,7 +598,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     void loadData(true);
   }, [canMapCampaignPage, loadData]);
 
+  const invalidateInlineAnalysis = useCallback(() => {
+    analysisSeqRef.current += 1;
+    setAnalyzingAi(false);
+    setAnalysisResult(null);
+    setAnalysisError(null);
+  }, []);
+
   const resetAllFilters = useCallback(() => {
+    invalidateInlineAnalysis();
     setPlatform('all');
     setDatePreset('last_7d');
     setAccountId('all');
@@ -612,7 +615,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setHealthFilter('all');
     setCampaignSearch('');
     setCampaignPage(1);
-  }, []);
+  }, [invalidateInlineAnalysis]);
 
   const metaStatus = status?.providers.facebook_ads;
   const isMetaConnected = Boolean(metaStatus?.connected || overview?.connectedProviders.includes('facebook_ads'));
@@ -918,7 +921,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       if (healthFilter === 'kpi_insufficient' && kpiStatus !== 'insufficient_data') return false;
       if (healthFilter === 'high_cost' && camp.health !== 'high_cost') return false;
       if (healthFilter === 'high_frequency' && camp.health !== 'high_frequency') return false;
-      if (healthFilter === 'unmapped' && camp.pageId !== null) return false;
+      if (healthFilter === 'unmapped' && (camp.provider !== 'facebook_ads' || camp.pageId !== null)) return false;
       if (needle) {
         const hay = `${camp.name} ${camp.adAccountName} ${camp.pageName ?? ''}`.toLowerCase();
         if (!hay.includes(needle)) return false;
@@ -1017,16 +1020,34 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     + (status?.providers.youtube_ads?.connected ? 1 : 0)
     + (status?.providers.tiktok_ads?.connected ? 1 : 0);
 
+  const targetCirPct = Math.max(1, Math.min(80, optimizerConfig.economics.targetMarketingCostPct || 15));
+  const showPageColumn = platform === 'all' || platform === 'facebook_ads';
+
   const selectPlatform = useCallback((next: AdsProvider | 'all') => {
     if (next !== platform) {
+      invalidateInlineAnalysis();
       setAccountId('all');
+      if (next !== 'facebook_ads' && next !== 'all' && healthFilter === 'unmapped') {
+        setHealthFilter('all');
+      }
     }
     setPlatform(next);
     setCampaignPage(1);
     if (next !== 'facebook_ads') {
       setPageId('all');
     }
-  }, [platform]);
+  }, [healthFilter, invalidateInlineAnalysis, platform]);
+
+  const handleTogglePageFilterRow = useCallback((targetPageId: string) => {
+    const nextPage = pageId === targetPageId ? 'all' : targetPageId;
+    invalidateInlineAnalysis();
+    if (nextPage !== 'all' && platform !== 'facebook_ads') {
+      setPlatform('facebook_ads');
+      setAccountId('all');
+    }
+    setPageId(nextPage);
+    setCampaignPage(1);
+  }, [invalidateInlineAnalysis, pageId, platform]);
 
   return (
     <section className="v2-ads" aria-labelledby="v2-ads-title">
@@ -1226,7 +1247,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             onClick={() => setActiveSubView('goals')}
           >
             <CostIcon className="v2-ads__btn-icon" />
-            <span>Mục tiêu {optimizerConfig.economics.targetMarketingCostPct}% &amp; Lịch</span>
+            <span>Mục tiêu {targetCirPct}% &amp; Lịch</span>
             {(watchSnapshot?.activeAlertCount ?? 0) > 0 && (
               <span className="v2-ads__badge-count">{watchSnapshot!.activeAlertCount}</span>
             )}
@@ -1240,6 +1261,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               id="v2-ads-date"
               value={datePreset}
               onChange={(e) => {
+                invalidateInlineAnalysis();
                 setDatePreset(e.currentTarget.value as AdsDatePreset);
                 setCampaignPage(1);
               }}
@@ -1256,6 +1278,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               id="v2-ads-account"
               value={accountId}
               onChange={(e) => {
+                invalidateInlineAnalysis();
                 setAccountId(e.currentTarget.value);
                 setCampaignPage(1);
               }}
@@ -1276,6 +1299,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 id="v2-ads-page"
                 value={pageId}
                 onChange={(e) => {
+                  invalidateInlineAnalysis();
                   setPageId(e.currentTarget.value);
                   setCampaignPage(1);
                 }}
@@ -1519,7 +1543,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                       ['kpi_insufficient', 'Chưa đủ mẫu'],
                       ['high_cost', 'Giá cao'],
                       ['high_frequency', 'Tần suất cao'],
-                      ['unmapped', 'Chưa gán Page'],
+                      ...(showPageColumn ? ([['unmapped', 'Chưa gán Page']] as const) : []),
                     ] as const
                   ).map(([id, label]) => (
                     <button
@@ -1630,7 +1654,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           />
                         </th>
                         <th className="v2-ads__col-sticky">Chiến dịch</th>
-                        <th>Page đối soát</th>
+                        {showPageColumn && <th>Page đối soát</th>}
                         <th>Trạng thái</th>
                         <th
                           className="is-num is-sortable"
@@ -1676,7 +1700,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             </th>
                           </>
                         )}
-                        <th className="v2-ads__col-decision">KPI ({optimizerConfig.economics.targetMarketingCostPct}%)</th>
+                        <th className="v2-ads__col-decision">KPI ({targetCirPct}%)</th>
                         <th>AI</th>
                       </tr>
                     </thead>
@@ -1714,20 +1738,26 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                                 </small>
                               </div>
                             </td>
-                            <td>
-                              <select
-                                className="v2-ads__table-select"
-                                aria-label={`Gán Page cho ${camp.name}`}
-                                value={camp.pageId ?? ''}
-                                disabled={!canMapCampaignPage || savingCampaignId === camp.id}
-                                onChange={(e) => { void assignCampaignPage(camp.id, e.currentTarget.value); }}
-                              >
-                                <option value="">Chưa gán Page</option>
-                                {pageOptions.map((p) => (
-                                  <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
-                                ))}
-                              </select>
-                            </td>
+                            {showPageColumn && (
+                              <td>
+                                {camp.provider === 'facebook_ads' ? (
+                                  <select
+                                    className="v2-ads__table-select"
+                                    aria-label={`Gán Page cho ${camp.name}`}
+                                    value={camp.pageId ?? ''}
+                                    disabled={!canMapCampaignPage || savingCampaignId === camp.id}
+                                    onChange={(e) => { void assignCampaignPage(camp.id, e.currentTarget.value); }}
+                                  >
+                                    <option value="">Chưa gán Page</option>
+                                    {pageOptions.map((p) => (
+                                      <option key={p.pageId} value={p.pageId}>{p.pageName}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <span className="v2-ads__cell-sub">Không áp dụng</span>
+                                )}
+                              </td>
+                            )}
                             <td>
                               <span className={`v2-ads__pill v2-ads__pill--${statusMeta.tone}`}>
                                 {statusMeta.label}
@@ -1797,7 +1827,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         <td className="v2-ads__col-sticky">
                           <strong>Tổng ({filteredCampaigns.length} chiến dịch)</strong>
                         </td>
-                        <td colSpan={2} />
+                        <td colSpan={showPageColumn ? 2 : 1} />
                         <td className="is-num">
                           <strong>{formatAdsCurrency(campaignTotals.spend, reportingCurrency)}</strong>
                         </td>
@@ -1854,12 +1884,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             )}
           </section>
 
-          {/* Page Reconciliation (with 15% MKT Required Revenue) + Daily Trend Chart below table */}
-          <div className="v2-ads__analytics-row">
+          {/* Page Reconciliation (with clamped MKT Required Revenue) + Daily Trend Chart below table */}
+          <div className={`v2-ads__analytics-row${showPageColumn ? '' : ' v2-ads__analytics-row--single'}`}>
             <AdsDailyTrendChart
               daily={overview?.daily ?? []}
               currency={reportingCurrency}
               showClicksToggle={platform !== 'facebook_ads'}
+              hasUnattributedLeads={(accountKpiSummary?.unattributedLeads ?? 0) > 0}
               canAnalyze={canAnalyze}
               analyzingAi={analyzingAi}
               formatCurrency={formatAdsCurrency}
@@ -1876,168 +1907,180 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               }}
             />
 
-            <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">
-              <div className="v2-ads__panel-head">
-                <div>
-                  <h3 className="v2-ads__panel-title">
-                    Đối soát theo Page ({activePages.length})
-                  </h3>
-                  <p className="v2-ads__panel-hint">
-                    Bấm vào 1 Page để lọc nhanh bảng chiến dịch phía trên (so sánh với trần MKT {optimizerConfig.economics.targetMarketingCostPct}%).
-                  </p>
-                </div>
-                {pageId !== 'all' && (
-                  <button
-                    type="button"
-                    className="v2-button v2-button--ghost v2-ads__reset-btn"
-                    onClick={() => {
-                      setPageId('all');
-                      setCampaignPage(1);
-                    }}
-                  >
-                    Bỏ chọn Page
-                  </button>
-                )}
-              </div>
-
-              {(overview?.pages.length ?? 0) === 0 ? (
-                <div className="v2-ads__empty-inline">
-                  Chưa có dữ liệu theo Page. Hãy gán chiến dịch vào Page ở bảng phía trên để đối soát SĐT thật.
-                </div>
-              ) : (
-                <>
-                  <div className="v2-ads__page-table-wrap">
-                    <table className="v2-ads__page-table">
-                      <thead>
-                        <tr>
-                          <th>Page</th>
-                          <th className="is-num">Chi tiêu / DS cần {optimizerConfig.economics.targetMarketingCostPct}%</th>
-                          <th className="is-num">Tin · SĐT</th>
-                          <th className="is-num">Giá / SĐT</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePages.map((p) => {
-                          const selected = pageId === p.pageId;
-                          const displayName = p.pageName || `Page ${p.pageId.slice(-6)}`;
-                          const foreignNote = formatOriginalSpendSummary(p.originalSpendByCurrency, reportingCurrency);
-                          const noAdsAccount = p.spend === 0 && p.campaignsCount === 0 && p.crmPhoneLeads > 0;
-                          const unnamed = !p.pageName;
-                          const pageSpendVnd = vndFx.multiplier !== null ? p.spend * vndFx.multiplier : null;
-                          const requiredRev = pageSpendVnd !== null && pageSpendVnd > 0
-                            ? Math.round(pageSpendVnd / (optimizerConfig.economics.targetMarketingCostPct / 100))
-                            : null;
-                          const pageCppVnd = vndFx.multiplier !== null && p.costPerPhoneLead !== null
-                            ? p.costPerPhoneLead * vndFx.multiplier
-                            : null;
-                          const capVnd = accountKpiSummary?.phoneCir.effectiveCostPerPhoneCapVnd ?? optimizerConfig.kpi.targetCostPerPhoneLeadVnd;
-                          const failCapVnd = accountKpiSummary?.phoneCir.failCostPerPhoneCapVnd ?? Math.round(capVnd * 1.25);
-                          const goodCapVnd = accountKpiSummary?.phoneCir.goodCostPerPhoneCapVnd ?? Math.round(capVnd * 0.7);
-                          const attributionIncomplete = (accountKpiSummary?.unattributedRatioPct ?? 0) >= 40;
-                          const cppClass =
-                            attributionIncomplete || pageCppVnd === null
-                              ? ''
-                              : pageCppVnd <= goodCapVnd
-                                ? 'v2-ads__text-good'
-                                : pageCppVnd <= failCapVnd
-                                  ? 'v2-ads__text-warn'
-                                  : 'v2-ads__text-danger';
-
-                          return (
-                            <tr
-                              key={p.pageId}
-                              className={selected ? 'is-selected' : undefined}
-                              tabIndex={0}
-                              aria-selected={selected}
-                              onClick={() => {
-                                setPageId(selected ? 'all' : p.pageId);
-                                setCampaignPage(1);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  setPageId(selected ? 'all' : p.pageId);
-                                  setCampaignPage(1);
-                                }
-                              }}
-                            >
-                              <td>
-                                <div className="v2-ads__page-name-cell">
-                                  <strong>{displayName}</strong>
-                                  <div className="v2-ads__page-badges">
-                                    <span>{p.campaignsCount} CD</span>
-                                    {unnamed && <span className="v2-ads__pill v2-ads__pill--warn">Chưa đồng bộ tên</span>}
-                                    {noAdsAccount && <span className="v2-ads__pill">Chưa gắn TKQC</span>}
-                                  </div>
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <div className="v2-ads__metric-stack">
-                                  <strong>{formatAdsCurrency(p.spend, reportingCurrency)}</strong>
-                                  {requiredRev !== null ? (
-                                    <small>DS cần: {formatAdsCurrency(requiredRev, 'VND')}</small>
-                                  ) : foreignNote ? (
-                                    <small>{foreignNote}</small>
-                                  ) : null}
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <div className="v2-ads__metric-stack">
-                                  <strong>{p.messagingConversations} tin</strong>
-                                  <small>
-                                    {p.crmPhoneLeads} SĐT
-                                    {p.phoneCaptureRate !== null ? ` (${p.phoneCaptureRate.toFixed(1)}%)` : ''}
-                                  </small>
-                                </div>
-                              </td>
-                              <td className="is-num">
-                                <strong className={cppClass}>
-                                  {p.spend > 0 ? formatAdsMetricCost(p.costPerPhoneLead, reportingCurrency) : '-'}
-                                </strong>
-                              </td>
-                            </tr>
-                          );
-                        })}
-
-                        {showInactivePages && inactivePages.map((p) => (
-                          <tr
-                            key={p.pageId}
-                            className={`v2-ads__page-inactive${pageId === p.pageId ? ' is-selected' : ''}`}
-                            onClick={() => {
-                              setPageId(pageId === p.pageId ? 'all' : p.pageId);
-                              setCampaignPage(1);
-                            }}
-                          >
-                            <td>
-                              <div className="v2-ads__page-name-cell">
-                                <span>{p.pageName || `Page ${p.pageId.slice(-6)}`}</span>
-                                <div className="v2-ads__page-badges"><span>{p.campaignsCount} CD</span></div>
-                              </div>
-                            </td>
-                            <td className="is-num">0 đ</td>
-                            <td className="is-num">0 tin · 0 SĐT</td>
-                            <td className="is-num">-</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+            {showPageColumn && (
+              <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">
+                <div className="v2-ads__panel-head">
+                  <div>
+                    <h3 className="v2-ads__panel-title">
+                      Đối soát theo Page ({activePages.length})
+                    </h3>
+                    <p className="v2-ads__panel-hint">
+                      Bấm vào 1 Page để lọc nhanh bảng chiến dịch phía trên (so sánh với trần MKT {targetCirPct}%).
+                    </p>
                   </div>
-
-                  {inactivePages.length > 0 && (
+                  {pageId !== 'all' && (
                     <button
                       type="button"
-                      className="v2-ads__collapse-toggle"
-                      aria-expanded={showInactivePages}
-                      onClick={() => setShowInactivePages((v) => !v)}
+                      className="v2-button v2-button--ghost v2-ads__reset-btn"
+                      onClick={() => {
+                        invalidateInlineAnalysis();
+                        setPageId('all');
+                        setCampaignPage(1);
+                      }}
                     >
-                      {showInactivePages
-                        ? `Ẩn ${inactivePages.length} Page không phát sinh`
-                        : `Hiện ${inactivePages.length} Page không phát sinh`}
+                      Bỏ chọn Page
                     </button>
                   )}
-                </>
-              )}
-            </section>
+                </div>
+
+                {(overview?.pages.length ?? 0) === 0 ? (
+                  <div className="v2-ads__empty-inline">
+                    Chưa có dữ liệu theo Page. Hãy gán chiến dịch vào Page ở bảng phía trên để đối soát SĐT thật.
+                  </div>
+                ) : (
+                  <>
+                    <div className="v2-ads__page-table-wrap">
+                      <table className="v2-ads__page-table">
+                        <thead>
+                          <tr>
+                            <th>Page</th>
+                            <th className="is-num">Chi tiêu / DS cần {targetCirPct}%</th>
+                            <th className="is-num">Tin · SĐT</th>
+                            <th className="is-num">Giá / SĐT</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activePages.map((p) => {
+                            const selected = pageId === p.pageId;
+                            const displayName = p.pageName || `Page ${p.pageId.slice(-6)}`;
+                            const foreignNote = formatOriginalSpendSummary(p.originalSpendByCurrency, reportingCurrency);
+                            const noAdsAccount = p.spend === 0 && p.campaignsCount === 0 && p.crmPhoneLeads > 0;
+                            const unnamed = !p.pageName;
+                            const pageSpendVnd = vndFx.multiplier !== null ? p.spend * vndFx.multiplier : null;
+                            const requiredRev = pageSpendVnd !== null && pageSpendVnd > 0
+                              ? Math.round(pageSpendVnd / (targetCirPct / 100))
+                              : null;
+                            const pageCppVnd = vndFx.multiplier !== null && p.costPerPhoneLead !== null
+                              ? p.costPerPhoneLead * vndFx.multiplier
+                              : null;
+                            const capVnd = accountKpiSummary?.phoneCir.effectiveCostPerPhoneCapVnd ?? optimizerConfig.kpi.targetCostPerPhoneLeadVnd;
+                            const failCapVnd = accountKpiSummary?.phoneCir.failCostPerPhoneCapVnd ?? Math.round(capVnd * 1.25);
+                            const goodCapVnd = accountKpiSummary?.phoneCir.goodCostPerPhoneCapVnd ?? Math.round(capVnd * 0.7);
+                            const attributionIncomplete = (accountKpiSummary?.unattributedRatioPct ?? 0) >= 40;
+                            const cppClass =
+                              attributionIncomplete || pageCppVnd === null
+                                ? ''
+                                : pageCppVnd <= goodCapVnd
+                                  ? 'v2-ads__text-good'
+                                  : pageCppVnd <= failCapVnd
+                                    ? 'v2-ads__text-warn'
+                                    : 'v2-ads__text-danger';
+
+                            return (
+                              <tr
+                                key={p.pageId}
+                                className={selected ? 'is-selected' : undefined}
+                                onClick={() => handleTogglePageFilterRow(p.pageId)}
+                              >
+                                <td>
+                                  <div className="v2-ads__page-name-cell">
+                                    <button
+                                      type="button"
+                                      className="v2-ads__page-row-btn"
+                                      aria-pressed={selected}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleTogglePageFilterRow(p.pageId);
+                                      }}
+                                    >
+                                      <strong>{displayName}</strong>
+                                    </button>
+                                    <div className="v2-ads__page-badges">
+                                      <span>{p.campaignsCount} CD</span>
+                                      {unnamed && <span className="v2-ads__pill v2-ads__pill--warn">Chưa đồng bộ tên</span>}
+                                      {noAdsAccount && <span className="v2-ads__pill">Chưa gắn TKQC</span>}
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="is-num">
+                                  <div className="v2-ads__metric-stack">
+                                    <strong>{formatAdsCurrency(p.spend, reportingCurrency)}</strong>
+                                    {requiredRev !== null ? (
+                                      <small>DS cần: {formatAdsCurrency(requiredRev, 'VND')}</small>
+                                    ) : foreignNote ? (
+                                      <small>{foreignNote}</small>
+                                    ) : null}
+                                  </div>
+                                </td>
+                                <td className="is-num">
+                                  <div className="v2-ads__metric-stack">
+                                    <strong>{p.messagingConversations} tin</strong>
+                                    <small>
+                                      {p.crmPhoneLeads} SĐT
+                                      {p.phoneCaptureRate !== null ? ` (${p.phoneCaptureRate.toFixed(1)}%)` : ''}
+                                    </small>
+                                  </div>
+                                </td>
+                                <td className="is-num">
+                                  <strong className={cppClass}>
+                                    {p.spend > 0 ? formatAdsMetricCost(p.costPerPhoneLead, reportingCurrency) : '-'}
+                                  </strong>
+                                </td>
+                              </tr>
+                            );
+                          })}
+
+                          {showInactivePages && inactivePages.map((p) => {
+                            const selected = pageId === p.pageId;
+                            const displayName = p.pageName || `Page ${p.pageId.slice(-6)}`;
+                            return (
+                              <tr
+                                key={p.pageId}
+                                className={`v2-ads__page-inactive${selected ? ' is-selected' : ''}`}
+                                onClick={() => handleTogglePageFilterRow(p.pageId)}
+                              >
+                                <td>
+                                  <div className="v2-ads__page-name-cell">
+                                    <button
+                                      type="button"
+                                      className="v2-ads__page-row-btn"
+                                      aria-pressed={selected}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleTogglePageFilterRow(p.pageId);
+                                      }}
+                                    >
+                                      <span>{displayName}</span>
+                                    </button>
+                                    <div className="v2-ads__page-badges"><span>{p.campaignsCount} CD</span></div>
+                                  </div>
+                                </td>
+                                <td className="is-num">0 đ</td>
+                                <td className="is-num">0 tin · 0 SĐT</td>
+                                <td className="is-num">-</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {inactivePages.length > 0 && (
+                      <button
+                        type="button"
+                        className="v2-ads__collapse-toggle"
+                        aria-expanded={showInactivePages}
+                        onClick={() => setShowInactivePages((v) => !v)}
+                      >
+                        {showInactivePages
+                          ? `Ẩn ${inactivePages.length} Page không phát sinh`
+                          : `Hiện ${inactivePages.length} Page không phát sinh`}
+                      </button>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
           </div>
         </div>
       )}

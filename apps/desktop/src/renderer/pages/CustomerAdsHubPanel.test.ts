@@ -14,7 +14,12 @@ import {
   sortAdAccountsForModal,
   splitActivePages,
 } from './CustomerAdsHubPanel';
-import { AdsAiCommandView } from './AdsAiCommandView';
+import {
+  AdsAiCommandView,
+  formatChannelSharePct,
+  isSpendingCampaign,
+} from './AdsAiCommandView';
+import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import {
   getDefaultAdsOptimizerConfig,
@@ -271,9 +276,12 @@ describe('CustomerAdsHubPanel', () => {
     // Enabled accounts & spending campaigns count excludes disabled act_22222
     expect(allAiHtml).toContain('1 TKQC bật · 1 CD có chi');
     // Matrix Facebook row must stay consistent with attributed leads (31 SĐT + 90 chưa gắn), never conflicting 121 SĐT
-    expect(allAiHtml).toContain('31 SĐT');
-    expect(allAiHtml).toContain('+90 chưa gắn');
-    expect(allAiHtml).toContain('207.072');
+    const matrixStart = allAiHtml.indexOf('v2-ads__matrix-table');
+    expect(matrixStart).toBeGreaterThan(-1);
+    const matrixSlice = allAiHtml.slice(matrixStart, allAiHtml.indexOf('</table>', matrixStart));
+    expect(matrixSlice).toContain('31 SĐT');
+    expect(matrixSlice).toContain('+90 chưa gắn');
+    expect(matrixSlice).toContain('207.072');
     expect(allAiHtml).toContain('AI đọc biến động');
     expect(allAiHtml).toContain('Top chiến dịch đa kênh');
     expect(allAiHtml).toContain('TN Đồng ĐL 9/11');
@@ -430,15 +438,22 @@ describe('CustomerAdsHubPanel', () => {
   it('keeps Ads Hub and optimizer UI strictly read-only without ad-delivery or budget mutation controls and zero em-dashes', () => {
     const source = readFileSync(fileURLToPath(new URL('./CustomerAdsHubPanel.tsx', import.meta.url)), 'utf8');
     const aiViewSource = readFileSync(fileURLToPath(new URL('./AdsAiCommandView.tsx', import.meta.url)), 'utf8');
+    const chartSource = readFileSync(fileURLToPath(new URL('./AdsDailyTrendChart.tsx', import.meta.url)), 'utf8');
     const goalsViewSource = readFileSync(fileURLToPath(new URL('./AdsGoalsScheduleView.tsx', import.meta.url)), 'utf8');
     const drawerSource = readFileSync(fileURLToPath(new URL('./AdsOptimizerDrawer.tsx', import.meta.url)), 'utf8');
     const modalSource = readFileSync(fileURLToPath(new URL('./AdsKpiConfigModal.tsx', import.meta.url)), 'utf8');
+    const cssSource = readFileSync(fileURLToPath(new URL('../styles/v2/customer-ads.css', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
-    for (const fileSrc of [source, aiViewSource, goalsViewSource, drawerSource, modalSource]) {
+    // Scope isolation & Page dropdown guard checks
+    expect(source).toContain("platform === 'facebook_ads' && (");
+    expect(source).toContain('invalidateInlineAnalysis();');
+    expect(source).toContain("setAccountId('all');");
+    expect(source).toContain("setPageId('all');");
+    for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, cssSource]) {
       expect(fileSrc).not.toContain('—');
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
-      expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign/);
+      expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign|deleteCampaign|mutateCampaign|setBudget/);
     }
   });
 
@@ -523,5 +538,445 @@ describe('CustomerAdsHubPanel', () => {
     expect(html).toContain('Chạy ngay');
     expect(html).toContain('Phát hiện 2 camp Đỏ');
     expect(html).not.toContain('—');
+  });
+
+  it('covers live AI panel, canAnalyze=false gating, multi-channel attribution & share-bar sum, connected Google Mode B, and independent MER/COD badges', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const todayIso = new Date().toISOString();
+    const baseOverview = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d' as const,
+      since: '2026-11-26',
+      until: '2026-12-02',
+      platform: 'all' as const,
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      hasMixedCurrencies: false,
+      fxRates: { VND: 1 },
+      syncedAt: todayIso,
+      fromCache: false,
+      connectedProviders: ['facebook_ads' as const, 'youtube_ads' as const],
+      blended: {
+        spend: 10_000_000,
+        impressions: 200_000,
+        clicks: 4_000,
+        reach: 120_000,
+        ctr: 2.0,
+        cpc: 2_500,
+        cpm: 50_000,
+        messagingConversations: 200,
+        costPerMessagingConversation: 49_800,
+        crmPhoneLeads: 80,
+        costPerPhoneLead: 125_000,
+        phoneCaptureRate: 40,
+        attributedCrmPhoneLeads: 50,
+        unattributedCrmPhoneLeads: 30,
+        attributedCostPerPhoneLead: 200_000,
+        attributedPhoneCaptureRate: 25,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [
+        {
+          provider: 'facebook_ads' as const,
+          label: 'Facebook Ads',
+          status: 'connected' as const,
+          adAccountsCount: 1,
+          activeCampaignsCount: 1,
+          spend: 9_960_000,
+          impressions: 190_000,
+          clicks: 3_800,
+          ctr: 2.0,
+          cpc: 2_621,
+          cpm: 52_421,
+          messagingConversations: 200,
+          costPerMessagingConversation: 49_800,
+          crmPhoneLeads: 40,
+          costPerPhoneLead: 249_000,
+        },
+        {
+          provider: 'youtube_ads' as const,
+          label: 'Google & YouTube Ads',
+          status: 'connected' as const,
+          adAccountsCount: 1,
+          activeCampaignsCount: 1,
+          spend: 40_000,
+          impressions: 10_000,
+          clicks: 200,
+          ctr: 2.0,
+          cpc: 200,
+          cpm: 4_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          crmPhoneLeads: 10,
+          costPerPhoneLead: 4_000,
+        },
+      ],
+      accounts: [
+        {
+          id: 'act_fb_1',
+          accountId: 'fb_1',
+          provider: 'facebook_ads' as const,
+          name: 'TK Meta',
+          accountStatus: 1,
+          currency: 'VND',
+          amountSpent: 9_960_000,
+          timezoneName: null,
+          businessName: null,
+          enabled: true,
+          defaultPageId: 'page_1',
+        },
+        {
+          id: 'act_gg_1',
+          accountId: 'gg_1',
+          provider: 'youtube_ads' as const,
+          name: 'TK Google',
+          accountStatus: 1,
+          currency: 'VND',
+          amountSpent: 40_000,
+          timezoneName: null,
+          businessName: null,
+          enabled: true,
+          defaultPageId: null,
+        },
+      ],
+      pages: [
+        {
+          pageId: 'page_1',
+          pageName: 'Page Chinh',
+          spend: 9_960_000,
+          impressions: 190_000,
+          clicks: 3_800,
+          messagingConversations: 200,
+          costPerMessagingConversation: 49_800,
+          crmPhoneLeads: 40,
+          costPerPhoneLead: 249_000,
+          phoneCaptureRate: 20,
+          crmDeposits: 0,
+          costPerDeposit: null,
+          campaignsCount: 1,
+        },
+      ],
+      campaigns: [
+        {
+          id: 'cmp_fb_1',
+          provider: 'facebook_ads' as const,
+          adAccountId: 'act_fb_1',
+          adAccountName: 'TK Meta',
+          name: 'FB Camp 1',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'OUTCOME_ENGAGEMENT',
+          dailyBudget: 1_500_000,
+          lifetimeBudget: null,
+          pageId: 'page_1',
+          pageName: 'Page Chinh',
+          spend: 9_960_000,
+          impressions: 190_000,
+          clicks: 3_800,
+          reach: 100_000,
+          ctr: 2.0,
+          cpc: 2_621,
+          cpm: 52_421,
+          frequency: 1.9,
+          messagingConversations: 200,
+          costPerMessagingConversation: 49_800,
+          health: 'good' as const,
+        },
+        {
+          id: 'cmp_gg_1',
+          provider: 'youtube_ads' as const,
+          adAccountId: 'act_gg_1',
+          adAccountName: 'TK Google',
+          name: 'Google Search Brand',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'SEARCH',
+          dailyBudget: 500_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          spend: 40_000,
+          impressions: 10_000,
+          clicks: 200,
+          reach: 8_000,
+          ctr: 2.0,
+          cpc: 200,
+          cpm: 4_000,
+          frequency: 1.1,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good' as const,
+        },
+      ],
+      daily: [
+        {
+          date: '2026-12-01',
+          spend: 5_000_000,
+          impressions: 100_000,
+          clicks: 2_000,
+          messagingConversations: 100,
+          crmPhoneLeads: 40,
+        },
+        {
+          date: '2026-12-02',
+          spend: 5_000_000,
+          impressions: 100_000,
+          clicks: 2_000,
+          messagingConversations: 100,
+          crmPhoneLeads: 40,
+        },
+      ],
+    };
+
+    const commonProps = {
+      overview: baseOverview,
+      config: cfg,
+      platform: 'all' as const,
+      vndMultiplier: 1,
+      reportingCurrency: 'VND',
+      canAnalyze: true,
+      skills: [],
+      analyzingAi: false,
+      analysisResult: null,
+      analysisError: null,
+      savingLessonId: null,
+      savedLessonIds: new Set<string>(),
+      formatCurrency: formatAdsCurrency,
+      formatMetricCost: formatAdsMetricCost,
+      onSelectPlatform: () => undefined,
+      onRunInlinePrompt: async () => true,
+      onOpenDrawerForCampaigns: () => undefined,
+      onOpenDrawerFullAnalysis: () => undefined,
+      onSaveLesson: async () => undefined,
+      onGoToGoals: () => undefined,
+      onGoToCampaigns: () => undefined,
+      onClearAnalysis: () => undefined,
+    };
+
+    // 1. Multi-channel attribution + share-bar width sum <= 100.01% + consistent <1% label
+    const multiHtml = renderToStaticMarkup(createElement(AdsAiCommandView, commonProps));
+    expect(multiHtml).toContain('+30 SĐT CRM toàn workspace chưa gắn kênh Ads');
+    expect(multiHtml).toContain('&lt;1%');
+    const segWidths = [...multiHtml.matchAll(/v2-ads__share-seg is-[a-z_]+" style="width:([0-9.]+)%"/g)].map(
+      (m) => Number(m[1]),
+    );
+    expect(segWidths.length).toBe(2);
+    const segTotal = segWidths.reduce((s, w) => s + w, 0);
+    expect(segTotal).toBeGreaterThan(99.9);
+    expect(segTotal).toBeLessThanOrEqual(100.01);
+
+    // 2. Live AI panel with analysisResult and with analysisError
+    const resultHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        analysisResult: {
+          ok: true,
+          mode: 'read_only_draft',
+          generatedAt: todayIso,
+          scopeLabel: 'Tất cả kênh · 7 ngày',
+          usedLlm: true,
+          modelUsed: 'izzi-test',
+          fallbackReason: null,
+          skillsApplied: [],
+          accountSummary: {
+            counts: { good: 1, met: 0, not_met: 0, insufficient_data: 1 },
+            attributedLeads: 50,
+            unattributedLeads: 30,
+            unattributedRatioPct: 37.5,
+            dataCoveragePct: 62.5,
+            evaluationsById: {},
+            economics: {
+              grossMarginPct: 45,
+              breakEvenRoas: 2.22,
+              grossRoas: null,
+              netRoas: null,
+              mer: null,
+              blendedNetMer: null,
+              poas: null,
+              blendedPoas: null,
+              contributionBeforeAdsVnd: null,
+              netProfitAfterAdsVnd: null,
+              trueRoiPct: null,
+              confirmedOrdersUsed: 0,
+              deliveredOrdersUsed: 0,
+              orderSource: 'none',
+              dataCoverageStatus: 'missing_sales_data',
+            },
+            phoneCir: {
+              targetMarketingCostPct: 15,
+              avgOrderValueVnd: 0,
+              phoneCloseRatePct: null,
+              expectedRevenuePerPhoneVnd: null,
+              derivedCostPerPhoneCapVnd: null,
+              effectiveCostPerPhoneCapVnd: 180_000,
+              failCostPerPhoneCapVnd: 225_000,
+              goodCostPerPhoneCapVnd: 126_000,
+              capSource: 'manual_kpi',
+              actualCostPerPhoneVnd: 200_000,
+              actualPhoneCaptureRatePct: 25,
+              requiredRevenueAtTargetCirVnd: 66_666_667,
+              estimatedRevenueFromPhonesVnd: null,
+              estimatedMarketingCostPct: null,
+              overallStatus: 'met',
+            },
+          },
+          findings: [],
+          draftActions: [],
+          aiSynthesis: 'Khuyen nghi giam 15% ngan sach ban nhap cho nhom vuot tran.',
+        },
+      }),
+    );
+    expect(resultHtml).toContain('Đề xuất AI trực tiếp (Tất cả kênh · 7 ngày)');
+    expect(resultHtml).toContain('Khuyen nghi giam 15% ngan sach ban nhap');
+    expect(resultHtml).toContain('Mở báo cáo đầy đủ 5 tầng');
+
+    const errHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        analysisError: 'Lỗi gọi Trợ lý AI thử nghiệm',
+      }),
+    );
+    expect(errHtml).toContain('role="alert"');
+    expect(errHtml).toContain('Lỗi gọi Trợ lý AI thử nghiệm');
+
+    // 3. canAnalyze=false hides AI trigger buttons & disables prompt input
+    const viewerHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        canAnalyze: false,
+      }),
+    );
+    expect(viewerHtml).not.toContain('AI đọc biến động');
+    expect(viewerHtml).not.toContain('AI tối ưu ngân sách 15%');
+    expect(viewerHtml).not.toContain('AI kênh');
+
+    // 4. Connected Google/YouTube Mode B shows Clicks/CTR/CPC Hero (not FB messaging/Page copy)
+    const googleHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        overview: {
+          ...baseOverview,
+          platform: 'youtube_ads' as const,
+          pages: [],
+          campaigns: [baseOverview.campaigns[1]],
+          blended: { ...baseOverview.blended, messagingConversations: 0 },
+        },
+        platform: 'youtube_ads',
+      }),
+    );
+    expect(googleHtml).toContain('Hiệu suất phân phối (Google &amp; YouTube Ads)');
+    expect(googleHtml).toContain('CPC trung bình');
+    expect(googleHtml).not.toContain('tin nhắn Ads');
+    expect(googleHtml).not.toContain('Bấm để đối soát Page');
+
+    // 5. Independent MER filtered & partial COD badges
+    const partialPosConfig = {
+      ...cfg,
+      pancakeSync: {
+        shopId: '6036602',
+        shopName: 'Shop Test',
+        datePreset: 'last_7d' as const,
+        syncedAt: todayIso,
+        totalOrdersFetched: 20,
+        truncated: false,
+        confirmedOrders: 20,
+        deliveredOrders: 10,
+        returningOrReturnedOrders: 1,
+        canceledOrders: 0,
+        grossRevenueVnd: 100_000_000,
+        deliveredRevenueVnd: 50_000_000,
+        totalCogsVnd: 40_000_000,
+        cogsCoveredOrders: 20,
+        avgOrderValueVnd: 5_000_000,
+        observedReturnRatePct: 9.1,
+        observedGrossMarginPct: 60,
+      },
+      pancakeSnapshotsByPreset: {
+        last_7d: {
+          shopId: '6036602',
+          shopName: 'Shop Test',
+          datePreset: 'last_7d' as const,
+          syncedAt: todayIso,
+          totalOrdersFetched: 20,
+          truncated: false,
+          confirmedOrders: 20,
+          deliveredOrders: 10,
+          returningOrReturnedOrders: 1,
+          canceledOrders: 0,
+          grossRevenueVnd: 100_000_000,
+          deliveredRevenueVnd: 50_000_000,
+          totalCogsVnd: 40_000_000,
+          cogsCoveredOrders: 20,
+          avgOrderValueVnd: 5_000_000,
+          observedReturnRatePct: 9.1,
+          observedGrossMarginPct: 60,
+        },
+      },
+    };
+    const filteredPosHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        ...commonProps,
+        overview: { ...baseOverview, platform: 'facebook_ads' as const },
+        config: partialPosConfig,
+        platform: 'facebook_ads',
+      }),
+    );
+    expect(filteredPosHtml).toContain('Đang bật bộ lọc');
+    expect(filteredPosHtml).toContain('Chưa chín COD');
+
+    // Canonical helper consistency
+    expect(isSpendingCampaign(baseOverview.campaigns[0])).toBe(true);
+    expect(isSpendingCampaign({ ...baseOverview.campaigns[0], spend: 0, messagingConversations: 0, clicks: 0, impressions: 0 })).toBe(false);
+    expect(formatChannelSharePct(40_000, 10_000_000)).toBe('<1%');
+    expect(formatChannelSharePct(9_960_000, 10_000_000)).toBe('100%');
+  });
+
+  it('enforces AdsDailyTrendChart pinned-only focusDate, roving tabindex accessibility, and honest unattributed CRM readout', () => {
+    const daily = [
+      { date: '2026-12-01', spend: 1_000_000, impressions: 10_000, clicks: 200, messagingConversations: 20, crmPhoneLeads: 10 },
+      { date: '2026-12-02', spend: 2_000_000, impressions: 20_000, clicks: 400, messagingConversations: 40, crmPhoneLeads: 20 },
+    ];
+    expect(resolveChartFocusDate(daily, null)).toBeNull();
+    expect(resolveChartFocusDate(daily, '2026-12-01')).toBe('2026-12-01');
+    expect(resolveChartFocusDate(daily, '2026-11-15')).toBeNull();
+
+    const unattribHtml = renderToStaticMarkup(
+      createElement(AdsDailyTrendChart, {
+        daily,
+        currency: 'VND',
+        showClicksToggle: true,
+        hasUnattributedLeads: true,
+        canAnalyze: true,
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        formatCompactCurrency: (n) => `${n}`,
+        onAiAnalyzeTrend: () => undefined,
+      }),
+    );
+    expect(unattribHtml).toContain('Tổng SĐT CRM');
+    expect(unattribHtml).not.toContain('Giá/SĐT:');
+    expect(unattribHtml).toContain('Giá/Tin:');
+    expect(unattribHtml).toContain('role="group"');
+    expect(unattribHtml).not.toContain('role="img"');
+    expect(unattribHtml).toContain('role="button"');
+    expect(unattribHtml).toContain('aria-pressed="false"');
+    expect((unattribHtml.match(/tabIndex="0"|tabindex="0"/g) ?? []).length).toBe(1);
+    expect((unattribHtml.match(/tabIndex="-1"|tabindex="-1"/g) ?? []).length).toBe(1);
+
+    const attribOnlyHtml = renderToStaticMarkup(
+      createElement(AdsDailyTrendChart, {
+        daily,
+        currency: 'VND',
+        hasUnattributedLeads: false,
+        canAnalyze: true,
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        formatCompactCurrency: (n) => `${n}`,
+      }),
+    );
+    expect(attribOnlyHtml).toContain('SĐT CRM: 20');
+    expect(attribOnlyHtml).toContain('Giá/SĐT:');
   });
 });

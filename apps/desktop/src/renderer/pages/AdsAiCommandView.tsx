@@ -102,6 +102,21 @@ const PRIORITY_META: Readonly<Record<AdsDraftActionCard['priority'], { label: st
   medium: { label: 'Cơ hội', tone: 'good' },
 };
 
+export function isSpendingCampaign(campaign: UnifiedAdCampaign): boolean {
+  return (
+    campaign.spend > 0
+    || campaign.messagingConversations > 0
+    || campaign.clicks > 0
+    || campaign.impressions > 0
+  );
+}
+
+export function formatChannelSharePct(spend: number, totalSpend: number): string {
+  if (totalSpend <= 0 || spend <= 0) return '0%';
+  const exact = (spend / totalSpend) * 100;
+  return exact < 1 ? '<1%' : `${Math.round(exact)}%`;
+}
+
 function clampPct(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.min(100, Math.max(4, Math.round(value)));
@@ -112,7 +127,7 @@ function pickTopCampaigns(
   evaluationsById: Readonly<Record<string, { status: string }>>,
   limit = 6,
 ): UnifiedAdCampaign[] {
-  const spending = campaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0 || c.clicks > 0);
+  const spending = campaigns.filter(isSpendingCampaign);
   const pool = spending.length > 0 ? spending : campaigns;
   return [...pool]
     .sort((a, b) => {
@@ -234,6 +249,7 @@ export function AdsAiCommandView({
   const dateLabel = ADS_DATE_PRESET_LABELS[overview.datePreset];
   const msgs = overview.blended.messagingConversations ?? 0;
   const overallInsufficient = phoneCir.overallStatus === 'insufficient_data';
+  const attributionIncomplete = (summary.unattributedRatioPct ?? 0) >= 40;
   const overviewIsFiltered =
     overview.platform !== 'all'
     || (overview.accountId ?? null) !== null
@@ -262,7 +278,7 @@ export function AdsAiCommandView({
     ? clampPct((cppActual / cppCap) * 100)
     : 0;
   const cppTone =
-    overallInsufficient || cppActual === null
+    overallInsufficient || attributionIncomplete || cppActual === null
       ? 'neutral'
       : cppActual <= phoneCir.goodCostPerPhoneCapVnd
         ? 'good'
@@ -296,7 +312,10 @@ export function AdsAiCommandView({
   const connectedChannelsCount = overview.channels.filter((ch) => ch.status === 'connected').length;
   const totalChannelSpend = overview.channels.reduce((sum, ch) => sum + Math.max(0, ch.spend || 0), 0);
   const targetCirPct = Math.max(1, Math.min(80, phoneCir.targetMarketingCostPct || 15));
-  const attributionIncomplete = (summary.unattributedRatioPct ?? 0) >= 40;
+  const otherChannelsHaveLeads = overview.channels.some(
+    (other) => other.provider !== 'facebook_ads' && other.status === 'connected' && (other.crmPhoneLeads ?? 0) > 0,
+  );
+  const spendingCampaignsTotal = overview.campaigns.filter(isSpendingCampaign).length;
 
   const renderGoalsProgressRows = () => (
     <div className="v2-ads__goal-list">
@@ -455,7 +474,7 @@ export function AdsAiCommandView({
                 {formatCurrency(overview.blended.spend, reportingCurrency)}
               </strong>
               <span className="v2-ads__kpi-tile-sub">
-                {connectedChannelsCount}/{overview.channels.length || 3} kênh đang nối · {overview.campaigns.filter((c) => c.spend > 0).length} CD có chi
+                {connectedChannelsCount}/{overview.channels.length || 3} kênh đang nối · {spendingCampaignsTotal} CD có chi
               </span>
             </article>
 
@@ -526,9 +545,8 @@ export function AdsAiCommandView({
                   </strong>
                   <span className="v2-ads__kpi-tile-sub">
                     {summary.economics.confirmedOrdersUsed} xác nhận / {summary.economics.deliveredOrdersUsed} đã giao
-                    {summary.economics.dataCoverageStatus === 'partial'
-                      ? (overviewIsFiltered ? ' · Đang lọc' : ' · Chưa chín COD')
-                      : ''}
+                    {overviewIsFiltered ? ' · Đang lọc' : ''}
+                    {summary.economics.dataCoverageStatus === 'partial' ? ' · Chưa chín COD' : ''}
                   </span>
                 </>
               ) : (
@@ -572,6 +590,7 @@ export function AdsAiCommandView({
               currency={reportingCurrency}
               title={`Xu hướng Chi tiêu & SĐT toàn bộ quảng cáo (${dateLabel})`}
               showClicksToggle
+              hasUnattributedLeads={summary.unattributedLeads > 0}
               canAnalyze={canAnalyze}
               analyzingAi={analyzingAi}
               formatCurrency={formatCurrency}
@@ -604,15 +623,19 @@ export function AdsAiCommandView({
                   .filter((ch) => totalChannelSpend > 0 && ch.spend > 0)
                   .map((ch) => {
                     const exactPct = (ch.spend / totalChannelSpend) * 100;
-                    return { ch, exactPct, floorPct: Math.max(3, exactPct) };
+                    return { ch, floorPct: Math.max(3, exactPct) };
                   });
                 const floorSum = rawBarEntries.reduce((s, e) => s + e.floorPct, 0);
                 return (
                   <div className="v2-ads__share-summary">
-                    <div className="v2-ads__channel-share-track" aria-label="Tỷ trọng chi tiêu theo kênh">
-                      {rawBarEntries.map(({ ch, exactPct, floorPct }) => {
+                    <div
+                      className="v2-ads__channel-share-track"
+                      role="img"
+                      aria-label="Tỷ trọng chi tiêu theo kênh"
+                    >
+                      {rawBarEntries.map(({ ch, floorPct }) => {
                         const normalizedWidth = floorSum > 0 ? (floorPct / floorSum) * 100 : 0;
-                        const labelPct = exactPct < 1 ? '<1%' : `${Math.round(exactPct)}%`;
+                        const labelPct = formatChannelSharePct(ch.spend, totalChannelSpend);
                         return (
                           <span
                             key={ch.provider}
@@ -622,14 +645,11 @@ export function AdsAiCommandView({
                           />
                         );
                       })}
-                      {totalChannelSpend === 0 && <span className="v2-ads__share-seg is-empty" style={{ width: '100%' }} />}
+                      {totalChannelSpend === 0 && <span className="v2-ads__share-seg is-empty" />}
                     </div>
                     <div className="v2-ads__share-legend">
                       {overview.channels.map((ch) => {
-                        const exactPct = totalChannelSpend > 0 && ch.spend > 0
-                          ? (ch.spend / totalChannelSpend) * 100
-                          : 0;
-                        const labelPct = exactPct > 0 && exactPct < 1 ? '<1%' : `${Math.round(exactPct)}%`;
+                        const labelPct = formatChannelSharePct(ch.spend, totalChannelSpend);
                         return (
                           <button
                             key={ch.provider}
@@ -679,7 +699,8 @@ export function AdsAiCommandView({
                     Ma trận so sánh đa kênh ({connectedChannelsCount}/{overview.channels.length} kênh đang nối)
                   </h3>
                   <p className="v2-ads__panel-hint">
-                    Số SĐT đối soát &amp; Giá/SĐT đồng nhất với thẻ KPI phía trên (tách riêng SĐT CRM chưa gắn nguồn Ads). Bấm AI kênh để tối ưu đúng theo bộ skill của kênh đó.
+                    Số SĐT đối soát &amp; Giá/SĐT đồng nhất với thẻ KPI phía trên (tách riêng SĐT CRM chưa gắn nguồn Ads).
+                    {canAnalyze ? ' Bấm AI kênh để tối ưu đúng theo bộ skill của kênh đó.' : ''}
                   </p>
                 </div>
                 <span className="v2-ads__meta-chip">
@@ -705,9 +726,10 @@ export function AdsAiCommandView({
                   <tbody>
                     {overview.channels.map((ch) => {
                       const isConnected = ch.status === 'connected';
-                      const sharePct = totalChannelSpend > 0 && ch.spend > 0
-                        ? Math.round((ch.spend / totalChannelSpend) * 100)
+                      const sharePctNum = totalChannelSpend > 0 && ch.spend > 0
+                        ? (ch.spend / totalChannelSpend) * 100
                         : 0;
+                      const sharePctLabel = formatChannelSharePct(ch.spend, totalChannelSpend);
                       const chSpendVnd = vndMultiplier !== null ? ch.spend * vndMultiplier : null;
                       const chRequiredRev = chSpendVnd !== null && chSpendVnd > 0
                         ? Math.round(chSpendVnd / (targetCirPct / 100))
@@ -719,23 +741,24 @@ export function AdsAiCommandView({
                         : ch.adAccountsCount;
                       const providerCampaigns = overview.campaigns.filter((c) => c.provider === ch.provider);
                       const spendingCampCount = providerCampaigns.length > 0
-                        ? providerCampaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0 || c.clicks > 0).length
+                        ? providerCampaigns.filter(isSpendingCampaign).length
                         : ch.activeCampaignsCount;
 
-                      // Single Source of Truth for Facebook SĐT & per-channel Cost/Phone
+                      // Single Source of Truth for Facebook SĐT & per-channel Cost/Phone:
+                      // - Single-channel (only FB reports leads): matches KPI tile 2 1:1.
+                      // - Multi-channel (another channel also reports leads): each row shows
+                      //   strictly its own attributed leads; workspace-wide unattributed CRM leads
+                      //   are disclosed once below the matrix instead of subtracted per row.
                       const isFb = ch.provider === 'facebook_ads';
-                      const otherChannelsHaveLeads = overview.channels.some(
-                        (other) => other.provider !== 'facebook_ads' && other.status === 'connected' && (other.crmPhoneLeads ?? 0) > 0,
-                      );
                       const fbPageAttributedLeads = overview.pages
                         .filter((p) => p.spend > 0 || p.messagingConversations > 0)
                         .reduce((sum, p) => sum + p.crmPhoneLeads, 0);
                       const fbAttributedLeads = !otherChannelsHaveLeads
                         ? summary.attributedLeads
-                        : (overview.pages.length > 0 ? fbPageAttributedLeads : summary.attributedLeads);
+                        : (overview.pages.length > 0 ? fbPageAttributedLeads : (ch.crmPhoneLeads ?? 0));
                       const fbUnattributedLeads = !otherChannelsHaveLeads
                         ? summary.unattributedLeads
-                        : (ch.crmPhoneLeads !== null ? Math.max(0, ch.crmPhoneLeads - fbAttributedLeads) : 0);
+                        : 0;
                       const rowLeads = isConnected
                         ? (isFb ? fbAttributedLeads : ch.crmPhoneLeads)
                         : null;
@@ -778,9 +801,9 @@ export function AdsAiCommandView({
                             </strong>
                             {isConnected && totalChannelSpend > 0 && (
                               <div className="v2-ads__share-wrap">
-                                <span className="v2-ads__cell-sub">{sharePct}%</span>
+                                <span className="v2-ads__cell-sub">{sharePctLabel}</span>
                                 <span className="v2-ads__share-bar" aria-hidden="true">
-                                  <span style={{ width: `${clampPct(sharePct)}%` }} />
+                                  <span style={{ width: `${clampPct(sharePctNum)}%` }} />
                                 </span>
                               </div>
                             )}
@@ -849,52 +872,96 @@ export function AdsAiCommandView({
                   </tbody>
                 </table>
               </div>
+              {otherChannelsHaveLeads && summary.unattributedLeads > 0 && (
+                <p className="v2-ads__matrix-footnote">
+                  +{summary.unattributedLeads.toLocaleString('vi-VN')} SĐT CRM toàn workspace chưa gắn kênh Ads (không cộng dồn vào từng kênh riêng lẻ).
+                </p>
+              )}
             </section>
           )}
         </>
       ) : (
         /* ========================================================================
-           MODE B: SINGLE-CHANNEL DRILL-DOWN (Preserves proven FB Ads Hero!)
+           MODE B: SINGLE-CHANNEL DRILL-DOWN (Preserves proven FB Ads Hero;
+           adapts cleanly to Clicks/CTR/CPC Hero for connected Google/TikTok)
            ======================================================================== */
         <>
           <div className="v2-ads__ai-cards-2col">
-            <section className="v2-ads__panel v2-ads__ai-hero-card" aria-label="Hiệu suất SĐT và mốc chi phí Marketing">
+            <section className="v2-ads__panel v2-ads__ai-hero-card" aria-label="Hiệu suất kênh và mốc chi phí Marketing">
               <div className="v2-ads__ai-card-head">
                 <span className="v2-ads__kpi-label">
-                  Tỷ lệ ra SĐT (Chỉ số chính {CHANNEL_DISPLAY_LABEL[platform]})
+                  {platform === 'facebook_ads'
+                    ? 'Tỷ lệ ra SĐT (Chỉ số chính Facebook Ads)'
+                    : `Hiệu suất phân phối (${CHANNEL_DISPLAY_LABEL[platform]})`}
                 </span>
                 <span className={`v2-ads__pill ${overallMeta.tone !== 'neutral' ? `v2-ads__pill--${overallMeta.tone}` : ''}`}>
                   {overallMeta.label}
                 </span>
               </div>
 
-              <div className="v2-ads__ai-hero-main">
-                <strong className="v2-ads__ai-hero-num">
-                  {captureActual !== null ? `${captureActual.toFixed(1)}%` : '-'}
-                </strong>
-                <span className="v2-ads__ai-hero-meta">
-                  {summary.attributedLeads.toLocaleString('vi-VN')} SĐT đối soát / {msgs.toLocaleString('vi-VN')} tin nhắn Ads
-                </span>
-              </div>
+              {platform === 'facebook_ads' ? (
+                <>
+                  <div className="v2-ads__ai-hero-main">
+                    <strong className="v2-ads__ai-hero-num">
+                      {captureActual !== null ? `${captureActual.toFixed(1)}%` : '-'}
+                    </strong>
+                    <span className="v2-ads__ai-hero-meta">
+                      {summary.attributedLeads.toLocaleString('vi-VN')} SĐT đối soát / {msgs.toLocaleString('vi-VN')} tin nhắn Ads
+                    </span>
+                  </div>
 
-              <div className="v2-ads__ai-hero-stats">
-                <div>
-                  <small>Giá / SĐT</small>
-                  <strong>{formatMetricCost(phoneCir.actualCostPerPhoneVnd, 'VND')}</strong>
-                </div>
-                <div>
-                  <small>Chi tiêu Ads</small>
-                  <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
-                </div>
-                <div>
-                  <small>DS cần (mốc {phoneCir.targetMarketingCostPct}%)</small>
-                  <strong>
-                    {phoneCir.requiredRevenueAtTargetCirVnd !== null
-                      ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
-                      : '-'}
-                  </strong>
-                </div>
-              </div>
+                  <div className="v2-ads__ai-hero-stats">
+                    <div>
+                      <small>Giá / SĐT</small>
+                      <strong>{formatMetricCost(phoneCir.actualCostPerPhoneVnd, 'VND')}</strong>
+                    </div>
+                    <div>
+                      <small>Chi tiêu Ads</small>
+                      <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
+                    </div>
+                    <div>
+                      <small>DS cần (mốc {phoneCir.targetMarketingCostPct}%)</small>
+                      <strong>
+                        {phoneCir.requiredRevenueAtTargetCirVnd !== null
+                          ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
+                          : '-'}
+                      </strong>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="v2-ads__ai-hero-main">
+                    <strong className="v2-ads__ai-hero-num">
+                      {overview.blended.ctr.toFixed(2)}%
+                    </strong>
+                    <span className="v2-ads__ai-hero-meta">
+                      CTR · {overview.blended.clicks.toLocaleString('vi-VN')} click / {overview.blended.impressions.toLocaleString('vi-VN')} hiển thị
+                    </span>
+                  </div>
+
+                  <div className="v2-ads__ai-hero-stats">
+                    <div>
+                      <small>CPC trung bình</small>
+                      <strong>
+                        {formatMetricCost(overview.blended.cpc > 0 ? overview.blended.cpc : null, reportingCurrency)}
+                      </strong>
+                    </div>
+                    <div>
+                      <small>Chi tiêu Ads</small>
+                      <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
+                    </div>
+                    <div>
+                      <small>DS cần (mốc {phoneCir.targetMarketingCostPct}%)</small>
+                      <strong>
+                        {phoneCir.requiredRevenueAtTargetCirVnd !== null
+                          ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
+                          : '-'}
+                      </strong>
+                    </div>
+                  </div>
+                </>
+              )}
 
               {summary.economics.orderSource === 'pancake_pos' && (
                 <div className="v2-ads__pos-strip" aria-label="Tóm tắt doanh thu và Blended POAS toàn shop từ Pancake POS">
@@ -913,15 +980,16 @@ export function AdsAiCommandView({
                       Blended POAS <strong>{summary.economics.blendedPoas.toFixed(2)}x</strong>
                     </span>
                   )}
+                  {overviewIsFiltered && (
+                    <span className="v2-ads__pill">Đang bật bộ lọc</span>
+                  )}
                   {summary.economics.dataCoverageStatus === 'partial' && (
-                    <span className="v2-ads__pill">
-                      {overviewIsFiltered ? 'Đang bật bộ lọc' : 'Chưa chín COD'}
-                    </span>
+                    <span className="v2-ads__pill">Chưa chín COD</span>
                   )}
                 </div>
               )}
 
-              {summary.unattributedLeads > 0 && (
+              {platform === 'facebook_ads' && summary.unattributedLeads > 0 && (
                 <button
                   type="button"
                   className="v2-ads__ai-blindspot-link"
@@ -958,6 +1026,7 @@ export function AdsAiCommandView({
             currency={reportingCurrency}
             title={`Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
             showClicksToggle={platform !== 'facebook_ads'}
+            hasUnattributedLeads={summary.unattributedLeads > 0}
             canAnalyze={canAnalyze}
             analyzingAi={analyzingAi}
             formatCurrency={formatCurrency}
@@ -995,6 +1064,7 @@ export function AdsAiCommandView({
                 <button
                   type="button"
                   className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+                  disabled={analyzingAi}
                   onClick={() => onOpenDrawerForCampaigns(redCampaignIds)}
                 >
                   <SparkIcon className="v2-ads__btn-icon" />
@@ -1075,7 +1145,7 @@ export function AdsAiCommandView({
                         <button
                           type="button"
                           className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
-                          disabled={!canAnalyze}
+                          disabled={!canAnalyze || analyzingAi}
                           aria-label={`AI tối ưu chiến dịch ${camp.name}`}
                           onClick={() => onOpenDrawerForCampaigns([camp.id])}
                         >
@@ -1277,6 +1347,7 @@ export function AdsAiCommandView({
                       <button
                         type="button"
                         className="v2-button v2-button--primary v2-ads__reset-btn"
+                        disabled={analyzingAi}
                         onClick={() => onOpenDrawerForCampaigns(card.targetCampaignId ? [card.targetCampaignId] : [])}
                       >
                         <SparkIcon className="v2-ads__btn-icon" />

@@ -373,7 +373,35 @@
 .izzi-v2 .v2-ads__chart-day:hover .v2-ads__day-hit,
 .izzi-v2 .v2-ads__chart-day:focus-visible .v2-ads__day-hit,
 .izzi-v2 .v2-ads__chart-day.is-selected .v2-ads__day-hit {
-  fill: color-mix(in srgb, var(--v2-text-primary) 5%, transparent);
+  fill: color-mix(in srgb, var(--v2-text-primary) 7%, transparent);
+}
+
+.izzi-v2 .v2-ads__chart-day:focus-visible {
+  outline: 2px solid var(--v2-brand-primary);
+  outline-offset: 2px;
+}
+
+.izzi-v2 .v2-ads__chart-day.is-pinned .v2-ads__day-hit {
+  fill: color-mix(in srgb, var(--v2-brand-primary) 12%, transparent);
+  stroke: color-mix(in srgb, var(--v2-brand-primary) 55%, transparent);
+  stroke-width: 1;
+}
+
+.izzi-v2 .v2-ads__chart-unpin {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--v2-brand-primary) 42%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--v2-brand-primary) 12%, transparent);
+  color: var(--v2-brand-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.izzi-v2 .v2-ads__chart-unpin:hover {
+  background: color-mix(in srgb, var(--v2-brand-primary) 20%, transparent);
 }
 
 .izzi-v2 .v2-ads__bar-spend-svg {
@@ -704,6 +732,34 @@
   color: #1d4ed8;
   border-color: rgba(29, 78, 216, 0.25);
   background: rgba(59, 130, 246, 0.1);
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__kpi-inline-warn {
+  color: #92400e;
+  border-color: rgba(146, 64, 14, 0.34);
+  background: rgba(217, 119, 6, 0.12);
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__kpi-inline-warn:hover {
+  background: rgba(217, 119, 6, 0.2);
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__text-good {
+  color: #166534;
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__text-warn {
+  color: #92400e;
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__text-danger {
+  color: #991b1b;
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__chart-unpin {
+  color: #5b21b6;
+  border-color: rgba(91, 33, 182, 0.32);
+  background: rgba(124, 58, 237, 0.1);
 }
 
 .izzi-v2 .v2-ads__pagination {
@@ -2504,11 +2560,19 @@
 }
 
 .izzi-v2 .v2-ads__swatch--clicks {
-  background: var(--v2-info, #38bdf8);
+  background: #06b6d4;
 }
 
 .izzi-v2 .v2-ads__bar-clicks-svg {
-  fill: color-mix(in srgb, var(--v2-info, #38bdf8) 78%, transparent);
+  fill: color-mix(in srgb, #06b6d4 82%, transparent);
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__swatch--clicks {
+  background: #0891b2;
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__bar-clicks-svg {
+  fill: #0891b2;
 }
 
 .izzi-v2 .v2-ads__budget-goals-card {
@@ -2556,11 +2620,43 @@
 
 .izzi-v2 .v2-ads__share-seg.is-tiktok_ads,
 .izzi-v2 .v2-ads__share-dot.is-tiktok_ads {
-  background: var(--v2-success);
+  background: #ec4899;
+}
+
+.izzi-v2[data-theme='light'] .v2-ads__share-seg.is-tiktok_ads,
+.izzi-v2[data-theme='light'] .v2-ads__share-dot.is-tiktok_ads {
+  background: #db2777;
 }
 
 .izzi-v2 .v2-ads__share-seg.is-empty {
+  flex: 1;
   background: var(--v2-border-default);
+}
+
+.izzi-v2 .v2-ads__matrix-footnote {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  color: var(--v2-text-secondary);
+}
+
+.izzi-v2 .v2-ads__page-row-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.izzi-v2 .v2-ads__page-row-btn:focus-visible {
+  outline: 2px solid var(--v2-brand-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.izzi-v2 .v2-ads__analytics-row--single {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .izzi-v2 .v2-ads__share-legend {

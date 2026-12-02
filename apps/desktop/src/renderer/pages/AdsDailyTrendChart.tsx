@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
+import { useMemo, useRef, useState } from 'react';
+import type { AdsDailyPoint, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { SparkIcon } from '../components/AppIcons';
 
 export interface AdsDailyTrendChartProps {
@@ -7,6 +7,8 @@ export interface AdsDailyTrendChartProps {
   currency: string;
   title?: string;
   showClicksToggle?: boolean;
+  /** True when workspace has unattributed CRM leads so daily crmPhoneLeads reflects total CRM (not Ads-only). */
+  hasUnattributedLeads?: boolean;
   canAnalyze?: boolean;
   analyzingAi?: boolean;
   formatCurrency: (amount: number, currency: string) => string;
@@ -15,11 +17,20 @@ export interface AdsDailyTrendChartProps {
   onAiAnalyzeTrend?: (focusDate: string | null) => void;
 }
 
+export function resolveChartFocusDate(
+  daily: readonly AdsDailyPoint[],
+  pinnedDate: string | null,
+): string | null {
+  if (!pinnedDate) return null;
+  return daily.some((pt) => pt.date === pinnedDate) ? pinnedDate : null;
+}
+
 export function AdsDailyTrendChart({
   daily,
   currency,
   title = 'Xu hướng Chi tiêu & SĐT CRM theo ngày',
   showClicksToggle = false,
+  hasUnattributedLeads = false,
   canAnalyze = false,
   analyzingAi = false,
   formatCurrency,
@@ -32,16 +43,36 @@ export function AdsDailyTrendChart({
   const [showMessages, setShowMessages] = useState(false);
   const [showClicks, setShowClicks] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
-  const [pinnedIndex, setPinnedIndex] = useState<number | null>(null);
+  const [pinnedDate, setPinnedDate] = useState<string | null>(null);
+  const [rovingIndex, setRovingIndex] = useState<number | null>(null);
+  const dayRefs = useRef<Array<SVGGElement | null>>([]);
 
   const effectiveShowClicks = showClicksToggle && showClicks;
+  const hasRightAxisSeries = showLeads || showMessages || effectiveShowClicks;
+  const leadSeriesLabel = hasUnattributedLeads ? 'Tổng SĐT CRM' : 'SĐT CRM';
+
+  const activePinnedDate = useMemo(
+    () => resolveChartFocusDate(daily, pinnedDate),
+    [daily, pinnedDate],
+  );
+  const pinnedIndex = useMemo(
+    () => (activePinnedDate ? daily.findIndex((d) => d.date === activePinnedDate) : -1),
+    [activePinnedDate, daily],
+  );
 
   const visiblePoint = useMemo(() => {
     if (daily.length === 0) return null;
     if (activeIndex !== null && daily[activeIndex]) return daily[activeIndex];
-    if (pinnedIndex !== null && daily[pinnedIndex]) return daily[pinnedIndex];
+    if (pinnedIndex >= 0 && daily[pinnedIndex]) return daily[pinnedIndex];
     return daily[daily.length - 1];
   }, [activeIndex, daily, pinnedIndex]);
+
+  const safeRovingIndex = useMemo(() => {
+    if (daily.length === 0) return -1;
+    if (rovingIndex !== null && rovingIndex >= 0 && rovingIndex < daily.length) return rovingIndex;
+    if (pinnedIndex >= 0) return pinnedIndex;
+    return daily.length - 1;
+  }, [daily.length, pinnedIndex, rovingIndex]);
 
   const maxSpend = Math.max(1, ...daily.map((d) => d.spend));
   const maxRight = Math.max(
@@ -66,9 +97,24 @@ export function AdsDailyTrendChart({
   const groupW = daily.length > 0 ? plotW / daily.length : plotW;
   const gridSteps = [0, 0.25, 0.5, 0.75, 1];
   const visibleCostPerLead =
-    visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
+    !hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
       ? visiblePoint.spend / visiblePoint.crmPhoneLeads
       : null;
+  const visibleCostPerMsg =
+    hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.messagingConversations > 0
+      ? visiblePoint.spend / visiblePoint.messagingConversations
+      : null;
+
+  const focusDayAt = (idx: number) => {
+    if (idx < 0 || idx >= daily.length) return;
+    setRovingIndex(idx);
+    setActiveIndex(idx);
+    dayRefs.current[idx]?.focus();
+  };
+
+  const togglePinDate = (date: string) => {
+    setPinnedDate((prev) => (prev === date ? null : date));
+  };
 
   return (
     <section className="v2-ads__panel v2-ads__chart-panel" aria-label={title}>
@@ -79,11 +125,23 @@ export function AdsDailyTrendChart({
             <p className="v2-ads__chart-readout">
               <strong>{visiblePoint.date.slice(5)}</strong>
               <span>Chi tiêu: {formatCurrency(visiblePoint.spend, currency)}</span>
-              <span>SĐT CRM: {visiblePoint.crmPhoneLeads}</span>
+              <span>{leadSeriesLabel}: {visiblePoint.crmPhoneLeads}</span>
               <span>Tin nhắn: {visiblePoint.messagingConversations}</span>
               {showClicksToggle && <span>Clicks: {visiblePoint.clicks.toLocaleString('vi-VN')}</span>}
               {visibleCostPerLead !== null && (
                 <span>Giá/SĐT: {formatMetricCost(visibleCostPerLead, currency)}</span>
+              )}
+              {visibleCostPerMsg !== null && (
+                <span>Giá/Tin: {formatMetricCost(visibleCostPerMsg, currency)}</span>
+              )}
+              {activePinnedDate && (
+                <button
+                  type="button"
+                  className="v2-ads__chart-unpin"
+                  onClick={() => setPinnedDate(null)}
+                >
+                  Đang ghim {activePinnedDate.slice(5)} · Bỏ ghim
+                </button>
               )}
             </p>
           )}
@@ -106,7 +164,7 @@ export function AdsDailyTrendChart({
               onClick={() => setShowLeads((v) => !v)}
             >
               <i className="v2-ads__swatch v2-ads__swatch--leads" />
-              SĐT CRM
+              {leadSeriesLabel}
             </button>
             <button
               type="button"
@@ -134,10 +192,10 @@ export function AdsDailyTrendChart({
               type="button"
               className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
               disabled={analyzingAi}
-              onClick={() => onAiAnalyzeTrend(visiblePoint?.date ?? null)}
+              onClick={() => onAiAnalyzeTrend(activePinnedDate)}
             >
               <SparkIcon className="v2-ads__btn-icon" />
-              AI đọc biến động
+              {activePinnedDate ? `AI đọc ngày ${activePinnedDate.slice(5)}` : 'AI đọc biến động'}
             </button>
           )}
         </div>
@@ -150,8 +208,8 @@ export function AdsDailyTrendChart({
           <svg
             className="v2-ads__chart-svg"
             viewBox={`0 0 ${chartWidth} ${chartHeight}`}
-            role="img"
-            aria-label="Biểu đồ cột đôi Chi tiêu Ads và SĐT thật CRM theo ngày"
+            role="group"
+            aria-label="Biểu đồ cột đôi Chi tiêu Ads và SĐT CRM theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim."
           >
             {gridSteps.map((ratio) => {
               const y = padTop + plotH * (1 - ratio);
@@ -168,12 +226,16 @@ export function AdsDailyTrendChart({
                   />
                   {ratio > 0 && (
                     <>
-                      <text x={padLeft - 6} y={y + 3} textAnchor="end" className="v2-ads__axis-label">
-                        {leftLabel}
-                      </text>
-                      <text x={chartWidth - padRight + 6} y={y + 3} textAnchor="start" className="v2-ads__axis-label">
-                        {rightLabel}
-                      </text>
+                      {showSpend && (
+                        <text x={padLeft - 6} y={y + 3} textAnchor="end" className="v2-ads__axis-label">
+                          {leftLabel}
+                        </text>
+                      )}
+                      {hasRightAxisSeries && (
+                        <text x={chartWidth - padRight + 6} y={y + 3} textAnchor="start" className="v2-ads__axis-label">
+                          {rightLabel}
+                        </text>
+                      )}
                     </>
                   )}
                 </g>
@@ -182,7 +244,8 @@ export function AdsDailyTrendChart({
 
             {daily.map((pt, idx) => {
               const cx = padLeft + groupW * idx + groupW / 2;
-              const isSelected = activeIndex === idx || (activeIndex === null && pinnedIndex === idx);
+              const isPinned = activePinnedDate === pt.date;
+              const isSelected = activeIndex === idx || (activeIndex === null && isPinned);
               const barCount =
                 (showSpend ? 1 : 0)
                 + (showLeads ? 1 : 0)
@@ -211,21 +274,44 @@ export function AdsDailyTrendChart({
               const baseY = padTop + plotH;
               const stepSkip = daily.length > 14 ? Math.ceil(daily.length / 10) : 1;
               const showTick = idx % stepSkip === 0 || idx === daily.length - 1;
+              const dayAriaLabel = `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, ${leadSeriesLabel} ${pt.crmPhoneLeads}, Tin nhắn ${pt.messagingConversations}${effectiveShowClicks ? `, Clicks ${pt.clicks}` : ''}${isPinned ? ' (đang ghim)' : ''}`;
 
               return (
                 <g
                   key={pt.date}
-                  className={`v2-ads__chart-day${isSelected ? ' is-selected' : ''}`}
-                  tabIndex={0}
+                  ref={(el) => { dayRefs.current[idx] = el; }}
+                  className={`v2-ads__chart-day${isSelected ? ' is-selected' : ''}${isPinned ? ' is-pinned' : ''}`}
+                  role="button"
+                  tabIndex={idx === safeRovingIndex ? 0 : -1}
+                  aria-label={dayAriaLabel}
+                  aria-pressed={isPinned}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onMouseLeave={() => setActiveIndex(null)}
-                  onFocus={() => setActiveIndex(idx)}
+                  onFocus={() => {
+                    setRovingIndex(idx);
+                    setActiveIndex(idx);
+                  }}
                   onBlur={() => setActiveIndex(null)}
-                  onClick={() => setPinnedIndex((prev) => (prev === idx ? null : idx))}
+                  onClick={() => {
+                    setRovingIndex(idx);
+                    togglePinDate(pt.date);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+                    if (e.key === 'ArrowRight') {
                       e.preventDefault();
-                      setPinnedIndex((prev) => (prev === idx ? null : idx));
+                      focusDayAt((idx + 1) % daily.length);
+                    } else if (e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      focusDayAt((idx - 1 + daily.length) % daily.length);
+                    } else if (e.key === 'Home') {
+                      e.preventDefault();
+                      focusDayAt(0);
+                    } else if (e.key === 'End') {
+                      e.preventDefault();
+                      focusDayAt(daily.length - 1);
+                    } else if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      togglePinDate(pt.date);
                     }
                   }}
                 >
