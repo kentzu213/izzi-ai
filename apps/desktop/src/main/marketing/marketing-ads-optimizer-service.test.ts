@@ -576,6 +576,8 @@ describe('MarketingAdsOptimizerService', () => {
                 { id: 6036602, name: 'Shop A' }, // currency omitted -> triggers GET /shops/6036602
                 { id: 6036603, name: 'Shop B', currency: 'VND' },
                 { id: 6036604, name: 'Shop USD' }, // currency omitted -> GET /shops/6036604 returns USD
+                { id: 6036605, name: 'Shop Broken Detail' }, // GET /shops/6036605 returns 500
+                { id: 6036606, name: 'Shop No Currency' }, // GET /shops/6036606 omits currency
               ],
             }),
           };
@@ -585,6 +587,12 @@ describe('MarketingAdsOptimizerService', () => {
         }
         if (url.includes('/api/v1/shops/6036604?')) {
           return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036604, currency: 'USD' } }) };
+        }
+        if (url.includes('/api/v1/shops/6036605?')) {
+          return { ok: false, status: 500, json: async () => ({}) };
+        }
+        if (url.includes('/api/v1/shops/6036606?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036606 } }) };
         }
         if (url.includes('/api/v1/shops/6036602/orders')) {
           if (!staleShopAFetchStarted && clockMs > Date.parse('2026-12-02T03:00:00.000Z')) {
@@ -619,12 +627,23 @@ describe('MarketingAdsOptimizerService', () => {
       now: () => clockMs,
     });
 
-    // Omitted currency on /shops checked via GET /shops/{shopId}: USD fails closed, VND succeeds
+    // Omitted currency on /shops checked via GET /shops/{shopId}: USD, HTTP 500, and omitted detail currency all fail closed with ZERO credentials saved
     expect(await service.connectPancakePos({
       apiKey: 'pk_live_1234567890abcdef',
       shopId: '6036604',
       datePreset: 'last_7d',
     })).toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036605',
+      datePreset: 'last_7d',
+    })).toMatchObject({ ok: false, error: 'unavailable' });
+    expect(await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036606',
+      datePreset: 'last_7d',
+    })).toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(map.size).toBe(0);
 
     const connA = await service.connectPancakePos({
       apiKey: 'pk_live_1234567890abcdef',
@@ -633,12 +652,12 @@ describe('MarketingAdsOptimizerService', () => {
     });
     expect(connA).toMatchObject({ ok: true, status: 'connected' });
 
-    // Start a slow failing sync on Shop A, then swap directly to Shop B (without disconnect)
+    // Start a slow failing sync on Shop A, then swap directly to Shop B in the SAME millisecond (without disconnect)
+    // to verify reconnect eviction works even when connectedAt timestamp is identical!
     clockMs = Date.parse('2026-12-02T03:05:00.000Z');
     const slowFailSyncA = service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false });
     await vi.waitFor(() => expect(staleShopAFetchStarted).toBe(true));
 
-    clockMs = Date.parse('2026-12-02T03:06:00.000Z');
     const connB = await service.connectPancakePos({
       apiKey: 'pk_live_1234567890abcdef',
       shopId: '6036603',

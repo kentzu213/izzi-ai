@@ -135,6 +135,26 @@ describe('Ads Optimizer SHA-256 pinned skills', () => {
     const promptTiktok = selectAdsOptimizerSkills(skills, 'Audit TikTok Spark Ads hook 3s tụt nhanh', [], 2, 'all');
     expect(promptTiktok[0]?.id).toBe('tiktok-ads-audit');
 
+    // M1 negative routing: shared generic metrics ("CPC", "CTR", "CPM", "lead form", "video ngắn")
+    // MUST NEVER leak another channel's audit skill onto the active channel.
+    const fbGenericCpc = selectAdsOptimizerSkills(skills, 'Vì sao CPC tăng và lead form video ngắn đắt?', ['auction_targeting'], 3, 'facebook_ads');
+    expect(fbGenericCpc.map((s) => s.id)).not.toContain('google-youtube-ads-audit');
+    expect(fbGenericCpc.map((s) => s.id)).not.toContain('tiktok-ads-audit');
+
+    const ytGenericCtr = selectAdsOptimizerSkills(skills, 'Audit CTR, CPM và learning phase đang tụt', ['auction_targeting'], 3, 'youtube_ads');
+    expect(ytGenericCtr[0]?.id).toBe('google-youtube-ads-audit');
+    expect(ytGenericCtr.map((s) => s.id)).not.toContain('meta-ads-audit');
+    expect(ytGenericCtr.map((s) => s.id)).not.toContain('tiktok-ads-audit');
+
+    const ttGenericCpc = selectAdsOptimizerSkills(skills, 'Audit CPC, CTR và landing page chuyển đổi thấp', ['auction_targeting'], 3, 'tiktok_ads');
+    expect(ttGenericCpc[0]?.id).toBe('tiktok-ads-audit');
+    expect(ttGenericCpc.map((s) => s.id)).not.toContain('meta-ads-audit');
+    expect(ttGenericCpc.map((s) => s.id)).not.toContain('google-youtube-ads-audit');
+
+    const allGenericCpc = selectAdsOptimizerSkills(skills, 'Vì sao CPC tăng mạnh hôm nay?', [], 3, 'all');
+    expect(allGenericCpc.map((s) => s.id)).not.toContain('google-youtube-ads-audit');
+    expect(allGenericCpc.map((s) => s.id)).not.toContain('tiktok-ads-audit');
+
     const ref = buildAdsSkillsReferenceBlock(econPicked, 4_000);
     expect(ref).toContain('SKILL: ads-unit-economics');
     expect(ref.length).toBeLessThanOrEqual(4_200);

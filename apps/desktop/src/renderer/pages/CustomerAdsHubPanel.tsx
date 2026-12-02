@@ -1335,7 +1335,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                     ? 'Chưa nối'
                     : isConnected
                       ? `${status?.providers[item.id]?.adAccounts.filter((a) => a.enabled).length ?? 0} TKQC`
-                      : 'Sẵn sàng';
+                      : 'Chưa nối';
 
             return (
               <button
@@ -1532,7 +1532,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             <TrendUpIcon className="v2-ads__future-icon" />
             <div>
               <div className="v2-ads__title-row">
-                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Sẵn sàng kết nối chỉ đọc</h3>
+                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Khung chuẩn hóa đa kênh (Chờ OAuth máy chủ)</h3>
                 <span className="v2-ads__meta-chip">
                   <StatusIcon className="v2-ads__chip-icon" />
                   Đa kênh mốc MKT {optimizerConfig.economics.targetMarketingCostPct}%
@@ -1540,8 +1540,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </div>
               <p>
                 {platform === 'youtube_ads'
-                  ? 'Áp dụng chung khung AI-First và Trần Giá/SĐT (mốc MKT %) với Facebook Ads, đồng thời tự động chuyển lớp chỉ số sang đặc thù Google Search, Performance Max và YouTube.'
-                  : 'Áp dụng chung khung AI-First và Trần Giá/SĐT (mốc MKT %) với Facebook Ads, đồng thời tự động chuyển lớp chỉ số sang đặc thù video ngắn và độ mỏi creative nhanh của TikTok.'}
+                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. Kết nối đọc số liệu trực tiếp sẽ kích hoạt sau khi cấu hình OAuth máy chủ.'
+                  : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. Kết nối đọc số liệu trực tiếp sẽ kích hoạt sau khi cấu hình OAuth máy chủ.'}
               </p>
             </div>
           </div>

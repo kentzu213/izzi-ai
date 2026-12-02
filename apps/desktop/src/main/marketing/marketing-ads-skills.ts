@@ -441,9 +441,26 @@ const CHANNEL_AUDIT_SKILL_BY_PROVIDER: Readonly<Record<AdsProvider, string>> = {
 const CHANNEL_SPECIFIC_AUDIT_SKILLS = new Set<string>(Object.values(CHANNEL_AUDIT_SKILL_BY_PROVIDER));
 
 /**
+ * Explicit channel-identity tokens required to cross-route another channel's audit skill.
+ * Shared generic metrics (e.g. "cpc", "ctr", "cpm", "lead form", "video ngắn") must NEVER
+ * leak Google or TikTok audit skills into a Facebook Ads prompt (or vice versa).
+ */
+const CHANNEL_IDENTITY_TERMS: Readonly<Record<string, readonly string[]>> = {
+  'meta-ads-audit': ['meta ads', 'meta', 'facebook ads', 'facebook', 'fb ads'],
+  'google-youtube-ads-audit': ['google ads', 'google', 'youtube ads', 'youtube', 'pmax', 'performance max', 'search terms', 'quality score'],
+  'tiktok-ads-audit': ['tiktok ads', 'tiktok', 'tiktok shop', 'spark ads'],
+};
+
+function hasExplicitChannelMention(skillId: string, lowerPrompt: string): boolean {
+  const terms = CHANNEL_IDENTITY_TERMS[skillId];
+  if (!terms) return false;
+  return terms.some((term) => lowerPrompt.includes(term));
+}
+
+/**
  * Progressive disclosure: loads at most `maxSkills` (default 3) skills matching the active channel,
  * user 1-prompt keywords, and triggered diagnostic layers. Keeps channel-specific audit skills
- * scoped to the active channel unless explicitly mentioned in the user's prompt.
+ * strictly scoped to the active channel unless explicitly named by channel identity in the prompt.
  */
 export function selectAdsOptimizerSkills(
   skills: readonly AdsOptimizerKnowledgeSkill[],
@@ -466,10 +483,18 @@ export function selectAdsOptimizerSkills(
     }
     const isChannelAudit = CHANNEL_SPECIFIC_AUDIT_SKILLS.has(skill.id);
     const isActiveChannelAudit = skill.id === preferredChannelAuditId;
+    const explicitlyNamed = isChannelAudit && hasExplicitChannelMention(skill.id, lowerPrompt);
+
+    // Block cross-channel audit leakage on shared generic terms ("cpc", "ctr", "lead form", etc.)
+    if (isChannelAudit && !isActiveChannelAudit && !explicitlyNamed) {
+      return { skill, score: 0 };
+    }
 
     let score = promptMatches * 3;
-    // Apply layer bonus only to cross-channel skills or the active channel's audit skill,
-    // so an `auction_targeting` failure on Facebook Ads does not pull in Google/TikTok audit skills.
+    if (explicitlyNamed) {
+      score += 4;
+    }
+    // Apply layer bonus only to cross-channel skills or the active channel's audit skill.
     if (triggeredSkillLayers.has(skill.layer) && (!isChannelAudit || isActiveChannelAudit)) {
       score += 2;
     }
@@ -477,10 +502,6 @@ export function selectAdsOptimizerSkills(
       score += 4;
     } else if (platform === 'all' && skill.id === 'meta-ads-audit') {
       score += 0.5;
-    }
-    // Suppress non-matching channel audit skills when a specific channel is active and the prompt did not mention them.
-    if (platform !== 'all' && isChannelAudit && !isActiveChannelAudit && promptMatches === 0) {
-      score = 0;
     }
     return { skill, score };
   });

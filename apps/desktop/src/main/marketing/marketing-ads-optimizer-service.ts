@@ -33,6 +33,7 @@ import {
 import {
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
   buildAdsOptimizerLlmPrompt,
+  type AdsPancakePosSnapshot,
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
   validateAdsOptimizerConfig,
@@ -314,7 +315,31 @@ export class MarketingAdsOptimizerService {
     if (!raw) return getDefaultAdsOptimizerConfig('messenger_lead_vn');
     try {
       const parsed = JSON.parse(raw) as unknown;
-      return validateAdsOptimizerConfig(parsed) ?? getDefaultAdsOptimizerConfig('messenger_lead_vn');
+      const validated = validateAdsOptimizerConfig(parsed) ?? getDefaultAdsOptimizerConfig('messenger_lead_vn');
+      // Defense in depth: filter out any POS snapshot whose shopId does not match the active connection
+      // so corrupt ciphertext or an interrupted shop swap can never leak stale-shop snapshots.
+      const summary = this.pancakeStore.getSummary(workspaceId);
+      const activeShopId = summary.connected ? summary.shopId : null;
+      if (!activeShopId) {
+        if (validated.pancakeSync || (validated.pancakeSnapshotsByPreset && Object.keys(validated.pancakeSnapshotsByPreset).length > 0)) {
+          return { ...validated, pancakeSync: null, pancakeSnapshotsByPreset: {} };
+        }
+        return validated;
+      }
+      const nextSync = validated.pancakeSync?.shopId === activeShopId ? validated.pancakeSync : null;
+      const nextMap: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> = {};
+      if (validated.pancakeSnapshotsByPreset) {
+        for (const [preset, snap] of Object.entries(validated.pancakeSnapshotsByPreset)) {
+          if (snap && snap.shopId === activeShopId) {
+            nextMap[preset as AdsDatePreset] = snap;
+          }
+        }
+      }
+      return {
+        ...validated,
+        pancakeSync: nextSync,
+        pancakeSnapshotsByPreset: nextMap,
+      };
     } catch {
       return getDefaultAdsOptimizerConfig('messenger_lead_vn');
     }
@@ -450,7 +475,43 @@ export class MarketingAdsOptimizerService {
       }
     }
 
+    // Clear stale snapshots from ANY previous shop BEFORE saving the new credential
+    // (checking both persisted config snapshots and any previous credential) so corrupt ciphertext
+    // or a storage failure can never leave old-shop snapshots paired with the new shop.
+    const rawExistingCfg = this.options.settingsStore.getSetting(configStorageKey(g.authority.workspaceId));
+    let parsedExistingCfg: AdsWorkspaceOptimizerConfig | null = null;
+    if (rawExistingCfg) {
+      try {
+        parsedExistingCfg = validateAdsOptimizerConfig(JSON.parse(rawExistingCfg) as unknown);
+      } catch {
+        parsedExistingCfg = null;
+      }
+    }
     const previousCred = this.pancakeStore.readCredential(g.authority.workspaceId);
+    const hasForeignSnapshot = Boolean(
+      (previousCred && previousCred.shopId !== chosenShop.id)
+      || (parsedExistingCfg?.pancakeSync && parsedExistingCfg.pancakeSync.shopId !== chosenShop.id)
+      || (parsedExistingCfg?.pancakeSnapshotsByPreset
+        && Object.values(parsedExistingCfg.pancakeSnapshotsByPreset).some((s) => s && s.shopId !== chosenShop.id)),
+    );
+    if (hasForeignSnapshot && parsedExistingCfg) {
+      const clearedCfg: AdsWorkspaceOptimizerConfig = {
+        ...parsedExistingCfg,
+        pancakeSync: null,
+        pancakeSnapshotsByPreset: {},
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      try {
+        this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(clearedCfg));
+      } catch {
+        return {
+          ok: false,
+          error: 'unavailable',
+          message: 'Không dọn được dữ liệu shop Pancake POS cũ trước khi kết nối shop mới. Vui lòng thử lại.',
+        };
+      }
+    }
+
     const saved = this.pancakeStore.saveCredential(g.authority.workspaceId, {
       apiKey: rawKey,
       shopId: chosenShop.id,
@@ -458,19 +519,6 @@ export class MarketingAdsOptimizerService {
     });
     if (!saved.ok) {
       return { ok: false, error: 'unavailable', message: saved.message };
-    }
-
-    // If reconnecting to a different Pancake shop without calling disconnect first, wipe stale
-    // previous-shop snapshots so old preset data cannot mix with the new shop.
-    if (previousCred && previousCred.shopId !== chosenShop.id) {
-      const existingCfg = this.readWorkspaceConfig(g.authority.workspaceId);
-      const clearedCfg: AdsWorkspaceOptimizerConfig = {
-        ...existingCfg,
-        pancakeSync: null,
-        pancakeSnapshotsByPreset: {},
-        updatedAt: new Date(this.now()).toISOString(),
-      };
-      this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(clearedCfg));
     }
 
     // Best-effort immediate aggregate sync for the active period so Blended MER/POAS unlocks right away.
@@ -561,7 +609,7 @@ export class MarketingAdsOptimizerService {
   ): Promise<AdsPancakePosSyncResult> {
     const liveCred = this.pancakeStore.readCredential(workspaceId);
     const connectionKey = liveCred ? `${liveCred.shopId}:${liveCred.connectedAt}` : 'disconnected';
-    const dedupKey = `${workspaceId}:${connectionKey}:${datePreset}:${applyToEconomics ? 'apply' : 'sync'}`;
+    const dedupKey = `${workspaceId}:${identityId}:${connectionKey}:${datePreset}:${applyToEconomics ? 'apply' : 'sync'}`;
     const existingFlight = this.pancakeSyncInFlight.get(dedupKey);
     if (existingFlight) return existingFlight;
 

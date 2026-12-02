@@ -101,10 +101,6 @@ function sanitizeLabel(value: unknown, fallback: string, maxLen = 120): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-function finiteNonNeg(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
 function positiveFinite(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -278,8 +274,13 @@ function extractOrderCogsVnd(order: Record<string, unknown>): OrderCogsResult {
     if (!isPlainRecord(rawItem)) {
       return { totalCogsVnd: 0, allItemsCosted: false };
     }
-    const rawQty = finiteNonNeg(rawItem.quantity);
-    if (rawQty <= 0) continue;
+    // Fail closed on missing or non-numeric quantity so uncosted items with string/null quantity
+    // are never silently skipped to inflate COGS coverage.
+    if (typeof rawItem.quantity !== 'number' || !Number.isFinite(rawItem.quantity) || rawItem.quantity < 0) {
+      return { totalCogsVnd: 0, allItemsCosted: false };
+    }
+    const rawQty = rawItem.quantity;
+    if (rawQty === 0) continue;
     if (rawQty > 10_000) {
       return { totalCogsVnd: 0, allItemsCosted: false };
     }

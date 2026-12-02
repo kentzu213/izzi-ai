@@ -518,7 +518,7 @@ export function AdsAiCommandView({
                               <span className="v2-ads__cell-sub">
                                 {isConnected
                                   ? `${ch.adAccountsCount} TKQC · ${ch.activeCampaignsCount} CD chạy`
-                                  : 'Sẵn sàng mở kết nối chỉ đọc'}
+                                  : 'Chưa cấu hình OAuth máy chủ'}
                               </span>
                             </div>
                           </div>

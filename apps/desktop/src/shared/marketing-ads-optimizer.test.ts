@@ -218,7 +218,7 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(emptySales.mer).toBeNull();
     expect(emptySales.breakEvenRoas).toBeGreaterThan(2.5);
 
-    const withOrders = computeAdsUnitEconomics(overview, {
+    const withOrders = computeAdsUnitEconomics({ ...overview, platform: 'all' }, {
       ...cfg.economics,
       grossMarginPct: 45,
       avgOrderValueVnd: 3_000_000,
@@ -507,9 +507,9 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(usdCir.overallStatus).toBe('insufficient_data');
   });
 
-  it('computes whole-shop Blended MER and Blended POAS from fresh Pancake POS sync (synced before or after overview same UTC+7 day) while rejecting stale, immature, or cross-window data', () => {
+  it('computes whole-shop Blended MER and Blended POAS from fresh Pancake POS sync (synced before or after overview same UTC+7 day) while rejecting stale, immature, filtered, out-of-range margin, or cross-window data', () => {
     // Overview synced at 2026-12-01T09:15:00Z (= 16:15 UTC+7); wall-clock now = 10:00Z (= 17:00 UTC+7).
-    const overview = buildRealisticOverview(); // spend = 6,419,231 VND, datePreset = 'last_7d'
+    const overview = { ...buildRealisticOverview(), platform: 'all' as const }; // unfiltered whole-shop spend = 6,419,231 VND
     const refNowMs = Date.parse('2026-12-01T10:00:00.000Z');
     const baseCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
     const freshSnap = {
@@ -606,6 +606,59 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     );
     expect(futurePosEcon.orderSource).toBe('none');
     expect(futurePosEcon.assumptions.some((a) => a.includes('vượt trước đồng hồ'))).toBe(true);
+
+    // M2: Observed POS margin outside plausible 5-95% bounds (e.g. 99% from SKU unit typo) MUST fall back to economics.grossMarginPct
+    const implausibleMarginEcon = computeAdsUnitEconomics(
+      overview,
+      { ...syncedCfg!.economics, grossMarginPct: 45 },
+      { ...freshSnap, observedGrossMarginPct: 99 },
+      refNowMs,
+    );
+    expect(implausibleMarginEcon.orderSource).toBe('pancake_pos');
+    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('nằm ngoài dải hợp lệ 5% đến 95%'))).toBe(true);
+    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('Biên gộp 45%'))).toBe(true);
+    expect(implausibleMarginEcon.blendedPoas).not.toBeNull();
+    expect(implausibleMarginEcon.blendedPoas!).toBeLessThan(econ.blendedPoas!);
+
+    // M3: Filtered overview (platform !== 'all', accountId, or pageId) MUST NOT divide whole-shop POS revenue by partial spend
+    for (const filteredOverview of [
+      { ...overview, platform: 'facebook_ads' as const },
+      { ...overview, accountId: 'act_100001' },
+      { ...overview, pageId: '100001' },
+    ]) {
+      const filteredEcon = computeAdsUnitEconomics(filteredOverview, syncedCfg!.economics, syncedCfg!.pancakeSync, refNowMs);
+      expect(filteredEcon.mer).toBeNull();
+      expect(filteredEcon.blendedNetMer).toBeNull();
+      expect(filteredEcon.blendedPoas).toBeNull();
+      expect(filteredEcon.netProfitAfterAdsVnd).toBeNull();
+      expect(filteredEcon.trueRoiPct).toBeNull();
+      expect(filteredEcon.dataCoverageStatus).toBe('partial');
+      expect(filteredEcon.assumptions.some((a) => a.includes('chỉ tính khi xem Tất cả kênh'))).toBe(true);
+    }
+
+    // L4: Unparseable syncedAt gets an explicit invalid-timestamp message instead of "trước hôm nay"
+    const invalidTsEcon = computeAdsUnitEconomics(
+      overview,
+      syncedCfg!.economics,
+      { ...freshSnap, syncedAt: 'not-a-timestamp' },
+      refNowMs,
+    );
+    expect(invalidTsEcon.orderSource).toBe('none');
+    expect(invalidTsEcon.assumptions.some((a) => a.includes('mốc thời gian không hợp lệ'))).toBe(true);
+
+    // L5: Channel-aware LLM system prompt reflects YouTube / TikTok instead of hardcoding Facebook Ads
+    const ytPrompt = buildAdsOptimizerLlmPrompt({
+      userPrompt: 'Tối ưu chiến dịch YouTube',
+      scopeLabel: 'YouTube Ads',
+      overview: { ...overview, platform: 'youtube_ads' },
+      selectedCampaigns: [],
+      accountSummary: evaluateAccountKpiSummary({ ...overview, platform: 'youtube_ads' }, syncedCfg!),
+      findings: [],
+      draftActions: [],
+      skillsReferenceBlock: '',
+    });
+    expect(ytPrompt.systemPrompt).toContain('Google & YouTube Ads');
+    expect(ytPrompt.systemPrompt).not.toContain('Tối ưu Quảng cáo Facebook Ads');
   });
 
   it('evaluates due Watchdog schedule slots idempotently and formats next run cleanly', () => {
