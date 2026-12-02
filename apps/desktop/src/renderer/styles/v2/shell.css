@@ -2061,7 +2061,7 @@
 .izzi-v2 .v2-mygraph__actions {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--v2-space-2);
   flex-wrap: wrap;
   flex-shrink: 0;
 }
@@ -2069,19 +2069,19 @@
 .izzi-v2 .v2-mygraph__vault-btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  border-color: rgba(139, 92, 246, 0.45) !important;
-  background: rgba(139, 92, 246, 0.14) !important;
-  color: #e9e4ff !important;
+  gap: var(--v2-space-2);
+  border-color: var(--v2-brand-primary);
+  background: var(--v2-bg-panel);
+  color: var(--v2-text-primary) !important;
   -webkit-text-fill-color: currentColor !important;
 }
 
 .izzi-v2 .v2-mygraph__vault-btn:hover,
 .izzi-v2 .v2-mygraph__vault-btn.is-active,
 .izzi-v2 .v2-mygraph__header-btn.is-active {
-  border-color: rgba(167, 139, 250, 0.78) !important;
-  background: rgba(139, 92, 246, 0.28) !important;
-  color: #ffffff !important;
+  border-color: var(--v2-brand-primary);
+  background: var(--v2-bg-panel-hover);
+  color: var(--v2-text-primary) !important;
   -webkit-text-fill-color: currentColor !important;
 }
 
@@ -2092,12 +2092,12 @@
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
-  background: #8b5cf6;
-  color: #ffffff !important;
+  border-radius: var(--v2-radius-pill);
+  background: var(--v2-brand-primary);
+  color: var(--v2-brand-soft) !important;
   -webkit-text-fill-color: currentColor !important;
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--v2-text-label-size);
+  font-weight: var(--v2-font-weight-bold);
   line-height: 1;
 }
 
