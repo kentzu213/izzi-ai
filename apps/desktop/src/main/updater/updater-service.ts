@@ -1,15 +1,35 @@
 import { EventEmitter } from 'events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { app } from 'electron';
+import { app, net } from 'electron';
 import { autoUpdater } from 'electron-updater';
+import {
+  parseGitHubUpdateConfig,
+  resolveLatestPublishedGitHubRelease,
+  type GitHubReleaseResolution,
+  type GitHubUpdateConfig,
+  type ResolveGitHubReleaseOptions,
+} from './github-release-resolver';
 import type { DesktopUpdaterState } from './types';
+
+export interface GenericFeedOptions {
+  provider: 'generic';
+  url: string;
+  channel?: string;
+  useMultipleRangeRequest?: boolean;
+}
+
+interface CheckForUpdatesResultLike {
+  downloadPromise?: Promise<unknown> | null;
+}
 
 interface UpdaterLike extends EventEmitter {
   autoDownload: boolean;
   autoInstallOnAppQuit: boolean;
+  allowDowngrade?: boolean;
   currentVersion?: { version: string };
-  checkForUpdates(): Promise<unknown>;
+  setFeedURL?(options: GenericFeedOptions): void;
+  checkForUpdates(): Promise<CheckForUpdatesResultLike | unknown>;
   downloadUpdate(): Promise<unknown>;
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
 }
@@ -22,7 +42,15 @@ interface UpdaterServiceOptions {
   directoryPackage?: boolean;
   updateConfigAvailable?: boolean;
   enabled?: boolean;
+  githubConfig?: GitHubUpdateConfig | null;
+  resolveRelease?: (options: ResolveGitHubReleaseOptions) => Promise<GitHubReleaseResolution>;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  draftRetryDelayMs?: number;
 }
+
+const DEFAULT_PERIODIC_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const DEFAULT_DRAFT_RETRY_DELAY_MS = 3 * 60 * 1000;
 
 function isTruthy(value: string | undefined): boolean {
   return value === '1' || value === 'true';
@@ -89,6 +117,28 @@ function cloneState(state: DesktopUpdaterState): DesktopUpdaterState {
   return { ...state };
 }
 
+function readPackagedGitHubConfig(resourcesPath: string): GitHubUpdateConfig | null {
+  if (!resourcesPath) return null;
+  const configPath = join(resourcesPath, 'app-update.yml');
+  if (!existsSync(configPath)) return null;
+  try {
+    return parseGitHubUpdateConfig(readFileSync(configPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function resolveRuntimeFetch(): typeof fetch {
+  // Prefer Electron's Chromium network stack (respects Windows system proxy & OS cert store)
+  // when available at runtime, falling back to Node global fetch in unit tests.
+  if (typeof net?.fetch === 'function') {
+    return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+      net.fetch(input as Parameters<typeof net.fetch>[0], init as Parameters<typeof net.fetch>[1])
+    ) as typeof fetch;
+  }
+  return globalThis.fetch;
+}
+
 export class UpdaterService extends EventEmitter {
   private readonly adapter?: UpdaterLike;
   private readonly appVersion: string;
@@ -96,7 +146,17 @@ export class UpdaterService extends EventEmitter {
   private readonly packaged: boolean;
   private readonly updateChecksEnabled: boolean;
   private readonly enabled: boolean;
+  private readonly githubConfig: GitHubUpdateConfig | null;
+  private readonly resolveRelease: (options: ResolveGitHubReleaseOptions) => Promise<GitHubReleaseResolution>;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
+  private readonly draftRetryDelayMs: number;
   private state: DesktopUpdaterState;
+  private checkInFlight: Promise<void> | null = null;
+  private periodicTimer: ReturnType<typeof setInterval> | null = null;
+  private draftRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private draftRetryScheduledForVersion: string | null = null;
+  private hasPreparedUpdateInfo = false;
 
   constructor(options?: UpdaterServiceOptions) {
     super();
@@ -112,6 +172,13 @@ export class UpdaterService extends EventEmitter {
       ?? (resourcesPath.length > 0 && existsSync(join(resourcesPath, 'app-update.yml')));
     this.updateChecksEnabled = this.enabled && (!directoryPackage || updateConfigAvailable);
     this.adapter = this.mockMode ? options?.adapter : options?.adapter ?? (autoUpdater as unknown as UpdaterLike);
+    this.githubConfig = options?.githubConfig !== undefined
+      ? options.githubConfig
+      : (this.packaged && updateConfigAvailable ? readPackagedGitHubConfig(resourcesPath) : null);
+    this.resolveRelease = options?.resolveRelease ?? resolveLatestPublishedGitHubRelease;
+    this.platform = options?.platform ?? process.platform;
+    this.arch = options?.arch ?? process.arch;
+    this.draftRetryDelayMs = options?.draftRetryDelayMs ?? DEFAULT_DRAFT_RETRY_DELAY_MS;
     this.state = {
       state: 'idle',
       version: this.appVersion,
@@ -126,8 +193,51 @@ export class UpdaterService extends EventEmitter {
     return cloneState(this.state);
   }
 
+  startPeriodicChecks(intervalMs: number = DEFAULT_PERIODIC_CHECK_INTERVAL_MS): void {
+    if (!this.enabled || !this.packaged || !this.updateChecksEnabled || this.mockMode) {
+      return;
+    }
+    if (this.periodicTimer) {
+      return;
+    }
+    const safeInterval = Math.max(60_000, intervalMs);
+    this.periodicTimer = setInterval(() => {
+      void this.check();
+    }, safeInterval);
+    if (typeof this.periodicTimer === 'object' && typeof this.periodicTimer.unref === 'function') {
+      this.periodicTimer.unref();
+    }
+  }
+
+  stop(): void {
+    if (this.periodicTimer) {
+      clearInterval(this.periodicTimer);
+      this.periodicTimer = null;
+    }
+    this.clearDraftRetry();
+  }
+
   async check(): Promise<void> {
     if (!this.enabled) return;
+
+    // Deduplicate overlapping check() calls (e.g. startup + Settings nav + periodic timer).
+    if (this.checkInFlight) {
+      return this.checkInFlight;
+    }
+
+    // Never clobber an active background download.
+    if (this.state.state === 'downloading') {
+      return;
+    }
+
+    const run = this.runCheck().finally(() => {
+      this.checkInFlight = null;
+    });
+    this.checkInFlight = run;
+    return run;
+  }
+
+  private async runCheck(): Promise<void> {
     if (!this.packaged && !this.mockMode) {
       this.setState({
         state: 'idle',
@@ -138,6 +248,10 @@ export class UpdaterService extends EventEmitter {
     }
 
     if (this.mockMode) {
+      if (this.state.state === 'downloaded') {
+        this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+        return;
+      }
       this.setState({
         state: 'checking',
         version: this.appVersion,
@@ -166,11 +280,97 @@ export class UpdaterService extends EventEmitter {
       return;
     }
 
+    const wasDownloaded = this.state.state === 'downloaded';
+    const downloadedVersion = wasDownloaded ? this.state.availableVersion : undefined;
+
+    // When configured with a GitHub repo and adapter supports setFeedURL, resolve the highest
+    // published & asset-complete release first so draft/failed tags never head-of-line block users.
+    if (this.githubConfig && typeof this.adapter.setFeedURL === 'function') {
+      if (!wasDownloaded) {
+        this.setState({
+          state: 'checking',
+          version: this.appVersion,
+          checkedAt: new Date().toISOString(),
+        });
+      }
+
+      const baselineVersion = downloadedVersion ?? this.appVersion;
+      const resolution = await this.resolveRelease({
+        owner: this.githubConfig.owner,
+        repo: this.githubConfig.repo,
+        currentVersion: baselineVersion,
+        platform: this.platform,
+        arch: this.arch,
+        fetchImpl: resolveRuntimeFetch(),
+      });
+
+      if (resolution.status === 'up_to_date') {
+        if (resolution.skippedIncompleteNewerCount > 0) {
+          this.scheduleDraftRetry(baselineVersion);
+        } else {
+          this.clearDraftRetry();
+        }
+        if (wasDownloaded) {
+          this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+        } else {
+          this.setState({
+            state: 'idle',
+            version: this.appVersion,
+            checkedAt: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+
+      if (resolution.status === 'error') {
+        if (wasDownloaded) {
+          // Keep the already-downloaded installer ready to restart even if a later check is offline.
+          this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+        } else {
+          this.setState({
+            state: 'error',
+            version: this.appVersion,
+            error: updaterErrorMessage(resolution.message),
+            checkedAt: new Date().toISOString(),
+          });
+        }
+        return;
+      }
+
+      // Published release strictly newer than current (or already-downloaded) version found!
+      if (resolution.skippedIncompleteNewerCount > 0) {
+        this.scheduleDraftRetry(resolution.version);
+      } else {
+        this.clearDraftRetry();
+      }
+
+      this.adapter.setFeedURL({
+        provider: 'generic',
+        url: resolution.feedUrl,
+        channel: 'latest',
+        useMultipleRangeRequest: false,
+      });
+      this.adapter.allowDowngrade = false;
+    } else if (wasDownloaded) {
+      // Without a pre-check resolver, never wipe an already-downloaded update when Settings mounts.
+      this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+      return;
+    }
+
     this.adapter.autoDownload = true;
     this.adapter.autoInstallOnAppQuit = true;
+    this.adapter.allowDowngrade = false;
     try {
-      await this.adapter.checkForUpdates();
+      const checkResult = await this.adapter.checkForUpdates() as CheckForUpdatesResultLike | undefined;
+      if (checkResult && checkResult.downloadPromise && typeof checkResult.downloadPromise.catch === 'function') {
+        // Prevent unhandled promise rejections if the background download fails (adapter also emits 'error').
+        void checkResult.downloadPromise.catch(() => undefined);
+      }
     } catch (err: unknown) {
+      if (wasDownloaded) {
+        this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+        return;
+      }
       if (isNoPublishedUpdateError(err)) {
         this.setState({ state: 'idle', version: this.appVersion, checkedAt: new Date().toISOString() });
         return;
@@ -204,7 +404,28 @@ export class UpdaterService extends EventEmitter {
       return;
     }
 
-    await this.adapter?.downloadUpdate();
+    if (!this.adapter) {
+      return;
+    }
+
+    // If retrying from an error before update metadata was resolved, re-run check() which auto-downloads.
+    if (this.state.state === 'error' && !this.hasPreparedUpdateInfo) {
+      await this.check();
+      return;
+    }
+
+    try {
+      await this.adapter.downloadUpdate();
+    } catch (err: unknown) {
+      this.setState({
+        state: 'error',
+        version: this.appVersion,
+        availableVersion: this.state.availableVersion,
+        progress: this.state.progress,
+        error: updaterErrorMessage(err),
+        checkedAt: new Date().toISOString(),
+      });
+    }
   }
 
   quitAndInstall(): void {
@@ -219,8 +440,33 @@ export class UpdaterService extends EventEmitter {
     }
 
     if (this.state.state === 'downloaded') {
+      this.stop();
       this.adapter?.quitAndInstall(true, true);
     }
+  }
+
+  private scheduleDraftRetry(baselineVersion: string): void {
+    if (this.draftRetryScheduledForVersion === baselineVersion && this.draftRetryTimer) {
+      return;
+    }
+    this.clearDraftRetry();
+    this.draftRetryScheduledForVersion = baselineVersion;
+    this.draftRetryTimer = setTimeout(() => {
+      this.draftRetryTimer = null;
+      this.draftRetryScheduledForVersion = null;
+      void this.check();
+    }, Math.max(1_000, this.draftRetryDelayMs));
+    if (typeof this.draftRetryTimer === 'object' && typeof this.draftRetryTimer.unref === 'function') {
+      this.draftRetryTimer.unref();
+    }
+  }
+
+  private clearDraftRetry(): void {
+    if (this.draftRetryTimer) {
+      clearTimeout(this.draftRetryTimer);
+      this.draftRetryTimer = null;
+    }
+    this.draftRetryScheduledForVersion = null;
   }
 
   private bindAdapter(): void {
@@ -230,8 +476,12 @@ export class UpdaterService extends EventEmitter {
 
     this.adapter.autoDownload = true;
     this.adapter.autoInstallOnAppQuit = true;
+    this.adapter.allowDowngrade = false;
 
     this.adapter.on('checking-for-update', () => {
+      if (this.state.state === 'downloading' || this.state.state === 'downloaded') {
+        return;
+      }
       this.setState({
         state: 'checking',
         version: this.appVersion,
@@ -240,6 +490,7 @@ export class UpdaterService extends EventEmitter {
     });
 
     this.adapter.on('update-available', (info: { version?: string }) => {
+      this.hasPreparedUpdateInfo = true;
       this.setState({
         state: 'available',
         version: this.appVersion,
@@ -249,6 +500,10 @@ export class UpdaterService extends EventEmitter {
     });
 
     this.adapter.on('update-not-available', () => {
+      if (this.state.state === 'downloaded') {
+        this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+        return;
+      }
       this.setState({
         state: 'idle',
         version: this.appVersion,
@@ -267,6 +522,7 @@ export class UpdaterService extends EventEmitter {
     });
 
     this.adapter.on('update-downloaded', (info: { version?: string }) => {
+      this.hasPreparedUpdateInfo = true;
       this.setState({
         state: 'downloaded',
         version: this.appVersion,
@@ -278,6 +534,10 @@ export class UpdaterService extends EventEmitter {
 
     this.adapter.on('error', (error: Error) => {
       if (isNoPublishedUpdateError(error)) {
+        if (this.state.state === 'downloaded') {
+          this.setState({ ...this.state, checkedAt: new Date().toISOString() });
+          return;
+        }
         this.setState({ state: 'idle', version: this.appVersion, checkedAt: new Date().toISOString() });
         return;
       }

@@ -1,19 +1,31 @@
 import { EventEmitter } from 'events';
-import { describe, expect, it } from 'vitest';
-import { isElectronBuilderDirectoryPackage, UpdaterService } from './updater-service';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  isElectronBuilderDirectoryPackage,
+  UpdaterService,
+  type GenericFeedOptions,
+} from './updater-service';
+import type { GitHubReleaseResolution } from './github-release-resolver';
 
 class FakeUpdaterAdapter extends EventEmitter {
   autoDownload = false;
   autoInstallOnAppQuit = false;
+  allowDowngrade = true;
   currentVersion = { version: '0.1.0' };
   checkForUpdatesCalls = 0;
   downloadUpdateCalls = 0;
+  feedCalls: GenericFeedOptions[] = [];
   quitAndInstallCalls: Array<[boolean | undefined, boolean | undefined]> = [];
+  nextVersion = '0.1.1';
+
+  setFeedURL(options: GenericFeedOptions): void {
+    this.feedCalls.push(options);
+  }
 
   async checkForUpdates(): Promise<void> {
     this.checkForUpdatesCalls += 1;
     this.emit('checking-for-update');
-    this.emit('update-available', { version: '0.1.1' });
+    this.emit('update-available', { version: this.nextVersion });
     if (this.autoDownload) {
       await this.downloadUpdate();
     }
@@ -22,7 +34,7 @@ class FakeUpdaterAdapter extends EventEmitter {
   async downloadUpdate(): Promise<void> {
     this.downloadUpdateCalls += 1;
     this.emit('download-progress', { percent: 40 });
-    this.emit('update-downloaded', { version: '0.1.1' });
+    this.emit('update-downloaded', { version: this.nextVersion });
   }
 
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void {
@@ -279,5 +291,193 @@ describe('UpdaterService', () => {
     service.quitAndInstall();
 
     expect(adapter.quitAndInstallCalls).toEqual([[true, true]]);
+  });
+
+  it('pins feedURL to the highest published GitHub tag via resolver, enforces allowDowngrade=false, and skips head-of-line drafts', async () => {
+    const adapter = new FakeUpdaterAdapter();
+    adapter.nextVersion = '1.14.0-beta.142';
+    const resolveRelease = vi.fn(async (): Promise<GitHubReleaseResolution> => ({
+      status: 'update_available',
+      tag: 'v1.14.0-beta.142',
+      version: '1.14.0-beta.142',
+      feedUrl: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.142/',
+      source: 'github_api',
+      skippedIncompleteNewerCount: 1,
+    }));
+
+    const service = new UpdaterService({
+      adapter,
+      appVersion: '1.14.0-beta.141',
+      packaged: true,
+      mockMode: false,
+      directoryPackage: false,
+      updateConfigAvailable: true,
+      githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
+      resolveRelease,
+      draftRetryDelayMs: 60_000,
+    });
+
+    await service.check();
+    service.stop();
+
+    expect(resolveRelease).toHaveBeenCalledTimes(1);
+    expect(adapter.feedCalls).toEqual([
+      {
+        provider: 'generic',
+        url: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.142/',
+        channel: 'latest',
+        useMultipleRangeRequest: false,
+      },
+    ]);
+    expect(adapter.allowDowngrade).toBe(false);
+    expect(service.getState()).toMatchObject({
+      state: 'downloaded',
+      availableVersion: '1.14.0-beta.142',
+      progress: 100,
+    });
+  });
+
+  it('preserves downloaded state when a subsequent Settings navigation re-checks and no newer release exists', async () => {
+    const adapter = new FakeUpdaterAdapter();
+    adapter.nextVersion = '1.14.0-beta.142';
+    const resolveRelease = vi.fn()
+      .mockResolvedValueOnce({
+        status: 'update_available',
+        tag: 'v1.14.0-beta.142',
+        version: '1.14.0-beta.142',
+        feedUrl: 'https://github.com/kentzu213/izzi-ai/releases/download/v1.14.0-beta.142/',
+        source: 'github_api',
+        skippedIncompleteNewerCount: 0,
+      } satisfies GitHubReleaseResolution)
+      .mockResolvedValueOnce({
+        status: 'up_to_date',
+        latestTag: 'v1.14.0-beta.142',
+        latestVersion: '1.14.0-beta.142',
+        source: 'github_api',
+        skippedIncompleteNewerCount: 0,
+      } satisfies GitHubReleaseResolution);
+
+    const service = new UpdaterService({
+      adapter,
+      appVersion: '1.14.0-beta.141',
+      packaged: true,
+      mockMode: false,
+      directoryPackage: false,
+      updateConfigAvailable: true,
+      githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
+      resolveRelease,
+    });
+
+    await service.check();
+    expect(service.getState()).toMatchObject({ state: 'downloaded', availableVersion: '1.14.0-beta.142', progress: 100 });
+
+    // Navigating to Settings triggers check() again — must NOT wipe the downloaded state!
+    await service.check();
+    expect(adapter.checkForUpdatesCalls).toBe(1);
+    expect(resolveRelease).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      currentVersion: '1.14.0-beta.142',
+    }));
+    expect(service.getState()).toMatchObject({ state: 'downloaded', availableVersion: '1.14.0-beta.142', progress: 100 });
+  });
+
+  it('deduplicates concurrent check() calls and never clobbers an active download', async () => {
+    let finishCheck!: () => void;
+    class SlowAdapter extends FakeUpdaterAdapter {
+      async checkForUpdates(): Promise<void> {
+        this.checkForUpdatesCalls += 1;
+        this.emit('checking-for-update');
+        await new Promise<void>((resolve) => {
+          finishCheck = resolve;
+        });
+        this.emit('update-available', { version: '1.14.0-beta.142' });
+        this.emit('download-progress', { percent: 55 });
+      }
+    }
+
+    const adapter = new SlowAdapter();
+    const service = installedService(adapter);
+
+    const first = service.check();
+    const second = service.check();
+    finishCheck();
+    await Promise.all([first, second]);
+
+    expect(adapter.checkForUpdatesCalls).toBe(1);
+    expect(service.getState()).toMatchObject({ state: 'downloading', progress: 55 });
+
+    // A check while actively downloading must be ignored.
+    await service.check();
+    expect(adapter.checkForUpdatesCalls).toBe(1);
+    expect(service.getState()).toMatchObject({ state: 'downloading', progress: 55 });
+  });
+
+  it('catches download() failures cleanly and recovers from error state via check() when metadata was not prepared', async () => {
+    class FailingDownloadAdapter extends FakeUpdaterAdapter {
+      async downloadUpdate(): Promise<void> {
+        this.downloadUpdateCalls += 1;
+        throw new Error('net::ERR_CONNECTION_RESET');
+      }
+    }
+
+    const adapter = new FailingDownloadAdapter();
+    const service = installedService(adapter);
+
+    // Simulate an update being found manually, then download failing.
+    adapter.emit('update-available', { version: '1.14.0-beta.142' });
+    await expect(service.download()).resolves.toBeUndefined();
+    expect(service.getState()).toMatchObject({
+      state: 'error',
+      error: 'net::ERR_CONNECTION_RESET',
+    });
+
+    // If an error occurred before update-available (no prepared metadata), download() falls back to check().
+    const recoverAdapter = new FakeUpdaterAdapter();
+    const recoverService = installedService(recoverAdapter);
+    recoverAdapter.emit('error', new Error('net::ERR_TIMED_OUT'));
+    expect(recoverService.getState().state).toBe('error');
+
+    await recoverService.download();
+    expect(recoverAdapter.checkForUpdatesCalls).toBe(1);
+    expect(recoverService.getState().state).toBe('downloaded');
+  });
+
+  it('schedules a clean periodic background check and stops all timers on stop()', async () => {
+    vi.useFakeTimers();
+    try {
+      const adapter = new FakeUpdaterAdapter();
+      const resolveRelease = vi.fn(async (): Promise<GitHubReleaseResolution> => ({
+        status: 'up_to_date',
+        latestTag: 'v1.14.0-beta.142',
+        latestVersion: '1.14.0-beta.142',
+        source: 'github_api',
+        skippedIncompleteNewerCount: 1,
+      }));
+      const service = new UpdaterService({
+        adapter,
+        appVersion: '1.14.0-beta.142',
+        packaged: true,
+        mockMode: false,
+        directoryPackage: false,
+        updateConfigAvailable: true,
+        githubConfig: { owner: 'kentzu213', repo: 'izzi-ai' },
+        resolveRelease,
+        draftRetryDelayMs: 5_000,
+      });
+
+      service.startPeriodicChecks(60_000);
+      await service.check();
+      expect(resolveRelease).toHaveBeenCalledTimes(1);
+
+      // Draft retry fires after 5s because skippedIncompleteNewerCount=1
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(resolveRelease).toHaveBeenCalledTimes(2);
+
+      // Stop clears both periodic interval and draft retry timer cleanly
+      service.stop();
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(resolveRelease).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

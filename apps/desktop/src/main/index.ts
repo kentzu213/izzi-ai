@@ -2179,6 +2179,10 @@ function setupIPC() {
   });
 
   ipcMain.handle('updater:quitAndInstall', async () => {
+    if (updaterService.getState().state === 'downloaded') {
+      // Ensure window-close tray interception never blocks NSIS/Squirrel quit-and-install.
+      isQuitting = true;
+    }
     updaterService.quitAndInstall();
     return { success: true };
   });
@@ -2302,6 +2306,7 @@ async function initServices() {
   integrationsService = new IntegrationsService(authManager, dbManager);
   onboardingService = new OnboardingService(dbManager);
   updaterService = new UpdaterService({ enabled: DESKTOP_RUNTIME_PROFILE.updaterEnabled });
+  updaterService.startPeriodicChecks();
   setupWizardService = new SetupWizardService();
   syncEngine = new SyncEngine(authManager, dbManager);
   extensionManager = new ExtensionManager(dbManager);
@@ -2630,6 +2635,9 @@ app.on('before-quit', async () => {
   }
   if (updateChecker) {
     updateChecker.stop();
+  }
+  if (updaterService) {
+    updaterService.stop();
   }
   if (syncEngine) {
     syncEngine.destroy();
