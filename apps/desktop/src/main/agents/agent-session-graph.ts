@@ -19,6 +19,7 @@
  */
 import type { GraphNode, GraphLink, GraphSearchHit } from '../../shared/graph-types';
 import type { AgentStep } from '../../shared/agent-turn-events';
+import type { SessionOutcome } from '../../shared/memory-loop-types';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 
 /** Minimal GraphClient surface this module needs (structurally matches GraphClient). */
@@ -43,6 +44,8 @@ export interface AgentSessionInput {
   steps?: AgentStep[];
   startedAt: string;
   finishedAt: string;
+  /** Optional explicit outcome override (e.g. `'failed'` for failed tool turns). */
+  outcome?: SessionOutcome;
   /** The assistant message id for this turn — used as a stable task/source id. */
   turnId?: string;
 }

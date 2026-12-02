@@ -588,6 +588,7 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
           ? result.reply
           : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
         steps,
+        ...(failedToolRun ? { outcome: 'failed' as const } : {}),
         startedAt,
         finishedAt: new Date().toISOString(),
         turnId,

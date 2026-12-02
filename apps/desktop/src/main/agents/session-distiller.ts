@@ -86,6 +86,7 @@ export class DistilledSessionCapturer {
         request: input.request,
         reply: input.reply,
         steps: input.steps,
+        outcomeOverride: input.outcome,
       });
 
       if (!workBlock) {
@@ -188,6 +189,9 @@ export class AgentRecallContextProvider {
     const now = Date.now();
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > now) {
+      // Refresh recency so eviction is true LRU rather than FIFO.
+      this.cache.delete(key);
+      this.cache.set(key, cached);
       return cached.briefing;
     }
     if (cached) this.cache.delete(key);
@@ -232,10 +236,11 @@ export class AgentRecallContextProvider {
       if (oldest === undefined) break;
       this.cache.delete(oldest);
     }
+    const degradedCloud = cloudRecall === null || cloudRecall.status === 'error';
     this.cache.set(key, {
       scopeKey,
       briefing,
-      expiresAt: now + (briefing ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
+      expiresAt: now + (briefing && !degradedCloud ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
     return briefing;
   }

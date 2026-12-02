@@ -61,7 +61,12 @@ export function sanitizeRecalledLine(raw: string, maxLen = 220): string {
     .replace(/```|###/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const strippedRole = cleaned.replace(ROLE_PREFIX_RE, '').trim();
+  let strippedRole = cleaned;
+  let prevRole: string;
+  do {
+    prevRole = strippedRole;
+    strippedRole = strippedRole.replace(ROLE_PREFIX_RE, '').trim();
+  } while (strippedRole !== prevRole);
   const { text } = redactSensitiveText(strippedRole);
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
 }

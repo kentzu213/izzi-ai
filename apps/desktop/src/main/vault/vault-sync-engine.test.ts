@@ -313,6 +313,38 @@ describe('VaultSyncEngine (Local-First Obsidian Vault + 3-way Cloud Sync)', () =
     }
   });
 
+  it('preserves untracked local edits in a .conflict file when manifest is missing or prior sync aborted mid-run', async () => {
+    const fx = makeFixture([
+      {
+        id: 'n-untracked',
+        title: 'Ghi chú chưa có manifest',
+        nodeType: 'note',
+        color: '#5ca7ff',
+        content: 'Nội dung trên cloud',
+        createdAt: '2026-11-26T09:00:00Z',
+        updatedAt: '2026-11-26T09:00:00Z',
+      },
+    ]);
+
+    try {
+      await fx.engine.syncNow();
+      const notesDir = path.join(fx.dir, 'notes');
+      const noteFile = path.join(notesDir, fs.readdirSync(notesDir)[0]);
+      // Simulate lost/corrupt manifest + user edited the local file before next sync.
+      fs.unlinkSync(path.join(fx.dir, '.vault-manifest.json'));
+      fs.writeFileSync(noteFile, '# Bản viết tay quan trọng\n\nKhông được mất.\n', 'utf8');
+
+      const status = await fx.engine.syncNow();
+      expect(status.conflicts.length).toBe(1);
+      const conflictAbs = path.join(fx.dir, status.conflicts[0]);
+      expect(fs.existsSync(conflictAbs)).toBe(true);
+      expect(fs.readFileSync(conflictAbs, 'utf8')).toContain('Bản viết tay quan trọng');
+      expect(fs.readFileSync(noteFile, 'utf8')).toContain('Nội dung trên cloud');
+    } finally {
+      fx.close();
+    }
+  });
+
   it('imports an external Obsidian folder as local candidates while blocking files containing secrets', () => {
     const fx = makeFixture();
     const extObsidian = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-obs-'));

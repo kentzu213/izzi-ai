@@ -94,6 +94,8 @@ export interface TurnDistillInput {
   reply: string;
   steps?: ReadonlyArray<{ label: string; status: string; detail?: string }>;
   workspaceSpec?: string | null;
+  /** Explicit outcome override (e.g. `'failed'` when gateway errored after tool steps). */
+  outcomeOverride?: SessionOutcome;
 }
 
 // ── Vietnamese-aware recall text folding ───────────────────────────────────
@@ -101,11 +103,12 @@ export interface TurnDistillInput {
 /** Common Vietnamese (diacritic-folded) + English function words dropped from recall queries. */
 const RECALL_STOPWORDS: ReadonlySet<string> = new Set<string>([
   // Vietnamese. Folded homographs with common content meanings
-  // (tu/tủ, anh/ảnh, chi/chi phí, ban/bàn) are deliberately NOT listed.
+  // (tu/tủ, anh/ảnh, chi/chi phí, ban/bàn, vi/ví, da/da, cung/cung cấp, toi/tối, minh/Minh, long/lòng)
+  // are deliberately NOT listed.
   'va', 'la', 'cua', 'cho', 'voi', 'cac', 'nhung', 'mot', 'nay', 'kia', 'thi', 'ma', 'de', 'khi',
-  'trong', 'tren', 'duoi', 'duoc', 'khong', 'chua', 'da', 'dang', 'se', 'cung', 'nhu', 've',
-  'den', 'rang', 'hoac', 'neu', 'vi', 'bi', 'gi', 'nao', 'sao', 'nhe', 'oi', 'roi',
-  'hay', 'lam', 'giup', 'xin', 'vui', 'long', 'toi', 'em', 'minh',
+  'trong', 'tren', 'duoi', 'duoc', 'khong', 'chua', 'dang', 'se', 'nhu', 've',
+  'den', 'rang', 'hoac', 'neu', 'bi', 'gi', 'nao', 'sao', 'nhe', 'oi', 'roi',
+  'hay', 'lam', 'giup', 'xin', 'vui', 'em',
   // English
   'the', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'is', 'are', 'was', 'were',
   'be', 'it', 'its', 'this', 'that', 'at', 'by', 'from', 'as', 'how', 'what', 'do', 'does', 'please',
@@ -449,8 +452,27 @@ export function extractWorkBlockFromTurn(input: TurnDistillInput): SessionMemory
     }
   }
 
+  // 4. Infer outcome from explicit override, tool steps & reply cues BEFORE deciding takeaways.
+  const errorSteps = steps.filter((s) => s.status === 'error').length;
+  let outcome: SessionOutcome = input.outcomeOverride
+    ? coerceOutcome(input.outcomeOverride)
+    : 'success';
+  if (!input.outcomeOverride) {
+    if (
+      (steps.length > 0 && errorSteps === steps.length) ||
+      /^lượt chạy công cụ thất bại\s*:/i.test(safeRep)
+    ) {
+      outcome = 'failed';
+    } else if (
+      errorSteps > 0 ||
+      /chưa xong trong một lượt|nhắn "tiếp tục"/i.test(safeRep)
+    ) {
+      outcome = 'partial';
+    }
+  }
+
   for (const step of steps) {
-    if (step.status !== 'error' && step.label) {
+    if (outcome !== 'failed' && step.status !== 'error' && step.label) {
       const safeDetail = step.detail ? ` — ${redactSensitiveText(step.detail).text}` : '';
       rawDecisions.push(`Tool ${step.label}${safeDetail}`);
     }
@@ -458,27 +480,16 @@ export function extractWorkBlockFromTurn(input: TurnDistillInput): SessionMemory
 
   // Ensure substantive non-trivial turns still carry at least 1 distilled takeaway
   // from the reply's lead statement so L4 reflection and L5 induction receive signal.
-  if (rawDecisions.length === 0) {
+  // Never turn a failed-turn banner into a "decision".
+  if (outcome !== 'failed' && rawDecisions.length === 0) {
     const leadLine = lines
       .map((l) => l.replace(/^#+\s*/, '').replace(/^\s*[-*•]+\s*/, '').trim())
       .find((l) => l.length >= 16);
     if (leadLine) rawDecisions.push(leadLine);
   }
 
-  const decisions = dedupeCap(rawDecisions, 8, 220);
+  const decisions = outcome === 'failed' ? [] : dedupeCap(rawDecisions, 8, 220);
   const followUps = dedupeCap(rawFollowUps, 6, 220);
-
-  // 4. Infer outcome from tool steps & reply cues.
-  const errorSteps = steps.filter((s) => s.status === 'error').length;
-  let outcome: SessionOutcome = 'success';
-  if (steps.length > 0 && errorSteps === steps.length) {
-    outcome = 'failed';
-  } else if (
-    errorSteps > 0 ||
-    /chưa xong trong một lượt|nhắn "tiếp tục"/i.test(safeRep)
-  ) {
-    outcome = 'partial';
-  }
 
   // 5. Build compact summary.
   const firstReqLine =
@@ -564,7 +575,15 @@ function sanitizeRecallLine(raw: string, maxLen: number): string {
 
   const cleaned = normalized
     .split('\n')
-    .map((line) => line.replace(ROLE_PREFIX_RE, '').trim())
+    .map((line) => {
+      let cur = line;
+      let prev: string;
+      do {
+        prev = cur;
+        cur = cur.replace(ROLE_PREFIX_RE, '').trim();
+      } while (cur !== prev);
+      return cur;
+    })
     .filter(Boolean)
     .join(' ');
   return clip(cleaned, maxLen);

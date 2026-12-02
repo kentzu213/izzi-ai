@@ -371,6 +371,22 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
       );
 
       expect(store.list({ state: 'candidate' })).toHaveLength(1);
+
+      // Retracting that candidate prevents the same folded decision from resurrecting later.
+      const only = store.list({ state: 'candidate' })[0];
+      store.retract(only.id, 'user', 'không cần lưu');
+      store.onWorkBlockDistilled(
+        { ...block, summary: 'Phiên thứ tư', decisions: ['Quyết định: luôn bọc ba lớp màng cho bàn thờ'] },
+        { ...raw, turnId: 'turn-4' },
+      );
+      expect(store.list({ state: 'candidate' })).toHaveLength(0);
+
+      // Failed turns never create Review Inbox decision candidates.
+      store.onWorkBlockDistilled(
+        { ...block, outcome: 'failed', decisions: ['Một quyết định mới từ lượt lỗi'] },
+        { ...raw, turnId: 'turn-5' },
+      );
+      expect(store.list({ state: 'candidate' })).toHaveLength(0);
     } finally {
       close();
     }

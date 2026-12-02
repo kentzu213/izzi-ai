@@ -415,9 +415,13 @@ export class VaultSyncEngine {
     this.blockedSecrets = [];
     this.conflicts = [];
 
+    const syncVaultDir = this.vaultDir;
+    let manifest: VaultManifest | null = null;
+    let manifestDirty = false;
+
     try {
-      fs.mkdirSync(this.vaultDir, { recursive: true });
-      const manifest: VaultManifest = readVaultManifest(this.vaultDir);
+      fs.mkdirSync(syncVaultDir, { recursive: true });
+      manifest = readVaultManifest(syncVaultDir);
 
       // Step 1: Push newly approved shareable KnowledgeStore records → Cloud user_nodes (idempotent).
       await this.pushShareableKnowledge();
@@ -431,7 +435,7 @@ export class VaultSyncEngine {
         ),
       ]);
 
-      // Build link title map for Obsidian backlinks.
+      // Build deterministic, sorted link title map for Obsidian backlinks & stable content hashing.
       const titleById = new Map<string, string>();
       for (const n of cloudNodes) titleById.set(n.id, n.title);
       const outgoingTitles = new Map<string, string[]>();
@@ -442,15 +446,18 @@ export class VaultSyncEngine {
         if (!arr.includes(targetTitle)) arr.push(targetTitle);
         outgoingTitles.set(l.sourceId, arr);
       }
+      for (const arr of outgoingTitles.values()) {
+        arr.sort((a, b) => a.localeCompare(b));
+      }
 
       // Step 3: Reconcile each cloud node against local `.md` using 3-way SHA-256 manifest.
       const reconciledNodes: GraphNode[] = [];
       for (const node of cloudNodes) {
         if (isLiveProfileOrPrivateNode(node)) continue; // Live.md local-only never crosses vault sync
 
-        const prevEntry = manifest.entries[node.id];
+        const prevEntry = Object.hasOwn(manifest.entries, node.id) ? manifest.entries[node.id] : undefined;
         const relPath = prevEntry?.relativePath || relativePathForNode(node);
-        const absPath = safeChild(this.vaultDir, relPath);
+        const absPath = safeChild(syncVaultDir, relPath);
         const linkedTitles = outgoingTitles.get(node.id) ?? [];
         const rendered = renderGraphNodeMarkdown(node, {
           sensitivity: 'shareable',
@@ -512,13 +519,24 @@ export class VaultSyncEngine {
               nodeType: updatedNode.nodeType,
               sensitivity: 'shareable',
             };
+            manifestDirty = true;
             reconciledNodes.push(updatedNode);
             continue;
           } else if (localChanged && remoteChanged) {
             // 3-way conflict → preserve local edits in sibling conflict file, never silently overwrite!
             const ts = new Date().toISOString().replace(/[:.]/g, '-');
             const conflictRel = relPath.replace(/\.md$/i, `.conflict-${ts}.md`);
-            writeFileAtomic(safeChild(this.vaultDir, conflictRel), localDisk);
+            writeFileAtomic(safeChild(syncVaultDir, conflictRel), localDisk);
+            if (!this.conflicts.includes(conflictRel)) this.conflicts.push(conflictRel);
+          }
+        } else if (fileExists && !prevEntry && node.nodeType !== 'agent-session') {
+          // Untracked local file at target path (e.g. manifest lost/corrupt or prior mid-sync crash):
+          // if its bytes differ from cloud, preserve local edits in a sibling `.conflict-*.md` first!
+          const localDisk = fs.readFileSync(absPath, 'utf8');
+          if (sha256Hex(localDisk) !== renderedHash) {
+            const ts = new Date().toISOString().replace(/[:.]/g, '-');
+            const conflictRel = relPath.replace(/\.md$/i, `.conflict-${ts}.md`);
+            writeFileAtomic(safeChild(syncVaultDir, conflictRel), localDisk);
             if (!this.conflicts.includes(conflictRel)) this.conflicts.push(conflictRel);
           }
         }
@@ -535,6 +553,7 @@ export class VaultSyncEngine {
           sensitivity: 'shareable',
           readOnly: node.nodeType === 'agent-session',
         };
+        manifestDirty = true;
         reconciledNodes.push(node);
       }
 
@@ -550,7 +569,7 @@ export class VaultSyncEngine {
       this.projectKnowledgeAndMemory(recall.status === 'ok' ? recall : (this.lastRecall ?? recall));
 
       manifest.lastSyncAt = new Date().toISOString();
-      writeVaultManifest(this.vaultDir, manifest);
+      manifestDirty = true;
       this.lastSyncAt = manifest.lastSyncAt;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : 'Vault sync error';
@@ -561,6 +580,14 @@ export class VaultSyncEngine {
         // Ignore secondary disk error; primary sync error already recorded.
       }
     } finally {
+      // Persist any manifest entries accumulated before a mid-run failure so written files stay tracked.
+      if (manifest && manifestDirty) {
+        try {
+          writeVaultManifest(syncVaultDir, manifest);
+        } catch {
+          // Best-effort flush; do not mask primary sync error.
+        }
+      }
       this.suppressWatchUntil = Date.now() + WATCH_SUPPRESS_AFTER_SYNC_MS;
       this.syncing = false;
     }

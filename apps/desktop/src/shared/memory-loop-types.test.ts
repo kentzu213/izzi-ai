@@ -166,6 +166,32 @@ describe('memory-loop-types', () => {
     expect(direct.procedures[0].steps).toEqual([]);
   });
 
+  it('marks failed tool turns as outcome=failed with zero decisions even when earlier tool steps succeeded', () => {
+    const block = extractWorkBlockFromTurn({
+      agentId: 'orchestrator',
+      agentName: 'Orchestrator',
+      request: 'Đăng bài lên fanpage và kiểm tra trạng thái',
+      reply: 'Lượt chạy công cụ thất bại: http 502',
+      steps: [{ label: 'social.prepareDraft', status: 'done' }],
+      outcomeOverride: 'failed',
+    });
+
+    expect(block).not.toBeNull();
+    expect(block!.outcome).toBe('failed');
+    expect(block!.decisions).toEqual([]);
+
+    // Prefix detection also catches failed tool banners without explicit override.
+    const inferredFail = extractWorkBlockFromTurn({
+      agentId: 'orchestrator',
+      agentName: 'Orchestrator',
+      request: 'Kiểm tra kết nối',
+      reply: 'Lượt chạy công cụ thất bại: network',
+      steps: [{ label: 'ping', status: 'error', detail: 'timeout' }],
+    });
+    expect(inferredFail!.outcome).toBe('failed');
+    expect(inferredFail!.decisions).toEqual([]);
+  });
+
   it('neutralizes prompt-injection payloads (NFKC, invisible chars, role lines, fence breakouts) in recall briefings', () => {
     const hostile = parseUnifiedRecallPayload({
       insights: [

@@ -248,8 +248,8 @@ function resolveLocalFilePath(uri: string): string | null {
   return null;
 }
 
-/** Files modified within this window are always re-hashed (catches same-second edits). */
-const FILE_HASH_FRESH_WINDOW_MS = 1500;
+/** Files modified within this window are always re-hashed (covers 2s FAT/exFAT mtime resolution). */
+const FILE_HASH_FRESH_WINDOW_MS = 2500;
 /** Cross-call file-hash cache lifetime. */
 const FILE_HASH_CACHE_TTL_MS = 30_000;
 const FILE_HASH_CACHE_MAX = 500;
@@ -1049,16 +1049,19 @@ export class KnowledgeStore implements SessionCandidateHook {
    * (`sensitivity: 'local'`, never auto-promoted). Best-effort; never throws.
    */
   onWorkBlockDistilled(block: SessionMemoryWriteInput, raw: AgentSessionInput): void {
+    // Never turn failed turns into L3 Review Inbox decision candidates.
+    if (block.outcome === 'failed') return;
     if (!block.decisions || block.decisions.length === 0) return;
     const topicBase = slugifyTopic(block.featureSpec || block.specsTouched[0] || raw.agentId);
     const workspaceId = 'default';
-    // Near-duplicate guard: skip decisions whose folded title already exists as a candidate/active record.
+    // Near-duplicate guard: skip decisions whose folded title already exists (including retracted,
+    // so an explicitly retracted decision does not reappear as a zombie candidate).
     let knownTitles: Set<string>;
     try {
       knownTitles = new Set(
         this.db
           .all<{ title: string }>(
-            `SELECT title FROM knowledge_records WHERE workspace_id = ? AND state IN ('candidate', 'active')`,
+            `SELECT title FROM knowledge_records WHERE workspace_id = ? AND state IN ('candidate', 'active', 'retracted')`,
             workspaceId,
           )
           .map((r) => normalizedTitleKey(r.title)),
