@@ -27,8 +27,14 @@ import { foldRecallText, recallFoldedTokens, recallQueryTokens } from '../../sha
 
 export const LOCAL_VECTOR_DIM = 256;
 export const LOCAL_VECTOR_MODEL = 'local-concept-v4';
-/** Minimum cosine similarity for a purely semantic (zero lexical overlap) match. */
+/** Minimum cosine similarity for a purely semantic (zero lexical overlap) Tier A match. */
 export const MIN_SEMANTIC_COSINE = 0.34;
+/**
+ * Minimum cosine similarity for a Tier B neural embedding match (`text-embedding-3-small`).
+ * Calibrated against Izzi backend `sessionEmbedder.ts` (unrelated Vietnamese tail ~0.13–0.26,
+ * genuine unseen-domain paraphrases ~0.38–0.75).
+ */
+export const MIN_NEURAL_COSINE = 0.36;
 /** RRF smoothing constant (standard Cormack et al. k = 60). */
 export const RRF_K = 60;
 
@@ -607,17 +613,75 @@ export class SemanticIndex {
   }
 
   /**
-   * Score a candidate set of records against `query` using cached vectors (auto-backfilling
-   * any unindexed candidate via `local-concept-v4` without overwriting neural embeddings).
-   * Returns matches with `cosine >= minCosine` sorted descending by cosine similarity.
+   * Return candidate ids that do NOT yet have a current (`content_hash` matching) stored
+   * embedding for `model` (chunked `IN (...)` bounded read).
+   */
+  listMissingOrStaleIds(
+    model: string,
+    candidates: ReadonlyArray<{ id: string; text: string }>,
+  ): string[] {
+    if (!model || candidates.length === 0) return [];
+    const hashById = new Map<string, string>();
+    const uniqueIds = Array.from(new Set(candidates.map((c) => c.id)));
+    for (let i = 0; i < uniqueIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db.all<{ record_id: string; content_hash: string }>(
+        `SELECT record_id, content_hash
+         FROM knowledge_embeddings
+         WHERE model = ? AND record_id IN (${placeholders})`,
+        model,
+        ...chunk,
+      );
+      for (const row of rows) hashById.set(row.record_id, row.content_hash);
+    }
+    const missing: string[] = [];
+    for (const c of candidates) {
+      if (hashById.get(c.id) !== contentSha256(c.text)) {
+        missing.push(c.id);
+      }
+    }
+    return missing;
+  }
+
+  /** Count stored embeddings for `model` among the supplied `ids` (chunked `IN (...)`). */
+  countEmbeddingsForIds(model: string, ids: readonly string[]): number {
+    if (!model || ids.length === 0) return 0;
+    let total = 0;
+    const uniqueIds = Array.from(new Set(ids));
+    for (let i = 0; i < uniqueIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const row = this.db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c
+         FROM knowledge_embeddings
+         WHERE model = ? AND record_id IN (${placeholders})`,
+        model,
+        ...chunk,
+      );
+      total += Number(row?.c ?? 0);
+    }
+    return total;
+  }
+
+  /**
+   * Score a candidate set of records against `query` using cached vectors (preferring Tier B
+   * neural embeddings when `queryVector` is supplied and matches `content_hash`, and seamlessly
+   * falling back per-record to Tier A `local-concept-v4` without overwriting neural embeddings).
+   * Returns matches meeting their respective tier threshold sorted descending by cosine similarity.
    */
   rankCandidates(
     query: string,
     candidates: ReadonlyArray<{ id: string; text: string }>,
-    opts: { minCosine?: number; queryVector?: { model: string; vector: Float32Array } } = {},
-  ): Array<{ id: string; cosine: number }> {
+    opts: {
+      minCosine?: number;
+      extMinCosine?: number;
+      queryVector?: { model: string; vector: Float32Array };
+    } = {},
+  ): Array<{ id: string; cosine: number; tier: 'neural' | 'local' }> {
     if (candidates.length === 0) return [];
     const minCosine = opts.minCosine ?? MIN_SEMANTIC_COSINE;
+    const extMinCosine = opts.extMinCosine ?? MIN_NEURAL_COSINE;
     const localQueryVec = buildLocalConceptVector(query);
     const hasLocalSignal = localQueryVec.some((v) => v !== 0);
     let normalizedExtQuery: Float32Array | null = null;
@@ -636,9 +700,11 @@ export class SemanticIndex {
       normalizedExtQuery ? opts.queryVector!.model : undefined,
     );
 
-    const hits: Array<{ id: string; cosine: number }> = [];
+    const hits: Array<{ id: string; cosine: number; tier: 'neural' | 'local' }> = [];
     for (const c of candidates) {
       let cosine = 0;
+      let tier: 'neural' | 'local' = 'local';
+      let threshold = minCosine;
       const textHash = contentSha256(c.text);
       const extEntry = extById.get(c.id);
       if (
@@ -648,6 +714,8 @@ export class SemanticIndex {
         extEntry.vec.length === normalizedExtQuery.length
       ) {
         cosine = cosineSimilarity(normalizedExtQuery, extEntry.vec);
+        tier = 'neural';
+        threshold = extMinCosine;
       } else if (hasLocalSignal) {
         const localEntry = localById.get(c.id);
         const recVec =
@@ -656,8 +724,8 @@ export class SemanticIndex {
             : this.upsertLocal(c.id, c.text);
         cosine = cosineSimilarity(localQueryVec, recVec);
       }
-      if (cosine >= minCosine) {
-        hits.push({ id: c.id, cosine });
+      if (cosine >= threshold) {
+        hits.push({ id: c.id, cosine, tier });
       }
     }
 

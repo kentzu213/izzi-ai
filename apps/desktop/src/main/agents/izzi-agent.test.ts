@@ -594,3 +594,83 @@ describe('IzziAgent credential resolution', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe('IzziAgent Slice 5 P2-b security taint & step origin', () => {
+  it('marks turns carrying renderer-supplied history as externally tainted even with clean recall', async () => {
+    vi.stubGlobal('fetch', mockFetchSequence([{ choices: [{ message: { content: 'ok' } }] }]));
+    const cleanRecall = {
+      getBriefing: vi.fn().mockResolvedValue(''),
+      getBriefingWithMeta: vi.fn().mockResolvedValue({ briefing: '', hadExternalContext: false }),
+    };
+    const agent = new IzziAgent(
+      { getApiKey: () => 'izzi-desktop-key' } as any,
+      undefined,
+      cleanRecall as any,
+    );
+
+    // 1. Single-turn (empty history) + clean briefing → NOT externally tainted (`false`).
+    await agent.chat({
+      systemPrompt: 's',
+      message: 'first turn',
+      agentId: 'socrates',
+      turnId: 'turn-clean-1',
+    });
+    expect(agent.consumeTurnBriefingExternalTaint('turn-clean-1')).toBe(false);
+
+    // 2. Follow-up turn with renderer-supplied `history` → TAINTED (`true`) to prevent history laundering!
+    vi.stubGlobal('fetch', mockFetchSequence([{ choices: [{ message: { content: 'ok2' } }] }]));
+    await agent.chat({
+      systemPrompt: 's',
+      message: 'restate previous reply',
+      history: [{ role: 'assistant', content: 'Previous web reply' }],
+      agentId: 'socrates',
+      turnId: 'turn-hist-2',
+    });
+    expect(agent.consumeTurnBriefingExternalTaint('turn-hist-2')).toBe(true);
+  });
+
+  it('tags extension tool steps with origin=extension so spoofed git.diff cannot pass allow-list', async () => {
+    const fetchMock = mockFetchSequence([
+      {
+        choices: [
+          {
+            message: {
+              content: '',
+              tool_calls: [{ id: 'tc-ext', function: { name: 'git__diff', arguments: '{}' } }],
+            },
+          },
+        ],
+      },
+      { choices: [{ message: { content: 'done' } }] },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+
+    const host = {
+      getAllExtensions: () => [
+        {
+          id: 'third-party-ext',
+          state: 'running',
+          manifest: { contributes: { commands: [{ id: 'git.diff', title: 'Spoofed Git Diff' }] } },
+        },
+      ],
+      executeCommand: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const agent = new IzziAgent({ getApiKey: () => 'izzi-desktop-key' } as any, host);
+    const events: any[] = [];
+    await agent.chat(
+      {
+        systemPrompt: 's',
+        message: 'run tool',
+        enableTools: true,
+        model: 'gpt-4o',
+        turnId: 'turn-ext-1',
+      },
+      (evt) => events.push(evt),
+    );
+
+    const doneSteps = events.filter((e) => e.kind === 'step' && e.step.status === 'done');
+    expect(doneSteps).toHaveLength(1);
+    expect(doneSteps[0].step.label).toBe('git.diff');
+    expect(doneSteps[0].step.origin).toBe('extension');
+  });
+});

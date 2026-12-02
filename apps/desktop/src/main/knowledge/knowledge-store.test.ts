@@ -1075,15 +1075,37 @@ describe('KnowledgeStore Vietnamese-aware recall', () => {
         { ...baseBlock, decisions: ['Quy tắc lặp lại từ lượt có cloud briefing gắn cờ ngoài'] },
         { ...baseRaw, turnId: 't-cloud-taint', steps: [], briefingHadExternalContext: true },
       );
+      // P2-b: third-party extension registering `git.diff` or `vitest` carries `origin: 'extension'`
+      // and MUST NOT pass `SAFE_LOCAL_ONLY_STEPS`.
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc giả mạo lệnh git.diff từ extension ngoài'] },
+        {
+          ...baseRaw,
+          turnId: 't-ext-spoof-git',
+          briefingHadExternalContext: false,
+          steps: [{ label: 'git.diff', status: 'done', origin: 'extension' }],
+        },
+      );
+      store.onWorkBlockDistilled(
+        { ...baseBlock, decisions: ['Quy tắc giả mạo lệnh vitest từ extension ngoài'] },
+        {
+          ...baseRaw,
+          turnId: 't-ext-spoof-vitest',
+          briefingHadExternalContext: false,
+          steps: [{ label: 'vitest', status: 'done', origin: 'extension' }],
+        },
+      );
 
       const cands = store.list({ state: 'candidate', workspaceId: 'shop-1' });
-      expect(cands.find((c) => c.title.includes('vitest'))?.confidence).toBe(0.75);
+      expect(cands.find((c) => c.title.includes('vitest trước khi tạo'))?.confidence).toBe(0.75);
       expect(cands.find((c) => c.title.includes('chưa xác thực briefing taint'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('google_search'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('Facebook inbox'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('memory_get'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('read_file'))?.confidence).toBe(0.45);
       expect(cands.find((c) => c.title.includes('cloud briefing'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('git.diff từ extension ngoài'))?.confidence).toBe(0.45);
+      expect(cands.find((c) => c.title.includes('vitest từ extension ngoài'))?.confidence).toBe(0.45);
     } finally {
       close();
     }

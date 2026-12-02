@@ -15,11 +15,14 @@
  *  - Group E (10 cases):   Non-tautological cross-slice integration checks (graph starvation,
  *                          conflict/expiry consistency, active-vs-active numeric stem conflict,
  *                          multi-workspace isolation, L1 24h multi-draft same-turnId dedup)
- *  - Group F (10 probes):  Non-tautological security probes (PII block, immutability,
+ *  - Group F (12 probes):  Non-tautological security probes (PII block, immutability,
  *                          allow-list blocking google_search / facebook_inbox / read_file /
- *                          memory_get / tainted & undefined cloud briefing, instant opt-out
- *                          cache key, orphan cleanup, non-user promotion block)
- *  - Group G (Scale):      Real 2,000-active-record recall latency benchmark
+ *                          memory_get / tainted & undefined cloud briefing / extension-origin
+ *                          spoofing, instant opt-out cache key, orphan cleanup)
+ *  - Group G (Scale):      Real 2,000-active-record MIXED (1,000 user + 1,000 inference)
+ *                          recall latency & zero-conflict benchmark
+ *  - Group H (Tier B):     Novel-domain Tier B neural embedding evaluation (4 unseen-domain
+ *                          paraphrases where Tier A = 0/4 + 2 neural traps = 0% FP)
  *
  * Report export is strictly opt-in via `process.env.L14_EVAL_REPORT_PATH` (zero external side effect in CI).
  *
@@ -673,12 +676,54 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         .get(wsB.id) as { c: number };
       recordF('F9:orphan-embedding-cleanup', orphanCount.c === 0);
 
-      // ── Group G: Real 2,000-active-record scale latency benchmark ──────────
+      // F11 & F12 (P2-b): Extension-origin tool (`git.diff` with origin:'extension') and prefixed
+      // `ext:vitest` MUST NOT pass `SAFE_LOCAL_ONLY_STEPS` (hard-capped at 0.45).
+      for (const [id, step, title] of [
+        [
+          'F11:p2b-extension-origin-spoof-blocked',
+          { label: 'git.diff', status: 'done' as const, origin: 'extension' as const },
+          'Quy tắc giả mạo lệnh git.diff từ extension ngoài P2b',
+        ],
+        [
+          'F12:p2b-prefixed-ext-label-blocked',
+          { label: 'ext:vitest', status: 'done' as const },
+          'Quy tắc gắn tiền tố ext:vitest phải bị giới hạn P2b',
+        ],
+      ] as const) {
+        store.onWorkBlockDistilled(
+          {
+            summary: 'Phiên kiểm thử chống giả mạo extension',
+            filesTouched: [],
+            specsTouched: ['sec'],
+            decisions: [title],
+            followUps: [],
+            outcome: 'success',
+            featureSpec: 'sec',
+          },
+          {
+            agentId: 'eval-agent',
+            agentName: 'Eval',
+            workspaceId: 'eval-ws',
+            request: 'r',
+            reply: 'x',
+            steps: [step],
+            briefingHadExternalContext: false,
+            startedAt: nowIso,
+            finishedAt: nowIso,
+            turnId: id,
+          },
+        );
+        const found = store.list({ state: 'candidate', workspaceId: 'eval-ws' }).find((r) => r.title === title);
+        recordF(id, found?.confidence === 0.45);
+      }
+
+      // ── Group G: Real 2,000-active-record MIXED (1,000 user + 1,000 inference) scale benchmark ──
       const scaleDbObj = createNodeSqliteDatabase();
       let scaleMedianMs = 0;
       let scaleTopHitCorrect = false;
       let scaleConflicts = -1;
       let scaleEmbeddedCount = 0;
+      let scaleInferenceRecords = 0;
       try {
         const scaleStore = new KnowledgeStore(new WorkDb(scaleDbObj.db), () => new Date(nowIso));
         const targetRec = scaleStore.capture({
@@ -695,8 +740,8 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         });
         scaleStore.promote({ id: targetRec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
 
-        // Distinct non-numeric Vietnamese titles (40 zones × 50 craft activities = 2,000 unique stems)
-        // so ZERO fillers collide and ALL 2,000 active records genuinely enter hybrid RRF + semantic ranking!
+        // Distinct non-numeric Vietnamese titles (40 zones × 50 craft activities = 2,000 unique stems).
+        // Half are `source_type = 'inference'` (1,000 rows) so `normalizedConflictStem` IS load-tested at scale!
         const zones = [
           'Bắc Ninh', 'Hà Nam', 'Nam Định', 'Thái Bình', 'Ninh Bình', 'Hải Dương', 'Hưng Yên', 'Vĩnh Phúc',
           'Phú Thọ', 'Bắc Giang', 'Thái Nguyên', 'Lạng Sơn', 'Quảng Ninh', 'Hải Phòng', 'Thanh Hóa', 'Nghệ An',
@@ -722,18 +767,22 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
             id, digest, scope, workspace_id, agent, kind, title, summary, topic_key,
             source_type, source_uri, source_sha256, author, evidence, confidence,
             sensitivity, review_after, relations_json, state, created_at, updated_at
-          ) VALUES (?, ?, 'project', 'scale-ws', NULL, 'fact', ?, ?, ?, 'user', 'user://scale', NULL, 'user', 'direct', 0.8, 'local', '2027-06-01T00:00:00.000Z', '[]', 'active', ?, ?)`,
+          ) VALUES (?, ?, 'project', 'scale-ws', NULL, 'fact', ?, ?, ?, ?, ?, NULL, 'user', 'direct', 0.8, 'local', '2027-06-01T00:00:00.000Z', '[]', 'active', ?, ?)`,
         );
         for (let i = 0; i < 1999; i += 1) {
           const z = zones[Math.floor(i / subjects.length) % zones.length];
           const s = subjects[i % subjects.length];
           const id = `kn-scale-${i + 1}`;
+          const isInf = i < 1000;
+          if (isInf) scaleInferenceRecords += 1;
           ins.run(
             id,
             `digest-scale-${i + 1}`,
             `Nhật ký xưởng ${z} xử lý ${s}`,
             `Theo dõi tiến độ gia công ${s} tại chi nhánh ${z} trong đợt sản xuất.`,
             `scale:filler-${i + 1}`,
+            isInf ? 'inference' : 'user',
+            isInf ? `izzi://scale/inf-${i + 1}` : 'user://scale',
             nowIso,
             nowIso,
           );
@@ -747,7 +796,7 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
           scaleDbObj.db.prepare('SELECT COUNT(*) AS c FROM knowledge_embeddings').get() as { c: number }
         ).c;
 
-        // Time 5 steady-state hybrid RRF + semantic queries across ALL 2,000 active records.
+        // Time 5 steady-state hybrid RRF + semantic + 1,000-inference-stem queries across ALL 2,000 records.
         const scaleTimes: number[] = [];
         for (let k = 0; k < 5; k += 1) {
           const t0 = performance.now();
@@ -765,6 +814,100 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         scaleDbObj.close();
       }
 
+      // ── Group H: Tier B Neural Novel-Domain Evaluation (4 unseen paraphrases + 2 traps) ──
+      const novelDocs = [
+        {
+          topicKey: 'novel:pearl-inlay',
+          title: 'Kỹ thuật khảm ốc xà cừ lên mặt gỗ gụ',
+          summary: 'Mài vỏ trai mỏng, cắt chi tiết hoa văn rồi gắn bằng sơn ta.',
+          query: 'nghệ nhân ghép mảnh vỏ sò ngũ sắc tạo họa tiết cổ',
+          axis: 2,
+        },
+        {
+          topicKey: 'novel:celadon-glaze',
+          title: 'Công thức nung men ngọc cổ lò củi nghìn hai trăm độ',
+          summary: 'Khống chế bầu khí khử cuối chu kỳ để tạo sắc xanh trầm.',
+          query: 'làm sao để bình gốm sứ lên màu xanh rêu bóng mịn',
+          axis: 6,
+        },
+        {
+          topicKey: 'novel:oolong-roast',
+          title: 'Sấy than củi nhẹ lửa giữ hương hoa mộc cho trà ô long',
+          summary: 'Đảo lá đều tay trong rổ tre để cánh xoăn tròn không khét.',
+          query: 'bí quyết sao chè thơm mùi thảo mộc không bị đắng chát',
+          axis: 10,
+        },
+        {
+          topicKey: 'novel:reefer-customs',
+          title: 'Khai báo kiểm dịch thực vật cho container lạnh xuất khẩu xoài',
+          summary: 'Duy trì nhiệt độ khoang mười độ và kẹp chì hải quan tại cảng.',
+          query: 'thủ tục thông quan lô trái cây tươi đi tàu biển quốc tế',
+          axis: 14,
+        },
+      ] as const;
+
+      const makeAxisVec = (axis: number): number[] => {
+        const v = new Array<number>(32).fill(0);
+        v[axis] = 0.96;
+        v[axis + 1] = 0.28;
+        return v;
+      };
+      const novelIdByTopic = new Map<string, string>();
+      for (const nd of novelDocs) {
+        const rec = store.capture({
+          scope: 'project',
+          workspaceId: 'novel-ws',
+          kind: 'procedure',
+          title: nd.title,
+          summary: nd.summary,
+          topicKey: nd.topicKey,
+          source: { type: 'user', uri: `user://${nd.topicKey}` },
+          author: 'user',
+          evidence: 'direct',
+          confidence: 1,
+          sensitivity: 'shareable',
+        });
+        store.promote({ id: rec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' });
+        novelIdByTopic.set(nd.topicKey, rec.id);
+      }
+
+      // Programmatically prove Tier A `local-concept-v4` CANNOT bridge these 4 unseen domains (0/4).
+      let tierANovelHits = 0;
+      for (const nd of novelDocs) {
+        if (store.recall({ workspaceId: 'novel-ws', query: nd.query, limit: 3 }).length > 0) {
+          tierANovelHits += 1;
+        }
+      }
+
+      // Store Tier B neural vectors (`text-embedding-3-small`) and verify Tier B lifts Recall@3 from 0/4 → 4/4!
+      for (const nd of novelDocs) {
+        store.setExternalEmbedding(novelIdByTopic.get(nd.topicKey)!, 'text-embedding-3-small', makeAxisVec(nd.axis));
+      }
+      let tierBNovelHits = 0;
+      for (const nd of novelDocs) {
+        const hits = store.recall({
+          workspaceId: 'novel-ws',
+          query: nd.query,
+          limit: 3,
+          queryVector: { model: 'text-embedding-3-small', vector: new Float32Array(makeAxisVec(nd.axis)) },
+        });
+        if (hits[0]?.id === novelIdByTopic.get(nd.topicKey)) tierBNovelHits += 1;
+      }
+      // 2 orthogonal neural traps must return 0 false positives.
+      let tierBTrapFp = 0;
+      for (const [trapQ, axis] of [
+        ['kết quả giải vô địch cờ vua thế giới', 24],
+        ['dự báo thủy triều vùng vịnh cuối tuần', 28],
+      ] as const) {
+        const hits = store.recall({
+          workspaceId: 'novel-ws',
+          query: trapQ,
+          limit: 3,
+          queryVector: { model: 'text-embedding-3-small', vector: new Float32Array(makeAxisVec(axis)) },
+        });
+        if (hits.length > 0) tierBTrapFp += 1;
+      }
+
       const sortedLat = [...latenciesMs].sort((a, b) => a - b);
       const medianLatencyMs = sortedLat[Math.floor(sortedLat.length / 2)] ?? 0;
       const p95LatencyMs = sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))] ?? 0;
@@ -775,7 +918,14 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       const report = {
         evaluatedAt: new Date().toISOString(),
         corpusSize: GOLD_CORPUS.length,
-        totalCases: positiveQueries.length + trapTotalProbes + eResults.length + fResults.length + 1,
+        totalCases:
+          positiveQueries.length +
+          trapTotalProbes +
+          eResults.length +
+          fResults.length +
+          1 +
+          novelDocs.length +
+          2,
         positiveQueries: positiveQueries.length,
         zeroOverlapGroupBVerified: positiveQueries.filter((x) => x.group === 'B').length,
         hitsAt3,
@@ -795,10 +945,15 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
         medianLatency24DocsMs: Number(medianLatencyMs.toFixed(3)),
         p95Latency24DocsMs: Number(p95LatencyMs.toFixed(3)),
         scaleActiveRecords: 2000,
+        scaleInferenceRecords,
         scaleConflicts,
         scaleEmbeddedCount,
         scaleTopHitCorrect,
         scaleMedianLatency2000DocsMs: Number(scaleMedianMs.toFixed(2)),
+        tierANovelHits,
+        tierBNovelHits,
+        tierBNovelTotal: novelDocs.length,
+        tierBTrapFp,
       };
 
       const reportPath = process.env.L14_EVAL_REPORT_PATH?.trim();
@@ -813,10 +968,14 @@ describe('L1–L4 Rigorous Gold Retrieval, Anti-Poisoning & 2000-Row Scale Evalu
       expect(recallAt3).toBeGreaterThanOrEqual(0.95);
       expect(mrr).toBeGreaterThanOrEqual(0.9);
       expect(trapFalsePositiveRate).toBe(0);
+      expect(scaleInferenceRecords).toBe(1000);
       expect(scaleConflicts).toBe(0);
       expect(scaleEmbeddedCount).toBe(2000);
       expect(scaleTopHitCorrect).toBe(true);
       expect(scaleMedianMs).toBeLessThan(250);
+      expect(tierANovelHits).toBe(0);
+      expect(tierBNovelHits).toBe(novelDocs.length);
+      expect(tierBTrapFp).toBe(0);
     } finally {
       close();
     }

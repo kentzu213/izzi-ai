@@ -379,6 +379,22 @@ export class IzziAgent {
 
     const baseSystem = typeof payload.systemPrompt === 'string' ? payload.systemPrompt : '';
     let system = baseSystem;
+    const history: IzziAgentMessage[] = Array.isArray(payload.history)
+      ? payload.history
+          .filter(
+            (m): m is IzziAgentMessage =>
+              m !== null &&
+              typeof m === 'object' &&
+              ROLES.has((m as IzziAgentMessage).role) &&
+              typeof (m as IzziAgentMessage).content === 'string' &&
+              (m as IzziAgentMessage).content.trim().length > 0,
+          )
+          .slice(-10)
+      : [];
+    // Fail-closed anti-laundering (P2-b): renderer-supplied prior `history` has no cryptographic
+    // provenance and may carry restated web/CRM/cloud text from an earlier turn, so any turn
+    // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
+    const hasPriorHistory = history.length > 0;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
     // Deny-by-default: only named, non-excluded interactive persona agents receive MyGraph recall
     // (internal single-shot callers like Care selectFacts, Sales Coach, Ads Optimizer omit agentId).
@@ -402,7 +418,7 @@ export class IzziAgent {
           ? await this.recallProvider.getBriefingWithMeta(recallOpts)
           : { briefing: await this.recallProvider.getBriefing(recallOpts), hadExternalContext: true };
         if (payload.turnId) {
-          this.rememberTurnExternalTaint(payload.turnId, recallMeta.hadExternalContext);
+          this.rememberTurnExternalTaint(payload.turnId, recallMeta.hadExternalContext || hasPriorHistory);
         }
         if (recallMeta.briefing) {
           system = baseSystem ? `${baseSystem}\n\n${recallMeta.briefing}` : recallMeta.briefing;
@@ -412,7 +428,7 @@ export class IzziAgent {
         if (payload.turnId) this.rememberTurnExternalTaint(payload.turnId, true);
       }
     } else if (payload.turnId) {
-      this.rememberTurnExternalTaint(payload.turnId, false);
+      this.rememberTurnExternalTaint(payload.turnId, hasPriorHistory);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
     if (
@@ -424,18 +440,6 @@ export class IzziAgent {
     // Fixed-price routes are refused without this header; mint one per request.
     const nextIdempotencyKey = (): string | undefined => idempotencyKey
       ?? (isOfficialIzziApiUrl(chatUrl) ? randomUUID() : undefined);
-    const history: IzziAgentMessage[] = Array.isArray(payload.history)
-      ? payload.history
-          .filter(
-            (m): m is IzziAgentMessage =>
-              m !== null &&
-              typeof m === 'object' &&
-              ROLES.has((m as IzziAgentMessage).role) &&
-              typeof (m as IzziAgentMessage).content === 'string' &&
-              (m as IzziAgentMessage).content.trim().length > 0,
-          )
-          .slice(-10)
-      : [];
 
     // Loose message type so tool/assistant-with-tool_calls turns are allowed.
     const reqMessages: Array<Record<string, unknown>> = [
@@ -501,9 +505,14 @@ export class IzziAgent {
         for (const tc of toolCalls) {
           const toolName = tc.function?.name || '';
           const label = toolName.replace(/__/g, '.'); // human-readable command id
+          const stepOrigin = isMemoryTool(toolName) ? ('memory' as const) : ('extension' as const);
           const stepId = tc.id || `${toolName}-${Math.random().toString(36).slice(2, 8)}`;
           // Emit a live "tool running" step (Stage 1/3: show the agent's process).
-          emit?.({ turnId, kind: 'step', step: { id: stepId, kind: 'tool', label, status: 'running' } });
+          emit?.({
+            turnId,
+            kind: 'step',
+            step: { id: stepId, kind: 'tool', label, status: 'running', origin: stepOrigin },
+          });
           let args: unknown = {};
           try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { args = {}; }
           let resultStr: string;
@@ -534,7 +543,14 @@ export class IzziAgent {
           emit?.({
             turnId,
             kind: 'step',
-            step: { id: stepId, kind: 'tool', label, status: ok ? 'done' : 'error', detail: ok ? undefined : errorDetail },
+            step: {
+              id: stepId,
+              kind: 'tool',
+              label,
+              status: ok ? 'done' : 'error',
+              origin: stepOrigin,
+              detail: ok ? undefined : errorDetail,
+            },
           });
           reqMessages.push({ role: 'tool', tool_call_id: tc.id, content: resultStr.slice(0, 6000) });
         }

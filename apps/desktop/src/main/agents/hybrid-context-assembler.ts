@@ -25,12 +25,14 @@ export interface LocalKnowledgeRecallReader {
     query?: string;
     limit?: number;
     recordUsage?: boolean;
+    queryVector?: { model: string; vector: Float32Array; minCosine?: number } | null;
   }): KnowledgeRecord[];
   recallProvisional?(opts?: {
     workspaceId?: string;
     agent?: string;
     query?: string;
     limit?: number;
+    queryVector?: { model: string; vector: Float32Array; minCosine?: number } | null;
   }): KnowledgeRecord[];
 }
 

@@ -171,11 +171,19 @@ interface RecallCacheEntry {
   expiresAt: number;
 }
 
+export interface NeuralQueryEmbedder {
+  isEnabled(): boolean;
+  getActiveModel(): string;
+  embedQuery(rawQuery: string): Promise<{ model: string; vector: Float32Array; minCosine?: number } | null>;
+}
+
 export interface RecallExtraSources {
   graphSearcher?: () => GraphSearcher | null | undefined;
   agentMemoryReader?: () => AgentMemoryReader | null | undefined;
   /** Optional opt-out switch for local provisional candidate recall (defaults to enabled). */
   provisionalEnabled?: () => boolean;
+  /** Optional Tier B neural query embedder (opt-in; degrades cleanly to Tier A offline). */
+  neuralEmbedder?: NeuralQueryEmbedder | null;
 }
 
 /**
@@ -234,6 +242,8 @@ export class AgentRecallContextProvider {
     const provisionalAllowed = this.extraSources?.provisionalEnabled
       ? this.extraSources.provisionalEnabled()
       : true;
+    const neuralEmbedder = this.extraSources?.neuralEmbedder ?? null;
+    const neuralModelKey = neuralEmbedder?.isEnabled() ? neuralEmbedder.getActiveModel() : '';
     // Security: redact secrets & PII upfront so neither in-memory cache keys nor outbound recall params carry raw PII.
     const safeQueryText = opts.queryText ? redactSensitiveText(opts.queryText).text : opts.queryText;
     const key = JSON.stringify([
@@ -244,6 +254,7 @@ export class AgentRecallContextProvider {
       opts.featureSpec ?? '',
       hasMemoryTools,
       provisionalAllowed,
+      neuralModelKey,
       maxChars,
       normalizedQueryKey(safeQueryText),
     ]);
@@ -260,7 +271,24 @@ export class AgentRecallContextProvider {
 
     const effectiveQuery = safeQueryText || opts.featureSpec || '';
 
-    // 1. Local Selective Knowledge (sub-2ms Hybrid RRF, works 100% offline).
+    // Run optional Tier B query embedding IN PARALLEL with Cloud L4–L5 recall so Tier B adds
+    // zero serial latency when online, and degrades cleanly to Tier A `local-concept-v4` on error.
+    const queryVectorPromise =
+      neuralModelKey && effectiveQuery && this.localKnowledge
+        ? neuralEmbedder!.embedQuery(effectiveQuery).catch(() => null)
+        : Promise.resolve(null);
+    const cloudRecallPromise = this.transport
+      .recallMemory({
+        queryText: safeQueryText,
+        featureSpec: opts.featureSpec,
+        limit: 8,
+        timeoutMs: 2000,
+      })
+      .catch(() => null);
+
+    const [queryVector, cloudRecall] = await Promise.all([queryVectorPromise, cloudRecallPromise]);
+
+    // 1. Local Selective Knowledge (Hybrid RRF + optional Tier B neural cosine, works 100% offline).
     // Only genuine agent briefing recall increments `knowledge_usage` reinforcement counters.
     const localRecords = this.localKnowledge
       ? (() => {
@@ -271,6 +299,7 @@ export class AgentRecallContextProvider {
               query: effectiveQuery || undefined,
               limit: 6,
               recordUsage: true,
+              ...(queryVector ? { queryVector } : {}),
             });
           } catch {
             return [];
@@ -288,6 +317,7 @@ export class AgentRecallContextProvider {
                 agent: opts.agentId,
                 query: effectiveQuery,
                 limit: 2,
+                ...(queryVector ? { queryVector } : {}),
               });
             } catch {
               return [];
@@ -357,19 +387,6 @@ export class AgentRecallContextProvider {
         return [];
       }
     })();
-
-    // 2. Cloud L4–L5 Recall (best-effort; offline failure still preserves local briefing).
-    let cloudRecall: UnifiedRecallResult | null = null;
-    try {
-      cloudRecall = await this.transport.recallMemory({
-        queryText: safeQueryText,
-        featureSpec: opts.featureSpec,
-        limit: 8,
-        timeoutMs: 2000,
-      });
-    } catch {
-      cloudRecall = null;
-    }
 
     const briefing = assembleHybridAgentBriefing({
       localRecords,

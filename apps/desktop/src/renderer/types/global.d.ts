@@ -226,6 +226,18 @@ declare global {
     }) => Promise<KnowledgeRecord[]>;
     search: (query: string, limit?: number) => Promise<KnowledgeRecord[]>;
     stats: () => Promise<KnowledgeStats>;
+    embeddingStatus?: () => Promise<import('../../shared/knowledge-types').NeuralEmbeddingStatus | null>;
+    configureEmbeddings?: (input: {
+      enabled?: boolean;
+      includeLocal?: boolean;
+    }) => Promise<{
+      ok: boolean;
+      status?: import('../../shared/knowledge-types').NeuralEmbeddingStatus;
+      error?: string;
+    }>;
+    syncEmbeddings?: (input?: {
+      limit?: number;
+    }) => Promise<import('../../shared/knowledge-types').NeuralEmbeddingSyncResult>;
   }
 
   interface ElectronVaultApi {

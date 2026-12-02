@@ -44,6 +44,32 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
   const recallSpy = vi.fn(() => []);
   const syncSpy = vi.fn();
   const importMdSpy = vi.fn();
+  const embeddingStatusSpy = vi.fn(() => ({
+    enabled: false,
+    includeLocal: false,
+    model: 'text-embedding-3-small',
+    endpointKind: 'izzi' as const,
+    activeEligible: 4,
+    embeddedCount: 0,
+    circuitOpen: false,
+  }));
+  const configureEmbeddingsSpy = vi.fn((patch: { enabled?: boolean; includeLocal?: boolean }) => ({
+    enabled: Boolean(patch.enabled),
+    includeLocal: Boolean(patch.includeLocal),
+    model: 'text-embedding-3-small',
+    endpointKind: 'izzi' as const,
+    activeEligible: 4,
+    embeddedCount: 0,
+    circuitOpen: false,
+  }));
+  const syncEmbeddingsSpy = vi.fn(async () => ({
+    ok: true,
+    model: 'text-embedding-3-small',
+    attempted: 2,
+    embedded: 2,
+    skippedSensitive: 0,
+    failed: 0,
+  }));
 
   beforeEach(() => {
     handlers.clear();
@@ -56,6 +82,9 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     recallSpy.mockReset().mockReturnValue([]);
     syncSpy.mockReset();
     importMdSpy.mockReset();
+    embeddingStatusSpy.mockClear();
+    configureEmbeddingsSpy.mockClear();
+    syncEmbeddingsSpy.mockClear();
 
     const fakeStore = {
       capture: captureSpy,
@@ -96,7 +125,11 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
 
     const fakeDb = { setSetting: vi.fn() } as unknown as DatabaseManager;
 
-    registerKnowledgeIpc(fakeStore);
+    registerKnowledgeIpc(fakeStore, undefined, {
+      getStatus: embeddingStatusSpy,
+      configure: configureEmbeddingsSpy,
+      syncNow: syncEmbeddingsSpy,
+    });
     registerVaultIpc(fakeEngine, fakeDb);
   });
 
@@ -196,5 +229,33 @@ describe('knowledge:* & vault:* IPC sender-trust security gate', () => {
     // Renderer knowledge:recall ALWAYS forces recordUsage: false (even if caller passes recordUsage: true).
     await handlers.get('knowledge:recall')!(trusted, { query: 'test', recordUsage: true });
     expect(recallSpy).toHaveBeenCalledWith({ query: 'test', recordUsage: false });
+
+    // Slice 5 Tier B neural embedding IPC channels enforce sender trust fail-closed.
+    expect(await handlers.get('knowledge:embeddingStatus')!(evilEvent)).toBeNull();
+    expect(await handlers.get('knowledge:configureEmbeddings')!(evilEvent, { enabled: true })).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(await handlers.get('knowledge:syncEmbeddings')!(evilEvent)).toEqual({
+      ok: false,
+      error: 'untrusted-sender',
+    });
+    expect(embeddingStatusSpy).not.toHaveBeenCalled();
+    expect(configureEmbeddingsSpy).not.toHaveBeenCalled();
+    expect(syncEmbeddingsSpy).not.toHaveBeenCalled();
+
+    expect(await handlers.get('knowledge:embeddingStatus')!(trusted)).toMatchObject({
+      enabled: false,
+      model: 'text-embedding-3-small',
+    });
+    expect(await handlers.get('knowledge:configureEmbeddings')!(trusted, { enabled: true })).toMatchObject({
+      ok: true,
+      status: { enabled: true },
+    });
+    expect(await handlers.get('knowledge:syncEmbeddings')!(trusted, { limit: 12 })).toMatchObject({
+      ok: true,
+      embedded: 2,
+    });
+    expect(syncEmbeddingsSpy).toHaveBeenCalledWith(12);
   });
 });

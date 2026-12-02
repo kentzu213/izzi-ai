@@ -14,7 +14,15 @@ import type {
   KnowledgeScope,
   KnowledgeSensitivity,
   KnowledgeState,
+  NeuralEmbeddingStatus,
+  NeuralEmbeddingSyncResult,
 } from '../../shared/knowledge-types';
+
+export interface KnowledgeEmbeddingIpcController {
+  getStatus(): NeuralEmbeddingStatus;
+  configure(input: { enabled?: boolean; includeLocal?: boolean }): NeuralEmbeddingStatus;
+  syncNow(limit?: number): Promise<NeuralEmbeddingSyncResult>;
+}
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : 'Knowledge operation failed';
@@ -23,6 +31,7 @@ function errMsg(err: unknown): string {
 export function registerKnowledgeIpc(
   store: KnowledgeStore,
   onMutated?: () => void,
+  embeddings?: KnowledgeEmbeddingIpcController,
 ): void {
   ipcMain.handle('knowledge:capture', (e, input: KnowledgeCaptureInput) => {
     if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
@@ -190,4 +199,42 @@ export function registerKnowledgeIpc(
       }
     },
   );
+
+  ipcMain.handle('knowledge:embeddingStatus', (e) => {
+    if (!isTrustedRendererSender(e)) return null;
+    return embeddings ? embeddings.getStatus() : null;
+  });
+
+  ipcMain.handle(
+    'knowledge:configureEmbeddings',
+    (e, input: { enabled?: boolean; includeLocal?: boolean }) => {
+      if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+      if (!embeddings) return { ok: false, error: 'embeddings-unavailable' };
+      if (!input || typeof input !== 'object') return { ok: false, error: 'invalid-input' };
+      try {
+        const patch: { enabled?: boolean; includeLocal?: boolean } = {};
+        if (typeof input.enabled === 'boolean') patch.enabled = input.enabled;
+        if (typeof input.includeLocal === 'boolean') patch.includeLocal = input.includeLocal;
+        const status = embeddings.configure(patch);
+        onMutated?.();
+        return { ok: true, status };
+      } catch (err) {
+        return { ok: false, error: errMsg(err) };
+      }
+    },
+  );
+
+  ipcMain.handle('knowledge:syncEmbeddings', async (e, input?: { limit?: number }) => {
+    if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+    if (!embeddings) return { ok: false, error: 'embeddings-unavailable' };
+    try {
+      const limit =
+        typeof input?.limit === 'number' && Number.isFinite(input.limit)
+          ? Math.max(1, Math.min(24, Math.trunc(input.limit)))
+          : undefined;
+      return await embeddings.syncNow(limit);
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
+    }
+  });
 }

@@ -93,6 +93,7 @@ import {
 } from './agents/memory-tools';
 import { EpisodicStore } from './knowledge/episodic-store';
 import { KnowledgeStore } from './knowledge/knowledge-store';
+import { NeuralEmbeddingClient } from './knowledge/neural-embedding-client';
 import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
@@ -689,6 +690,13 @@ function setupIPC() {
   );
   distilledCapturer.addCandidateHook(knowledgeStore);
 
+  const neuralEmbeddingClient = new NeuralEmbeddingClient(authManager, knowledgeStore, {
+    enabled: () => dbManager.getSetting('memory.neuralEmbeddingsEnabled') === 'true',
+    includeLocal: () => dbManager.getSetting('memory.neuralEmbeddingsIncludeLocal') === 'true',
+    endpoint: () => dbManager.getSetting('memory.neuralEmbeddingEndpoint') || undefined,
+    model: () => dbManager.getSetting('memory.neuralEmbeddingModel') || undefined,
+  });
+
   const recallProvider = new AgentRecallContextProvider(
     graphClient,
     () => dbManager.getSetting('memory.recallEnabled') !== 'false',
@@ -698,6 +706,7 @@ function setupIPC() {
       graphSearcher: () => vaultSyncEngine,
       agentMemoryReader: () => dbManager,
       provisionalEnabled: () => dbManager.getSetting('memory.provisionalRecallEnabled') !== 'false',
+      neuralEmbedder: neuralEmbeddingClient,
     },
   );
   const memoryToolDeps: MemoryToolDeps = {
@@ -708,6 +717,7 @@ function setupIPC() {
       getLocalNode: (id) => vaultSyncEngine?.getLocalNode(id) ?? null,
     },
     agentMemoryReader: dbManager,
+    neuralEmbedder: neuralEmbeddingClient,
   };
   const sessionRecorder = new SessionRecorder(new AgentSessionCapturer(graphClient), dbManager, {
     captureToGraph: () => dbManager.getSetting(AGENT_SESSION_GRAPH_CAPTURE_SETTING) === 'on',
@@ -720,17 +730,40 @@ function setupIPC() {
     enabled: dbManager.getSetting('vault.enabled') !== 'false',
     pushNewLocalNotes: dbManager.getSetting('vault.pushNewLocalNotes') === 'true',
   });
-  registerKnowledgeIpc(knowledgeStore, () => {
-    recallProvider.invalidate();
-    vaultSyncEngine?.projectLocalKnowledgeNow();
-    void vaultSyncEngine?.syncNow();
-  });
+  registerKnowledgeIpc(
+    knowledgeStore,
+    () => {
+      recallProvider.invalidate();
+      vaultSyncEngine?.projectLocalKnowledgeNow();
+      void vaultSyncEngine?.syncNow();
+      if (neuralEmbeddingClient.isEnabled()) {
+        void neuralEmbeddingClient.backfillActiveRecords();
+      }
+    },
+    {
+      getStatus: () => neuralEmbeddingClient.getStatus(),
+      configure: (patch) => {
+        if (typeof patch.enabled === 'boolean') {
+          dbManager.setSetting('memory.neuralEmbeddingsEnabled', patch.enabled ? 'true' : 'false');
+        }
+        if (typeof patch.includeLocal === 'boolean') {
+          dbManager.setSetting('memory.neuralEmbeddingsIncludeLocal', patch.includeLocal ? 'true' : 'false');
+        }
+        neuralEmbeddingClient.reset();
+        return neuralEmbeddingClient.getStatus();
+      },
+      syncNow: (limit) => neuralEmbeddingClient.backfillActiveRecords({ limit }),
+    },
+  );
   registerVaultIpc(vaultSyncEngine, dbManager);
   if (dbManager.getSetting('vault.watchEnabled') !== 'false') {
     vaultSyncEngine.startWatching();
   }
   if (authManager.isAuthenticated()) {
     void vaultSyncEngine?.syncNow();
+    if (neuralEmbeddingClient.isEnabled()) {
+      void neuralEmbeddingClient.backfillActiveRecords();
+    }
   }
 
   // Gateway chat history persistence (survives restart), scoped to the signed-in

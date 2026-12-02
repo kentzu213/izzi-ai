@@ -75,6 +75,11 @@ export interface MemoryToolDeps {
   episodicStore: Pick<EpisodicStore, 'search' | 'timeline' | 'getByIds'>;
   graphSearcher?: GraphSearcher | null;
   agentMemoryReader?: AgentMemoryReader | null;
+  /** Optional opt-in Tier B neural query embedder (bounded timeout; degrades to Tier A). */
+  neuralEmbedder?: {
+    isEnabled(): boolean;
+    embedQuery(rawQuery: string): Promise<{ model: string; vector: Float32Array; minCosine?: number } | null>;
+  } | null;
 }
 
 export interface MemoryToolScope {
@@ -302,12 +307,19 @@ function inWorkspace(obs: EpisodicObservation, scope: MemoryToolScope): boolean 
 
 // ── memory_search ───────────────────────────────────────────────────────────
 
-function searchKnowledge(deps: MemoryToolDeps, query: string, limit: number, scope: MemoryToolScope): IndexItem[] {
+function searchKnowledge(
+  deps: MemoryToolDeps,
+  query: string,
+  limit: number,
+  scope: MemoryToolScope,
+  queryVector?: { model: string; vector: Float32Array; minCosine?: number } | null,
+): IndexItem[] {
   const records = deps.knowledgeStore.recall({
     workspaceId: scope.workspaceId,
     agent: scope.agentId,
     query,
     limit,
+    ...(queryVector ? { queryVector } : {}),
   });
   return records.flatMap((rec) => {
     if (knowledgeRefusal(rec, scope) !== null) return [];
@@ -435,7 +447,11 @@ function interleave(lists: readonly IndexItem[][], limit: number): IndexItem[] {
   return out;
 }
 
-function runSearch(deps: MemoryToolDeps, args: Record<string, unknown>, scope: MemoryToolScope): string {
+async function runSearch(
+  deps: MemoryToolDeps,
+  args: Record<string, unknown>,
+  scope: MemoryToolScope,
+): Promise<string> {
   const rawQuery = ownValue(args, 'query');
   if (typeof rawQuery !== 'string' || rawQuery.trim().length === 0) {
     return errorJson('memory_search', 'query must be a non-empty string');
@@ -444,9 +460,18 @@ function runSearch(deps: MemoryToolDeps, args: Record<string, unknown>, scope: M
   const limit = optionalInt(ownValue(args, 'limit'), 1, SEARCH_MAX_LIMIT, SEARCH_DEFAULT_LIMIT);
   if (limit === null) return errorJson('memory_search', 'limit must be an integer');
 
+  let queryVector: { model: string; vector: Float32Array; minCosine?: number } | null = null;
+  if (deps.neuralEmbedder?.isEnabled()) {
+    try {
+      queryVector = await deps.neuralEmbedder.embedQuery(query);
+    } catch {
+      queryVector = null;
+    }
+  }
+
   const items = interleave(
     [
-      safeSource(() => searchKnowledge(deps, query, limit, scope)),
+      safeSource(() => searchKnowledge(deps, query, limit, scope, queryVector)),
       safeSource(() => searchEpisodic(deps, query, limit, scope)),
       safeSource(() => searchGraph(deps, query, limit)),
       safeSource(() => searchAgentMemories(deps, query, limit, scope)),
@@ -641,7 +666,7 @@ export async function executeMemoryTool(
   try {
     switch (toolName as MemoryToolName) {
       case 'memory_search':
-        return runSearch(deps, args, safeScope);
+        return await runSearch(deps, args, safeScope);
       case 'memory_timeline':
         return runTimeline(deps, args, safeScope);
       case 'memory_get':

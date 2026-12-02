@@ -638,6 +638,11 @@ const electronAPI = {
     recall: (opts?: unknown) => ipcRenderer.invoke('knowledge:recall', opts),
     search: (query: string, limit?: number) => ipcRenderer.invoke('knowledge:search', query, limit),
     stats: () => ipcRenderer.invoke('knowledge:stats'),
+    embeddingStatus: () => ipcRenderer.invoke('knowledge:embeddingStatus'),
+    configureEmbeddings: (input: { enabled?: boolean; includeLocal?: boolean }) =>
+      ipcRenderer.invoke('knowledge:configureEmbeddings', input),
+    syncEmbeddings: (input?: { limit?: number }) =>
+      ipcRenderer.invoke('knowledge:syncEmbeddings', input),
   },
   vault: {
     status: () => ipcRenderer.invoke('vault:status'),

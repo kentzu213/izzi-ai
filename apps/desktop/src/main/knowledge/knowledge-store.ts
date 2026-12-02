@@ -59,6 +59,7 @@ import {
 import type { AgentSessionInput } from '../agents/agent-session-graph';
 import type { SessionCandidateHook } from '../agents/session-distiller';
 import {
+  MIN_NEURAL_COSINE,
   MIN_SEMANTIC_COSINE,
   SemanticIndex,
   computeRrfScores,
@@ -518,6 +519,85 @@ export class KnowledgeStore implements SessionCandidateHook {
     return this.semanticIndex.upsertExternal(recordId, model, vector, `${row.title}\n${row.topic_key}\n${row.summary}`);
   }
 
+  /**
+   * List `active`, unexpired, source-current, non-sensitive records missing a current neural
+   * embedding for `model`. Defaults strictly to `sensitivity = 'shareable'` so private local
+   * knowledge never leaves the workstation unless `includeLocal: true` is explicitly granted
+   * (e.g. local loopback Ollama or explicit user opt-in).
+   */
+  listRecordsNeedingEmbedding(
+    model: string,
+    opts: { includeLocal?: boolean; limit?: number } = {},
+  ): Array<{ id: string; text: string; sensitivity: KnowledgeSensitivity }> {
+    if (!model) return [];
+    const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 24), 64));
+    const includeLocal = opts.includeLocal === true;
+    const nowMs = this.nowFn().getTime();
+    const memo = new Map<string, boolean>();
+    const extensions = this.getReviewExtensions();
+    const rows = includeLocal
+      ? this.db.all<KnowledgeRow>(
+          `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY updated_at DESC, id ASC`,
+        )
+      : this.db.all<KnowledgeRow>(
+          `SELECT * FROM knowledge_records
+           WHERE state = 'active' AND sensitivity = 'shareable'
+           ORDER BY updated_at DESC, id ASC`,
+        );
+
+    const eligible: Array<{ id: string; text: string; sensitivity: KnowledgeSensitivity }> = [];
+    for (const row of rows) {
+      if (!this.sourceCurrent(row, memo)) continue;
+      const rev = this.effectiveReviewAfterIso(row, extensions.get(row.id) ?? null);
+      if (Date.parse(rev) <= nowMs) continue;
+      if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) continue;
+      eligible.push({
+        id: row.id,
+        text: `${row.title}\n${row.topic_key}\n${row.summary}`,
+        sensitivity: row.sensitivity,
+      });
+    }
+    if (eligible.length === 0) return [];
+    const missingSet = new Set(this.semanticIndex.listMissingOrStaleIds(model, eligible));
+    const out: Array<{ id: string; text: string; sensitivity: KnowledgeSensitivity }> = [];
+    for (const item of eligible) {
+      if (!missingSet.has(item.id)) continue;
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /** Report honest Tier B embedding coverage across active eligible records for `model`. */
+  getEmbeddingCoverage(
+    model: string,
+    opts: { includeLocal?: boolean } = {},
+  ): { activeEligible: number; embeddedCount: number; model: string } {
+    if (!model) return { activeEligible: 0, embeddedCount: 0, model: '' };
+    const includeLocal = opts.includeLocal === true;
+    const nowMs = this.nowFn().getTime();
+    const memo = new Map<string, boolean>();
+    const extensions = this.getReviewExtensions();
+    const rows = includeLocal
+      ? this.db.all<KnowledgeRow>(`SELECT * FROM knowledge_records WHERE state = 'active'`)
+      : this.db.all<KnowledgeRow>(
+          `SELECT * FROM knowledge_records WHERE state = 'active' AND sensitivity = 'shareable'`,
+        );
+    const eligibleIds: string[] = [];
+    for (const row of rows) {
+      if (!this.sourceCurrent(row, memo)) continue;
+      const rev = this.effectiveReviewAfterIso(row, extensions.get(row.id) ?? null);
+      if (Date.parse(rev) <= nowMs) continue;
+      if (containsSensitiveMaterial({ title: row.title, summary: row.summary })) continue;
+      eligibleIds.push(row.id);
+    }
+    return {
+      activeEligible: eligibleIds.length,
+      embeddedCount: this.semanticIndex.countEmbeddingsForIds(model, eligibleIds),
+      model,
+    };
+  }
+
   private nowIso(): string {
     return this.nowFn().toISOString();
   }
@@ -665,12 +745,16 @@ export class KnowledgeStore implements SessionCandidateHook {
     if (activeTargets.length > 0) {
       const targetTopics = new Set(activeTargets.map((r) => r.topic_key));
       // Stem conflict detection applies strictly to distilled `inference` records (never user numbered series).
-      const targetStems = new Set(
-        activeTargets
-          .filter((r) => r.source_type === 'inference')
-          .map((r) => normalizedConflictStem(r.title))
-          .filter((s) => s.length > 0),
-      );
+      const targetStemById = new Map<string, string>();
+      const targetStems = new Set<string>();
+      for (const r of activeTargets) {
+        if (r.source_type !== 'inference') continue;
+        const s = normalizedConflictStem(r.title);
+        if (s) {
+          targetStemById.set(r.id, s);
+          targetStems.add(s);
+        }
+      }
       const peers = this.db.all<KnowledgeRow>(
         `SELECT * FROM knowledge_records WHERE state = 'active' ORDER BY id ASC`,
       );
@@ -686,7 +770,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           else topicGroups.set(pk, [peer.id]);
         }
         if (targetStems.size > 0 && peer.source_type === 'inference') {
-          const stem = normalizedConflictStem(peer.title);
+          const stem = targetStemById.get(peer.id) ?? normalizedConflictStem(peer.title);
           if (stem && targetStems.has(stem)) {
             const sk = `${basePartition}\0${stem}`;
             const list = stemGroups.get(sk);
@@ -698,7 +782,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       for (const r of activeTargets) {
         const basePartition = `${r.scope}\0${r.workspace_id ?? ''}\0${r.agent ?? ''}`;
         const topicPeers = topicGroups.get(`${basePartition}\0${r.topic_key}`) ?? [];
-        const stem = r.source_type === 'inference' ? normalizedConflictStem(r.title) : '';
+        const stem = targetStemById.get(r.id) ?? '';
         const stemPeers = stem ? (stemGroups.get(`${basePartition}\0${stem}`) ?? []) : [];
         const merged = new Set<string>();
         for (const id of topicPeers) if (id !== r.id) merged.add(id);
@@ -1330,6 +1414,8 @@ export class KnowledgeStore implements SessionCandidateHook {
     includeShared?: boolean;
     /** Increment `knowledge_usage` reinforcement counters (default `false`; opt-in for agent briefings only). */
     recordUsage?: boolean;
+    /** Optional Tier B neural query vector (`text-embedding-3-small`, etc.) for unseen-domain semantic recall. */
+    queryVector?: { model: string; vector: Float32Array; minCosine?: number } | null;
   } = {}): KnowledgeRecord[] {
     const limit = Math.max(1, Math.min(Math.trunc(opts.limit ?? 5), 20));
     const includeShared = opts.includeShared !== false;
@@ -1387,20 +1473,20 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     // Exclude active-vs-active numeric/negation stem conflicts strictly among distilled
     // `inference` records (never user/artifact/test numbered series; consistent with `conflictsFor`).
+    // Compute each inference stem ONCE per recall call to keep N=2,000 inference scale fast.
     const stemCounts = new Map<string, number>();
+    const stemKeyById = new Map<string, string>();
     for (const w of winners) {
       if (w.source_type !== 'inference') continue;
       const stem = normalizedConflictStem(w.title);
       if (!stem) continue;
       const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
+      stemKeyById.set(w.id, sk);
       stemCounts.set(sk, (stemCounts.get(sk) ?? 0) + 1);
     }
     const conflictFreeWinners = winners.filter((w) => {
-      if (w.source_type !== 'inference') return true;
-      const stem = normalizedConflictStem(w.title);
-      if (!stem) return true;
-      const sk = `${w.scope}\0${w.workspace_id ?? ''}\0${w.agent ?? ''}\0${stem}`;
-      return (stemCounts.get(sk) ?? 0) <= 1;
+      const sk = stemKeyById.get(w.id);
+      return !sk || (stemCounts.get(sk) ?? 0) <= 1;
     });
 
     let ranked: Array<{ row: KnowledgeRow; score: number }>;
@@ -1414,7 +1500,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           return Date.parse(b.row.created_at) - Date.parse(a.row.created_at);
         });
     } else {
-      // Hybrid RRF: Lexical Vietnamese/English ranking + Semantic concept/embedding cosine ranking.
+      // Hybrid RRF: Lexical Vietnamese/English ranking + Semantic concept/neural cosine ranking.
       const lexById = new Map<string, number>();
       const lexEntries: Array<{ id: string; score: number }> = [];
       for (const row of conflictFreeWinners) {
@@ -1427,7 +1513,11 @@ export class KnowledgeStore implements SessionCandidateHook {
       const semHits = this.semanticIndex.rankCandidates(
         rawQuery,
         conflictFreeWinners.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
-        { minCosine: MIN_SEMANTIC_COSINE },
+        {
+          minCosine: MIN_SEMANTIC_COSINE,
+          extMinCosine: opts.queryVector?.minCosine ?? MIN_NEURAL_COSINE,
+          ...(opts.queryVector ? { queryVector: opts.queryVector } : {}),
+        },
       );
       const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
 
@@ -1437,7 +1527,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       );
 
       ranked = conflictFreeWinners
-        .filter((row) => (lexById.get(row.id) ?? 0) > 0 || (semById.get(row.id) ?? 0) >= MIN_SEMANTIC_COSINE)
+        .filter((row) => (lexById.get(row.id) ?? 0) > 0 || semById.has(row.id))
         .map((row) => {
           const lex = lexById.get(row.id) ?? 0;
           const sem = semById.get(row.id) ?? 0;
@@ -1491,6 +1581,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     agent?: string;
     query?: string;
     limit?: number;
+    queryVector?: { model: string; vector: Float32Array; minCosine?: number } | null;
   } = {}): KnowledgeRecord[] {
     const rawQuery = (opts.query ?? '').trim();
     const queryTokens = new Set(recallQueryTokens(rawQuery));
@@ -1539,7 +1630,11 @@ export class KnowledgeStore implements SessionCandidateHook {
     const semHits = this.semanticIndex.rankCandidates(
       rawQuery,
       eligible.map((r) => ({ id: r.id, text: `${r.title}\n${r.topic_key}\n${r.summary}` })),
-      { minCosine: 0.3 },
+      {
+        minCosine: 0.34,
+        extMinCosine: opts.queryVector?.minCosine ?? MIN_NEURAL_COSINE,
+        ...(opts.queryVector ? { queryVector: opts.queryVector } : {}),
+      },
     );
     const semById = new Map<string, number>(semHits.map((h) => [h.id, h.cosine]));
 
@@ -1547,7 +1642,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       .map((row) => {
         const lex = this.relevanceScore(row, queryTokens, nowMs, rawQuery);
         const sem = semById.get(row.id) ?? 0;
-        const score = lex > 0 || sem >= 0.34 ? (lex + sem * 2.5) * 0.6 : 0;
+        const score = lex > 0 || semById.has(row.id) ? (lex + sem * 2.5) * 0.6 : 0;
         return { row, score };
       })
       .filter((entry) => entry.score > 0)
@@ -1767,13 +1862,19 @@ export class KnowledgeStore implements SessionCandidateHook {
       return;
     }
 
-    // Security (allow-list + FAIL-CLOSED briefing taint check): only turns whose EVERY tool step
-    // is in `SAFE_LOCAL_ONLY_STEPS` AND whose caller explicitly attested `briefingHadExternalContext === false`
-    // (no cloud/graph/provisional/pinned briefing taint) can emit `confidence: 0.75`.
+    // Security (allow-list + FAIL-CLOSED briefing taint + step origin gate):
+    // Only turns whose EVERY tool step is an explicit local CLI check in `SAFE_LOCAL_ONLY_STEPS`
+    // (NEVER third-party `extension`, `memory`, or `mcp` tools — prevents `git.diff` spoofing!)
+    // AND whose caller explicitly attested `briefingHadExternalContext === false` (no cloud/graph/
+    // provisional/pinned briefing AND no unverified renderer `history`) can emit `confidence: 0.75`.
     // Missing (`undefined`) or tainted (`true`) callers fail closed to `0.45` (Review Inbox only).
     const steps = Array.isArray(raw.steps) ? raw.steps : [];
     const allStepsLocallySafe = steps.every((s) => {
-      const norm = normalizeStepLabel(s?.label);
+      if (!s || typeof s !== 'object') return false;
+      if (s.origin === 'extension' || s.origin === 'memory' || s.origin === 'mcp') return false;
+      const rawLabel = typeof s.label === 'string' ? s.label.trim() : '';
+      if (!rawLabel || /^(?:ext|extension|mcp)[:./]/i.test(rawLabel)) return false;
+      const norm = normalizeStepLabel(rawLabel);
       return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
     const derivedConfidence =

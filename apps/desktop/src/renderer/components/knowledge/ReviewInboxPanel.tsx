@@ -15,7 +15,12 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import '../../styles/review-inbox-panel.css';
-import type { KnowledgeKind, KnowledgeRecord, KnowledgeStats } from '../../../shared/knowledge-types';
+import type {
+  KnowledgeKind,
+  KnowledgeRecord,
+  KnowledgeStats,
+  NeuralEmbeddingStatus,
+} from '../../../shared/knowledge-types';
 import { foldRecallText } from '../../../shared/memory-loop-types';
 import type { VaultSearchHit, VaultSyncStatus } from '../../../shared/vault-sync-types';
 
@@ -72,6 +77,7 @@ export function ReviewInboxPanel({
 
   const [status, setStatus] = useState<VaultSyncStatus | null>(null);
   const [stats, setStats] = useState<KnowledgeStats | null>(null);
+  const [embeddingStatus, setEmbeddingStatus] = useState<NeuralEmbeddingStatus | null>(null);
   const [candidates, setCandidates] = useState<KnowledgeRecord[]>([]);
   const [activeRecords, setActiveRecords] = useState<KnowledgeRecord[]>([]);
 
@@ -87,14 +93,16 @@ export function ReviewInboxPanel({
   const refresh = useCallback(async () => {
     if (!knowledgeApi && !vaultApi) return;
     try {
-      const [st, ks, cands, actives] = await Promise.all([
+      const [st, ks, emb, cands, actives] = await Promise.all([
         vaultApi?.status ? vaultApi.status() : Promise.resolve(null),
         knowledgeApi?.stats ? knowledgeApi.stats() : Promise.resolve(null),
+        knowledgeApi?.embeddingStatus ? knowledgeApi.embeddingStatus() : Promise.resolve(null),
         knowledgeApi?.list ? knowledgeApi.list({ state: 'candidate', limit: 40 }) : Promise.resolve([]),
         knowledgeApi?.list ? knowledgeApi.list({ state: 'active', limit: 60 }) : Promise.resolve([]),
       ]);
       if (st) setStatus(st);
       if (ks) setStats(ks);
+      if (emb) setEmbeddingStatus(emb);
       if (Array.isArray(cands)) setCandidates(cands);
       if (Array.isArray(actives)) setActiveRecords(actives);
     } catch {
@@ -341,6 +349,42 @@ export function ReviewInboxPanel({
     }
   }
 
+  async function handleToggleNeural() {
+    if (!knowledgeApi?.configureEmbeddings || !embeddingStatus) return;
+    const nextEnabled = !embeddingStatus.enabled;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await knowledgeApi.configureEmbeddings({ enabled: nextEnabled });
+      if (res.ok && res.status) {
+        setEmbeddingStatus(res.status);
+        setNotice({
+          text: nextEnabled
+            ? `Đã bật Neural Embedding (${res.status.model}) cho tri thức Cloud (chỉ mục shareable).`
+            : 'Đã tắt Neural Embedding (chỉ dùng Tier A offline local-concept-v4).',
+        });
+        if (nextEnabled && knowledgeApi.syncEmbeddings) {
+          const syncRes = await knowledgeApi.syncEmbeddings();
+          if (syncRes.ok && syncRes.embedded > 0) {
+            setNotice({
+              text: `Đã tạo vector Neural cho ${syncRes.embedded}/${syncRes.attempted} tri thức.`,
+            });
+          } else if (!syncRes.ok && syncRes.error) {
+            setNotice({
+              text: `Đã bật Neural Embedding; đồng bộ tạm hoãn (${syncRes.error}), vẫn dùng Tier A offline.`,
+              warn: true,
+            });
+          }
+        }
+        await refresh();
+      } else {
+        setNotice({ text: res.error || 'Không thể cập nhật cài đặt Neural Embedding.', warn: true });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImport(kind: 'obsidian' | 'codex') {
     const fn = kind === 'obsidian' ? vaultApi?.importMarkdownFolder : vaultApi?.importCodexExports;
     if (!fn) return;
@@ -418,6 +462,19 @@ export function ReviewInboxPanel({
         <button type="button" className="ri-btn" disabled={busy} onClick={() => void handleImport('codex')}>
           Nhập Codex
         </button>
+        {embeddingStatus && knowledgeApi?.configureEmbeddings && (
+          <button
+            type="button"
+            className="ri-btn"
+            disabled={busy}
+            onClick={() => void handleToggleNeural()}
+            title="Bật/tắt Tier B Neural Embedding (text-embedding-3-small) để tăng độ chính xác truy hồi đa lĩnh vực; mặc định chỉ đồng bộ mục Cloud (shareable)"
+          >
+            {embeddingStatus.enabled
+              ? `Neural: ${embeddingStatus.embeddedCount}/${embeddingStatus.activeEligible}`
+              : 'Neural: Tắt'}
+          </button>
+        )}
       </div>
 
       {notice && (

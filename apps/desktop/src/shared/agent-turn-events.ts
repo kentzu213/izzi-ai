@@ -16,6 +16,8 @@
 
 export type AgentStepStatus = 'running' | 'done' | 'error';
 
+export type AgentStepOrigin = 'builtin' | 'memory' | 'extension' | 'mcp';
+
 /** A discrete step in an agent's work: a tool/extension call, or a progress note. */
 export interface AgentStep {
   id: string;
@@ -24,6 +26,8 @@ export interface AgentStep {
   label: string;
   detail?: string;
   status: AgentStepStatus;
+  /** Provenance of a tool step so security gates can distinguish extensions from local CLI checks. */
+  origin?: AgentStepOrigin;
 }
 
 /** One streamed event within a turn. `turnId` correlates to the assistant message id. */

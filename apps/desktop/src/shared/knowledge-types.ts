@@ -134,3 +134,25 @@ export interface KnowledgeStats {
   expired: number;
   events: number;
 }
+
+export interface NeuralEmbeddingStatus {
+  enabled: boolean;
+  includeLocal: boolean;
+  model: string;
+  endpointKind: 'izzi' | 'local';
+  activeEligible: number;
+  embeddedCount: number;
+  circuitOpen: boolean;
+}
+
+export interface NeuralEmbeddingSyncResult {
+  ok: boolean;
+  model: string;
+  attempted: number;
+  embedded: number;
+  skippedSensitive: number;
+  failed: number;
+  disabled?: boolean;
+  circuitOpen?: boolean;
+  error?: string;
+}
