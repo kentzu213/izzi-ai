@@ -413,11 +413,23 @@ export class MarketingAdsOptimizerService {
     if (!chosenShop) {
       return { ok: true, status: 'select_shop', shops: shopsRes.value };
     }
-    if (chosenShop.currency !== 'VND') {
+    let resolvedCurrency = chosenShop.currency;
+    if (resolvedCurrency === 'UNKNOWN') {
+      const detailRes = await this.pancakeClient.getShopCurrency(rawKey, chosenShop.id);
+      if (!detailRes.ok) {
+        return {
+          ok: false,
+          error: detailRes.error === 'auth' ? 'auth' : 'unavailable',
+          message: detailRes.message,
+        };
+      }
+      resolvedCurrency = detailRes.value ?? 'UNKNOWN';
+    }
+    if (resolvedCurrency !== 'VND') {
       return {
         ok: false,
         error: 'invalid_input',
-        message: `Shop "${chosenShop.name}" dùng tiền tệ ${chosenShop.currency}; hiện chỉ hỗ trợ đồng bộ trực tiếp shop Pancake POS dùng VND.`,
+        message: `Shop "${chosenShop.name}" dùng tiền tệ ${resolvedCurrency === 'UNKNOWN' ? 'chưa rõ' : resolvedCurrency}; hiện chỉ hỗ trợ đồng bộ trực tiếp shop Pancake POS dùng VND.`,
       };
     }
 
@@ -431,6 +443,14 @@ export class MarketingAdsOptimizerService {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi. Vui lòng thử lại.' };
     }
 
+    // Evict any prior workspace in-flight syncs so reconnect never attaches to a stale run.
+    for (const key of Array.from(this.pancakeSyncInFlight.keys())) {
+      if (key.startsWith(`${g.authority.workspaceId}:`)) {
+        this.pancakeSyncInFlight.delete(key);
+      }
+    }
+
+    const previousCred = this.pancakeStore.readCredential(g.authority.workspaceId);
     const saved = this.pancakeStore.saveCredential(g.authority.workspaceId, {
       apiKey: rawKey,
       shopId: chosenShop.id,
@@ -438,6 +458,19 @@ export class MarketingAdsOptimizerService {
     });
     if (!saved.ok) {
       return { ok: false, error: 'unavailable', message: saved.message };
+    }
+
+    // If reconnecting to a different Pancake shop without calling disconnect first, wipe stale
+    // previous-shop snapshots so old preset data cannot mix with the new shop.
+    if (previousCred && previousCred.shopId !== chosenShop.id) {
+      const existingCfg = this.readWorkspaceConfig(g.authority.workspaceId);
+      const clearedCfg: AdsWorkspaceOptimizerConfig = {
+        ...existingCfg,
+        pancakeSync: null,
+        pancakeSnapshotsByPreset: {},
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(clearedCfg));
     }
 
     // Best-effort immediate aggregate sync for the active period so Blended MER/POAS unlocks right away.
@@ -526,12 +559,16 @@ export class MarketingAdsOptimizerService {
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
   ): Promise<AdsPancakePosSyncResult> {
-    const dedupKey = `${workspaceId}:${datePreset}:${applyToEconomics ? 'apply' : 'sync'}`;
+    const liveCred = this.pancakeStore.readCredential(workspaceId);
+    const connectionKey = liveCred ? `${liveCred.shopId}:${liveCred.connectedAt}` : 'disconnected';
+    const dedupKey = `${workspaceId}:${connectionKey}:${datePreset}:${applyToEconomics ? 'apply' : 'sync'}`;
     const existingFlight = this.pancakeSyncInFlight.get(dedupKey);
     if (existingFlight) return existingFlight;
 
-    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics).finally(() => {
-      this.pancakeSyncInFlight.delete(dedupKey);
+    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics, liveCred).finally(() => {
+      if (this.pancakeSyncInFlight.get(dedupKey) === run) {
+        this.pancakeSyncInFlight.delete(dedupKey);
+      }
     });
     this.pancakeSyncInFlight.set(dedupKey, run);
     return run;
@@ -542,8 +579,9 @@ export class MarketingAdsOptimizerService {
     identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
+    initialCred?: ReturnType<PancakePosCredentialStore['readCredential']>,
   ): Promise<AdsPancakePosSyncResult> {
-    const cred = this.pancakeStore.readCredential(workspaceId);
+    const cred = initialCred !== undefined ? initialCred : this.pancakeStore.readCredential(workspaceId);
     if (!cred) {
       const vaultState = this.pancakeStore.getVaultState();
       return {
@@ -562,7 +600,14 @@ export class MarketingAdsOptimizerService {
       datePreset,
     });
     if (!res.ok) {
-      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: res.message });
+      const liveAfterFailure = this.pancakeStore.readCredential(workspaceId);
+      if (
+        liveAfterFailure
+        && liveAfterFailure.shopId === cred.shopId
+        && liveAfterFailure.connectedAt === cred.connectedAt
+      ) {
+        this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: res.message });
+      }
       return {
         ok: false,
         error: res.error === 'auth' ? 'auth' : 'unavailable',
@@ -701,7 +746,13 @@ export class MarketingAdsOptimizerService {
     const triggeredLayers = deterministic.findings
       .filter((f) => f.state === 'fail' || f.state === 'unknown')
       .map((f) => f.layer);
-    const selectedSkills = selectAdsOptimizerSkills(this.skills, safePrompt, triggeredLayers, 3);
+    const selectedSkills = selectAdsOptimizerSkills(
+      this.skills,
+      safePrompt,
+      triggeredLayers,
+      3,
+      overview.platform,
+    );
     const skillsRef = buildAdsSkillsReferenceBlock(selectedSkills);
 
     const selectedSet = new Set(selectedCampaignIds);

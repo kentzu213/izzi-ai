@@ -119,7 +119,15 @@ describe('MarketingAdsOptimizerService', () => {
     const skillsRes = await ownerService.listSkills();
     expect(skillsRes.ok).toBe(true);
     if (skillsRes.ok) {
-      expect(skillsRes.skills).toHaveLength(4);
+      expect(skillsRes.skills).toHaveLength(6);
+      expect(skillsRes.skills.map((s) => s.id)).toEqual([
+        'meta-ads-audit',
+        'vn-messenger-pancake',
+        'ads-unit-economics',
+        'ads-optimize-creative',
+        'google-youtube-ads-audit',
+        'tiktok-ads-audit',
+      ]);
     }
   });
 
@@ -534,6 +542,166 @@ describe('MarketingAdsOptimizerService', () => {
     if (afterCfg.ok) {
       expect(afterCfg.config.pancakeSync).toBeNull();
       expect(afterCfg.config.pancakeSnapshotsByPreset).toEqual({});
+    }
+  });
+
+  it('isolates reconnect/shop swap mid-sync (no stale error or snapshot leak), verifies omitted /shops currency, ignores forged analyzeWithPrompt POS, and routes multi-channel skills', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(`enc:${v}`, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8').replace(/^enc:/, ''),
+    };
+
+    let clockMs = Date.parse('2026-12-02T03:00:00.000Z');
+    let releaseStaleShopA!: () => void;
+    let staleShopAFetchStarted = false;
+    let shopBFetches = 0;
+
+    const pancakeClient = new PancakePosClient({
+      now: () => clockMs,
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/api/v1/shops?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [
+                { id: 6036602, name: 'Shop A' }, // currency omitted -> triggers GET /shops/6036602
+                { id: 6036603, name: 'Shop B', currency: 'VND' },
+                { id: 6036604, name: 'Shop USD' }, // currency omitted -> GET /shops/6036604 returns USD
+              ],
+            }),
+          };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }) };
+        }
+        if (url.includes('/api/v1/shops/6036604?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036604, currency: 'USD' } }) };
+        }
+        if (url.includes('/api/v1/shops/6036602/orders')) {
+          if (!staleShopAFetchStarted && clockMs > Date.parse('2026-12-02T03:00:00.000Z')) {
+            staleShopAFetchStarted = true;
+            await new Promise<void>((resolve) => { releaseStaleShopA = resolve; });
+            return { ok: false, status: 500, json: async () => ({}) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, total_pages: 1, data: [{ status: 3, total_price: 4_000_000 }] }),
+          };
+        }
+        shopBFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, total_pages: 1, data: [{ status: 3, total_price: 8_000_000 }] }),
+        };
+      }),
+    });
+
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-5' })) } as never,
+      chat: vi.fn(async () => ({ reply: 'Bản nháp tối ưu đa kênh hoàn tất dựa trên dữ liệu đã xác thực.' })),
+      pancakeClient,
+      pancakeCrypto: fakeCrypto,
+      now: () => clockMs,
+    });
+
+    // Omitted currency on /shops checked via GET /shops/{shopId}: USD fails closed, VND succeeds
+    expect(await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036604',
+      datePreset: 'last_7d',
+    })).toMatchObject({ ok: false, error: 'invalid_input' });
+
+    const connA = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      datePreset: 'last_7d',
+    });
+    expect(connA).toMatchObject({ ok: true, status: 'connected' });
+
+    // Start a slow failing sync on Shop A, then swap directly to Shop B (without disconnect)
+    clockMs = Date.parse('2026-12-02T03:05:00.000Z');
+    const slowFailSyncA = service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: false });
+    await vi.waitFor(() => expect(staleShopAFetchStarted).toBe(true));
+
+    clockMs = Date.parse('2026-12-02T03:06:00.000Z');
+    const connB = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036603',
+      datePreset: 'last_30d',
+    });
+    expect(connB).toMatchObject({ ok: true, status: 'connected' });
+    expect(shopBFetches).toBe(1);
+
+    // Release Shop A's failing sync -> MUST NOT stamp lastSyncError onto Shop B or leave Shop A's last_7d snapshot
+    releaseStaleShopA();
+    expect(await slowFailSyncA).toMatchObject({ ok: false });
+    const statusB = await service.getPancakePosStatus();
+    expect(statusB.ok).toBe(true);
+    if (statusB.ok) {
+      expect(statusB.summary.shopId).toBe('6036603');
+      expect(statusB.summary.lastSyncError).toBeNull();
+    }
+    const cfgB = await service.getConfig();
+    expect(cfgB.ok).toBe(true);
+    if (cfgB.ok) {
+      expect(cfgB.config.pancakeSync?.shopId).toBe('6036603');
+      expect(cfgB.config.pancakeSnapshotsByPreset?.last_7d).toBeUndefined();
+      expect(cfgB.config.pancakeSnapshotsByPreset?.last_30d?.shopId).toBe('6036603');
+    }
+
+    // Disconnect then call analyzeWithPrompt with a forged renderer pancakeSync -> MUST be ignored!
+    await service.disconnectPancakePos();
+    const forgedAnalysis = await service.analyzeWithPrompt({
+      prompt: 'Phân tích hiệu suất Google & YouTube Ads tuần này',
+      selectedCampaignIds: [],
+      overview: {
+        ...makeOverview(),
+        platform: 'youtube_ads',
+        syncedAt: '2026-12-02T03:05:00.000Z',
+      },
+      config: {
+        ...getDefaultAdsOptimizerConfig('messenger_lead_vn'),
+        pancakeSync: {
+          shopId: '999999',
+          shopName: 'Forged Shop',
+          datePreset: 'last_7d',
+          syncedAt: '2026-12-02T03:05:00.000Z',
+          totalOrdersFetched: 50,
+          truncated: false,
+          confirmedOrders: 50,
+          deliveredOrders: 50,
+          returningOrReturnedOrders: 0,
+          canceledOrders: 0,
+          grossRevenueVnd: 250_000_000,
+          deliveredRevenueVnd: 250_000_000,
+          totalCogsVnd: 100_000_000,
+          cogsCoveredOrders: 50,
+          avgOrderValueVnd: 5_000_000,
+          observedReturnRatePct: 0,
+          observedGrossMarginPct: 60,
+        },
+      },
+    });
+    expect(forgedAnalysis.ok).toBe(true);
+    if (forgedAnalysis.ok) {
+      expect(forgedAnalysis.accountSummary.economics.orderSource).not.toBe('pancake_pos');
+      expect(forgedAnalysis.accountSummary.economics.estimatedGrossRevenueVnd).not.toBe(250_000_000);
+      expect(forgedAnalysis.skillsUsed.map((s) => s.id)).toContain('google-youtube-ads-audit');
     }
   });
 });

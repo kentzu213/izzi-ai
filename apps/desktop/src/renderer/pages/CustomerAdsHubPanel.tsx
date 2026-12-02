@@ -1559,19 +1559,39 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               <span className="v2-ads__kpi-label">
                 2. Chỉ số đặc thù {platform === 'youtube_ads' ? 'Google & YouTube' : 'TikTok Ads'}
               </span>
-              {platform === 'youtube_ads' ? (
-                <ul>
-                  <li>Clicks, CPC, Search Impression Share và tỷ lệ xem YouTube (CPV)</li>
-                  <li>Đối soát theo Landing Page, UTM và Hotline thay cho Facebook Page</li>
-                  <li>Skill AI dự kiến: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset</li>
-                </ul>
-              ) : (
-                <ul>
-                  <li>3s Hook Rate, Hold Rate, CPM và cảnh báo mỏi video sau 3 đến 5 ngày</li>
-                  <li>Đối soát theo Lead Form TikTok, UTM và đơn từ TikTok Shop</li>
-                  <li>Skill AI dự kiến: phát hiện creative tụt hook sớm và gợi ý 3 hook mở đầu mới</li>
-                </ul>
-              )}
+              {platform === 'youtube_ads' ? (() => {
+                const googleSkill = optimizerSkills.find((s) => s.id === 'google-youtube-ads-audit');
+                return (
+                  <ul>
+                    <li>Clicks, CPC, Search Impression Share và tỷ lệ xem YouTube (CPV)</li>
+                    <li>Đối soát theo Landing Page, UTM và Hotline thay cho Facebook Page</li>
+                    <li>
+                      {googleSkill
+                        ? `Skill AI đã nạp (${googleSkill.id} v${googleSkill.version}, SHA-256 ${googleSkill.sha256Short}, Chỉ đọc): lọc Search Terms lãng phí, từ khóa phủ định, PMax Asset và YouTube Hook.`
+                        : 'Skill AI chỉ đọc: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset.'}
+                    </li>
+                    <li>
+                      Trạng thái kết nối trực tiếp: chờ cấu hình Google Ads OAuth Client và Developer Token trên máy chủ Izzi API (chỉ đọc).
+                    </li>
+                  </ul>
+                );
+              })() : (() => {
+                const tiktokSkill = optimizerSkills.find((s) => s.id === 'tiktok-ads-audit');
+                return (
+                  <ul>
+                    <li>3s Hook Rate, Hold Rate, CPM và cảnh báo mỏi video sau 3 đến 7 ngày</li>
+                    <li>Đối soát theo Lead Form TikTok, UTM và đơn thực từ Pancake POS</li>
+                    <li>
+                      {tiktokSkill
+                        ? `Skill AI đã nạp (${tiktokSkill.id} v${tiktokSkill.version}, SHA-256 ${tiktokSkill.sha256Short}, Chỉ đọc): phát hiện creative tụt hook 3s sớm, Spark Ads và chất lượng Lead Form.`
+                        : 'Skill AI chỉ đọc: phát hiện creative tụt hook sớm và gợi ý 3 hook mở đầu mới.'}
+                    </li>
+                    <li>
+                      Trạng thái kết nối trực tiếp: chờ cấu hình TikTok Marketing API App ID và Secret trên máy chủ Izzi API (chỉ đọc).
+                    </li>
+                  </ul>
+                );
+              })()}
             </article>
           </div>
 

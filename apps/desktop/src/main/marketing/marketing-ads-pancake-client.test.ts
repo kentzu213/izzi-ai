@@ -278,4 +278,85 @@ describe('PancakePosClient & PancakePosCredentialStore (Phase 2 Read-Only)', () 
       expect(res.value.observedGrossMarginPct).toBe(40);
     }
   });
+
+  it('excludes partially costed multi-item orders from cogsCoveredOrders and resolves omitted currency via GET /shops/{shopId}', async () => {
+    const seenUrls: string[] = [];
+    const client = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async (url: string) => {
+        seenUrls.push(url);
+        if (url.includes('/api/v1/shops?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long' }], // currency omitted on live /shops
+            }),
+          };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shop: { id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'USD' },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            total_pages: 1,
+            data: [
+              // Fully costed order: 5M rev, 3M COGS (40% true margin)
+              {
+                status: 3,
+                total_price: 5_000_000,
+                items: [
+                  { quantity: 1, variation_info: { last_imported_price: 2_000_000 } },
+                  { quantity: 1, variation_info: { last_imported_price: 1_000_000 } },
+                ],
+              },
+              // Partially costed multi-item order: item 1 has cost, item 2 missing cost -> MUST NOT count as COGS-covered
+              {
+                status: 3,
+                total_price: 10_000_000,
+                items: [
+                  { quantity: 1, variation_info: { last_imported_price: 500_000 } },
+                  { quantity: 2, variation_info: {} },
+                ],
+              },
+            ],
+          }),
+        };
+      }),
+    });
+
+    const shopsRes = await client.listShops('pk_live_1234567890abcdef');
+    expect(shopsRes).toEqual({
+      ok: true,
+      value: [{ id: '6036602', name: 'Xưởng Đồng Đại Long', currency: 'UNKNOWN' }],
+    });
+    const detailCurrency = await client.getShopCurrency('pk_live_1234567890abcdef', '6036602');
+    expect(detailCurrency).toEqual({ ok: true, value: 'USD' });
+
+    const syncRes = await client.syncOrdersAggregate({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      datePreset: 'last_7d',
+    });
+    expect(syncRes.ok).toBe(true);
+    if (syncRes.ok) {
+      expect(syncRes.value.confirmedOrders).toBe(2);
+      expect(syncRes.value.cogsCoveredOrders).toBe(1); // Only the fully costed order counts (50% < 80% threshold)
+      expect(syncRes.value.totalCogsVnd).toBe(3_000_000);
+      expect(syncRes.value.observedGrossMarginPct).toBeNull();
+    }
+    expect(seenUrls.some((u) => u.includes('/api/v1/shops/6036602?'))).toBe(true);
+  });
 });

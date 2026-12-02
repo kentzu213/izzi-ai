@@ -1063,9 +1063,18 @@ export function computeAdsUnitEconomics(
     }
   } else {
     if (pancakeSync && pancakeWindowMatches && !pancakeIsFresh) {
-      assumptions.push(
-        `Dữ liệu Pancake POS kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" đã cũ (đồng bộ trước hôm nay). Bấm Đồng bộ Pancake POS để làm mới số liệu.`,
-      );
+      if (pancakeIsFreshNow && !overviewSameDay) {
+        assumptions.push(
+          `Dữ liệu Pancake POS kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" đã đồng bộ hôm nay, nhưng báo cáo Quảng cáo đang dùng bản lưu ngày trước. Bấm Làm mới để ghép doanh thu và chi tiêu cùng ngày.`,
+        );
+      } else {
+        const skewedFuture = Number.isFinite(parsedPancakeSync) && nowMs - parsedPancakeSync < -5 * 60_000;
+        assumptions.push(
+          skewedFuture
+            ? `Dữ liệu Pancake POS kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" có mốc thời gian vượt trước đồng hồ máy. Bấm Đồng bộ Pancake POS để làm mới số liệu.`
+            : `Dữ liệu Pancake POS kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" đã cũ (đồng bộ trước hôm nay). Bấm Đồng bộ Pancake POS để làm mới số liệu.`,
+        );
+      }
     } else if (pancakeSync && !pancakeWindowMatches) {
       assumptions.push(
         `Dữ liệu Pancake POS gần nhất thuộc kỳ "${ADS_DATE_PRESET_LABELS[pancakeSync.datePreset]}", không khớp kỳ đang xem "${ADS_DATE_PRESET_LABELS[overview.datePreset]}". Bấm Đồng bộ Pancake POS để khớp kỳ hiện tại.`,

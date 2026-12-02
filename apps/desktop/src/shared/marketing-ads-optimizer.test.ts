@@ -585,6 +585,27 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     const mismatched = computeAdsUnitEconomics({ ...overview, datePreset: 'last_30d' }, syncedCfg!.economics, syncedCfg!.pancakeSync, refNowMs);
     expect(mismatched.orderSource).toBe('none');
     expect(mismatched.assumptions.some((a) => a.includes('không khớp kỳ'))).toBe(true);
+
+    // Fresh POS snapshot today paired with a previous-day cached overview MUST reject and blame overview (not POS)
+    const staleOverviewEcon = computeAdsUnitEconomics(
+      { ...overview, syncedAt: '2026-11-30T09:00:00.000Z' },
+      syncedCfg!.economics,
+      syncedCfg!.pancakeSync,
+      refNowMs,
+    );
+    expect(staleOverviewEcon.orderSource).toBe('none');
+    expect(staleOverviewEcon.assumptions.some((a) => a.includes('báo cáo Quảng cáo đang dùng bản lưu ngày trước'))).toBe(true);
+    expect(staleOverviewEcon.assumptions.some((a) => a.includes('đã cũ'))).toBe(false);
+
+    // POS snapshot > 5 minutes in the future MUST be rejected with clock-skew explanation
+    const futurePosEcon = computeAdsUnitEconomics(
+      overview,
+      syncedCfg!.economics,
+      { ...freshSnap, syncedAt: '2026-12-01T10:15:00.000Z' }, // 15m ahead of refNowMs (10:00Z)
+      refNowMs,
+    );
+    expect(futurePosEcon.orderSource).toBe('none');
+    expect(futurePosEcon.assumptions.some((a) => a.includes('vượt trước đồng hồ'))).toBe(true);
   });
 
   it('evaluates due Watchdog schedule slots idempotently and formats next run cleanly', () => {

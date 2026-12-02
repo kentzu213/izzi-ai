@@ -17,6 +17,10 @@ Provenance & Licenses:
    Adapted from AgriciDaniel/claude-ads skills/ads-optimize & ads-monitor (MIT)
    and coreyhaines31/marketingskills skills/ads & ad-creative
    (commit 820ad2c1c0ac4cc350158bd7912c753681a7d173, MIT).
+5. google-youtube-ads-audit (v1.0.0) - MIT
+   Adapted from AgriciDaniel/claude-ads skills/ads-google & ads-youtube (commit fc3908e786c318776df89a3a098333da377364be, MIT).
+6. tiktok-ads-audit (v1.0.0) - MIT
+   Adapted from AgriciDaniel/claude-ads skills/ads-tiktok (commit fc3908e786c318776df89a3a098333da377364be, MIT).
 
 Supply-Chain Exclusion Note:
 - pipeboard-co/meta-ads-mcp (BUSL-1.1) is intentionally excluded due to

@@ -94,6 +94,51 @@
         "kịch bản"
       ],
       "promptCharacterLimit": 8000
+    },
+    {
+      "id": "google-youtube-ads-audit",
+      "version": "1.0.0",
+      "layer": "audit",
+      "relativePath": "skills/google-youtube-ads-audit/SKILL.md",
+      "sha256": "b31142618db6725732c7ca6a2b97cb6536e207271a2a85d18a3b0e6fd7024e37",
+      "matchTerms": [
+        "google ads",
+        "youtube ads",
+        "google",
+        "youtube",
+        "pmax",
+        "performance max",
+        "search terms",
+        "từ khóa",
+        "phủ định",
+        "quality score",
+        "cpc",
+        "cpv",
+        "hotline",
+        "landing page"
+      ],
+      "promptCharacterLimit": 8000
+    },
+    {
+      "id": "tiktok-ads-audit",
+      "version": "1.0.0",
+      "layer": "audit",
+      "relativePath": "skills/tiktok-ads-audit/SKILL.md",
+      "sha256": "e7cc9e75544bdcc1a4cbc614cf480f84922365a47358a4bf739ab2023c517fc0",
+      "matchTerms": [
+        "tiktok ads",
+        "tiktok",
+        "spark ads",
+        "hook 3s",
+        "hold rate",
+        "instant form",
+        "lead form",
+        "tiktok shop",
+        "gmv",
+        "video ngắn",
+        "events api"
+      ],
+      "promptCharacterLimit": 8000
     }
   ]
 }

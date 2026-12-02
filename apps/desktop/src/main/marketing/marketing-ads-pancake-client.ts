@@ -261,13 +261,29 @@ function extractOrderRevenueVnd(order: Record<string, unknown>): number {
   return 0;
 }
 
-function extractOrderCogsVnd(order: Record<string, unknown>): number {
-  if (!Array.isArray(order.items)) return 0;
+interface OrderCogsResult {
+  totalCogsVnd: number;
+  /** True only when EVERY positive-quantity item in the order has a valid positive unit cost. */
+  allItemsCosted: boolean;
+}
+
+function extractOrderCogsVnd(order: Record<string, unknown>): OrderCogsResult {
+  if (!Array.isArray(order.items) || order.items.length === 0 || order.items.length > MAX_ITEMS_PER_ORDER) {
+    return { totalCogsVnd: 0, allItemsCosted: false };
+  }
   let total = 0;
-  for (const rawItem of order.items.slice(0, MAX_ITEMS_PER_ORDER)) {
-    if (!isPlainRecord(rawItem)) continue;
-    const qty = Math.min(10_000, Math.max(0, finiteNonNeg(rawItem.quantity)));
-    if (qty <= 0) continue;
+  let positiveQtyItems = 0;
+  let missingItemCost = false;
+  for (const rawItem of order.items) {
+    if (!isPlainRecord(rawItem)) {
+      return { totalCogsVnd: 0, allItemsCosted: false };
+    }
+    const rawQty = finiteNonNeg(rawItem.quantity);
+    if (rawQty <= 0) continue;
+    if (rawQty > 10_000) {
+      return { totalCogsVnd: 0, allItemsCosted: false };
+    }
+    positiveQtyItems += 1;
     const variation = isPlainRecord(rawItem.variation_info) ? rawItem.variation_info : null;
     const unitCost =
       positiveFinite(variation?.last_imported_price)
@@ -275,11 +291,17 @@ function extractOrderCogsVnd(order: Record<string, unknown>): number {
       ?? positiveFinite(rawItem.last_imported_price)
       ?? positiveFinite(rawItem.cost_price)
       ?? 0;
-    if (unitCost > 0) {
-      total += qty * unitCost;
+    if (unitCost <= 0) {
+      missingItemCost = true;
+      continue;
     }
+    total += rawQty * unitCost;
   }
-  return Math.round(total);
+  const rounded = Math.round(total);
+  return {
+    totalCogsVnd: rounded,
+    allItemsCosted: positiveQtyItems > 0 && !missingItemCost && rounded > 0,
+  };
 }
 
 function mapHttpError(status: number): { error: PancakePosClientErrorCode; message: string } {
@@ -342,10 +364,34 @@ export class PancakePosClient {
       const name = sanitizeLabel(entry.name, `Shop #${rawId}`);
       const rawCurrency = typeof entry.currency === 'string' && /^[A-Za-z]{3}$/.test(entry.currency.trim())
         ? entry.currency.trim().toUpperCase()
-        : 'VND';
+        : 'UNKNOWN';
       shops.push({ id: rawId, name, currency: rawCurrency });
     }
     return { ok: true, value: shops };
+  }
+
+  async getShopCurrency(rawApiKey: string, rawShopId: string): Promise<PancakePosClientResult<string | null>> {
+    const apiKey = rawApiKey.trim();
+    const shopId = rawShopId.trim();
+    if (!isValidPancakeApiKey(apiKey) || !isValidPancakeShopId(shopId)) {
+      return { ok: false, error: 'invalid_input', message: 'Thông tin shop Pancake POS không hợp lệ.' };
+    }
+    const res = await this.getJson(`/shops/${encodeURIComponent(shopId)}`, { api_key: apiKey });
+    if (!res.ok) return res;
+    const body = res.value;
+    if (!isPlainRecord(body)) {
+      return { ok: false, error: 'invalid_response', message: 'Phản hồi chi tiết shop từ Pancake POS không đúng định dạng.' };
+    }
+    if (body.success === false) {
+      return { ok: false, error: 'auth', message: 'Pancake POS từ chối đọc thông tin tiền tệ của shop.' };
+    }
+    const container = isPlainRecord(body.shop)
+      ? body.shop
+      : (isPlainRecord(body.data) ? body.data : body);
+    const rawCurrency = typeof container.currency === 'string' && /^[A-Za-z]{3}$/.test(container.currency.trim())
+      ? container.currency.trim().toUpperCase()
+      : null;
+    return { ok: true, value: rawCurrency };
   }
 
   async syncOrdersAggregate(input: {
@@ -411,10 +457,10 @@ export class PancakePosClient {
         const orderCogs = extractOrderCogsVnd(rawOrder);
         confirmedOrders += 1;
         grossRevenueVnd += orderRev;
-        if (orderCogs > 0) {
+        if (orderCogs.allItemsCosted && orderCogs.totalCogsVnd > 0) {
           cogsCoveredOrders += 1;
           cogsCoveredRevenueVnd += orderRev;
-          totalCogsAccumulator += orderCogs;
+          totalCogsAccumulator += orderCogs.totalCogsVnd;
         }
         if (bucket === 'delivered') {
           deliveredOrders += 1;

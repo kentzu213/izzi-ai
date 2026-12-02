@@ -21,11 +21,12 @@ import {
   resolve,
 } from 'node:path';
 import type { AdsDiagnosticLayerId, AdsOptimizerSkillSummary } from '../../shared/marketing-ads-optimizer';
+import type { AdsProvider } from '../../shared/marketing-ads-types';
 
 const REGISTRY_FILE = 'registry.json';
 const EXPECTED_REPOSITORY = 'https://github.com/AgriciDaniel/claude-ads';
 const EXPECTED_REVISION = 'fc3908e786c318776df89a3a098333da377364be';
-const EXPECTED_REGISTRY_SHA256 = 'e98ba79f0915d23aa99c200c3ecc80e0624ce1211321bb9ba28631503b28d1d9';
+const EXPECTED_REGISTRY_SHA256 = 'd734912ce59de6a1d6874350a87363ee354855e562ac97b76fe2a44d1d1e7011';
 const EXPECTED_LICENSE_SHA256 = '6c5d85fdf991602534a4542ea46e5f93ac15fc246ca5023cced6b8553bfcdc10';
 const MAX_REGISTRY_BYTES = 64 * 1024;
 const MAX_LICENSE_BYTES = 64 * 1024;
@@ -71,6 +72,18 @@ const TRUSTED_ADS_SKILL_PINS: ReadonlyMap<string, TrustedAdsSkillPin> = new Map(
     layer: 'optimize',
     fileSha256: 'ea7f2944493dadd5d87e184927cbc801ca8a5067098f6d1637931183278dda58',
     bodySha256: 'eda06881ad13118affba21d5491515a0d41cefd5e5fa2a356fe331481af5787e',
+  }],
+  ['google-youtube-ads-audit', {
+    version: '1.0.0',
+    layer: 'audit',
+    fileSha256: 'b31142618db6725732c7ca6a2b97cb6536e207271a2a85d18a3b0e6fd7024e37',
+    bodySha256: 'e345a26d69823b9b036f2c7305c98ce9b5620223b8774be97a560f98b54c3c00',
+  }],
+  ['tiktok-ads-audit', {
+    version: '1.0.0',
+    layer: 'audit',
+    fileSha256: 'e7cc9e75544bdcc1a4cbc614cf480f84922365a47358a4bf739ab2023c517fc0',
+    bodySha256: '3fd984d4636bc1d2a0920ab6c5b3805723bca25e522f6cecb7db63c659aa4d79',
   }],
 ]);
 
@@ -419,35 +432,63 @@ const LAYER_TO_SKILL_LAYER: Readonly<Record<AdsDiagnosticLayerId, AdsSkillLayer>
   sales_profit_poas: 'economics',
 };
 
+const CHANNEL_AUDIT_SKILL_BY_PROVIDER: Readonly<Record<AdsProvider, string>> = {
+  facebook_ads: 'meta-ads-audit',
+  youtube_ads: 'google-youtube-ads-audit',
+  tiktok_ads: 'tiktok-ads-audit',
+};
+
+const CHANNEL_SPECIFIC_AUDIT_SKILLS = new Set<string>(Object.values(CHANNEL_AUDIT_SKILL_BY_PROVIDER));
+
 /**
- * Progressive disclosure: loads at most `maxSkills` (default 3) skills matching the user's
- * 1-prompt keywords and triggered diagnostic layers. Always falls back to `meta-ads-audit` +
- * `ads-optimize-creative` when no specific term matches.
+ * Progressive disclosure: loads at most `maxSkills` (default 3) skills matching the active channel,
+ * user 1-prompt keywords, and triggered diagnostic layers. Keeps channel-specific audit skills
+ * scoped to the active channel unless explicitly mentioned in the user's prompt.
  */
 export function selectAdsOptimizerSkills(
   skills: readonly AdsOptimizerKnowledgeSkill[],
   userPrompt: string,
   triggeredLayers: readonly AdsDiagnosticLayerId[],
   maxSkills = 3,
+  platform: AdsProvider | 'all' = 'all',
 ): AdsOptimizerKnowledgeSkill[] {
   if (skills.length === 0) return [];
   const lowerPrompt = userPrompt.toLocaleLowerCase('vi-VN');
   const triggeredSkillLayers = new Set(triggeredLayers.map((l) => LAYER_TO_SKILL_LAYER[l]));
+  const preferredChannelAuditId = platform === 'all'
+    ? 'meta-ads-audit'
+    : CHANNEL_AUDIT_SKILL_BY_PROVIDER[platform];
 
   const scored = skills.map((skill) => {
-    let score = 0;
+    let promptMatches = 0;
     for (const term of skill.matchTerms) {
-      if (lowerPrompt.includes(term)) score += 3;
+      if (lowerPrompt.includes(term)) promptMatches += 1;
     }
-    if (triggeredSkillLayers.has(skill.layer)) score += 2;
-    if (skill.id === 'meta-ads-audit') score += 0.5;
+    const isChannelAudit = CHANNEL_SPECIFIC_AUDIT_SKILLS.has(skill.id);
+    const isActiveChannelAudit = skill.id === preferredChannelAuditId;
+
+    let score = promptMatches * 3;
+    // Apply layer bonus only to cross-channel skills or the active channel's audit skill,
+    // so an `auction_targeting` failure on Facebook Ads does not pull in Google/TikTok audit skills.
+    if (triggeredSkillLayers.has(skill.layer) && (!isChannelAudit || isActiveChannelAudit)) {
+      score += 2;
+    }
+    if (platform !== 'all' && isActiveChannelAudit) {
+      score += 4;
+    } else if (platform === 'all' && skill.id === 'meta-ads-audit') {
+      score += 0.5;
+    }
+    // Suppress non-matching channel audit skills when a specific channel is active and the prompt did not mention them.
+    if (platform !== 'all' && isChannelAudit && !isActiveChannelAudit && promptMatches === 0) {
+      score = 0;
+    }
     return { skill, score };
   });
 
   scored.sort((a, b) => b.score - a.score || a.skill.id.localeCompare(b.skill.id));
   const picked = scored.filter((item) => item.score > 0.5).slice(0, maxSkills).map((item) => item.skill);
   if (picked.length > 0) return picked;
-  const preferredDefaults = ['meta-ads-audit', 'ads-optimize-creative']
+  const preferredDefaults = [preferredChannelAuditId, 'ads-optimize-creative']
     .map((id) => skills.find((s) => s.id === id))
     .filter((s): s is AdsOptimizerKnowledgeSkill => Boolean(s));
   if (preferredDefaults.length > 0) return preferredDefaults.slice(0, maxSkills);
