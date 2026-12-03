@@ -493,8 +493,12 @@ export function ReviewInboxPanel({
     try {
       const res = await memoryApi.curateCloud();
       if (res.status === 'curated') {
+        const prunedSuffix =
+          typeof res.historyPruned === 'number' && res.historyPruned > 0
+            ? `, cắt gọn ${res.historyPruned} lịch sử cũ`
+            : '';
         setNotice({
-          text: `L6 Cloud Curator: đóng ${res.duplicateInsightsSuperseded} bài học trùng, ${res.duplicateProceduresSuperseded} quy trình trùng, ${res.danglingProceduresClosed} bản treo (${res.healthBefore?.healthScore ?? '-'} → ${res.healthAfter?.healthScore ?? '-'}/100).`,
+          text: `L6 Cloud Curator: đóng ${res.duplicateInsightsSuperseded} bài học trùng, ${res.duplicateProceduresSuperseded} quy trình trùng, ${res.danglingProceduresClosed} bản treo${prunedSuffix} (${res.healthBefore?.healthScore ?? '-'} → ${res.healthAfter?.healthScore ?? '-'}/100).`,
         });
         await refreshL56();
       } else if (res.status === 'clean') {
@@ -506,6 +510,11 @@ export function ReviewInboxPanel({
         setNotice({ text: 'Tính năng L6 Cloud Curator hiện đang tắt trên máy chủ.', warn: true });
       } else if (res.status === 'unauthorized') {
         setNotice({ text: 'Hãy đăng nhập tài khoản Izzi để tối ưu Cloud MyGraph.', warn: true });
+      } else if (res.status === 'rate_limited') {
+        setNotice({
+          text: res.error || 'Tạm giới hạn tần suất tối ưu Cloud (429), vui lòng thử lại sau ít phút.',
+          warn: true,
+        });
       } else {
         setNotice({ text: res.error || 'Không thể tối ưu Cloud MyGraph lúc này.', warn: true });
       }
@@ -882,6 +891,8 @@ export function ReviewInboxPanel({
               <div className="ri-empty">Đăng nhập tài khoản Izzi để xem các quy trình L5 đã học.</div>
             ) : proceduresStatus === 'disabled' ? (
               <div className="ri-empty">Bộ nhớ quy trình L5 hiện đang tắt trên máy chủ.</div>
+            ) : proceduresStatus === 'rate_limited' ? (
+              <div className="ri-empty">Tạm giới hạn tần suất tải quy trình L5 (429). Vui lòng thử lại sau ít phút.</div>
             ) : proceduresStatus === 'error' ? (
               <div className="ri-empty">Không tải được danh sách quy trình L5 từ Cloud (bấm Làm mới để thử lại).</div>
             ) : procedures.length === 0 ? (

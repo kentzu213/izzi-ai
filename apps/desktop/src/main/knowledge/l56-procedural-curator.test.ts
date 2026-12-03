@@ -25,6 +25,7 @@ import { assembleHybridAgentBriefingWithMeta } from '../agents/hybrid-context-as
 import {
   AgentRecallContextProvider,
   DistilledSessionCapturer,
+  isProcedureRelevantToTurn,
   type MemoryLoopTransport,
 } from '../agents/session-distiller';
 import { SessionRecorder } from '../agents/agent-session-recorder';
@@ -628,5 +629,96 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect(ipcRes.ok).toBe(true);
     expect(ipcRes.stalePruned).toBe(1);
     expect(onMutated).toHaveBeenCalledTimes(1);
+  });
+
+  it('Phase 0b: enforces VN 3-token/ordered-bigram L5 relevance bar, serializes concurrent deleteProcedure, handles listProcedures 429, and forwards agentId', async () => {
+    // 1. Long >=4-token Vietnamese intent rejects spurious 2-unigram non-contiguous collision,
+    //    but accepts either >=3 shared tokens OR >=1 shared ordered bigram.
+    const proc = {
+      id: 'proc--vn-reconcile',
+      intent: 'đối chiếu sao kê ngân hàng hàng tuần',
+      tools: [],
+    };
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['doi', 'tuan', 'khac', 'hoan']),
+        new Set(['doi\u0000tuan', 'khac\u0000hoan']),
+        false,
+      ),
+    ).toBe(false);
+
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['doi', 'chieu', 'nhanh']),
+        new Set(['doi\u0000chieu']),
+        false,
+      ),
+    ).toBe(true);
+
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['chieu', 'ngan', 'tuan']),
+        new Set(['chieu\u0000tuan']),
+        false,
+      ),
+    ).toBe(true);
+
+    // 2. GraphClient: listProcedures 429 -> rate_limited; concurrent deleteProcedure deduplicates to 1 fetch;
+    //    recallMemory forwards sanitized agentId & department.
+    let resolveDelete!: (value: Response) => void;
+    const deleteGate = new Promise<Response>((resolve) => {
+      resolveDelete = resolve;
+    });
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes('/api/aibase/procedures/list')) {
+        return Promise.resolve(new Response(JSON.stringify({ error: 'rate limit' }), { status: 429 }));
+      }
+      if (url.includes('/api/aibase/procedures/procedure/proc--dup') && init?.method === 'DELETE') {
+        return deleteGate;
+      }
+      if (url.includes('/api/aibase/memory/recall')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ status: 'ok', sessions: [], insights: [], procedures: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fakeAuth = { getAccessToken: vi.fn().mockResolvedValue('tok-valid') } as never;
+    const fakeDb = {} as never;
+    const client = new GraphClient(fakeAuth, fakeDb);
+
+    expect(await client.listProcedures(20)).toMatchObject({ status: 'rate_limited', procedures: [] });
+
+    const p1 = client.deleteProcedure('proc--dup');
+    const p2 = client.deleteProcedure('proc--dup');
+    resolveDelete(new Response(JSON.stringify({ status: 'deleted' }), { status: 200 }));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ ok: true });
+    expect(r2).toEqual({ ok: true });
+    const deleteCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/procedure/proc--dup'));
+    expect(deleteCalls).toHaveLength(1);
+
+    await client.recallMemory({ queryText: 'vietqr', agentId: 'Accountant', department: 'Finance' });
+    const recallCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/api/aibase/memory/recall'));
+    expect(String(recallCall?.[0])).toContain('agentId=accountant');
+    expect(String(recallCall?.[0])).toContain('department=finance');
+
+    expect(
+      parseCloudCurateResult({
+        status: 'curated',
+        duplicateInsightsSuperseded: 0,
+        duplicateProceduresSuperseded: 0,
+        danglingProceduresClosed: 0,
+        historyPruned: 7,
+      }),
+    ).toMatchObject({ status: 'curated', historyPruned: 7 });
   });
 });

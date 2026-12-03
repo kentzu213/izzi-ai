@@ -46,6 +46,8 @@ export interface MemoryLoopTransport {
   recallMemory(opts?: {
     queryText?: string;
     featureSpec?: string;
+    agentId?: string;
+    department?: string;
     limit?: number;
     timeoutMs?: number;
   }): Promise<UnifiedRecallResult>;
@@ -53,6 +55,50 @@ export interface MemoryLoopTransport {
     procedureId: string,
     outcome: 'success' | 'failure',
   ): Promise<{ ok: boolean; error?: string }>;
+}
+
+/** Build ordered bigrams (`tok[i] tok[i+1]`) from a token sequence for multi-syllable VN/EN overlap. */
+function buildOrderedBigrams(tokens: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    out.add(`${tokens[i]}\u0000${tokens[i + 1]}`);
+  }
+  return out;
+}
+
+/**
+ * Pure relevance gate for closed-loop L5 procedural feedback:
+ *  - Tool match (when the turn actually invoked tool steps) is strong evidence.
+ *  - Intent match requires:
+ *      * 1-token intent  → exact token match
+ *      * 2..3-token      → >= 2 shared tokens
+ *      * >= 4-token      → >= 3 shared tokens OR >= 1 shared ordered bigram
+ *        (eliminates spurious 2-unigram Vietnamese collisions like `quy`+`trinh` or `bao`+`cao`).
+ */
+export function isProcedureRelevantToTurn(
+  proc: InjectedProcedureRef,
+  turnTokens: ReadonlySet<string>,
+  turnBigrams: ReadonlySet<string>,
+  hasToolSteps: boolean,
+): boolean {
+  if (!proc || !isValidProcedureId(proc.id)) return false;
+  const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
+  if (hasToolSteps && toolTokens.some((tok) => turnTokens.has(tok))) {
+    return true;
+  }
+  const intentTokens = recallQueryTokens(proc.intent || '');
+  if (intentTokens.length === 0) return false;
+  let overlap = 0;
+  for (const tok of intentTokens) {
+    if (turnTokens.has(tok)) overlap += 1;
+  }
+  if (intentTokens.length === 1) return overlap >= 1;
+  if (intentTokens.length < 4) return overlap >= 2;
+  if (overlap >= 3) return true;
+  for (const bg of buildOrderedBigrams(intentTokens)) {
+    if (turnBigrams.has(bg)) return true;
+  }
+  return false;
 }
 
 export interface SessionCandidateHook {
@@ -145,29 +191,19 @@ export class DistilledSessionCapturer {
         const stepLabels = (Array.isArray(input.steps) ? input.steps : [])
           .map((s) => (typeof s?.label === 'string' ? s.label : ''))
           .filter(Boolean);
-        const turnTokens = new Set<string>([
-          ...recallQueryTokens(input.request || ''),
-          ...recallQueryTokens(input.reply || ''),
-          ...recallFoldedTokens(stepLabels.join(' ')),
+        const reqTokens = recallQueryTokens(input.request || '');
+        const repTokens = recallQueryTokens(input.reply || '');
+        const stepTokens = recallFoldedTokens(stepLabels.join(' '));
+        const turnTokens = new Set<string>([...reqTokens, ...repTokens, ...stepTokens]);
+        const turnBigrams = new Set<string>([
+          ...buildOrderedBigrams(reqTokens),
+          ...buildOrderedBigrams(repTokens),
         ]);
 
         let attributedIds: string[] = [];
         if (Array.isArray(input.usedProcedures) && input.usedProcedures.length > 0) {
           attributedIds = input.usedProcedures
-            .filter((proc) => {
-              if (!proc || !isValidProcedureId(proc.id)) return false;
-              const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
-              if (stepLabels.length > 0 && toolTokens.some((tok) => turnTokens.has(tok))) {
-                return true;
-              }
-              const intentTokens = recallQueryTokens(proc.intent || '');
-              const needed = intentTokens.length >= 2 ? 2 : 1;
-              let overlap = 0;
-              for (const tok of intentTokens) {
-                if (turnTokens.has(tok)) overlap += 1;
-              }
-              return overlap >= needed;
-            })
+            .filter((proc) => isProcedureRelevantToTurn(proc, turnTokens, turnBigrams, stepLabels.length > 0))
             .map((proc) => proc.id);
         } else if (
           stepLabels.length > 0 &&
@@ -361,6 +397,7 @@ export class AgentRecallContextProvider {
       .recallMemory({
         queryText: safeQueryText,
         featureSpec: opts.featureSpec,
+        agentId: opts.agentId,
         limit: 8,
         timeoutMs: 2000,
       })
