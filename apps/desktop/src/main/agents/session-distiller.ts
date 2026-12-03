@@ -46,6 +46,8 @@ export interface MemoryLoopTransport {
   recallMemory(opts?: {
     queryText?: string;
     featureSpec?: string;
+    agentId?: string;
+    department?: string;
     limit?: number;
     timeoutMs?: number;
   }): Promise<UnifiedRecallResult>;
@@ -53,6 +55,38 @@ export interface MemoryLoopTransport {
     procedureId: string,
     outcome: 'success' | 'failure',
   ): Promise<{ ok: boolean; error?: string }>;
+}
+
+/**
+ * Pure relevance gate for closed-loop L5 procedural feedback:
+ *  - Tool match: ONLY against executed `stepTokens` (never chat request/reply text, so saying
+ *    generic words like "file" or "search" in prose never falsely credits a tool procedure).
+ *  - Intent match requires:
+ *      * 1-token intent  → exact token match
+ *      * 2..3-token      → >= 2 shared tokens
+ *      * >= 4-token      → >= 3 shared tokens (strict bar: eliminates spurious 2-syllable
+ *        Vietnamese compound collisions like `quy trình`, `báo cáo`, `khách hàng`).
+ */
+export function isProcedureRelevantToTurn(
+  proc: InjectedProcedureRef,
+  turnTokens: ReadonlySet<string>,
+  stepTokens: ReadonlySet<string>,
+  hasToolSteps: boolean,
+): boolean {
+  if (!proc || !isValidProcedureId(proc.id)) return false;
+  const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
+  if (hasToolSteps && toolTokens.length > 0 && toolTokens.some((tok) => stepTokens.has(tok))) {
+    return true;
+  }
+  const intentTokens = recallQueryTokens(proc.intent || '');
+  if (intentTokens.length === 0) return false;
+  let overlap = 0;
+  for (const tok of intentTokens) {
+    if (turnTokens.has(tok)) overlap += 1;
+  }
+  if (intentTokens.length === 1) return overlap >= 1;
+  if (intentTokens.length < 4) return overlap >= 2;
+  return overlap >= 3;
 }
 
 export interface SessionCandidateHook {
@@ -133,9 +167,9 @@ export class DistilledSessionCapturer {
       // Closed-loop L5 procedural feedback: report real turn outcome ONLY when:
       //  - Not flagged as an infrastructure/network/abort error (`skipProcedureFeedback !== true`)
       //  - Turn is substantive and ended in `success` or `failed`
-      //  - Either rich `usedProcedures` overlap the turn's tools or intent tokens (>= 2 shared content
-      //    tokens with request/reply, preventing passive-injection inflation), OR legacy `usedProcedureIds`
-      //    were supplied on a turn that actually executed tool steps (`steps.length > 0`).
+      //  - Either rich `usedProcedures` match executed `stepTokens` or meet the strict intent
+      //    token-overlap bar (>=3 tokens for >=4-token intents; >=2 for 2..3-token; >=1 for 1-token),
+      //    OR legacy `usedProcedureIds` were supplied on a turn that actually executed tool steps.
       if (
         !input.skipProcedureFeedback &&
         typeof this.transport.recordProcedureRun === 'function' &&
@@ -145,29 +179,16 @@ export class DistilledSessionCapturer {
         const stepLabels = (Array.isArray(input.steps) ? input.steps : [])
           .map((s) => (typeof s?.label === 'string' ? s.label : ''))
           .filter(Boolean);
-        const turnTokens = new Set<string>([
-          ...recallQueryTokens(input.request || ''),
-          ...recallQueryTokens(input.reply || ''),
-          ...recallFoldedTokens(stepLabels.join(' ')),
-        ]);
+        const reqTokens = recallQueryTokens(input.request || '');
+        const repTokens = recallQueryTokens(input.reply || '');
+        const stepTokenList = recallFoldedTokens(stepLabels.join(' '));
+        const stepTokens = new Set<string>(stepTokenList);
+        const turnTokens = new Set<string>([...reqTokens, ...repTokens, ...stepTokenList]);
 
         let attributedIds: string[] = [];
         if (Array.isArray(input.usedProcedures) && input.usedProcedures.length > 0) {
           attributedIds = input.usedProcedures
-            .filter((proc) => {
-              if (!proc || !isValidProcedureId(proc.id)) return false;
-              const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
-              if (stepLabels.length > 0 && toolTokens.some((tok) => turnTokens.has(tok))) {
-                return true;
-              }
-              const intentTokens = recallQueryTokens(proc.intent || '');
-              const needed = intentTokens.length >= 2 ? 2 : 1;
-              let overlap = 0;
-              for (const tok of intentTokens) {
-                if (turnTokens.has(tok)) overlap += 1;
-              }
-              return overlap >= needed;
-            })
+            .filter((proc) => isProcedureRelevantToTurn(proc, turnTokens, stepTokens, stepLabels.length > 0))
             .map((proc) => proc.id);
         } else if (
           stepLabels.length > 0 &&
@@ -361,6 +382,7 @@ export class AgentRecallContextProvider {
       .recallMemory({
         queryText: safeQueryText,
         featureSpec: opts.featureSpec,
+        agentId: opts.agentId,
         limit: 8,
         timeoutMs: 2000,
       })

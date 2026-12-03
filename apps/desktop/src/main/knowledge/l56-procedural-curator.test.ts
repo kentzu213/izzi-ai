@@ -25,6 +25,7 @@ import { assembleHybridAgentBriefingWithMeta } from '../agents/hybrid-context-as
 import {
   AgentRecallContextProvider,
   DistilledSessionCapturer,
+  isProcedureRelevantToTurn,
   type MemoryLoopTransport,
 } from '../agents/session-distiller';
 import { SessionRecorder } from '../agents/agent-session-recorder';
@@ -628,5 +629,115 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect(ipcRes.ok).toBe(true);
     expect(ipcRes.stalePruned).toBe(1);
     expect(onMutated).toHaveBeenCalledTimes(1);
+  });
+
+  it('Phase 0b: enforces strict >=3-token VN L5 relevance bar (blocks generic compound collisions & prose tool hits), serializes concurrent deleteProcedure (404 idempotent), handles 429, and forwards agentId', async () => {
+    // 1. Long >=4-token Vietnamese intent rejects generic 2-syllable compound collisions
+    //    like "quy trình" (only 2 shared tokens) and requires >=3 shared content tokens.
+    const proc = {
+      id: 'proc--vn-reconcile',
+      intent: 'quy trình đối soát công nợ khách hàng',
+      tools: ['write_file'],
+    };
+    // Negative test: "Quy trình tuyển dụng nhân sự" shares "quy"+"trinh" (2 tokens) -> MUST NOT credit!
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['quy', 'trinh', 'tuyen', 'dung', 'nhan', 'su']),
+        new Set(),
+        false,
+      ),
+    ).toBe(false);
+
+    // Negative test: generic prose word "file" in chat with an unrelated step MUST NOT trigger tool match!
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['hay', 'kiem', 'tra', 'file', 'nay']),
+        new Set(['list_dir']),
+        true,
+      ),
+    ).toBe(false);
+
+    // Positive test: actual executed tool step matching proc.tools DOES credit.
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['cap', 'nhat']),
+        new Set(['write', 'file']),
+        true,
+      ),
+    ).toBe(true);
+
+    // Positive test: >=3 shared content tokens on long Vietnamese intent DOES credit.
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['doi', 'soat', 'cong', 'no']),
+        new Set(),
+        false,
+      ),
+    ).toBe(true);
+
+    // 2. GraphClient: listProcedures 429 -> rate_limited; concurrent deleteProcedure deduplicates to 1 fetch
+    //    and treats HTTP 404 as idempotent ok:true; recallMemory forwards sanitized agentId & department.
+    let resolveDelete!: (value: Response) => void;
+    const deleteGate = new Promise<Response>((resolve) => {
+      resolveDelete = resolve;
+    });
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes('/api/aibase/procedures/list')) {
+        return Promise.resolve(new Response(JSON.stringify({ error: 'rate limit' }), { status: 429 }));
+      }
+      if (url.includes('/api/aibase/procedures/procedure/proc--dup') && init?.method === 'DELETE') {
+        return deleteGate;
+      }
+      if (url.includes('/api/aibase/procedures/procedure/proc--gone') && init?.method === 'DELETE') {
+        return Promise.resolve(new Response(JSON.stringify({ status: 'not_found' }), { status: 404 }));
+      }
+      if (url.includes('/api/aibase/memory/recall')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ status: 'ok', sessions: [], insights: [], procedures: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fakeAuth = { getAccessToken: vi.fn().mockResolvedValue('tok-valid') } as never;
+    const fakeDb = {} as never;
+    const client = new GraphClient(fakeAuth, fakeDb);
+
+    expect(await client.listProcedures(20)).toMatchObject({ status: 'rate_limited', procedures: [] });
+
+    const p1 = client.deleteProcedure('proc--dup');
+    const p2 = client.deleteProcedure('proc--dup');
+    resolveDelete(new Response(JSON.stringify({ status: 'deleted' }), { status: 200 }));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ ok: true });
+    expect(r2).toEqual({ ok: true });
+    const deleteCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/procedure/proc--dup'));
+    expect(deleteCalls).toHaveLength(1);
+
+    // 404 on delete is idempotent ok:true.
+    expect(await client.deleteProcedure('proc--gone')).toEqual({ ok: true });
+
+    await client.recallMemory({ queryText: 'vietqr', agentId: 'Accountant', department: 'Finance' });
+    const recallCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/api/aibase/memory/recall'));
+    expect(String(recallCall?.[0])).toContain('agentId=accountant');
+    expect(String(recallCall?.[0])).toContain('department=finance');
+
+    expect(
+      parseCloudCurateResult({
+        status: 'curated',
+        duplicateInsightsSuperseded: 0,
+        duplicateProceduresSuperseded: 0,
+        danglingProceduresClosed: 0,
+        historyPruned: 7,
+      }),
+    ).toMatchObject({ status: 'curated', historyPruned: 7 });
   });
 });

@@ -33,6 +33,17 @@ export interface SessionMemoryWriteInput {
   followUps: string[];
   outcome: SessionOutcome;
   featureSpec: string | null;
+  agentId?: string;
+  department?: string;
+}
+
+const MEMORY_PARTITION_TAG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Sanitize optional agentId/department partition slug (matches backend allowlist). */
+export function sanitizeMemoryPartitionTag(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const norm = raw.trim().toLowerCase();
+  return MEMORY_PARTITION_TAG_RE.test(norm) ? norm : undefined;
 }
 
 /** Episodic work session returned by `/api/aibase/memory/recall` or `/list`. */
@@ -114,13 +125,14 @@ export interface CloudCurateResult {
   duplicateInsightsSuperseded: number;
   duplicateProceduresSuperseded: number;
   danglingProceduresClosed: number;
+  historyPruned?: number;
   healthBefore?: CloudGraphHealthSummary;
   healthAfter?: CloudGraphHealthSummary;
   error?: string;
 }
 
 export interface ProcedureListResult {
-  status: 'ok' | 'disabled' | 'unauthorized' | 'error';
+  status: 'ok' | 'disabled' | 'unauthorized' | 'rate_limited' | 'error';
   procedures: ProcedureNodeView[];
   error?: string;
 }
@@ -444,11 +456,13 @@ export function parseCloudCurateResult(raw: unknown): CloudCurateResult {
   }
   const healthBefore = Object.hasOwn(obj, 'healthBefore') ? parseCloudGraphHealth(obj.healthBefore) : null;
   const healthAfter = Object.hasOwn(obj, 'healthAfter') ? parseCloudGraphHealth(obj.healthAfter) : null;
+  const historyPruned = Math.max(0, Math.trunc(ownFiniteNumber(obj, 'historyPruned', 0)));
   return {
     status,
     duplicateInsightsSuperseded: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'duplicateInsightsSuperseded', 0))),
     duplicateProceduresSuperseded: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'duplicateProceduresSuperseded', 0))),
     danglingProceduresClosed: Math.max(0, Math.trunc(ownFiniteNumber(obj, 'danglingProceduresClosed', 0))),
+    ...(historyPruned > 0 ? { historyPruned } : {}),
     ...(healthBefore ? { healthBefore } : {}),
     ...(healthAfter ? { healthAfter } : {}),
   };
@@ -706,6 +720,8 @@ export function extractWorkBlockFromTurn(input: TurnDistillInput): SessionMemory
       .find((l) => l.length > 0) ?? 'Phiên làm việc';
   const summary = clip(`${input.agentName}: ${firstReqLine}`, 220);
 
+  const agentId = sanitizeMemoryPartitionTag(input.agentId);
+
   return {
     summary,
     filesTouched,
@@ -714,11 +730,14 @@ export function extractWorkBlockFromTurn(input: TurnDistillInput): SessionMemory
     followUps,
     outcome,
     featureSpec: specsTouched[0] ?? null,
+    ...(agentId ? { agentId } : {}),
   };
 }
 
 /** Defensively redact every text field of a `SessionMemoryWriteInput` before egress. */
 export function sanitizeSessionPayload(input: SessionMemoryWriteInput): SessionMemoryWriteInput {
+  const agentId = sanitizeMemoryPartitionTag(input.agentId);
+  const department = sanitizeMemoryPartitionTag(input.department);
   return {
     summary: clip(redactSensitiveText(input.summary).text, 240),
     filesTouched: dedupeCap(
@@ -746,6 +765,8 @@ export function sanitizeSessionPayload(input: SessionMemoryWriteInput): SessionM
       input.featureSpec && input.featureSpec.trim().length > 0
         ? clip(redactSensitiveText(input.featureSpec).text, 80)
         : null,
+    ...(agentId ? { agentId } : {}),
+    ...(department ? { department } : {}),
   };
 }
 

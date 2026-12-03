@@ -49,6 +49,7 @@ import {
   parseProcedureListPayload,
   parseSessionMemoryNode,
   parseUnifiedRecallPayload,
+  sanitizeMemoryPartitionTag,
   sanitizeSessionPayload,
   type CaptureSessionResult,
   type CloudCurateResult,
@@ -113,6 +114,8 @@ function shortError(err: unknown): string {
 export class GraphClient {
   /** Guards the once-per-process record of a missing memory collection. */
   private memoryRouteReported = false;
+  /** In-flight dedupe lock for `deleteProcedure` keyed by normalized procedureId. */
+  private readonly pendingProcedureDeletes = new Map<string, Promise<{ ok: boolean; error?: string }>>();
 
   constructor(
     private readonly auth: AuthManager,
@@ -354,6 +357,8 @@ export class GraphClient {
   async recallMemory(opts?: {
     queryText?: string;
     featureSpec?: string;
+    agentId?: string;
+    department?: string;
     limit?: number;
     timeoutMs?: number;
   }): Promise<UnifiedRecallResult> {
@@ -370,6 +375,10 @@ export class GraphClient {
     const params = new URLSearchParams();
     if (opts?.queryText && opts.queryText.trim()) params.set('queryText', opts.queryText.trim().slice(0, 300));
     if (opts?.featureSpec && opts.featureSpec.trim()) params.set('featureSpec', opts.featureSpec.trim().slice(0, 80));
+    const safeAgentId = sanitizeMemoryPartitionTag(opts?.agentId);
+    const safeDept = sanitizeMemoryPartitionTag(opts?.department);
+    if (safeAgentId) params.set('agentId', safeAgentId);
+    if (safeDept) params.set('department', safeDept);
     const lim =
       typeof opts?.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0
         ? Math.min(Math.trunc(opts.limit), 50)
@@ -388,7 +397,10 @@ export class GraphClient {
       if (res.status === 401) return empty('unauthorized');
 
       if (res.status === 404) {
-        const listRes = await fetch(`${IZZI_API_BASE}/api/aibase/memory/list?limit=${lim}`, {
+        const listParams = new URLSearchParams({ limit: String(lim) });
+        if (safeAgentId) listParams.set('agentId', safeAgentId);
+        if (safeDept) listParams.set('department', safeDept);
+        const listRes = await fetch(`${IZZI_API_BASE}/api/aibase/memory/list?${listParams.toString()}`, {
           headers: this.authHeaders(token),
           signal: controller.signal,
         });
@@ -514,6 +526,13 @@ export class GraphClient {
         signal: AbortSignal.timeout(8_000),
       });
       if (res.status === 401) return { status: 'unauthorized', procedures: [] };
+      if (res.status === 429) {
+        return {
+          status: 'rate_limited',
+          procedures: [],
+          error: 'Tạm giới hạn tần suất tải quy trình L5, thử lại sau ít phút.',
+        };
+      }
       if (!res.ok) {
         this.logFailure('procedures.list', res.status);
         return { status: 'error', procedures: [], error: await this.readBackendError(res) };
@@ -525,36 +544,50 @@ export class GraphClient {
     }
   }
 
-  /** DELETE /api/aibase/procedures/procedure/:id — owner-scoped delete of one L5 procedure. */
+  /** DELETE /api/aibase/procedures/procedure/:id — owner-scoped, per-id serialized delete of one L5 procedure. */
   async deleteProcedure(procedureId: string): Promise<{ ok: boolean; error?: string }> {
     const id = typeof procedureId === 'string' ? procedureId.trim() : '';
     if (!isValidProcedureId(id)) {
       return { ok: false, error: 'Invalid procedure id' };
     }
 
-    const token = await this.auth.getAccessToken();
-    if (token == null) return { ok: false, error: 'unauthorized' };
+    const existing = this.pendingProcedureDeletes.get(id);
+    if (existing) return existing;
 
-    try {
-      const res = await fetch(
-        `${IZZI_API_BASE}/api/aibase/procedures/procedure/${encodeURIComponent(id)}`,
-        {
-          method: 'DELETE',
-          headers: this.authHeaders(token),
-          signal: AbortSignal.timeout(8_000),
-        },
-      );
-      if (res.status === 401) return { ok: false, error: 'unauthorized' };
-      if (!res.ok) {
-        const message = await this.readBackendError(res);
-        this.logFailure('procedures.delete', res.status);
-        return { ok: false, error: message };
+    const task = (async (): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const token = await this.auth.getAccessToken();
+        if (token == null) return { ok: false, error: 'unauthorized' };
+
+        const res = await fetch(
+          `${IZZI_API_BASE}/api/aibase/procedures/procedure/${encodeURIComponent(id)}`,
+          {
+            method: 'DELETE',
+            headers: this.authHeaders(token),
+            signal: AbortSignal.timeout(8_000),
+          },
+        );
+        if (res.status === 401) return { ok: false, error: 'unauthorized' };
+        if (res.status === 404) return { ok: true }; // idempotent: already deleted elsewhere
+        if (res.status === 429) {
+          return { ok: false, error: 'Tạm giới hạn tần suất xóa quy trình (429), thử lại sau ít phút.' };
+        }
+        if (!res.ok) {
+          const message = await this.readBackendError(res);
+          this.logFailure('procedures.delete', res.status);
+          return { ok: false, error: message };
+        }
+        return { ok: true };
+      } catch (err) {
+        this.logFailure('procedures.delete', undefined, shortError(err));
+        return { ok: false, error: 'network error' };
       }
-      return { ok: true };
-    } catch (err) {
-      this.logFailure('procedures.delete', undefined, shortError(err));
-      return { ok: false, error: 'network error' };
-    }
+    })().finally(() => {
+      this.pendingProcedureDeletes.delete(id);
+    });
+
+    this.pendingProcedureDeletes.set(id, task);
+    return task;
   }
 
   /** GET /api/aibase/memory/health — L6 read-only Cloud MyGraph health audit. */
