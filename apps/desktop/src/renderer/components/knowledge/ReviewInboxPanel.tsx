@@ -25,6 +25,7 @@ import type {
 import {
   foldRecallText,
   type CloudHealthResult,
+  type ProcedureListResult,
   type ProcedureNodeView,
 } from '../../../shared/memory-loop-types';
 import type { VaultSearchHit, VaultSyncStatus } from '../../../shared/vault-sync-types';
@@ -89,7 +90,7 @@ export function ReviewInboxPanel({
   const [localHealth, setLocalHealth] = useState<LocalKnowledgeHealthSummary | null>(null);
   const [cloudHealth, setCloudHealth] = useState<CloudHealthResult | null>(null);
   const [procedures, setProcedures] = useState<ProcedureNodeView[]>([]);
-  const [proceduresStatus, setProceduresStatus] = useState<string | null>(null);
+  const [proceduresStatus, setProceduresStatus] = useState<ProcedureListResult['status'] | null>(null);
 
   const [query, setQuery] = useState('');
   const [searchHits, setSearchHits] = useState<VaultSearchHit[]>([]);
@@ -154,11 +155,14 @@ export function ReviewInboxPanel({
     }
     if (prRes.status === 'fulfilled' && prRes.value) {
       setProceduresStatus(prRes.value.status);
-      setProcedures(
-        Array.isArray(prRes.value.procedures)
-          ? prRes.value.procedures.filter((p) => p.validTo === null)
-          : [],
-      );
+      // Preserve previously loaded procedures on transient 429 rate-limit instead of flashing empty.
+      if (prRes.value.status !== 'rate_limited') {
+        setProcedures(
+          Array.isArray(prRes.value.procedures)
+            ? prRes.value.procedures.filter((p) => p.validTo === null)
+            : [],
+        );
+      }
     } else if (prRes.status === 'rejected') {
       setProceduresStatus('error');
     }

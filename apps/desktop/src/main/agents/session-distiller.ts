@@ -57,33 +57,25 @@ export interface MemoryLoopTransport {
   ): Promise<{ ok: boolean; error?: string }>;
 }
 
-/** Build ordered bigrams (`tok[i] tok[i+1]`) from a token sequence for multi-syllable VN/EN overlap. */
-function buildOrderedBigrams(tokens: readonly string[]): Set<string> {
-  const out = new Set<string>();
-  for (let i = 0; i + 1 < tokens.length; i += 1) {
-    out.add(`${tokens[i]}\u0000${tokens[i + 1]}`);
-  }
-  return out;
-}
-
 /**
  * Pure relevance gate for closed-loop L5 procedural feedback:
- *  - Tool match (when the turn actually invoked tool steps) is strong evidence.
+ *  - Tool match: ONLY against executed `stepTokens` (never chat request/reply text, so saying
+ *    generic words like "file" or "search" in prose never falsely credits a tool procedure).
  *  - Intent match requires:
  *      * 1-token intent  → exact token match
  *      * 2..3-token      → >= 2 shared tokens
- *      * >= 4-token      → >= 3 shared tokens OR >= 1 shared ordered bigram
- *        (eliminates spurious 2-unigram Vietnamese collisions like `quy`+`trinh` or `bao`+`cao`).
+ *      * >= 4-token      → >= 3 shared tokens (strict bar: eliminates spurious 2-syllable
+ *        Vietnamese compound collisions like `quy trình`, `báo cáo`, `khách hàng`).
  */
 export function isProcedureRelevantToTurn(
   proc: InjectedProcedureRef,
   turnTokens: ReadonlySet<string>,
-  turnBigrams: ReadonlySet<string>,
+  stepTokens: ReadonlySet<string>,
   hasToolSteps: boolean,
 ): boolean {
   if (!proc || !isValidProcedureId(proc.id)) return false;
   const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
-  if (hasToolSteps && toolTokens.some((tok) => turnTokens.has(tok))) {
+  if (hasToolSteps && toolTokens.length > 0 && toolTokens.some((tok) => stepTokens.has(tok))) {
     return true;
   }
   const intentTokens = recallQueryTokens(proc.intent || '');
@@ -94,11 +86,7 @@ export function isProcedureRelevantToTurn(
   }
   if (intentTokens.length === 1) return overlap >= 1;
   if (intentTokens.length < 4) return overlap >= 2;
-  if (overlap >= 3) return true;
-  for (const bg of buildOrderedBigrams(intentTokens)) {
-    if (turnBigrams.has(bg)) return true;
-  }
-  return false;
+  return overlap >= 3;
 }
 
 export interface SessionCandidateHook {
@@ -179,9 +167,9 @@ export class DistilledSessionCapturer {
       // Closed-loop L5 procedural feedback: report real turn outcome ONLY when:
       //  - Not flagged as an infrastructure/network/abort error (`skipProcedureFeedback !== true`)
       //  - Turn is substantive and ended in `success` or `failed`
-      //  - Either rich `usedProcedures` overlap the turn's tools or intent tokens (>= 2 shared content
-      //    tokens with request/reply, preventing passive-injection inflation), OR legacy `usedProcedureIds`
-      //    were supplied on a turn that actually executed tool steps (`steps.length > 0`).
+      //  - Either rich `usedProcedures` match executed `stepTokens` or meet the strict intent
+      //    token-overlap bar (>=3 tokens for >=4-token intents; >=2 for 2..3-token; >=1 for 1-token),
+      //    OR legacy `usedProcedureIds` were supplied on a turn that actually executed tool steps.
       if (
         !input.skipProcedureFeedback &&
         typeof this.transport.recordProcedureRun === 'function' &&
@@ -193,17 +181,14 @@ export class DistilledSessionCapturer {
           .filter(Boolean);
         const reqTokens = recallQueryTokens(input.request || '');
         const repTokens = recallQueryTokens(input.reply || '');
-        const stepTokens = recallFoldedTokens(stepLabels.join(' '));
-        const turnTokens = new Set<string>([...reqTokens, ...repTokens, ...stepTokens]);
-        const turnBigrams = new Set<string>([
-          ...buildOrderedBigrams(reqTokens),
-          ...buildOrderedBigrams(repTokens),
-        ]);
+        const stepTokenList = recallFoldedTokens(stepLabels.join(' '));
+        const stepTokens = new Set<string>(stepTokenList);
+        const turnTokens = new Set<string>([...reqTokens, ...repTokens, ...stepTokenList]);
 
         let attributedIds: string[] = [];
         if (Array.isArray(input.usedProcedures) && input.usedProcedures.length > 0) {
           attributedIds = input.usedProcedures
-            .filter((proc) => isProcedureRelevantToTurn(proc, turnTokens, turnBigrams, stepLabels.length > 0))
+            .filter((proc) => isProcedureRelevantToTurn(proc, turnTokens, stepTokens, stepLabels.length > 0))
             .map((proc) => proc.id);
         } else if (
           stepLabels.length > 0 &&

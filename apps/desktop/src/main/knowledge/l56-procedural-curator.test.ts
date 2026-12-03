@@ -631,43 +631,56 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect(onMutated).toHaveBeenCalledTimes(1);
   });
 
-  it('Phase 0b: enforces VN 3-token/ordered-bigram L5 relevance bar, serializes concurrent deleteProcedure, handles listProcedures 429, and forwards agentId', async () => {
-    // 1. Long >=4-token Vietnamese intent rejects spurious 2-unigram non-contiguous collision,
-    //    but accepts either >=3 shared tokens OR >=1 shared ordered bigram.
+  it('Phase 0b: enforces strict >=3-token VN L5 relevance bar (blocks generic compound collisions & prose tool hits), serializes concurrent deleteProcedure (404 idempotent), handles 429, and forwards agentId', async () => {
+    // 1. Long >=4-token Vietnamese intent rejects generic 2-syllable compound collisions
+    //    like "quy trình" (only 2 shared tokens) and requires >=3 shared content tokens.
     const proc = {
       id: 'proc--vn-reconcile',
-      intent: 'đối chiếu sao kê ngân hàng hàng tuần',
-      tools: [],
+      intent: 'quy trình đối soát công nợ khách hàng',
+      tools: ['write_file'],
     };
+    // Negative test: "Quy trình tuyển dụng nhân sự" shares "quy"+"trinh" (2 tokens) -> MUST NOT credit!
     expect(
       isProcedureRelevantToTurn(
         proc,
-        new Set(['doi', 'tuan', 'khac', 'hoan']),
-        new Set(['doi\u0000tuan', 'khac\u0000hoan']),
+        new Set(['quy', 'trinh', 'tuyen', 'dung', 'nhan', 'su']),
+        new Set(),
         false,
       ),
     ).toBe(false);
 
+    // Negative test: generic prose word "file" in chat with an unrelated step MUST NOT trigger tool match!
     expect(
       isProcedureRelevantToTurn(
         proc,
-        new Set(['doi', 'chieu', 'nhanh']),
-        new Set(['doi\u0000chieu']),
+        new Set(['hay', 'kiem', 'tra', 'file', 'nay']),
+        new Set(['list_dir']),
+        true,
+      ),
+    ).toBe(false);
+
+    // Positive test: actual executed tool step matching proc.tools DOES credit.
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['cap', 'nhat']),
+        new Set(['write', 'file']),
+        true,
+      ),
+    ).toBe(true);
+
+    // Positive test: >=3 shared content tokens on long Vietnamese intent DOES credit.
+    expect(
+      isProcedureRelevantToTurn(
+        proc,
+        new Set(['doi', 'soat', 'cong', 'no']),
+        new Set(),
         false,
       ),
     ).toBe(true);
 
-    expect(
-      isProcedureRelevantToTurn(
-        proc,
-        new Set(['chieu', 'ngan', 'tuan']),
-        new Set(['chieu\u0000tuan']),
-        false,
-      ),
-    ).toBe(true);
-
-    // 2. GraphClient: listProcedures 429 -> rate_limited; concurrent deleteProcedure deduplicates to 1 fetch;
-    //    recallMemory forwards sanitized agentId & department.
+    // 2. GraphClient: listProcedures 429 -> rate_limited; concurrent deleteProcedure deduplicates to 1 fetch
+    //    and treats HTTP 404 as idempotent ok:true; recallMemory forwards sanitized agentId & department.
     let resolveDelete!: (value: Response) => void;
     const deleteGate = new Promise<Response>((resolve) => {
       resolveDelete = resolve;
@@ -678,6 +691,9 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
       }
       if (url.includes('/api/aibase/procedures/procedure/proc--dup') && init?.method === 'DELETE') {
         return deleteGate;
+      }
+      if (url.includes('/api/aibase/procedures/procedure/proc--gone') && init?.method === 'DELETE') {
+        return Promise.resolve(new Response(JSON.stringify({ status: 'not_found' }), { status: 404 }));
       }
       if (url.includes('/api/aibase/memory/recall')) {
         return Promise.resolve(
@@ -705,6 +721,9 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect(r2).toEqual({ ok: true });
     const deleteCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/procedure/proc--dup'));
     expect(deleteCalls).toHaveLength(1);
+
+    // 404 on delete is idempotent ok:true.
+    expect(await client.deleteProcedure('proc--gone')).toEqual({ ok: true });
 
     await client.recallMemory({ queryText: 'vietqr', agentId: 'Accountant', department: 'Finance' });
     const recallCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/api/aibase/memory/recall'));

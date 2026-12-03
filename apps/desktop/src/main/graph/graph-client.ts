@@ -555,10 +555,10 @@ export class GraphClient {
     if (existing) return existing;
 
     const task = (async (): Promise<{ ok: boolean; error?: string }> => {
-      const token = await this.auth.getAccessToken();
-      if (token == null) return { ok: false, error: 'unauthorized' };
-
       try {
+        const token = await this.auth.getAccessToken();
+        if (token == null) return { ok: false, error: 'unauthorized' };
+
         const res = await fetch(
           `${IZZI_API_BASE}/api/aibase/procedures/procedure/${encodeURIComponent(id)}`,
           {
@@ -568,6 +568,7 @@ export class GraphClient {
           },
         );
         if (res.status === 401) return { ok: false, error: 'unauthorized' };
+        if (res.status === 404) return { ok: true }; // idempotent: already deleted elsewhere
         if (res.status === 429) {
           return { ok: false, error: 'Tạm giới hạn tần suất xóa quy trình (429), thử lại sau ít phút.' };
         }
