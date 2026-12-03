@@ -34,9 +34,9 @@ import { sha256CanonicalJson } from '../security/canonical-hash';
 import {
   canAgentUseExtraTool,
   canAgentUseHostTool,
+  classifyExtraToolGroup,
   getAgentRoleContract,
   normalizeAgentRoleId,
-  type ExtraToolCapabilityGroup,
 } from '../../shared/agent-role-contracts';
 import type { ToolRisk } from './agent-tools';
 
@@ -303,8 +303,6 @@ export interface ToolAuthorizationInput {
    * permitted by `role.allowedExtraToolGroups`.
    */
   requireHostRoleAllowlist?: boolean;
-  /** Optional explicit extra-tool capability group when `requireHostRoleAllowlist === false`. */
-  extraToolGroup?: ExtraToolCapabilityGroup | null;
   approvalReceiptId?: string;
   receiptLedger?: ApprovalReceiptLedger;
   /** When true, atomically consumes the receipt on approval (used by executor). */
@@ -380,7 +378,7 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
         argsDigest,
       };
     }
-  } else if (!canAgentUseExtraTool(role.id, input.tool, input.extraToolGroup)) {
+  } else if (!canAgentUseExtraTool(role.id, input.tool)) {
     return {
       decision: 'deny',
       reason: 'extra_tool_not_allowed_for_role',
@@ -400,9 +398,13 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
     };
   }
 
-  // Risky tool: untainted agent-full may proceed without a fresh receipt.
+  // Irreversible external-publishing tools (e.g. autopost_schedule_post) ALWAYS require
+  // fresh explicit human approval — NEVER auto-allowed by agent-full or untainted "allow all".
+  const isExternalPublishTool = classifyExtraToolGroup(input.tool) === 'autopost';
+
+  // Risky tool: untainted local workspace calls in agent-full may proceed without a fresh receipt.
   const taintedBlocked = role.taintBlocksAutoRisky && input.tainted;
-  if (!taintedBlocked && effectiveMode === 'agent-full') {
+  if (!isExternalPublishTool && !taintedBlocked && effectiveMode === 'agent-full') {
     return {
       decision: 'allow',
       reason: 'allowed_unprompted_full_untainted',
@@ -412,11 +414,15 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
     };
   }
 
-  // Otherwise (tainted OR effectiveMode === 'agent'), a valid consume-once receipt is mandatory.
+  // Otherwise (external publish, tainted, or effectiveMode === 'agent'), a valid consume-once receipt is mandatory.
   if (!input.approvalReceiptId || !input.receiptLedger) {
     return {
       decision: 'ask',
-      reason: taintedBlocked ? 'tainted_risky_requires_approval' : 'risky_requires_approval',
+      reason: isExternalPublishTool
+        ? 'external_publish_requires_approval'
+        : taintedBlocked
+          ? 'tainted_risky_requires_approval'
+          : 'risky_requires_approval',
       risk,
       effectiveMode,
       argsDigest,

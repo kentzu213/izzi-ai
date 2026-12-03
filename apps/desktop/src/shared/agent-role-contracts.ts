@@ -339,17 +339,12 @@ export function classifyExtraToolGroup(toolName: string): ExtraToolCapabilityGro
 
 /**
  * Strict opt-in check: returns true ONLY when `id` is registered AND its
- * `allowedExtraToolGroups` includes the group for `toolName` (or an explicit
- * caller-supplied group override matches `allowedExtraToolGroups`).
+ * `allowedExtraToolGroups` includes the canonical group for `toolName`.
  */
-export function canAgentUseExtraTool(
-  id: unknown,
-  toolName: string,
-  groupOverride?: ExtraToolCapabilityGroup | null,
-): boolean {
+export function canAgentUseExtraTool(id: unknown, toolName: string): boolean {
   const contract = getAgentRoleContract(id);
   if (!contract) return false;
-  const group = groupOverride !== undefined ? groupOverride : classifyExtraToolGroup(toolName);
+  const group = classifyExtraToolGroup(toolName);
   if (!group) return false;
   return contract.allowedExtraToolGroups.includes(group);
 }

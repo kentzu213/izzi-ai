@@ -150,7 +150,15 @@ export function summarizeToolCall(name: string, args: Record<string, unknown> | 
     return `Ghi file: ${p} (${rawContent.length} ký tự${preview ? ` — "${preview}"` : ''})`;
   }
   if (name === 'list_dir') return `Liệt kê thư mục: ${typeof a.path === 'string' ? sanitizeApprovalText(a.path, 180) : ''}`;
-  return sanitizeApprovalText(name, 80);
+  const cleanName = sanitizeApprovalText(name, 80);
+  const argKeys = Object.keys(a);
+  if (argKeys.length === 0) return cleanName;
+  try {
+    const argsPreview = sanitizeApprovalText(JSON.stringify(a), 160);
+    return argsPreview ? `${cleanName} — ${argsPreview}` : cleanName;
+  } catch {
+    return cleanName;
+  }
 }
 
 const MAX_OUTPUT = 12_000;
@@ -276,12 +284,14 @@ const SECRET_SUBPATH_PATTERNS = [
 const WRITE_PROTECTED_SUBPATH_PATTERNS = [
   /\/\.git(?:\/|$)/i,
   /\/\.husky(?:\/|$)/i,
-  /\/\.vscode\/(?:tasks|settings)\.json$/i,
+  /\/\.vscode\/(?:tasks|settings|launch)\.json$/i,
+  /\/\.github\/workflows(?:\/|$)/i,
   /\/\.envrc$/i,
 ];
 
 const NO_EXEC_ROLE_BLOCKED_WRITE_BASENAMES = new Set(['package.json']);
-const NO_EXEC_ROLE_BLOCKED_WRITE_EXT_RE = /\.(?:ps1|bat|cmd|sh|bash|zsh|vbs|wsf|reg)$/i;
+const NO_EXEC_ROLE_BLOCKED_WRITE_EXT_RE =
+  /\.(?:ps1|psm1|bat|cmd|sh|bash|zsh|vbs|vbe|wsf|reg|js|mjs|cjs|jse|hta|url)$/i;
 
 function validateRawPathSyntax(rawPath: string): { ok: true; trimmed: string } | { ok: false; reason: string } {
   if (typeof rawPath !== 'string') return { ok: false, reason: 'missing_path' };
@@ -575,6 +585,20 @@ const SAFE_COMMAND_ENV_ALLOWLIST = new Set([
   'os',
   'processor_architecture',
   'number_of_processors',
+  'programfiles',
+  'programfiles(x86)',
+  'programdata',
+  'commonprogramfiles',
+  'appdata',
+  'localappdata',
+  'psmodulepath',
+  'pnpm_home',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'xdg_config_home',
+  'xdg_cache_home',
+  'xdg_data_home',
   'temp',
   'tmp',
   'tmpdir',
@@ -913,13 +937,14 @@ async function writeFileImpl(
     }
 
     const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-    const writeFlags =
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollowFlag;
+    // Open WITHOUT O_TRUNC first so a racing hardlink cannot be truncated before `nlink` is checked.
+    const writeFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | noFollowFlag;
     fh = await fs.open(finalTarget, writeFlags, 0o600);
     const openStat = await fh.stat();
     if (openStat.nlink > 1) {
       return { ok: false, code: 'path_denied', error: 'hardlink_denied' };
     }
+    await fh.truncate(0);
     await fh.writeFile(content, 'utf8');
     return { ok: true, code: 'ok', data: `ok: wrote ${content.length} chars to ${finalTarget}` };
   } catch (err) {

@@ -165,6 +165,9 @@ function parseNormalizedPath(raw: unknown): { root: string; segments: string[]; 
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
   if (MIXED_UNC_OR_DEVICE_RE.test(trimmed) || WINDOWS_DRIVE_REL_RE.test(trimmed)) return null;
   if (WILDCARD_RE.test(trimmed)) return null;
+  // Reject Windows drive-root-relative paths like "\Windows" that look relative lexically
+  // but resolve to the drive root (e.g. C:\Windows) at runtime.
+  if (trimmed.startsWith('\\')) return null;
   const driveMatch = WINDOWS_DRIVE_ABS_RE.exec(trimmed);
   const afterDrive = driveMatch ? trimmed.slice(3) : trimmed;
   if (afterDrive.includes(':')) return null;

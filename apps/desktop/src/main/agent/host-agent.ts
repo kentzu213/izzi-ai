@@ -32,6 +32,7 @@ import {
 import {
   canAgentUseExtraTool,
   canAgentUseHostTool,
+  classifyExtraToolGroup,
   getAgentRoleContract,
   normalizeAgentRoleId,
 } from '../../shared/agent-role-contracts';
@@ -570,7 +571,9 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
 
         let approvalReceiptId: string | undefined;
         if (preAuth.decision === 'ask') {
-          if (!tainted && allowAllThisTurn) {
+          const isExternalPublish = classifyExtraToolGroup(name) === 'autopost';
+          const requiresFreshPrompt = tainted || isExternalPublish;
+          if (!requiresFreshPrompt && allowAllThisTurn) {
             approvalReceiptId = receiptLedger.issueFromDigest({
               runId,
               roleId: roleContract.id,
@@ -578,14 +581,20 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
               argsDigest: preAuth.argsDigest,
             }).receiptId;
           } else {
-            const decision = await requestApproval({ tool: name, risk, summary: label, args, tainted });
+            const decision = await requestApproval({
+              tool: name,
+              risk,
+              summary: label,
+              args,
+              tainted: requiresFreshPrompt,
+            });
             if (opts.signal?.aborted) return { reply: '', error: 'aborted' };
             if (decision === 'deny') {
               emit?.({ turnId, kind: 'step', step: { id: stepId, kind: 'tool', label, status: 'error', detail: 'bị từ chối' } });
               messages.push({ role: 'tool', tool_call_id: tc.id, content: 'error: user denied this action' });
               continue;
             }
-            if (decision === 'all' && !tainted) {
+            if (decision === 'all' && !requiresFreshPrompt) {
               allowAllThisTurn = true;
             }
             // Bind the receipt to the exact pre-prompt argsDigest computed before user approval.

@@ -440,9 +440,9 @@ describe('Red-Team 3: Windows/POSIX Path Sandbox, Mixed-Separator UNC, Hardlinks
       if (!res.ok) expect(['path_denied', 'secret_path_denied'], rel).toContain(res.code);
     }
 
-    // Designer (has write_file, no run_command) cannot write package.json or scripts
+    // Designer (has write_file, no run_command) cannot write package.json, scripts, or workflows
     const ledger = new ApprovalReceiptLedger();
-    for (const rel of ['package.json', 'deploy.ps1', 'hook.bat']) {
+    for (const rel of ['package.json', 'deploy.ps1', 'hook.bat', 'evil.js', '.vscode/launch.json', '.github/workflows/ci.yml']) {
       const receipt = ledger.issue({
         runId: 'run-des',
         roleId: 'designer',
@@ -464,11 +464,8 @@ describe('Red-Team 3: Windows/POSIX Path Sandbox, Mixed-Separator UNC, Hardlinks
           receiptLedger: ledger,
         },
       );
-      expect(res).toEqual({
-        ok: false,
-        code: 'path_denied',
-        error: 'blocked_indirect_exec_write_for_role',
-      });
+      expect(res.ok, rel).toBe(false);
+      if (!res.ok) expect(res.code, rel).toBe('path_denied');
     }
   });
 
@@ -779,12 +776,14 @@ describe('Red-Team 5: RFC 8785 Canonical JSON, ActionGate Prototype Safety & Pla
       steps: [
         { id: 'prep', label: 'Prepare draft', command: 'node', args: ['prep.mjs'], continueOnError: true },
         { id: 's1', label: 'Escape', command: 'node', args: ['a.mjs'], cwd: '../../Windows', timeoutMs: MAX_PLAYBOOK_TIMEOUT_MS + 1 },
+        { id: 's2', label: 'Root-rel Escape', command: 'node', args: ['b.mjs'], cwd: '\\Windows' },
         { id: 'publish_fb', label: 'Run FB', command: 'node', args: ['pub.mjs'], kind: 'publish', continueOnError: true },
       ],
     };
     const problems = validatePlaybook(malicious);
     expect(problems.some((p) => p.includes('workingDir is invalid'))).toBe(true);
     expect(problems.some((p) => p.includes('defaultTimeoutMs'))).toBe(true);
+    expect(problems.filter((p) => p.includes('cwd escapes')).length).toBe(2);
     expect(problems.some((p) => p.includes('preceding a publish step cannot set continueOnError=true'))).toBe(true);
     expect(problems.some((p) => p.includes('publish step cannot set continueOnError=true'))).toBe(true);
   });
@@ -904,6 +903,47 @@ describe('Red-Team 6: End-to-End runHostAgentTurn (Fail-Closed Role, Taint vs Un
     expect(requestApproval.mock.calls[0][0].tainted).toBe(false);
     expect(await fs.readFile(path.join(workspaceDir, 'one.txt'), 'utf8')).toBe('1');
     expect(await fs.readFile(path.join(workspaceDir, 'two.txt'), 'utf8')).toBe('2');
+  });
+
+  it('ALWAYS prompts for autopost_schedule_post even in untainted agent-full and includes args in summary (R-1)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseToolTurn([
+          { id: 'tc-ap-1', name: 'autopost_schedule_post', args: { postId: 'post-42', scheduledAt: '2026-12-04T09:00:00Z' } },
+        ]),
+      )
+      .mockResolvedValueOnce(sseTextTurn('Denied publish'));
+    vi.stubGlobal('fetch', fetchMock);
+    const requestApproval = vi.fn(async () => 'deny' as const);
+    const executeExtra = vi.fn(async () => 'SCHEDULED');
+
+    const res = await runHostAgentTurn({
+      config: { baseUrl: 'http://127.0.0.1:2455/v1', authType: 'bearer', selectedModel: 'gpt-5.4' },
+      apiKey: 'k',
+      message: 'schedule my post',
+      history: [],
+      images: [],
+      mode: 'agent-full',
+      roleId: 'host-agent',
+      getCurrentMode: () => 'agent-full',
+      workingDir: workspaceDir,
+      deniedRoots: [fakeUserDataDir],
+      extraTools: [
+        { type: 'function', function: { name: 'autopost_schedule_post', description: 'schedule', parameters: { type: 'object' } } },
+      ],
+      classifyExtraRisk: () => 'risky',
+      executeExtra,
+      turnId: 'rt-autopost-always-ask',
+      requestApproval,
+    });
+
+    expect(res).toEqual({ reply: 'Denied publish' });
+    expect(requestApproval).toHaveBeenCalledTimes(1);
+    expect(requestApproval.mock.calls[0][0].tainted).toBe(true);
+    expect(requestApproval.mock.calls[0][0].summary).toContain('autopost_schedule_post');
+    expect(requestApproval.mock.calls[0][0].summary).toContain('post-42');
+    expect(executeExtra).not.toHaveBeenCalled();
   });
 
   it('keeps prompting for every risky call in a tainted turn (memoryBriefing / images) even in agent-full', async () => {
