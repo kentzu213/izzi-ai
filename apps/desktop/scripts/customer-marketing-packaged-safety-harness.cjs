@@ -158,50 +158,56 @@ function actionRequest(action) {
   };
 }
 
-function approvedWorkflow(request) {
+function approvedWorkflow(request, runtime) {
   const sourceKind = request.target === 'crm' ? 'campaign' : 'content';
+  const manifest = {
+    kind: request.target,
+    title: 'MKT-04 synthetic dry-run',
+    workspaceHash: 'e'.repeat(64),
+    inputRef: {
+      id: `mkt04-${sourceKind}`,
+      kind: sourceKind,
+      revision: 1,
+      sha256: 'b'.repeat(64),
+    },
+    grant: {
+      operations: ['read', 'draft', 'validate'],
+      channels: [request.target],
+      limits: { maxItems: 1, maxRecipients: 0, maxSpendVnd: 0 },
+      expiresAt: new Date(NOW + 60_000).toISOString(),
+      policyRevision: 'cmr-306.v1',
+    },
+    dryRun: {
+      steps: ['validate'],
+      outputs: ['manifest'],
+      warnings: ['Synthetic local-only check'],
+      externalActionPerformed: false,
+    },
+    nonce: 'mkt04-nonce',
+    createdAt: new Date(NOW - 60_000).toISOString(),
+  };
+  const manifestDigest = runtime.actionGate.computeCanonicalManifestDigest(manifest);
+  const unsignedReceipt = {
+    id: `mkt04-${request.action}-receipt`,
+    workflowId: request.workflowId,
+    approvalId: request.approvalId,
+    manifestDigest,
+    decision: 'approved',
+    reviewerHash: 'c'.repeat(64),
+    reviewedAt: new Date(NOW - 1_000).toISOString(),
+    policyRevision: 'cmr-306.v1',
+    externalActionPerformed: false,
+  };
+  const receiptDigest = runtime.actionGate.computeCanonicalReceiptDigest(unsignedReceipt);
   return {
     workflowId: request.workflowId,
     approvalId: request.approvalId,
-    manifestDigest: request.manifestDigest,
+    manifestDigest,
     status: 'approved',
-    manifest: {
-      kind: request.target,
-      title: 'MKT-04 synthetic dry-run',
-      workspaceHash: 'e'.repeat(64),
-      inputRef: {
-        id: `mkt04-${sourceKind}`,
-        kind: sourceKind,
-        revision: 1,
-        sha256: 'b'.repeat(64),
-      },
-      grant: {
-        operations: ['read', 'draft', 'validate'],
-        channels: [request.target],
-        limits: { maxItems: 1, maxRecipients: 0, maxSpendVnd: 0 },
-        expiresAt: new Date(NOW + 60_000).toISOString(),
-        policyRevision: 'cmr-306.v1',
-      },
-      dryRun: {
-        steps: ['validate'],
-        outputs: ['manifest'],
-        warnings: ['Synthetic local-only check'],
-        externalActionPerformed: false,
-      },
-      nonce: 'mkt04-nonce',
-      createdAt: new Date(NOW - 60_000).toISOString(),
-    },
+    manifest,
     receipt: {
-      id: `mkt04-${request.action}-receipt`,
-      workflowId: request.workflowId,
-      approvalId: request.approvalId,
-      manifestDigest: request.manifestDigest,
-      decision: 'approved',
-      reviewerHash: 'c'.repeat(64),
-      reviewedAt: new Date(NOW - 1_000).toISOString(),
-      policyRevision: 'cmr-306.v1',
-      externalActionPerformed: false,
-      receiptDigest: 'd'.repeat(64),
+      ...unsignedReceipt,
+      receiptDigest,
     },
   };
 }
@@ -210,7 +216,8 @@ function runActionGateChecks(runtime) {
   const results = {};
   for (const action of ['publish', 'spend', 'bulk_email', 'destructive']) {
     const request = actionRequest(action);
-    const workflow = approvedWorkflow(request);
+    const workflow = approvedWorkflow(request, runtime);
+    request.manifestDigest = workflow.manifestDigest;
     const result = runtime.actionGate.evaluateCustomerMarketingActionGate({
       request,
       workflow,
