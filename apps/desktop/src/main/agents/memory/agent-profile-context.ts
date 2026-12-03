@@ -9,7 +9,10 @@
  * @module main/agents/memory/agent-profile-context
  */
 import { randomBytes } from 'node:crypto';
-import { canAgentReadPersonaProfile, normalizeAgentRoleId } from '../../../shared/agent-role-contracts';
+import {
+  canAgentReadDedicatedProfileChannel,
+  canAgentReadPersonaProfile,
+} from '../../../shared/agent-role-contracts';
 import { DIRECTOR_AGENT, PROFILE_MAX_CHARS, PROFILE_SECTIONS } from './agent-profile-digest';
 import { redactPersonalData } from './memory-redact';
 
@@ -79,13 +82,13 @@ export function withPersonaProfile(
   agentId: unknown,
   approvedProfile: (agentId: string) => string | null,
 ): string {
-  const normalizedId = normalizeAgentRoleId(agentId);
-  if (typeof systemPrompt !== 'string' || !normalizedId || !canAgentReadPersonaProfile(normalizedId)) {
+  const trimmedId = typeof agentId === 'string' ? agentId.trim() : '';
+  if (typeof systemPrompt !== 'string' || !trimmedId || !canAgentReadPersonaProfile(trimmedId)) {
     return systemPrompt;
   }
   let profile: string | null;
   try {
-    profile = approvedProfile(normalizedId);
+    profile = approvedProfile(trimmedId);
   } catch {
     return systemPrompt;
   }
@@ -119,10 +122,12 @@ export function withDirectorProfile(careReader: DirectorContextReader, reader: A
       care = [];
     }
     let profile: string | null = null;
-    try {
-      profile = reader.approvedProfile(DIRECTOR_AGENT.id, scope.identityId);
-    } catch {
-      profile = null;
+    if (canAgentReadDedicatedProfileChannel(DIRECTOR_AGENT.id)) {
+      try {
+        profile = reader.approvedProfile(DIRECTOR_AGENT.id, scope.identityId);
+      } catch {
+        profile = null;
+      }
     }
     return [...care, ...buildDirectorProfileLines(typeof profile === 'string' ? profile : '')];
   };

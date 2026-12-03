@@ -1,9 +1,10 @@
 /**
- * Phase 1 Baseline Gold Eval v0 Runner (20 cases).
+ * Phase 1 Gold Eval v0 Dataset Schema & Enforcement-Kernel Role-Contract Gate (20 cases).
  *
- * Verifies the Gold Eval v0 dataset schema, fixed-seed determinism, and
- * enforces every role-boundary and tainted-execution expectation directly
- * against the live Enforcement Kernel (`AgentRoleRegistry` + `authorizeToolCall`).
+ * Scope note: this test suite deterministically validates the 20-case Gold Eval v0
+ * benchmark dataset schema, fixed seeds, and Enforcement Kernel role/taint boundaries.
+ * Live model output scoring across the 5 `scoringAxes` runs in the paired Phase 2/3/4
+ * benchmark harness once multi-agent orchestration and WorkflowEngine land.
  *
  * @module main/agent/gold-eval-baseline.test
  */

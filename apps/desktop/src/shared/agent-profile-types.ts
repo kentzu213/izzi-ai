@@ -3,6 +3,7 @@
  * this machine from the account's own activity. A new profile waits for the owner's review
  * ("Dùng" / "Bỏ") before anything may use it.
  */
+import { REGISTERED_NON_PROFILE_READER_IDS } from './agent-role-contracts';
 
 export interface AgentProfileVersion {
   text: string;
@@ -43,8 +44,6 @@ export type AgentProfilesError =
 export type AgentProfilesResult =
   | { ok: true; state: AgentProfilesState; updated?: number }
   | { ok: false; error: AgentProfilesError };
-
-import { REGISTERED_NON_PROFILE_READER_IDS } from './agent-role-contracts';
 
 /**
  * Registered agents that never read their profile (derived from the canonical

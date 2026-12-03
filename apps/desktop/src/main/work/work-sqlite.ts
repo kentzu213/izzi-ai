@@ -51,6 +51,21 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 /**
+ * Safely suppress unhandled rejection if an async/thenable callback was passed
+ * into synchronous `WorkDb.transaction()`. Note: this guard is partial — any
+ * statements executed AFTER the first `await` inside an async callback will
+ * run outside the rolled-back transaction; compile-time `SyncTransactionReturn`
+ * is the primary prevention mechanism.
+ */
+function suppressDroppedThenableRejection(thenable: PromiseLike<unknown>): void {
+  try {
+    thenable.then(undefined, () => {});
+  } catch {
+    /* ignore custom thenable errors */
+  }
+}
+
+/**
  * A database handle that owns transaction depth.
  *
  * Transactions are issued as explicit SQL rather than through
@@ -133,6 +148,7 @@ export class WorkDb {
       try {
         const result = fn();
         if (isThenable(result)) {
+          suppressDroppedThenableRejection(result);
           throw new TypeError(
             'WorkDb.transaction() callback must be synchronous (returned a Promise/thenable).',
           );
@@ -157,6 +173,7 @@ export class WorkDb {
     try {
       const result = fn();
       if (isThenable(result)) {
+        suppressDroppedThenableRejection(result);
         throw new TypeError(
           'WorkDb.transaction() callback must be synchronous (returned a Promise/thenable).',
         );

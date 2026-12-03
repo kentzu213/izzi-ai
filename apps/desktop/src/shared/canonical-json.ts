@@ -5,8 +5,12 @@
  * approval receipts, workflow manifests, and tool-call digests to an exact
  * byte representation regardless of object key insertion order.
  *
- * Fail-closed: rejects non-finite numbers (`NaN`, `±Infinity`), `bigint`,
- * functions, symbols, and circular references instead of silently coercing them.
+ * Fail-closed:
+ *  - Rejects non-finite numbers (`NaN`, `±Infinity`), `bigint`, functions,
+ *    symbols, undefined array elements, and circular references.
+ *  - Rejects non-plain objects (`Map`, `Set`, `RegExp`, typed arrays, custom
+ *    class instances lacking `toJSON`) so distinct non-JSON types can never
+ *    silently collapse to `{}` and collide on a digest.
  *
  * @module shared/canonical-json
  */
@@ -14,6 +18,11 @@
 function compareUtf16CodeUnits(a: string, b: string): number {
   if (a === b) return 0;
   return a < b ? -1 : 1;
+}
+
+function isPlainObject(obj: object): boolean {
+  const proto = Object.getPrototypeOf(obj);
+  return proto === Object.prototype || proto === null;
 }
 
 function serializeCanonical(value: unknown, seen: Set<object>): string {
@@ -33,13 +42,12 @@ function serializeCanonical(value: unknown, seen: Set<object>): string {
     throw new TypeError(`Cannot canonicalize unsupported JSON value of type "${kind}"`);
   }
 
-  // Object or array
   const obj = value as object;
   if (seen.has(obj)) {
     throw new TypeError('Cannot canonicalize circular structure');
   }
 
-  // Respect standard toJSON() (e.g. Date) before checking structure.
+  // Respect standard toJSON() (e.g. Date) before checking plain-object shape.
   const maybeToJson = (obj as { toJSON?: unknown }).toJSON;
   if (typeof maybeToJson === 'function') {
     seen.add(obj);
@@ -64,6 +72,11 @@ function serializeCanonical(value: unknown, seen: Set<object>): string {
       return `[${parts.join(',')}]`;
     }
 
+    if (!isPlainObject(obj)) {
+      const ctorName = obj.constructor?.name ?? 'Object';
+      throw new TypeError(`Cannot canonicalize non-plain object (${ctorName})`);
+    }
+
     const record = obj as Record<string, unknown>;
     const keys = Object.keys(record).sort(compareUtf16CodeUnits);
     const entries: string[] = [];
@@ -80,8 +93,8 @@ function serializeCanonical(value: unknown, seen: Set<object>): string {
 
 /**
  * Serialize a JSON-compatible value into an RFC 8785 canonical JSON string.
- * Throws `RangeError` on non-finite numbers and `TypeError` on unsupported or
- * circular values.
+ * Throws `RangeError` on non-finite numbers and `TypeError` on unsupported,
+ * non-plain, or circular values.
  */
 export function canonicalizeJson(value: unknown): string {
   return serializeCanonical(value, new Set<object>());

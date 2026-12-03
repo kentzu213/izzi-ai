@@ -6,19 +6,23 @@
  *  - 'agent'      : tools ON. Safe tools (read/list) run automatically; RISKY tools
  *                   (run_command, write_file, network egress) require an explicit
  *                   consume-once approval receipt.
- *  - 'agent-full' : tools ON, untainted calls run automatically. Explicit opt-in only.
- *                   When a run is TAINTED (untrusted external/memory/file data entered),
- *                   RISKY tools STILL require fresh approval — even in 'agent-full'.
+ *  - 'agent-full' : tools ON, untainted workspace calls run automatically. Explicit
+ *                   opt-in only. When a run is TAINTED (untrusted external/memory/
+ *                   image/network data entered), RISKY tools STILL require fresh
+ *                   approval — even in 'agent-full'.
  *
  * Enforcement Kernel invariants (fail-closed):
- *  - Unknown roleId -> deny.
+ *  - Unknown or empty roleId -> deny.
  *  - Effective mode = min(capturedMode, currentMode, role.maxPermissionMode, nodeMaxMode):
  *    prevents mid-run escalation AND enforces immediate mid-run revocation.
  *  - Approval receipts are minted solely by an authoritative main-process ledger,
  *    bound to `(runId, roleId, tool, sha256(RFC8785(args)))`, expire strictly, and
  *    are atomically consumed once.
- *  - Working directory rejects drive/filesystem roots, user home directory, OS
- *    system directories, UNC/device/extended paths, and secret home directories.
+ *  - Working directory rejects drive/filesystem roots, user home directory,
+ *    ancestors of home/AppData/userData, AppData/LocalAppData (except dedicated
+ *    subdirs inside OS temp), OS system directories, trailing dots/spaces, 8.3
+ *    short names (`~\d`), wildcards (`?`, `*`), UNC/mixed-separator/device/ADS paths,
+ *    and secret home directories.
  *
  * @module main/agent/agent-permissions
  */
@@ -28,9 +32,11 @@ import path from 'node:path';
 import type { DatabaseManager } from '../db/database';
 import { sha256CanonicalJson } from '../security/canonical-hash';
 import {
+  canAgentUseExtraTool,
   canAgentUseHostTool,
   getAgentRoleContract,
   normalizeAgentRoleId,
+  type ExtraToolCapabilityGroup,
 } from '../../shared/agent-role-contracts';
 import type { ToolRisk } from './agent-tools';
 
@@ -50,8 +56,6 @@ const PERMISSION_MODE_RANK: Readonly<Record<PermissionMode, number>> = Object.fr
 const DEFAULT_RECEIPT_TTL_MS = 60_000;
 const MAX_CONSUMED_RECEIPT_HISTORY = 2_048;
 
-const RISKY_TOOL_PATTERNS = [/^web_fetch$/i, /^http_request$/i, /^browser_/i];
-
 export function isPermissionMode(v: unknown): v is PermissionMode {
   return v === 'chat' || v === 'agent' || v === 'agent-full';
 }
@@ -63,7 +67,7 @@ export function toolsEnabled(mode: PermissionMode): boolean {
 
 /**
  * Return the strictest (lowest-privilege) mode among all inputs.
- * Empty input fails closed to `'chat'`.
+ * Empty or invalid input fails closed to `'chat'`.
  */
 export function minPermissionMode(...modes: PermissionMode[]): PermissionMode {
   if (modes.length === 0) return 'chat';
@@ -102,23 +106,19 @@ export function resolveEffectiveMode(input: ResolveEffectiveModeInput): Permissi
 }
 
 /**
- * Whether a tool call of the given risk needs an explicit user approval before it
- * runs. 'agent-full' never asks when untainted; 'agent' asks for risky actions;
- * 'chat' fails closed. For full role + taint + receipt enforcement use
- * `authorizeToolCall`.
+ * Legacy helper retained for pure mode/risk unit tests. All production execution
+ * paths MUST go through `authorizeToolCall` instead.
  */
 export function needsApproval(mode: PermissionMode, risk: ToolRisk, tainted = false): boolean {
-  if (mode === 'chat') return true; // 'chat' — should not run tools; fail closed.
-  if (risk === 'risky' && tainted) return true; // Sticky taint always requires approval.
+  if (mode === 'chat') return true;
+  if (risk === 'risky' && tainted) return true;
   if (mode === 'agent-full') return false;
   if (mode === 'agent') return risk === 'risky';
   return true;
 }
 
 function classifyFallbackRisk(tool: string): ToolRisk {
-  if (tool === 'read_file' || tool === 'list_dir') return 'safe';
-  if (RISKY_TOOL_PATTERNS.some((re) => re.test(tool))) return 'risky';
-  return 'risky';
+  return tool === 'read_file' || tool === 'list_dir' ? 'safe' : 'risky';
 }
 
 export interface ApprovalReceipt {
@@ -140,6 +140,15 @@ export interface IssueApprovalReceiptInput {
   nowMs?: number;
 }
 
+export interface IssueApprovalReceiptByDigestInput {
+  runId: string;
+  roleId: string;
+  tool: string;
+  argsDigest: string;
+  ttlMs?: number;
+  nowMs?: number;
+}
+
 export interface ExpectedApprovalBinding {
   runId: string;
   roleId: string;
@@ -151,6 +160,8 @@ export type ApprovalReceiptCheckResult =
   | { ok: true; receipt: ApprovalReceipt }
   | { ok: false; reason: string };
 
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
 /**
  * Main-process authoritative consume-once approval receipt ledger.
  * Receipts cannot be fabricated outside the ledger and cannot be replayed
@@ -161,19 +172,34 @@ export class ApprovalReceiptLedger {
   private readonly consumed = new Set<string>();
 
   issue(input: IssueApprovalReceiptInput): ApprovalReceipt {
+    const argsDigest = sha256CanonicalJson(input.args ?? {});
+    return this.issueFromDigest({
+      runId: input.runId,
+      roleId: input.roleId,
+      tool: input.tool,
+      argsDigest,
+      ttlMs: input.ttlMs,
+      nowMs: input.nowMs,
+    });
+  }
+
+  /** Mint a consume-once receipt bound directly to a pre-prompt canonical args digest. */
+  issueFromDigest(input: IssueApprovalReceiptByDigestInput): ApprovalReceipt {
+    if (!SHA256_HEX_RE.test(input.argsDigest)) {
+      throw new TypeError('Invalid argsDigest for approval receipt');
+    }
     const nowMs = input.nowMs ?? Date.now();
     const ttlMs =
       typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
         ? Math.min(input.ttlMs, 10 * 60_000)
         : DEFAULT_RECEIPT_TTL_MS;
     const roleId = normalizeAgentRoleId(input.roleId);
-    const argsDigest = sha256CanonicalJson(input.args ?? {});
     const receipt: ApprovalReceipt = Object.freeze({
       receiptId: randomUUID(),
       runId: input.runId,
       roleId,
       tool: input.tool,
-      argsDigest,
+      argsDigest: input.argsDigest,
       issuedAtMs: nowMs,
       expiresAtMs: nowMs + ttlMs,
     });
@@ -273,9 +299,12 @@ export interface ToolAuthorizationInput {
   riskOverride?: ToolRisk;
   /**
    * When true (default — mandatory for host tools), `tool` MUST be listed in
-   * `role.allowedHostTools`. Set false only for pre-validated non-host extra tools.
+   * `role.allowedHostTools`. When false (non-host extra tools), `tool` MUST be
+   * permitted by `role.allowedExtraToolGroups`.
    */
   requireHostRoleAllowlist?: boolean;
+  /** Optional explicit extra-tool capability group when `requireHostRoleAllowlist === false`. */
+  extraToolGroup?: ExtraToolCapabilityGroup | null;
   approvalReceiptId?: string;
   receiptLedger?: ApprovalReceiptLedger;
   /** When true, atomically consumes the receipt on approval (used by executor). */
@@ -293,8 +322,8 @@ export interface ToolAuthorizationResult {
 
 /**
  * Central Enforcement Kernel decision point.
- * Evaluates role contract, live mode ceiling, sticky taint, and consume-once
- * approval receipts fail-closed.
+ * Evaluates role contract (host + extra tools), live mode ceiling, sticky
+ * taint, and consume-once approval receipts fail-closed.
  */
 export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizationResult {
   const risk: ToolRisk = input.riskOverride ?? classifyFallbackRisk(input.tool);
@@ -341,10 +370,20 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
     };
   }
 
-  if (input.requireHostRoleAllowlist !== false && !canAgentUseHostTool(role.id, input.tool)) {
+  if (input.requireHostRoleAllowlist !== false) {
+    if (!canAgentUseHostTool(role.id, input.tool)) {
+      return {
+        decision: 'deny',
+        reason: 'tool_not_allowed_for_role',
+        risk,
+        effectiveMode,
+        argsDigest,
+      };
+    }
+  } else if (!canAgentUseExtraTool(role.id, input.tool, input.extraToolGroup)) {
     return {
       decision: 'deny',
-      reason: 'tool_not_allowed_for_role',
+      reason: 'extra_tool_not_allowed_for_role',
       risk,
       effectiveMode,
       argsDigest,
@@ -362,7 +401,8 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
   }
 
   // Risky tool: untainted agent-full may proceed without a fresh receipt.
-  if (!input.tainted && effectiveMode === 'agent-full') {
+  const taintedBlocked = role.taintBlocksAutoRisky && input.tainted;
+  if (!taintedBlocked && effectiveMode === 'agent-full') {
     return {
       decision: 'allow',
       reason: 'allowed_unprompted_full_untainted',
@@ -376,7 +416,7 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
   if (!input.approvalReceiptId || !input.receiptLedger) {
     return {
       decision: 'ask',
-      reason: input.tainted ? 'tainted_risky_requires_approval' : 'risky_requires_approval',
+      reason: taintedBlocked ? 'tainted_risky_requires_approval' : 'risky_requires_approval',
       risk,
       effectiveMode,
       argsDigest,
@@ -412,25 +452,28 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
   };
 }
 
-// ── Working directory validation (reject drive roots, user home, system/secret roots) ──
+// ── Working directory validation (cross-platform, canonical-safe) ──
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const WINDOWS_UNC_OR_DEVICE_RE = /^(?:\\\\|\/\/)/;
+const MIXED_UNC_OR_DEVICE_RE = /^[\\/]{2}/;
 const WINDOWS_DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
+const WILDCARD_RE = /[?*]/;
+const WINDOWS_SHORT_NAME_RE = /~\d+(?:\.[^.]+)?$/i;
 
-function normalizePathForCompare(p: string, platform: NodeJS.Platform = process.platform): string {
-  const resolved = path.resolve(p);
-  const parsedRoot = path.parse(resolved).root;
+function getPathModule(platform: NodeJS.Platform): typeof path.win32 | typeof path.posix {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function normalizePathForCompare(p: string, platform: NodeJS.Platform): string {
+  const pm = getPathModule(platform);
+  const resolved = pm.resolve(p);
+  const parsedRoot = pm.parse(resolved).root;
   const trimmed =
     resolved.length > parsedRoot.length ? resolved.replace(/[\\/]+$/, '') : resolved;
   return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
 }
 
-function isSameOrSubpath(
-  candidate: string,
-  root: string,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
+function isSameOrSubpath(candidate: string, root: string, platform: NodeJS.Platform): boolean {
   const normCandidate = normalizePathForCompare(candidate, platform);
   const normRoot = normalizePathForCompare(root, platform);
   if (normCandidate === normRoot) return true;
@@ -439,84 +482,181 @@ function isSameOrSubpath(
   return normCandidate.startsWith(prefix);
 }
 
+function isStrictSubpath(candidate: string, root: string, platform: NodeJS.Platform): boolean {
+  const normCandidate = normalizePathForCompare(candidate, platform);
+  const normRoot = normalizePathForCompare(root, platform);
+  if (normCandidate === normRoot) return false;
+  const sep = platform === 'win32' ? '\\' : '/';
+  const prefix = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+  return normCandidate.startsWith(prefix);
+}
+
+/** True when `candidate` equals `target` OR is an ancestor directory containing `target`. */
+function isSameOrAncestor(candidate: string, target: string, platform: NodeJS.Platform): boolean {
+  return isSameOrSubpath(target, candidate, platform);
+}
+
 const SENSITIVE_HOME_SUBDIRS = [
   '.ssh',
   '.aws',
+  '.azure',
   '.gnupg',
   '.codex',
   '.claude',
   '.gemini',
   '.config',
+  '.kube',
 ];
 
-const FORBIDDEN_POSIX_ROOTS = ['/etc', '/usr', '/bin', '/sbin', '/System', '/Library', '/var', '/proc', '/sys', '/dev'];
+const FORBIDDEN_POSIX_EXACT = ['/private', '/Users', '/home'];
+const FORBIDDEN_POSIX_TREES = [
+  '/etc',
+  '/private/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/System',
+  '/Library',
+  '/var',
+  '/private/var',
+  '/proc',
+  '/sys',
+  '/dev',
+];
 
 export type WorkingDirValidationResult =
   | { ok: true; normalized: string }
   | { ok: false; reason: string };
 
+export interface ValidateWorkingDirOptions {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  tempDir?: string;
+  /** Additional main-side protected roots (e.g. Electron userData, app install dir). */
+  protectedRoots?: readonly string[];
+}
+
 /**
- * Validate a candidate agent working directory.
- * Rejects drive/filesystem roots (`C:\`, `/`), user home (`os.homedir()`),
- * OS system roots, `%APPDATA%`/`%LOCALAPPDATA%` roots, secret home subdirs,
- * and UNC/device/extended paths.
+ * Validate a candidate agent working directory (used both lexically AND again
+ * after `fs.realpath` canonicalization).
+ *
+ * Rejects:
+ *  - Drive/filesystem roots (`C:\`, `/`), user home, and any ancestor of home
+ *    (`C:\Users`, `/Users`, `/home`).
+ *  - Trailing dots/spaces (`C:\Users\Me.`), Windows 8.3 short names (`PROGRA~1`),
+ *    wildcards (`?`, `*`), UNC/mixed-separator (`\/`, `/\`, `\\`, `//`), device,
+ *    drive-relative, and ADS paths.
+ *  - `%APPDATA%` (all), `%LOCALAPPDATA%` (all except dedicated subdirs strictly
+ *    inside `%TEMP%`/`os.tmpdir()`), and any ancestor of AppData/userData/install.
+ *  - OS system trees (`C:\Windows`, `Program Files`, `/etc`, `/private/etc`, `/var`,
+ *    `/private/var`, etc.) and sensitive home subdirs (`~/.ssh`, `~/.aws`, ...).
  */
 export function validateWorkingDir(
   dir: string,
-  opts?: { homeDir?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv },
+  opts?: ValidateWorkingDirOptions,
 ): WorkingDirValidationResult {
   if (typeof dir !== 'string') return { ok: false, reason: 'not_a_string' };
   const trimmed = dir.trim();
   if (!trimmed) return { ok: false, reason: 'empty_working_dir' };
   if (CONTROL_CHAR_RE.test(trimmed)) return { ok: false, reason: 'control_chars_denied' };
-  if (WINDOWS_UNC_OR_DEVICE_RE.test(trimmed)) return { ok: false, reason: 'unc_or_device_path_denied' };
+  if (MIXED_UNC_OR_DEVICE_RE.test(trimmed)) return { ok: false, reason: 'unc_or_device_path_denied' };
   if (WINDOWS_DRIVE_RELATIVE_RE.test(trimmed)) return { ok: false, reason: 'drive_relative_path_denied' };
+  if (WILDCARD_RE.test(trimmed)) return { ok: false, reason: 'wildcard_path_denied' };
 
-  // Check ADS (any colon outside a valid Windows drive prefix like "C:\")
   const afterDrive = /^[A-Za-z]:[\\/]/.test(trimmed) ? trimmed.slice(3) : trimmed;
   if (afterDrive.includes(':')) return { ok: false, reason: 'ads_path_denied' };
 
   const platform = opts?.platform ?? process.platform;
-  if (!path.isAbsolute(trimmed)) return { ok: false, reason: 'relative_working_dir_denied' };
+  const pm = getPathModule(platform);
 
-  const resolved = path.resolve(trimmed);
-  const parsed = path.parse(resolved);
+  // Reject trailing dots/spaces and Windows 8.3 short-name segments (e.g. PROGRA~1, C:\Windows.)
+  const rawSegments = trimmed.split(/[\\/]+/);
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    if (!seg) continue;
+    if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
+    if (seg !== '.' && seg !== '..' && /[. ]$/.test(seg)) {
+      return { ok: false, reason: 'trailing_dot_or_space_denied' };
+    }
+    if (platform === 'win32' && WINDOWS_SHORT_NAME_RE.test(seg)) {
+      return { ok: false, reason: 'short_name_segment_denied' };
+    }
+  }
+
+  if (!pm.isAbsolute(trimmed)) return { ok: false, reason: 'relative_working_dir_denied' };
+
+  const resolved = pm.resolve(trimmed);
+  const parsed = pm.parse(resolved);
   if (normalizePathForCompare(resolved, platform) === normalizePathForCompare(parsed.root, platform)) {
     return { ok: false, reason: 'drive_or_fs_root_denied' };
   }
 
-  const homeDir = opts?.homeDir ?? os.homedir();
-  if (homeDir && normalizePathForCompare(resolved, platform) === normalizePathForCompare(homeDir, platform)) {
-    return { ok: false, reason: 'user_home_dir_denied' };
+  const homeDir = opts?.homeDir ?? (platform === process.platform ? os.homedir() : '');
+  if (homeDir && isSameOrAncestor(resolved, homeDir, platform)) {
+    return { ok: false, reason: 'user_home_or_ancestor_denied' };
   }
 
-  const env = opts?.env ?? process.env;
+  const env = opts?.env ?? (platform === process.platform ? process.env : {});
+  const tempDir = opts?.tempDir ?? (platform === process.platform ? os.tmpdir() : '');
+
   if (platform === 'win32') {
     const driveRoot = parsed.root || 'C:\\';
-    const winForbiddenExactOrSub = [
-      path.join(driveRoot, 'Windows'),
-      path.join(driveRoot, 'Program Files'),
-      path.join(driveRoot, 'Program Files (x86)'),
-      path.join(driveRoot, 'ProgramData'),
+    const winForbiddenTrees = [
+      pm.join(driveRoot, 'Windows'),
+      pm.join(driveRoot, 'Program Files'),
+      pm.join(driveRoot, 'Program Files (x86)'),
+      pm.join(driveRoot, 'ProgramData'),
     ];
-    for (const forbidden of winForbiddenExactOrSub) {
+    for (const forbidden of winForbiddenTrees) {
       if (isSameOrSubpath(resolved, forbidden, platform)) {
         return { ok: false, reason: 'system_dir_denied' };
       }
     }
-    const appDataDirs = [env.APPDATA, env.LOCALAPPDATA].filter(
-      (v): v is string => typeof v === 'string' && v.trim().length > 0,
-    );
-    for (const appDir of appDataDirs) {
-      if (normalizePathForCompare(resolved, platform) === normalizePathForCompare(appDir, platform)) {
-        return { ok: false, reason: 'appdata_root_denied' };
+
+    const appData =
+      (typeof env.APPDATA === 'string' && env.APPDATA.trim()) ||
+      (homeDir ? pm.join(homeDir, 'AppData', 'Roaming') : '');
+    const localAppData =
+      (typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim()) ||
+      (homeDir ? pm.join(homeDir, 'AppData', 'Local') : '');
+    const appDataParent = homeDir ? pm.join(homeDir, 'AppData') : '';
+
+    if (appDataParent && normalizePathForCompare(resolved, platform) === normalizePathForCompare(appDataParent, platform)) {
+      return { ok: false, reason: 'appdata_dir_denied' };
+    }
+    if (appData && (isSameOrSubpath(resolved, appData, platform) || isSameOrAncestor(resolved, appData, platform))) {
+      return { ok: false, reason: 'appdata_dir_denied' };
+    }
+    if (localAppData) {
+      // Allow ONLY dedicated subdirs strictly inside OS temp (e.g. %LOCALAPPDATA%\Temp\project-xyz),
+      // never %LOCALAPPDATA% itself, its ancestors, %TEMP% root, or app/browser data under LocalAppData.
+      // Check both `tempDir` and canonical `%LOCALAPPDATA%\Temp` so Windows 8.3 TEMP aliases (e.g. RUNNER~1)
+      // still match their canonical long-path expansion after `fs.realpath`.
+      const localAppDataTemp = pm.join(localAppData, 'Temp');
+      const isDedicatedTempSubdir =
+        (Boolean(tempDir) && isStrictSubpath(resolved, tempDir, platform)) ||
+        isStrictSubpath(resolved, localAppDataTemp, platform);
+      if (
+        !isDedicatedTempSubdir &&
+        (isSameOrSubpath(resolved, localAppData, platform) || isSameOrAncestor(resolved, localAppData, platform))
+      ) {
+        return { ok: false, reason: 'appdata_dir_denied' };
       }
     }
   } else {
-    for (const forbidden of FORBIDDEN_POSIX_ROOTS) {
+    for (const exact of FORBIDDEN_POSIX_EXACT) {
+      if (normalizePathForCompare(resolved, platform) === normalizePathForCompare(exact, platform)) {
+        return { ok: false, reason: 'system_dir_denied' };
+      }
+    }
+    for (const forbidden of FORBIDDEN_POSIX_TREES) {
       if (isSameOrSubpath(resolved, forbidden, platform)) {
-        // Allow macOS /var/folders/... temp workspace paths, block /var root and system subdirs.
-        if (forbidden === '/var' && /^\/(?:private\/)?var\/folders\//.test(resolved)) {
+        // Allow ONLY dedicated subdirs inside macOS /var/folders or /private/var/folders temp dirs.
+        if (
+          (forbidden === '/var' || forbidden === '/private/var') &&
+          /^\/(?:private\/)?var\/folders\/.+/.test(resolved)
+        ) {
           continue;
         }
         return { ok: false, reason: 'system_dir_denied' };
@@ -524,9 +664,20 @@ export function validateWorkingDir(
     }
   }
 
+  // Protected main-side roots (e.g. Electron userData, app install dir, browser profiles)
+  for (const protectedRoot of opts?.protectedRoots ?? []) {
+    if (typeof protectedRoot !== 'string' || !protectedRoot.trim()) continue;
+    if (
+      isSameOrSubpath(resolved, protectedRoot, platform) ||
+      isSameOrAncestor(resolved, protectedRoot, platform)
+    ) {
+      return { ok: false, reason: 'protected_root_denied' };
+    }
+  }
+
   if (homeDir) {
     for (const sub of SENSITIVE_HOME_SUBDIRS) {
-      if (isSameOrSubpath(resolved, path.join(homeDir, sub), platform)) {
+      if (isSameOrSubpath(resolved, pm.join(homeDir, sub), platform)) {
         return { ok: false, reason: 'sensitive_home_subdir_denied' };
       }
     }
@@ -560,18 +711,25 @@ export class AgentPermissionStore {
     return check.ok ? check.normalized : '';
   }
 
+  /** True when a legacy invalid working directory is stored and needs re-selection. */
+  hasInvalidLegacyWorkingDir(): boolean {
+    const raw = this.db.getSetting(WORKING_DIR_KEY);
+    if (typeof raw !== 'string' || !raw.trim()) return false;
+    return !validateWorkingDir(raw).ok;
+  }
+
   /**
    * Persist a validated working directory, or clear it when given `''`.
-   * Rejects drive roots, user home directory, and system/secret directories
-   * without mutating the stored value.
+   * Rejects drive roots, user home directory, AppData, and system/secret
+   * directories without mutating the stored value.
    */
-  setWorkingDir(dir: string): boolean {
+  setWorkingDir(dir: string, protectedRoots?: readonly string[]): boolean {
     if (typeof dir !== 'string') return false;
     if (dir.trim() === '') {
       this.db.setSetting(WORKING_DIR_KEY, '');
       return true;
     }
-    const check = validateWorkingDir(dir);
+    const check = validateWorkingDir(dir, { protectedRoots });
     if (!check.ok) return false;
     this.db.setSetting(WORKING_DIR_KEY, check.normalized);
     return true;

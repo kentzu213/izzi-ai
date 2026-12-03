@@ -72,7 +72,13 @@ function isNonNegativeSafeInt(value: unknown): value is number {
 /**
  * Compute the legacy CMR-306.v1 JSON.stringify manifest digest for workflows
  * persisted prior to RFC 8785 canonicalization. Strictly projects the exact
- * CMR-306.v1 key order and verifies no unexpected keys exist on the manifest.
+ * CMR-306.v1 key order and verifies no unexpected top-level keys exist.
+ *
+ * Security dependency: this legacy projection drops unmodeled nested keys and is
+ * ONLY safe because `cmr-306.v1` ALWAYS denies in `evaluateCustomerMarketingActionGate`
+ * below. Before enabling `CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED` in Phase 3a,
+ * approval digests MUST be upgraded from unkeyed SHA-256 consistency hashes to
+ * main-process keyed HMACs backed by a consume-once ledger + cumulative budget.
  */
 function computeLegacyCmr306ManifestDigest(
   manifest: CustomerMarketingWorkflowManifestV1,
@@ -161,6 +167,9 @@ export function computeCanonicalReceiptDigest(
 export function preflightCustomerMarketingActionGateRequest(
   request: CustomerMarketingActionGateRequest,
 ): CustomerMarketingActionGateResult | null {
+  if (!request || typeof request.target !== 'string' || !Object.hasOwn(TARGET_PROVIDERS, request.target)) {
+    return denied('provider_unavailable');
+  }
   if (!TARGET_PROVIDERS[request.target].includes(request.provider)) {
     return denied('provider_unavailable');
   }
@@ -316,7 +325,11 @@ export function evaluateCustomerMarketingActionGate(
 
   const grant = manifest.grant;
   if (
-    !grant.limits
+    !grant
+    || !grant.limits
+    || !Array.isArray(grant.channels)
+    || !Array.isArray(grant.operations)
+    || !Object.hasOwn(REQUIRED_OPERATION, input.request.action)
     || !isNonNegativeSafeInt(grant.limits.maxItems)
     || !isNonNegativeSafeInt(grant.limits.maxRecipients)
     || !isNonNegativeSafeInt(grant.limits.maxSpendVnd)
@@ -331,7 +344,8 @@ export function evaluateCustomerMarketingActionGate(
   }
 
   // CMR-306 approvals authorize local dry-runs only. Do not inspect credentials
-  // until a separately reviewed external-action policy exists.
+  // until Phase 3a adds main-process HMAC signatures, consume-once ledger, and
+  // cumulative budget tracking under a separately reviewed external-action policy.
   if (grant.policyRevision === 'cmr-306.v1') return denied('policy_denied');
 
   return denied('current_wave_disabled');

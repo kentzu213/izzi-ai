@@ -1,18 +1,19 @@
 /**
  * Canonical Agent Role Registry (Phase 1 — Enforcement Kernel).
  *
- * Single authoritative source of truth for every agent role's runtime security
- * boundary: department, allowed host tools, permission mode ceiling, and
- * opt-in profile/recall eligibility.
+ * Single authoritative source of truth for every built-in agent role's runtime
+ * security boundary: department, allowed host tools, allowed extra-tool groups,
+ * permission mode ceiling, and opt-in profile/recall eligibility.
  *
  * Security invariants (fail-closed):
- *  - Unknown agent IDs resolve to `null` (0 host tools, mode capped at `chat`,
- *    `readsProfile: false`).
- *  - Profile/MyGraph recall is strictly OPT-IN (`readsProfile: true`). Adding a
- *    new role or external container never grants profile access by accident.
- *  - Read-only governance/finance/growth roles (`socrates`, `accountant`,
- *    `grower`, `saler`, `security-reviewer`, `chief-of-staff`, `orchestrator`)
- *    have ZERO `write_file` and ZERO `run_command` capabilities.
+ *  - Unknown agent IDs resolve to `null` (0 host tools, 0 extra tools, mode
+ *    capped at `chat`, `readsProfile: false`).
+ *  - Role lookup is exact lowercase canonical ID; callers must bind `roleId`
+ *    from main-process trusted role config, NEVER from untrusted user/marketplace
+ *    display names.
+ *  - Profile/MyGraph recall is strictly OPT-IN (`readsProfile: true`).
+ *  - Read-only governance/finance/growth/sales roles have ZERO `write_file`,
+ *    ZERO `run_command`, and ZERO `autopost` capabilities.
  *
  * @module shared/agent-role-contracts
  */
@@ -32,12 +33,17 @@ export type AgentPermissionCeiling = 'chat' | 'agent' | 'agent-full';
 
 export type HostToolCapability = 'read_file' | 'list_dir' | 'write_file' | 'run_command';
 
+/** Extra-tool capability groups governed by the role contract. */
+export type ExtraToolCapabilityGroup = 'memory' | 'autopost';
+
 export interface AgentRoleContract {
   readonly id: string;
   readonly displayName: string;
   readonly department: AgentDepartment;
   /** Host tools this role may advertise AND execute. Empty = no host tools. */
   readonly allowedHostTools: readonly HostToolCapability[];
+  /** Extra-tool groups (memory / autopost) this role may advertise AND execute. */
+  readonly allowedExtraToolGroups: readonly ExtraToolCapabilityGroup[];
   /** Upper bound on effective permission mode, enforced regardless of persisted mode. */
   readonly maxPermissionMode: AgentPermissionCeiling;
   /**
@@ -63,6 +69,9 @@ const FULL_ENGINEERING_HOST_TOOLS: readonly HostToolCapability[] = Object.freeze
   'run_command',
 ]);
 const NO_HOST_TOOLS: readonly HostToolCapability[] = Object.freeze([]);
+const NO_EXTRA_GROUPS: readonly ExtraToolCapabilityGroup[] = Object.freeze([]);
+const MEMORY_ONLY_EXTRA: readonly ExtraToolCapabilityGroup[] = Object.freeze(['memory']);
+const HOST_AGENT_EXTRA_GROUPS: readonly ExtraToolCapabilityGroup[] = Object.freeze(['memory', 'autopost']);
 
 const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
   // ── Default Desktop Coding / Ops Host Agent ──
@@ -71,6 +80,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Host Agent',
     department: 'engineering' as const,
     allowedHostTools: FULL_ENGINEERING_HOST_TOOLS,
+    allowedExtraToolGroups: HOST_AGENT_EXTRA_GROUPS,
     maxPermissionMode: 'agent-full' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -82,6 +92,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Orchestrator',
     department: 'executive' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -91,6 +102,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Socrates',
     department: 'governance' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -100,6 +112,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Builder',
     department: 'engineering' as const,
     allowedHostTools: FULL_ENGINEERING_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent-full' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -109,6 +122,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Prototyper',
     department: 'engineering' as const,
     allowedHostTools: FULL_ENGINEERING_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -118,6 +132,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Sweeper',
     department: 'engineering' as const,
     allowedHostTools: FULL_ENGINEERING_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -127,6 +142,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Maintainer',
     department: 'engineering' as const,
     allowedHostTools: FULL_ENGINEERING_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -136,6 +152,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Designer',
     department: 'design' as const,
     allowedHostTools: DESIGN_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -145,6 +162,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Grower',
     department: 'growth' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: MEMORY_ONLY_EXTRA,
     maxPermissionMode: 'agent' as const,
     readsProfile: true,
     taintBlocksAutoRisky: true as const,
@@ -156,6 +174,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Saler',
     department: 'sales' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'agent' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -165,6 +184,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Accountant',
     department: 'finance' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'agent' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -174,6 +194,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Chief of Staff',
     department: 'executive' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'agent' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -183,6 +204,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Security Reviewer',
     department: 'governance' as const,
     allowedHostTools: READ_ONLY_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'agent' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -194,6 +216,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'AI Marketing Director',
     department: 'marketing' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     readsProfileViaDedicatedChannel: true,
@@ -204,6 +227,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'AI Content Agent',
     department: 'marketing' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -215,6 +239,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Hermes Agent',
     department: 'external' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -224,6 +249,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'OpenClaw',
     department: 'external' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -233,6 +259,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'Dify',
     department: 'external' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -242,6 +269,7 @@ const CONTRACTS: readonly AgentRoleContract[] = Object.freeze([
     displayName: 'AutoGPT',
     department: 'external' as const,
     allowedHostTools: NO_HOST_TOOLS,
+    allowedExtraToolGroups: NO_EXTRA_GROUPS,
     maxPermissionMode: 'chat' as const,
     readsProfile: false,
     taintBlocksAutoRisky: true as const,
@@ -283,6 +311,13 @@ export function canAgentReadPersonaProfile(id: unknown): boolean {
 }
 
 /**
+ * Strict opt-in check for dedicated non-persona suggestion channels (Director).
+ */
+export function canAgentReadDedicatedProfileChannel(id: unknown): boolean {
+  return getAgentRoleContract(id)?.readsProfileViaDedicatedChannel === true;
+}
+
+/**
  * Strict opt-in check: returns true ONLY when the role is registered AND
  * explicitly permits `tool` in `allowedHostTools`.
  */
@@ -290,6 +325,33 @@ export function canAgentUseHostTool(id: unknown, tool: string): boolean {
   const contract = getAgentRoleContract(id);
   if (!contract) return false;
   return (contract.allowedHostTools as readonly string[]).includes(tool);
+}
+
+/**
+ * Map a known extra tool name to its capability group (`memory` | `autopost`),
+ * or `null` if unknown (fail-closed).
+ */
+export function classifyExtraToolGroup(toolName: string): ExtraToolCapabilityGroup | null {
+  if (/^memory_[a-z0-9_]+$/i.test(toolName)) return 'memory';
+  if (/^autopost_[a-z0-9_]+$/i.test(toolName)) return 'autopost';
+  return null;
+}
+
+/**
+ * Strict opt-in check: returns true ONLY when `id` is registered AND its
+ * `allowedExtraToolGroups` includes the group for `toolName` (or an explicit
+ * caller-supplied group override matches `allowedExtraToolGroups`).
+ */
+export function canAgentUseExtraTool(
+  id: unknown,
+  toolName: string,
+  groupOverride?: ExtraToolCapabilityGroup | null,
+): boolean {
+  const contract = getAgentRoleContract(id);
+  if (!contract) return false;
+  const group = groupOverride !== undefined ? groupOverride : classifyExtraToolGroup(toolName);
+  if (!group) return false;
+  return contract.allowedExtraToolGroups.includes(group);
 }
 
 /**
