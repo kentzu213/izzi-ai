@@ -495,7 +495,10 @@ const CAPABILITY_PUBLIC_FIELDS = new Set<string>([
   'id', 'name', 'description', 'category', 'role', 'source', 'automationModes',
   'requiredIntegrations', 'minimumPlan', 'permission', 'stability',
   'creditEstimate', 'inputs', 'outputs', 'extensionId',
+  // Backend release metadata (since backend 07d9f8c); validated, not exposed to the renderer.
+  'status', 'metering',
 ]);
+const CAPABILITY_RELEASE_STATUSES = new Set<string>(['live', 'coming_next']);
 const CAPABILITY_CREDIT_FIELDS = new Set<string>(['minimum', 'maximum', 'unit']);
 const MARKETING_RESOURCE_KINDS = new Set<CustomerMarketingResourceKind>([
   'campaign', 'content', 'asset', 'knowledge',
@@ -1409,6 +1412,8 @@ function parseCapability(raw: unknown): CustomerCapability | null {
   const stability = textValue(raw, 'stability') as CustomerCapabilityStability;
   const rawExtensionId = ownValue(raw, 'extensionId');
   const extensionId = typeof rawExtensionId === 'string' ? rawExtensionId : '';
+  const releaseStatus = ownValue(raw, 'status');
+  const metering = ownValue(raw, 'metering');
   const automationModes = parseProfileEnumList(
     ownValue(raw, 'automationModes'),
     AUTOMATION_MODES,
@@ -1454,6 +1459,9 @@ function parseCapability(raw: unknown): CustomerCapability | null {
     || unit !== 'credits_per_run'
     || (source === 'extension' && !CAPABILITY_EXTENSION_ID_PATTERN.test(extensionId))
     || (source === 'core' && rawExtensionId !== undefined)
+    || (releaseStatus !== undefined
+      && (typeof releaseStatus !== 'string' || !CAPABILITY_RELEASE_STATUSES.has(releaseStatus)))
+    || (metering !== undefined && metering !== 'tokens')
   ) return null;
   return {
     id,
