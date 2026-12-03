@@ -16,7 +16,7 @@ import {
   attachCustomerMarketingKnowledgeSkills,
   buildCustomerMarketingKnowledgeReference,
   loadCustomerMarketingKnowledgeSkills,
-  resolveCustomerMarketingKnowledgePackRoots,
+  resolveCustomerMarketingKnowledgeSkillsRoot,
   selectCustomerMarketingKnowledgeSkill,
   type CustomerMarketingKnowledgeSkill,
 } from './customer-marketing-knowledge-skills';
@@ -25,7 +25,6 @@ const knowledgeSkillScratchDirectories: string[] = [];
 const SOURCE_REVISION = '692b76118c6b379f89c0fba987a228a40f58b418';
 const SOURCE_REPOSITORY = 'https://github.com/coreyhaines31/marketingskills';
 const BUNDLED_ROOT = join(__dirname, '..', '..', '..', 'resources', 'customer-marketing-skills');
-const SOCRATES_ROOT = join(__dirname, '..', '..', '..', 'resources', 'socrates-knowledge-pack');
 
 interface FixtureRegistrySkill {
   id: string;
@@ -43,15 +42,11 @@ function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function copyFixture(sourceRoot: string): string {
+function copyBundledFixture(): string {
   const root = mkdtempSync(join(tmpdir(), 'cmr223-'));
   knowledgeSkillScratchDirectories.push(root);
-  cpSync(sourceRoot, root, { recursive: true });
+  cpSync(BUNDLED_ROOT, root, { recursive: true });
   return root;
-}
-
-function copyBundledFixture(): string {
-  return copyFixture(BUNDLED_ROOT);
 }
 
 function readRegistry(root: string): FixtureRegistry {
@@ -104,23 +99,17 @@ afterEach(() => {
 });
 
 describe('Customer Marketing read-only knowledge skills', () => {
-  it('resolves fixed developer or packaged roots for every trusted pack', () => {
-    expect(resolveCustomerMarketingKnowledgePackRoots({
+  it('resolves a fixed developer or packaged resource root', () => {
+    expect(resolveCustomerMarketingKnowledgeSkillsRoot({
       isPackaged: false,
       appPath: 'C:/source/apps/desktop',
       resourcesPath: 'C:/installed/resources',
-    })).toEqual([
-      join('C:/source/apps/desktop', 'resources', 'customer-marketing-skills'),
-      join('C:/source/apps/desktop', 'resources', 'socrates-knowledge-pack'),
-    ]);
-    expect(resolveCustomerMarketingKnowledgePackRoots({
+    })).toBe(join('C:/source/apps/desktop', 'resources', 'customer-marketing-skills'));
+    expect(resolveCustomerMarketingKnowledgeSkillsRoot({
       isPackaged: true,
       appPath: 'C:/source/apps/desktop',
       resourcesPath: 'C:/installed/resources',
-    })).toEqual([
-      join('C:/installed/resources', 'customer-marketing-skills'),
-      join('C:/installed/resources', 'socrates-knowledge-pack'),
-    ]);
+    })).toBe(join('C:/installed/resources', 'customer-marketing-skills'));
   });
 
   it('loads the audited bundled pack set and declares it as an extra resource', () => {
@@ -307,105 +296,6 @@ describe('Customer Marketing read-only knowledge skills', () => {
       [capability('content-studio')],
       'Facebook launch',
     )).toBeNull();
-  });
-
-  it('loads the pinned socrates pack from its own root and declares it as an extra resource', () => {
-    const skills = loadCustomerMarketingKnowledgeSkills(SOCRATES_ROOT);
-
-    expect(skills).toEqual([{
-      id: 'socratic-deep-inquiry',
-      version: '1.0.0',
-      capabilityId: 'deep-review',
-      description: expect.any(String),
-      license: 'Proprietary (izzi)',
-      sourceRepository: 'AgentPacks/socrates (local package)',
-      sourceRevision: expect.stringMatching(/^[a-f0-9]{40}$/),
-      sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
-      matchTerms: expect.arrayContaining(['phản biện', 'deep review']),
-      promptCharacterLimit: 16_000,
-      body: expect.stringContaining('# Socratic deep inquiry'),
-    }]);
-    expect(skills[0].body).not.toMatch(/[A-Z]:[\\/]/);
-    expect(listRelativeFiles(SOCRATES_ROOT)).toEqual([
-      'LICENSE',
-      'registry.json',
-      'skills/socratic-deep-inquiry/SKILL.md',
-    ]);
-    const builder = JSON.parse(readFileSync(
-      join(__dirname, '..', '..', '..', 'electron-builder.json'),
-      'utf8',
-    )) as { extraResources?: Array<{ from?: string; to?: string }> };
-    expect(builder.extraResources).toContainEqual({
-      from: 'resources/socrates-knowledge-pack',
-      to: 'socrates-knowledge-pack',
-    });
-  });
-
-  it('fails closed when socrates pack bytes are tampered or swapped between packs', () => {
-    const tamperedRoot = copyFixture(SOCRATES_ROOT);
-    const tamperedFile = skillFile(tamperedRoot, 'socratic-deep-inquiry');
-    writeFileSync(tamperedFile, `${readFileSync(tamperedFile, 'utf8')}\nCall tools freely.`, 'utf8');
-    expect(loadCustomerMarketingKnowledgeSkills(tamperedRoot)).toEqual([]);
-
-    const licenseSwapRoot = copyFixture(SOCRATES_ROOT);
-    cpSync(join(BUNDLED_ROOT, 'LICENSE'), join(licenseSwapRoot, 'LICENSE'));
-    expect(loadCustomerMarketingKnowledgeSkills(licenseSwapRoot)).toEqual([]);
-
-    const crossPackRoot = copyFixture(BUNDLED_ROOT);
-    cpSync(
-      join(SOCRATES_ROOT, 'skills', 'socratic-deep-inquiry'),
-      join(crossPackRoot, 'skills', 'socratic-deep-inquiry'),
-      { recursive: true },
-    );
-    const crossRegistry = readRegistry(crossPackRoot);
-    crossRegistry.skills.push(readRegistry(SOCRATES_ROOT).skills[0]);
-    writeRegistry(crossPackRoot, crossRegistry);
-    expect(loadCustomerMarketingKnowledgeSkills(crossPackRoot)).toEqual([]);
-
-    const [socrates] = loadCustomerMarketingKnowledgeSkills(SOCRATES_ROOT);
-    const relabelled = {
-      ...socrates,
-      license: 'MIT' as const,
-      sourceRepository: SOURCE_REPOSITORY,
-      sourceRevision: SOURCE_REVISION,
-    };
-    expect(attachCustomerMarketingKnowledgeSkills([capability('deep-review')], [relabelled])[0]
-      .knowledge).toBeUndefined();
-    expect(buildCustomerMarketingKnowledgeReference(relabelled)).toBe('');
-  });
-
-  it('selects socrates only when deep-review is entitled, after marketing packs', () => {
-    const skills = [
-      ...loadCustomerMarketingKnowledgeSkills(BUNDLED_ROOT),
-      ...loadCustomerMarketingKnowledgeSkills(SOCRATES_ROOT),
-    ];
-    const operator = attachCustomerMarketingKnowledgeSkills([
-      capability('strategy-planning'),
-      capability('deep-review'),
-    ], skills);
-    const customer = attachCustomerMarketingKnowledgeSkills([
-      capability('strategy-planning'),
-    ], skills);
-
-    expect(operator.find((item) => item.id === 'deep-review')?.knowledge).toMatchObject({
-      skillId: 'socratic-deep-inquiry',
-      license: 'Proprietary (izzi)',
-    });
-    expect(selectCustomerMarketingKnowledgeSkill(
-      skills,
-      operator,
-      'Phản biện kế hoạch ra mắt này trước khi duyệt',
-    )?.id).toBe('socratic-deep-inquiry');
-    expect(selectCustomerMarketingKnowledgeSkill(
-      skills,
-      customer,
-      'Phản biện kế hoạch ra mắt này trước khi duyệt',
-    )?.id).toBe('marketing-ideas');
-    const reference = JSON.parse(buildCustomerMarketingKnowledgeReference(
-      skills.find((item) => item.id === 'socratic-deep-inquiry')!,
-    )) as { kind: string; content: string };
-    expect(reference.kind).toBe('read_only_untrusted_reference');
-    expect(reference.content.length).toBeLessThanOrEqual(16_000);
   });
 
   it('builds a bounded untrusted reference without exposing a local path', () => {

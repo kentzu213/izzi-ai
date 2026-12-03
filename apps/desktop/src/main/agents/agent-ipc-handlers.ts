@@ -6,20 +6,15 @@
 
 import { ipcMain, BrowserWindow } from 'electron';
 import { AgentManager } from './agent-manager';
-import { installBundledAgent, isBundledAgent, resolveBundledAgentsRoot } from './bundled-agent-installer';
 import path from 'path';
 import { app } from 'electron';
 
 let agentManager: AgentManager | null = null;
 
-function getAgentsDir(): string {
-  return path.join(app.getPath('userData'), 'agents');
-}
-
 function getAgentManager(): AgentManager {
   if (!agentManager) {
     agentManager = new AgentManager({
-      agentsDir: getAgentsDir(),
+      agentsDir: path.join(app.getPath('userData'), 'agents'),
       pythonPath: 'python',
     });
   }
@@ -67,17 +62,6 @@ export function registerAgentIpcHandlers(mainWindow: BrowserWindow): void {
     try {
       // For now, we treat bundleId as agent name for pre-built bundles
       // and configure it with the provided secrets
-      if (isBundledAgent(params.bundleId)) {
-        installBundledAgent(
-          params.bundleId,
-          resolveBundledAgentsRoot({
-            isPackaged: app.isPackaged,
-            appPath: app.getAppPath(),
-            resourcesPath: process.resourcesPath,
-          }),
-          getAgentsDir(),
-        );
-      }
       await manager.configureAgent(params.bundleId, params.secrets, params.config);
       return { success: true, agentId: params.bundleId };
     } catch (error: any) {
