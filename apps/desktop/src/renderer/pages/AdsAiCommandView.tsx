@@ -853,7 +853,7 @@ export function AdsAiCommandView({
                                 <button
                                   type="button"
                                   className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
-                                  disabled={connectingProvider !== null}
+                                  disabled={connectingProvider === ch.provider}
                                   aria-label={`Kết nối ${CHANNEL_DISPLAY_LABEL[ch.provider]}`}
                                   onClick={() => onConnectProvider(ch.provider)}
                                 >

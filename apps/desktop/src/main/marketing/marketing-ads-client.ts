@@ -62,7 +62,24 @@ const MAX_CAMPAIGNS = 2000;
 const MAX_PAGES = 100;
 const MAX_DAILY_POINTS = 120;
 const MAX_SCOPES = 32;
-const SCOPE_PATTERN = /^[a-z_]{3,64}$/;
+const SCOPE_PATTERN = /^[a-z0-9._-]{3,64}$/i;
+const GOOGLE_ADWORDS_SCOPE_URL = 'https://www.googleapis.com/auth/adwords';
+const ALLOWED_FAILURE_REASONS = new Set<string>([
+  'permission_missing',
+  'not_configured',
+  'invalid_state',
+  'invalid_code',
+  'provider_rejected',
+  'provider_unavailable',
+  'provider_timeout',
+  'workspace_not_found',
+  'account_not_found',
+  'invalid_request',
+  'token_expired',
+  'reauth_required',
+  'rate_limited',
+  'developer_token_not_approved',
+]);
 const CAMPAIGN_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const AD_ACCOUNT_DIGITS_PATTERN = /^[0-9]{5,30}$/;
 
@@ -128,8 +145,22 @@ function sanitizeOptionalText(value: unknown, maxLen: number): string | null | u
 
 function parseScopes(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > MAX_SCOPES) return null;
-  if (!value.every((item) => typeof item === 'string' && SCOPE_PATTERN.test(item))) return null;
-  return [...value];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0) {
+      const normalized = `scope_${item}`;
+      if (!out.includes(normalized)) out.push(normalized);
+      continue;
+    }
+    if (typeof item !== 'string') return null;
+    const trimmed = item.trim();
+    const normalized = trimmed === GOOGLE_ADWORDS_SCOPE_URL
+      ? 'adwords'
+      : trimmed;
+    if (!SCOPE_PATTERN.test(normalized)) return null;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
 }
 
 function parseProvider(value: unknown): AdsProvider | null {
@@ -219,13 +250,14 @@ function parseAdAccount(raw: unknown): UnifiedAdAccount | null {
   };
 }
 
-function parseAdAccounts(value: unknown): UnifiedAdAccount[] | null {
+function parseAdAccounts(value: unknown, expectedProvider?: AdsProvider): UnifiedAdAccount[] | null {
   if (!Array.isArray(value) || value.length > MAX_ACCOUNTS) return null;
   const out: UnifiedAdAccount[] = [];
   const seen = new Set<string>();
   for (const raw of value) {
     const account = parseAdAccount(raw);
     if (!account || seen.has(account.id)) return null;
+    if (expectedProvider && account.provider !== expectedProvider) return null;
     seen.add(account.id);
     out.push(account);
   }
@@ -255,7 +287,7 @@ function parseProviderConnectionStatus(provider: AdsProvider, raw: unknown): Ads
   if (item.status !== 'connected' && item.status !== 'ready_to_connect' && item.status !== 'needs_reauth') return null;
   if (!isIsoOrNull(item.connectedAt ?? null) || !isIsoOrNull(item.tokenExpiresAt ?? null)) return null;
   const scopes = item.scopes === undefined ? [] : parseScopes(item.scopes);
-  const adAccounts = item.adAccounts === undefined ? [] : parseAdAccounts(item.adAccounts);
+  const adAccounts = item.adAccounts === undefined ? [] : parseAdAccounts(item.adAccounts, provider);
   if (!scopes || !adAccounts) return null;
   return {
     provider,
@@ -295,8 +327,15 @@ function parseStatusPayload(body: unknown, workspaceId: string): AdsStatusPayloa
       providers[provider] = defaultProviderStatus(provider);
     } else {
       const parsed = parseProviderConnectionStatus(provider, rawProviders[provider]);
-      if (!parsed) return null;
-      providers[provider] = parsed;
+      if (!parsed) {
+        if (provider === 'facebook_ads') return null;
+        providers[provider] = {
+          ...defaultProviderStatus(provider),
+          status: 'needs_reauth',
+        };
+      } else {
+        providers[provider] = parsed;
+      }
     }
   }
   const campaignPageMap = parseCampaignPageMap(envelope.campaignPageMap);
@@ -422,7 +461,8 @@ function parseCampaign(raw: unknown): UnifiedAdCampaign | null {
   const pageName = sanitizeOptionalText(item.pageName, 200);
   const health = parseHealthStatus(item.health);
   if (
-    !id || !adAccountId || !adAccountName || !provider || !name || !status || !effectiveStatus
+    !id || !adAccountId || !adAccountName || !provider || !matchesProviderAccountId(provider, adAccountId)
+    || !name || !status || !effectiveStatus
     || objective === undefined || pageId === undefined || pageName === undefined || !health
     || !(item.dailyBudget === null || isFiniteNumber(item.dailyBudget))
     || !(item.lifetimeBudget === null || isFiniteNumber(item.lifetimeBudget))
@@ -649,7 +689,8 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
 
 function mapHttpFailure(status: number, body: unknown): MarketingAdsClientFailure {
   const record = asRecord(body);
-  const reason = typeof record?.reason === 'string' && record.reason.length <= 64 ? record.reason : undefined;
+  const rawReason = typeof record?.reason === 'string' ? record.reason.trim() : '';
+  const reason = ALLOWED_FAILURE_REASONS.has(rawReason) ? rawReason : undefined;
   if (status === 404) return { ok: false, error: 'unsupported' };
   if (status === 401) return { ok: false, error: 'auth' };
   if (status === 403) return { ok: false, error: 'forbidden' };
@@ -697,7 +738,7 @@ export class MarketingAdsClient {
     state: string,
     code: string,
   ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
-    return this.completeProviderCallback('meta-callback', '/meta/callback', workspaceId, state, code);
+    return this.completeProviderCallback('facebook_ads', 'meta-callback', '/meta/callback', workspaceId, state, code);
   }
 
   async startGoogleConnect(workspaceId: string): Promise<MarketingAdsClientResult<MarketingAdsConnectStart>> {
@@ -709,7 +750,7 @@ export class MarketingAdsClient {
     state: string,
     code: string,
   ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
-    return this.completeProviderCallback('google-callback', '/google/callback', workspaceId, state, code);
+    return this.completeProviderCallback('youtube_ads', 'google-callback', '/google/callback', workspaceId, state, code);
   }
 
   async saveGoogleAccounts(
@@ -732,7 +773,7 @@ export class MarketingAdsClient {
     state: string,
     code: string,
   ): Promise<MarketingAdsClientResult<MarketingAdsMetaCallbackResult>> {
-    return this.completeProviderCallback('tiktok-callback', '/tiktok/callback', workspaceId, state, code);
+    return this.completeProviderCallback('tiktok_ads', 'tiktok-callback', '/tiktok/callback', workspaceId, state, code);
   }
 
   async saveTikTokAccounts(
@@ -783,6 +824,7 @@ export class MarketingAdsClient {
   }
 
   private async completeProviderCallback(
+    provider: AdsProvider,
     label: string,
     path: string,
     workspaceId: string,
@@ -802,7 +844,7 @@ export class MarketingAdsClient {
     const envelope = asRecord(res.body);
     if (!envelope || envelope.success !== true) return INVALID_RESPONSE;
     if (envelope.workspaceId !== undefined && envelope.workspaceId !== workspaceId) return INVALID_RESPONSE;
-    const adAccounts = parseAdAccounts(envelope.adAccounts);
+    const adAccounts = parseAdAccounts(envelope.adAccounts, provider);
     const scopes = envelope.scopes === undefined ? [] : parseScopes(envelope.scopes);
     if (!adAccounts || !scopes) return INVALID_RESPONSE;
     return { ok: true, value: { workspaceId, adAccounts, scopes } };

@@ -438,5 +438,152 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     ).toBe(true);
     await vi.waitFor(() => expect(events).toHaveLength(3));
     expect(events[2]).toEqual({ ok: false, error: 'rejected', provider: 'youtube_ads' });
+
+    // HIGH-3: Realistic Google authorization code containing '/' (4/0A...) succeeds end-to-end
+    expect(await coordinator.connect('youtube_ads')).toEqual({ ok: true });
+    const realGoogleCode = '4/0AeanS0bExampleCode_With-Slash/12345';
+    expect(
+      coordinator.handleCallbackUrl(
+        `openclaw://marketing/oauth/callback?platform=youtube&state=${gState}&code=${encodeURIComponent(realGoogleCode)}`,
+      ),
+    ).toBe(true);
+    await vi.waitFor(() => expect(events).toHaveLength(4));
+    expect(events[3]).toMatchObject({ ok: true, provider: 'youtube_ads', scopes: ['adwords'] });
+  });
+
+  it('normalizes URL/numeric scopes, degrades malformed secondary provider, allowlists error reasons, and enforces provider-account binding', async () => {
+    const fetchImpl = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/status?')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          providers: {
+            facebook_ads: {
+              provider: 'facebook_ads',
+              label: 'Facebook Ads',
+              connected: true,
+              status: 'connected',
+              connectedAt: '2026-12-02T08:00:00.000Z',
+              tokenExpiresAt: null,
+              scopes: ['ads_read'],
+              adAccounts: [{
+                id: ACCOUNT_ID,
+                accountId: '1234567890',
+                provider: 'facebook_ads',
+                name: 'Meta Primary',
+                accountStatus: 1,
+                currency: 'VND',
+                amountSpent: 100000,
+                timezoneName: 'Asia/Ho_Chi_Minh',
+                businessName: null,
+                enabled: true,
+                defaultPageId: PAGE_ID,
+              }],
+            },
+            youtube_ads: {
+              provider: 'youtube_ads',
+              label: 'Google & YouTube Ads',
+              connected: true,
+              status: 'connected',
+              connectedAt: '2026-12-02T08:00:00.000Z',
+              tokenExpiresAt: null,
+              scopes: ['https://www.googleapis.com/auth/adwords'],
+              adAccounts: [{
+                id: 'gads_1317776474',
+                accountId: '1317776474',
+                provider: 'youtube_ads',
+                name: 'Google Ads Live',
+                accountStatus: 1,
+                currency: 'VND',
+                amountSpent: 50000,
+                timezoneName: 'Asia/Ho_Chi_Minh',
+                businessName: null,
+                enabled: true,
+                defaultPageId: null,
+              }],
+            },
+            tiktok_ads: {
+              provider: 'tiktok_ads',
+              label: 'TikTok Ads',
+              connected: true,
+              status: 'connected',
+              connectedAt: '2026-12-02T08:00:00.000Z',
+              tokenExpiresAt: null,
+              scopes: ['tiktok_ads_read'],
+              // Cross-provider account mismatch should degrade only tiktok_ads to needs_reauth
+              adAccounts: [{
+                id: 'gads_9999999999',
+                accountId: '9999999999',
+                provider: 'youtube_ads',
+                name: 'Wrong Provider',
+                accountStatus: 1,
+                currency: 'VND',
+                amountSpent: 0,
+                timezoneName: null,
+                businessName: null,
+                enabled: true,
+                defaultPageId: null,
+              }],
+            },
+          },
+          campaignPageMap: {},
+        });
+      }
+      if (url.endsWith('/google/callback')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          scopes: ['https://www.googleapis.com/auth/adwords'],
+          adAccounts: [{
+            id: ACCOUNT_ID,
+            accountId: '1234567890',
+            provider: 'facebook_ads',
+            name: 'Mismatched Meta Account',
+            accountStatus: 1,
+            currency: 'VND',
+            amountSpent: 0,
+            timezoneName: null,
+            businessName: null,
+            enabled: true,
+            defaultPageId: null,
+          }],
+        });
+      }
+      if (url.endsWith('/tiktok/connect')) {
+        return json({ success: false, reason: 'raw_untrusted_backend_message_123' }, 400);
+      }
+      if (url.endsWith('/google/connect')) {
+        return json({ success: false, reason: 'developer_token_not_approved' }, 400);
+      }
+      return json({ success: false }, 500);
+    });
+
+    const client = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    const statusRes = await client.getStatus(WORKSPACE);
+    expect(statusRes.ok).toBe(true);
+    if (statusRes.ok) {
+      expect(statusRes.value.providers.facebook_ads.status).toBe('connected');
+      expect(statusRes.value.providers.youtube_ads.status).toBe('connected');
+      expect(statusRes.value.providers.youtube_ads.scopes).toEqual(['adwords']);
+      expect(statusRes.value.providers.tiktok_ads.status).toBe('needs_reauth');
+      expect(statusRes.value.providers.tiktok_ads.adAccounts).toEqual([]);
+    }
+
+    // LOW-6: Callback returning wrong provider's adAccount fails closed
+    expect(await client.completeGoogleCallback(WORKSPACE, 'ads-google-state-1234567890abcd', '4/0AeanS0b/123456'))
+      .toEqual({ ok: false, error: 'invalid-response' });
+
+    // MEDIUM-5: Unlisted backend reason is stripped; allowlisted reason survives
+    expect(await client.startTikTokConnect(WORKSPACE)).toEqual({ ok: false, error: 'rejected' });
+    expect(await client.startGoogleConnect(WORKSPACE)).toEqual({
+      ok: false,
+      error: 'rejected',
+      reason: 'developer_token_not_approved',
+    });
   });
 });
