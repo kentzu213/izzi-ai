@@ -34,6 +34,12 @@ import type {
   CustomerWorkspaceMemberStatus,
   CustomerWorkspaceSyncStatus,
 } from '../../shared/customer-marketing-types';
+import {
+  normalizeCustomerMarketingDeepReviewQuestion,
+  type CustomerMarketingDeepReviewAnswer,
+  type CustomerMarketingDeepReviewFailure,
+  type CustomerMarketingDeepReviewFailureReason,
+} from '../../shared/customer-marketing-deep-review';
 
 export interface RemoteMarketingQuota {
   creditsLimit: number;
@@ -387,7 +393,19 @@ export interface CustomerMarketingWorkspaceGateway {
   getSevenDayWorkflow?(workspaceId: string, runId: string): Promise<CustomerMarketingWorkflowState>;
   resumeSevenDayWorkflow?(input: CustomerMarketingWorkflowResumeInput): Promise<CustomerMarketingWorkflowState>;
   reviewSevenDayWorkflow?(input: CustomerMarketingWorkflowReviewInput): Promise<CustomerMarketingWorkflowState>;
+  deepReview?(input: CustomerMarketingDeepReviewGatewayInput): Promise<CustomerMarketingDeepReviewGatewayResult>;
 }
+
+export interface CustomerMarketingDeepReviewGatewayInput {
+  workspaceId: string;
+  /** Single-use idempotency key; a new one for every question. */
+  requestId: string;
+  question: string;
+}
+
+export type CustomerMarketingDeepReviewGatewayResult =
+  | CustomerMarketingDeepReviewAnswer
+  | Omit<CustomerMarketingDeepReviewFailure, 'error'>;
 
 interface AuthTokenProvider {
   getAccessToken(): Promise<string | null>;
@@ -400,6 +418,8 @@ interface ClientOptions {
   enabled?: boolean;
   timeoutMs?: number;
   assetUploadTimeoutMs?: number;
+  /** A deep-review answer can take about 2 minutes on the server; the default request timeout is 6 s. */
+  deepReviewTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   env?: NodeJS.ProcessEnv;
 }
@@ -410,6 +430,8 @@ const VIDEO_CONTENT_TYPE_PATTERN = /^video\/[a-z0-9.+-]+$/;
 const MAX_MARKETING_ASSET_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_LEGACY_IMPORT_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_LEGACY_IMPORT_RESPONSE_BYTES = 32 * 1024;
+const MAX_DEEP_REVIEW_RESPONSE_BYTES = 256 * 1024;
+const DEEP_REVIEW_DIAGNOSTIC_PATH = '/api/marketing/workspaces/:workspaceId/deep-review';
 const MAX_LEGACY_IMPORT_RECEIPT_COUNT = 70_000;
 const LEGACY_IMPORT_SCHEMA_VERSION = 'izzi-auto-post-migration.v1';
 const LEGACY_IMPORT_RECEIPT_DIGEST_PREFIX = 'native-marketing-legacy-import-receipt:v1';
@@ -637,13 +659,16 @@ function validUtcIso(value: unknown): value is string {
   return validIso(value) && value.endsWith('Z');
 }
 
-async function boundedLegacyImportJson(response: Response): Promise<unknown | null> {
+async function boundedLegacyImportJson(
+  response: Response,
+  maxBytes = MAX_LEGACY_IMPORT_RESPONSE_BYTES,
+): Promise<unknown | null> {
   const contentLength = response.headers.get('content-length');
   if (contentLength !== null) {
     const normalized = contentLength.trim();
     if (!/^(?:0|[1-9]\d*)$/.test(normalized)
       || !Number.isSafeInteger(Number(normalized))
-      || Number(normalized) > MAX_LEGACY_IMPORT_RESPONSE_BYTES) {
+      || Number(normalized) > maxBytes) {
       try { await response.body?.cancel(); } catch { /* Best-effort response cleanup. */ }
       return null;
     }
@@ -659,7 +684,7 @@ async function boundedLegacyImportJson(response: Response): Promise<unknown | nu
       if (done) break;
       if (!value) continue;
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_LEGACY_IMPORT_RESPONSE_BYTES) {
+      if (totalBytes > maxBytes) {
         try { await reader.cancel(); } catch { /* Best-effort response cleanup. */ }
         return null;
       }
@@ -1661,12 +1686,56 @@ function parseProfileEnvelope(raw: unknown, expectedWorkspaceId: string): Remote
   };
 }
 
+/**
+ * Known deep-review failures. All but billing_unavailable are decided before any charge;
+ * billing_unavailable is also returned when posting the charge fails after the answer, so
+ * deepReview reports it as an unknown outcome.
+ */
+function deepReviewRejection(status: number, code: string): CustomerMarketingDeepReviewFailureReason | null {
+  if (status === 400) return 'bad_request';
+  if (status === 401) return 'auth_required';
+  if (status === 403) return 'forbidden';
+  if (status === 404) return 'not_found';
+  if (status === 402 && code === 'insufficient_credits') return 'insufficient_credits';
+  if (status === 409) return 'duplicate_request';
+  if (status === 429) return 'rate_limited';
+  if (status === 502 && code === 'answer_withheld') return 'answer_withheld';
+  if (status === 503 && (code === 'agent_unavailable' || code === 'billing_unavailable')) return code;
+  return null;
+}
+
+function deepReviewCreditDetails(error: unknown): { requiredCredits?: number; availableCredits?: number } {
+  const details: { requiredCredits?: number; availableCredits?: number } = {};
+  for (const key of ['requiredCredits', 'availableCredits'] as const) {
+    const value = ownValue(error, key);
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) details[key] = value;
+  }
+  return details;
+}
+
+function parseDeepReviewAnswer(payload: unknown): CustomerMarketingDeepReviewAnswer | null {
+  const answer = ownValue(payload, 'answer');
+  const credits = ownObject(payload, 'credits');
+  const charged = credits ? ownValue(credits, 'charged') : undefined;
+  const internal = credits ? ownValue(credits, 'internal') : undefined;
+  if (
+    typeof answer !== 'string'
+    || !answer.trim()
+    || typeof charged !== 'number'
+    || !Number.isFinite(charged)
+    || charged < 0
+    || typeof internal !== 'boolean'
+  ) return null;
+  return { ok: true, answer, creditsCharged: charged, creditsInternal: internal };
+}
+
 export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorkspaceGateway {
   private readonly baseUrl: string;
   private readonly enabled: boolean;
   private readonly configurationValid: boolean;
   private readonly timeoutMs: number;
   private readonly assetUploadTimeoutMs: number;
+  private readonly deepReviewTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private bridgeHealth: CustomerMarketingBridgeHealth;
 
@@ -1687,6 +1756,8 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       || REVIEWED_MARKETING_API_ORIGINS.has(configuredUrl ?? IZZI_API_BASE);
     this.timeoutMs = options.timeoutMs ?? 6_000;
     this.assetUploadTimeoutMs = options.assetUploadTimeoutMs ?? 120_000;
+    // Above the server's worst case: gateway answer 120 s + gateway metadata 5 s + credit ledger.
+    this.deepReviewTimeoutMs = options.deepReviewTimeoutMs ?? 180_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.bridgeHealth = !this.enabled
       ? 'disabled'
@@ -2544,6 +2615,91 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       duplicate: ownValue(reservation, 'duplicate') === true,
       quota,
     };
+  }
+
+  /**
+   * One server-side Deep Review. Sends only the request id and the question; never retries,
+   * because the server charges per request id and a resend needs a new id (a second charge).
+   * A lost or unreadable response is reported as outcomeUnknown: it may have been charged.
+   */
+  async deepReview(input: CustomerMarketingDeepReviewGatewayInput): Promise<CustomerMarketingDeepReviewGatewayResult> {
+    if (!this.enabled) return { ok: false, reason: 'local' };
+    const question = normalizeCustomerMarketingDeepReviewQuestion(input?.question);
+    if (
+      !UUID_PATTERN.test(input?.workspaceId ?? '')
+      || !UUID_PATTERN.test(input?.requestId ?? '')
+      || question === null
+    ) {
+      return { ok: false, reason: 'bad_request' };
+    }
+    if (!this.configurationValid) return { ok: false, reason: 'unavailable' };
+
+    let token: string | null = null;
+    try {
+      token = await this.auth.getAccessToken();
+    } catch {
+      token = null;
+    }
+    if (!token || token.length > 8_192) {
+      if (!token && this.isAuthServerUnavailable()) {
+        this.bridgeHealth = 'backend_unavailable';
+        return { ok: false, reason: 'unavailable' };
+      }
+      this.bridgeHealth = 'auth_required';
+      return { ok: false, reason: 'auth_required' };
+    }
+
+    const unknownOutcome = (status?: number): CustomerMarketingDeepReviewGatewayResult => {
+      this.bridgeHealth = 'backend_unavailable';
+      this.logFailure(DEEP_REVIEW_DIAGNOSTIC_PATH, status);
+      return { ok: false, reason: 'unavailable', outcomeUnknown: true };
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.deepReviewTimeoutMs);
+    try {
+      const response = await this.fetchImpl(
+        `${this.baseUrl}/api/marketing/workspaces/${input.workspaceId}/deep-review`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ requestId: input.requestId, question }),
+        } as RequestInit & { cache: 'no-store' },
+      );
+      const payload = await boundedLegacyImportJson(response, MAX_DEEP_REVIEW_RESPONSE_BYTES);
+      if (response.ok) {
+        const answer = parseDeepReviewAnswer(payload);
+        if (!answer) return unknownOutcome(response.status);
+        this.bridgeHealth = 'connected';
+        return answer;
+      }
+
+      const error = ownObject(payload, 'error');
+      const reason = deepReviewRejection(response.status, error ? textValue(error, 'code') : '');
+      if (reason) {
+        this.bridgeHealth = reason === 'auth_required' ? 'auth_required' : 'connected';
+        this.logFailure(DEEP_REVIEW_DIAGNOSTIC_PATH, response.status);
+        return {
+          ok: false,
+          reason,
+          ...(reason === 'insufficient_credits' ? deepReviewCreditDetails(error) : {}),
+          ...(reason === 'billing_unavailable' ? { outcomeUnknown: true as const } : {}),
+        };
+      }
+      if (response.status === 408 || response.status >= 500) return unknownOutcome(response.status);
+      this.bridgeHealth = 'connected';
+      this.logFailure(DEEP_REVIEW_DIAGNOSTIC_PATH, response.status);
+      return { ok: false, reason: 'unavailable' };
+    } catch {
+      return unknownOutcome();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async request(

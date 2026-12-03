@@ -142,6 +142,10 @@ import type {
   CustomerMarketingPageSpeedResult,
 } from '../../shared/customer-marketing-pagespeed';
 import type {
+  CustomerMarketingDeepReviewInput,
+  CustomerMarketingDeepReviewResult,
+} from '../../shared/customer-marketing-deep-review';
+import type {
   CustomerMarketingLegacyImportConfirmedInput,
   CustomerMarketingLegacyImportMutationResult,
   CustomerMarketingLegacyImportSelectionResult,
@@ -439,6 +443,9 @@ declare global {
     measurePageSpeed: (
       input: CustomerMarketingPageSpeedInput,
     ) => Promise<CustomerMarketingPageSpeedResult>;
+    deepReview: (
+      input: CustomerMarketingDeepReviewInput,
+    ) => Promise<CustomerMarketingDeepReviewResult>;
     getProductMarketingContext: () => Promise<CustomerProductMarketingContextV1 | null>;
     saveProductMarketingContext: (
       input: CustomerProductMarketingContextSaveInput,

@@ -18,7 +18,8 @@ export type CustomerCapabilityWorkbenchId =
   | 'creative-studio'
   | 'analytics-copilot'
   | 'brand-guardian'
-  | 'automation-builder';
+  | 'automation-builder'
+  | 'deep-review';
 
 export type CustomerCapabilitySurfaceState =
   | 'surface_ready'
@@ -79,6 +80,11 @@ const CORE_ACTIONS: ReadonlyMap<string, ActionDefinition> = new Map([
     view: 'capability',
     capabilityId: 'automation-builder',
     label: 'Mở Automation Builder',
+  }],
+  ['deep-review', {
+    view: 'capability',
+    capabilityId: 'deep-review',
+    label: 'Mở Deep Review',
   }],
 ]);
 
@@ -146,6 +152,19 @@ export function resolveCustomerCapabilitySurface(
       ...(definition.capabilityId ? { capabilityId: definition.capabilityId } : {}),
     },
   };
+}
+
+/**
+ * Status for a capability card: a core capability this workspace cannot open shows why
+ * (no screen, plan, permission) instead of its catalog status. Extensions keep their runtime status.
+ */
+export function customerCapabilityCardStatus(
+  capability: Pick<CustomerCapability, 'id' | 'source' | 'status' | 'minimumPlan' | 'permission'>,
+  workspace: Pick<CustomerMarketingPlanAccess, 'plan' | 'role'>,
+): string {
+  if (capability.source !== 'core') return capability.status;
+  const { state } = resolveCustomerCapabilitySurface(capability, workspace);
+  return state === 'surface_ready' || state === 'surface_setup' ? capability.status : state;
 }
 
 interface CustomerMarketingPlanAccess {

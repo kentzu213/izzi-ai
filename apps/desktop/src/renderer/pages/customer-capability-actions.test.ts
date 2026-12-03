@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { CustomerCapability, CustomerRole } from '../../shared/customer-marketing-types';
-import { resolveCustomerCapabilitySurface } from './customer-capability-actions';
+import {
+  customerCapabilityCardStatus,
+  resolveCustomerCapabilitySurface,
+} from './customer-capability-actions';
 
 function capability(overrides: Partial<CustomerCapability> = {}): CustomerCapability {
   return {
@@ -59,6 +62,7 @@ describe('customer capability action adapter', () => {
     'analytics-copilot',
     'brand-guardian',
     'automation-builder',
+    'deep-review',
   ] as const)(
     'opens %s in its contextual capability workbench',
     (id) => {
@@ -138,5 +142,29 @@ describe('customer capability action adapter', () => {
       state: 'surface_permission_required',
       action: null,
     });
+  });
+});
+
+describe('customer capability card status', () => {
+  it('keeps the capability status when the workspace can open it', () => {
+    expect(customerCapabilityCardStatus(capability({ id: 'deep-review', permission: 'execute' }), OWNER_MAX))
+      .toBe('available');
+  });
+
+  it.each([
+    ['no screen of its own', capability({ id: 'voice-studio-local-preview' }), OWNER_MAX, 'surface_catalog_only'],
+    ['a plan below the minimum', capability({ id: 'video-studio', minimumPlan: 'pro' }), { plan: 'starter', role: 'owner' }, 'surface_plan_required'],
+    ['a role without the permission', capability({ id: 'deep-review', permission: 'execute' }), { plan: 'max', role: 'viewer' }, 'surface_permission_required'],
+  ] as const)('does not show a core capability as available with %s', (_case, item, workspace, expected) => {
+    expect(customerCapabilityCardStatus(item, workspace)).toBe(expected);
+  });
+
+  it('keeps the runtime status of an extension capability', () => {
+    expect(customerCapabilityCardStatus(capability({
+      id: 'ext-social-poster',
+      source: 'extension',
+      extensionId: 'ext-social-poster',
+      status: 'running',
+    }), OWNER_MAX)).toBe('running');
   });
 });
