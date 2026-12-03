@@ -24,9 +24,11 @@
 
 import {
   extractWorkBlockFromTurn,
+  isValidProcedureId,
   recallFoldedTokens,
   recallQueryTokens,
   type CaptureSessionResult,
+  type InjectedProcedureRef,
   type SessionMemoryWriteInput,
   type UnifiedRecallResult,
 } from '../../shared/memory-loop-types';
@@ -128,23 +130,56 @@ export class DistilledSessionCapturer {
         }
       }
 
-      // Closed-loop L5 procedural feedback: report real turn outcome for procedures
-      // actually injected into this turn's briefing (substantive success/failed turns only,
-      // capped to max 3 procedures/turn, strictly best-effort and fail-closed).
+      // Closed-loop L5 procedural feedback: report real turn outcome ONLY when:
+      //  - Not flagged as an infrastructure/network/abort error (`skipProcedureFeedback !== true`)
+      //  - Turn is substantive and ended in `success` or `failed`
+      //  - Either rich `usedProcedures` overlap the turn's tools or intent tokens (>= 2 shared content
+      //    tokens with request/reply, preventing passive-injection inflation), OR legacy `usedProcedureIds`
+      //    were supplied on a turn that actually executed tool steps (`steps.length > 0`).
       if (
+        !input.skipProcedureFeedback &&
         typeof this.transport.recordProcedureRun === 'function' &&
-        (workBlock.outcome === 'success' || workBlock.outcome === 'failed') &&
-        Array.isArray(input.usedProcedureIds) &&
-        input.usedProcedureIds.length > 0
+        (workBlock.outcome === 'success' || workBlock.outcome === 'failed')
       ) {
         const procOutcome: 'success' | 'failure' = workBlock.outcome === 'failed' ? 'failure' : 'success';
-        const validIds = Array.from(
-          new Set(
-            input.usedProcedureIds
-              .map((id) => (typeof id === 'string' ? id.trim() : ''))
-              .filter((id) => id.startsWith('proc--') && id.length <= 128 && !/[\s/\\?#]/.test(id)),
-          ),
-        ).slice(0, 3);
+        const stepLabels = (Array.isArray(input.steps) ? input.steps : [])
+          .map((s) => (typeof s?.label === 'string' ? s.label : ''))
+          .filter(Boolean);
+        const turnTokens = new Set<string>([
+          ...recallQueryTokens(input.request || ''),
+          ...recallQueryTokens(input.reply || ''),
+          ...recallFoldedTokens(stepLabels.join(' ')),
+        ]);
+
+        let attributedIds: string[] = [];
+        if (Array.isArray(input.usedProcedures) && input.usedProcedures.length > 0) {
+          attributedIds = input.usedProcedures
+            .filter((proc) => {
+              if (!proc || !isValidProcedureId(proc.id)) return false;
+              const toolTokens = recallFoldedTokens((proc.tools ?? []).join(' '));
+              if (stepLabels.length > 0 && toolTokens.some((tok) => turnTokens.has(tok))) {
+                return true;
+              }
+              const intentTokens = recallQueryTokens(proc.intent || '');
+              const needed = intentTokens.length >= 2 ? 2 : 1;
+              let overlap = 0;
+              for (const tok of intentTokens) {
+                if (turnTokens.has(tok)) overlap += 1;
+              }
+              return overlap >= needed;
+            })
+            .map((proc) => proc.id);
+        } else if (
+          stepLabels.length > 0 &&
+          Array.isArray(input.usedProcedureIds) &&
+          input.usedProcedureIds.length > 0
+        ) {
+          attributedIds = input.usedProcedureIds
+            .map((id) => (typeof id === 'string' ? id.trim() : ''))
+            .filter((id) => isValidProcedureId(id));
+        }
+
+        const validIds = Array.from(new Set(attributedIds)).slice(0, 3);
         if (validIds.length > 0) {
           await Promise.allSettled(
             validIds.map((id) => this.transport.recordProcedureRun!(id, procOutcome)),
@@ -197,6 +232,7 @@ interface RecallCacheEntry {
   briefing: string;
   hadExternalContext: boolean;
   injectedProcedureIds: string[];
+  injectedProcedures: InjectedProcedureRef[];
   expiresAt: number;
 }
 
@@ -263,9 +299,14 @@ export class AgentRecallContextProvider {
     sessionId?: string;
     hasMemoryTools?: boolean;
     maxChars?: number;
-  }): Promise<{ briefing: string; hadExternalContext: boolean; injectedProcedureIds: string[] }> {
+  }): Promise<{
+    briefing: string;
+    hadExternalContext: boolean;
+    injectedProcedureIds: string[];
+    injectedProcedures: InjectedProcedureRef[];
+  }> {
     if (!this.isRecallEnabled()) {
-      return { briefing: '', hadExternalContext: false, injectedProcedureIds: [] };
+      return { briefing: '', hadExternalContext: false, injectedProcedureIds: [], injectedProcedures: [] };
     }
 
     const scopeKey = opts.scopeKey || 'default';
@@ -303,6 +344,7 @@ export class AgentRecallContextProvider {
         briefing: cached.briefing,
         hadExternalContext: cached.hadExternalContext,
         injectedProcedureIds: cached.injectedProcedureIds.slice(),
+        injectedProcedures: cached.injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
       };
     }
     if (cached) this.cache.delete(key);
@@ -426,7 +468,7 @@ export class AgentRecallContextProvider {
       }
     })();
 
-    const { briefing, injectedProcedureIds } = assembleHybridAgentBriefingWithMeta({
+    const { briefing, injectedProcedureIds, injectedProcedures } = assembleHybridAgentBriefingWithMeta({
       localRecords,
       provisionalRecords,
       cloudRecall,
@@ -460,9 +502,15 @@ export class AgentRecallContextProvider {
       briefing,
       hadExternalContext,
       injectedProcedureIds,
+      injectedProcedures,
       expiresAt: now + (briefing && !degradedCloud && !degradedNeural ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
     });
-    return { briefing, hadExternalContext, injectedProcedureIds: injectedProcedureIds.slice() };
+    return {
+      briefing,
+      hadExternalContext,
+      injectedProcedureIds: injectedProcedureIds.slice(),
+      injectedProcedures: injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
+    };
   }
 
   /** Whether the most recent briefing for `scopeKey` carried cloud insights/sessions or graph hints. */

@@ -21,7 +21,7 @@ import type { GraphAgent } from './graph-agent';
  * Channels mirror the renderer feature-detect signatures of `Knowledge.tsx`
  * (`graph.list()`) and `ContextPanel.tsx` (`memory.list(agentId)`).
  */
-export function registerGraphIpc(client: GraphClient): void {
+export function registerGraphIpc(client: GraphClient, onMemoryMutated?: () => void): void {
   ipcMain.handle('graph:list', () => client.listNodes());
   ipcMain.handle('graph:readNodes', () => client.readNodes());
   ipcMain.handle('graph:readLinks', () => client.readLinks());
@@ -58,38 +58,43 @@ export function registerGraphIpc(client: GraphClient): void {
       ? client.captureMemorySession(input)
       : { status: 'unauthorized' as const, error: 'untrusted-sender' },
   );
-  ipcMain.handle('memory:deleteSession', (e, nodeId) =>
-    isTrustedRendererSender(e)
-      ? client.deleteMemorySession(nodeId)
-      : { ok: false, error: 'untrusted-sender' },
-  );
+  ipcMain.handle('memory:deleteSession', async (e, nodeId) => {
+    if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+    const res = await client.deleteMemorySession(nodeId);
+    if (res.ok) onMemoryMutated?.();
+    return res;
+  });
   // L5–L6 Cloud health audit, non-destructive curation, and learned procedure management.
   ipcMain.handle('memory:cloudHealth', (e) =>
     isTrustedRendererSender(e)
       ? client.getMemoryHealth()
       : { status: 'unauthorized' as const, error: 'untrusted-sender' },
   );
-  ipcMain.handle('memory:curateCloud', (e) =>
-    isTrustedRendererSender(e)
-      ? client.curateMemory()
-      : {
-          status: 'unauthorized' as const,
-          duplicateInsightsSuperseded: 0,
-          duplicateProceduresSuperseded: 0,
-          danglingProceduresClosed: 0,
-          error: 'untrusted-sender',
-        },
-  );
+  ipcMain.handle('memory:curateCloud', async (e) => {
+    if (!isTrustedRendererSender(e)) {
+      return {
+        status: 'unauthorized' as const,
+        duplicateInsightsSuperseded: 0,
+        duplicateProceduresSuperseded: 0,
+        danglingProceduresClosed: 0,
+        error: 'untrusted-sender',
+      };
+    }
+    const res = await client.curateMemory();
+    if (res.status === 'curated') onMemoryMutated?.();
+    return res;
+  });
   ipcMain.handle('memory:listProcedures', (e, limit?: number) =>
     isTrustedRendererSender(e)
       ? client.listProcedures(limit)
       : { status: 'unauthorized' as const, procedures: [], error: 'untrusted-sender' },
   );
-  ipcMain.handle('memory:deleteProcedure', (e, procedureId: string) =>
-    isTrustedRendererSender(e)
-      ? client.deleteProcedure(procedureId)
-      : { ok: false, error: 'untrusted-sender' },
-  );
+  ipcMain.handle('memory:deleteProcedure', async (e, procedureId: string) => {
+    if (!isTrustedRendererSender(e)) return { ok: false, error: 'untrusted-sender' };
+    const res = await client.deleteProcedure(procedureId);
+    if (res.ok) onMemoryMutated?.();
+    return res;
+  });
 }
 
 /**

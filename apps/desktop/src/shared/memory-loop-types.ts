@@ -104,7 +104,7 @@ export interface CloudGraphHealthSummary {
 }
 
 export interface CloudHealthResult {
-  status: 'ok' | 'disabled' | 'unauthorized' | 'error';
+  status: 'ok' | 'disabled' | 'unauthorized' | 'rate_limited' | 'error';
   health?: CloudGraphHealthSummary;
   error?: string;
 }
@@ -123,6 +123,22 @@ export interface ProcedureListResult {
   status: 'ok' | 'disabled' | 'unauthorized' | 'error';
   procedures: ProcedureNodeView[];
   error?: string;
+}
+
+/** Compact reference to an L5 procedure rendered into an agent turn's briefing. */
+export interface InjectedProcedureRef {
+  id: string;
+  intent: string;
+  tools: string[];
+}
+
+const VALID_PROCEDURE_ID_RE = /^proc--[A-Za-z0-9._-]{1,122}$/;
+
+/** Strict allowlist validation for backend L5 procedure IDs (blocks traversal, whitespace, query chars). */
+export function isValidProcedureId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed === raw && VALID_PROCEDURE_ID_RE.test(trimmed) && !trimmed.includes('..');
 }
 
 /** Unified L5 recall payload across all three memory layers. */

@@ -19,7 +19,7 @@
  */
 import type { GraphNode, GraphLink, GraphSearchHit } from '../../shared/graph-types';
 import type { AgentStep } from '../../shared/agent-turn-events';
-import type { SessionOutcome } from '../../shared/memory-loop-types';
+import type { InjectedProcedureRef, SessionOutcome } from '../../shared/memory-loop-types';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 
 /** Minimal GraphClient surface this module needs (structurally matches GraphClient). */
@@ -56,6 +56,10 @@ export interface AgentSessionInput {
   briefingHadExternalContext?: boolean;
   /** IDs of current L5 procedures actually rendered into this turn's briefing (used for closed-loop run outcome feedback). */
   usedProcedureIds?: string[];
+  /** Rich metadata for rendered L5 procedures so feedback requires actual turn relevance/tool overlap. */
+  usedProcedures?: InjectedProcedureRef[];
+  /** True when a failure was caused by transient infrastructure/network/abort errors (must not penalize procedures). */
+  skipProcedureFeedback?: boolean;
 }
 
 const MAX_TITLE = 80;

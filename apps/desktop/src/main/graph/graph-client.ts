@@ -43,6 +43,7 @@ import type {
 } from '../../shared/graph-types';
 import { buildUniverseSeed, parseNodeDetail, type UniverseNodeDetail } from '../../shared/universe-adapter';
 import {
+  isValidProcedureId,
   parseCloudCurateResult,
   parseCloudGraphHealth,
   parseProcedureListPayload,
@@ -457,14 +458,15 @@ export class GraphClient {
   /**
    * POST /api/aibase/procedures/procedure/:id/run — close the L5 procedural feedback loop
    * by reporting whether an injected procedure succeeded or failed on a substantive turn.
-   * Strict `proc--` prefix validation before any network call; fail-closed & best-effort.
+   * Strict allowlist validation before any network call; fail-closed & best-effort
+   * (intentionally not offline-queued so stale feedback is not replayed days later).
    */
   async recordProcedureRun(
     procedureId: string,
     outcome: 'success' | 'failure',
   ): Promise<{ ok: boolean; error?: string }> {
     const id = typeof procedureId === 'string' ? procedureId.trim() : '';
-    if (!id.startsWith('proc--') || id.length > 128 || /[\s/\\?#]/.test(id)) {
+    if (!isValidProcedureId(id)) {
       return { ok: false, error: 'Invalid procedure id' };
     }
     if (outcome !== 'success' && outcome !== 'failure') {
@@ -526,7 +528,7 @@ export class GraphClient {
   /** DELETE /api/aibase/procedures/procedure/:id — owner-scoped delete of one L5 procedure. */
   async deleteProcedure(procedureId: string): Promise<{ ok: boolean; error?: string }> {
     const id = typeof procedureId === 'string' ? procedureId.trim() : '';
-    if (!id.startsWith('proc--') || id.length > 128 || /[\s/\\?#]/.test(id)) {
+    if (!isValidProcedureId(id)) {
       return { ok: false, error: 'Invalid procedure id' };
     }
 
@@ -566,6 +568,7 @@ export class GraphClient {
         signal: AbortSignal.timeout(8_000),
       });
       if (res.status === 401) return { status: 'unauthorized' };
+      if (res.status === 429) return { status: 'rate_limited', error: 'Quá nhiều yêu cầu kiểm tra liên tiếp.' };
       if (!res.ok) {
         this.logFailure('memory.health', res.status);
         return { status: 'error', error: await this.readBackendError(res) };
@@ -1142,7 +1145,7 @@ export class GraphClient {
     try {
       const data = await res.json();
       const error = ownValue(data, 'error');
-      if (typeof error === 'string' && error.length > 0) return error;
+      if (typeof error === 'string' && error.length > 0) return error.slice(0, 200);
     } catch {
       // ignore parse errors — fall through to a status-based message
     }

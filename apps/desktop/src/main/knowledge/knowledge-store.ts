@@ -1149,6 +1149,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       this.semanticIndex.deleteRecord(oldId);
       this.db.run(`DELETE FROM knowledge_usage WHERE record_id = ?`, oldId);
       this.db.run(`DELETE FROM knowledge_review_extensions WHERE record_id = ?`, oldId);
+      this.db.run(`DELETE FROM knowledge_fts WHERE record_id = ?`, oldId);
       this.insertEvent('superseded', {
         actor: reviewer,
         recordId: oldId,
@@ -1187,6 +1188,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       this.semanticIndex.deleteRecord(id);
       this.db.run(`DELETE FROM knowledge_usage WHERE record_id = ?`, id);
       this.db.run(`DELETE FROM knowledge_review_extensions WHERE record_id = ?`, id);
+      this.db.run(`DELETE FROM knowledge_fts WHERE record_id = ?`, id);
       this.insertEvent('retracted', {
         actor: cleanActor,
         recordId: id,
@@ -1276,31 +1278,11 @@ export class KnowledgeStore implements SessionCandidateHook {
   /**
    * Auto-retract stale unreviewed `inference` candidates older than `maxAgeDays` (default 30d)
    * with full audit events. Preserves user/artifact/test candidates and bails out safely
-   * if any candidate timestamp lies in the future (protects against skewed system clocks).
+   * on backward or forward system clock skew (delegates to `findStaleInferenceCandidateIds`).
    */
   pruneStaleCandidates(maxAgeDays = 30, actor = 'system'): { pruned: number; ids: string[] } {
     const days = Math.max(1, Math.min(365, Math.trunc(maxAgeDays)));
-    const nowMs = this.nowFn().getTime();
-    const cutoffMs = nowMs - days * DAY_MS;
-    const candidates = this.db.all<KnowledgeRow>(
-      `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at ASC`,
-    );
-    // Clock-skew safety: if any record appears >5 minutes in the future, skip auto-pruning.
-    const futureSkewThreshold = nowMs + 5 * 60 * 1000;
-    if (candidates.some((row) => {
-      const ms = Date.parse(row.created_at);
-      return Number.isFinite(ms) && ms > futureSkewThreshold;
-    })) {
-      return { pruned: 0, ids: [] };
-    }
-
-    const staleIds = candidates
-      .filter((row) => {
-        if (row.source_type !== 'inference') return false;
-        const createdMs = Date.parse(row.created_at);
-        return Number.isFinite(createdMs) && createdMs <= cutoffMs;
-      })
-      .map((row) => row.id);
+    const staleIds = this.findStaleInferenceCandidateIds(days);
 
     const prunedIds: string[] = [];
     if (staleIds.length === 0) return { pruned: 0, ids: [] };
@@ -1857,7 +1839,11 @@ export class KnowledgeStore implements SessionCandidateHook {
   }
 
   /**
-   * Find stale unreviewed `inference` candidate IDs older than `maxAgeDays` (clock-skew safe).
+   * Find stale unreviewed `inference` candidate IDs older than `maxAgeDays`.
+   * Bidirectional clock-skew safety:
+   *  - Backward skew: bails out if any candidate timestamp lies >5 minutes in the future.
+   *  - Forward skew: bails out if the system clock jumped >180 days past the newest record in the
+   *    entire store (prevents a mis-set clock like 2028 from wiping every candidate in one click).
    */
   private findStaleInferenceCandidateIds(maxAgeDays = 30): string[] {
     const days = Math.max(1, Math.min(365, Math.trunc(maxAgeDays)));
@@ -1866,6 +1852,9 @@ export class KnowledgeStore implements SessionCandidateHook {
     const candidates = this.db.all<KnowledgeRow>(
       `SELECT * FROM knowledge_records WHERE state = 'candidate' ORDER BY created_at ASC`,
     );
+    if (candidates.length === 0) return [];
+
+    // Backward clock-skew guard.
     const futureSkewThreshold = nowMs + 5 * 60 * 1000;
     if (
       candidates.some((row) => {
@@ -1875,6 +1864,17 @@ export class KnowledgeStore implements SessionCandidateHook {
     ) {
       return [];
     }
+
+    // Forward clock-skew guard: if the newest record in the store is >180 days behind `nowMs`,
+    // treat the clock as potentially jumped forward and skip mass auto-pruning.
+    const latestRow = this.db.get<{ latest: string | null }>(
+      `SELECT MAX(created_at) AS latest FROM knowledge_records`,
+    );
+    const latestMs = latestRow?.latest ? Date.parse(latestRow.latest) : Number.NaN;
+    if (Number.isFinite(latestMs) && nowMs - latestMs > 180 * DAY_MS) {
+      return [];
+    }
+
     return candidates
       .filter((row) => {
         if (row.source_type !== 'inference') return false;
@@ -1941,7 +1941,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       const toks = nfcTokens(row.title);
       return {
         row,
-        partition: `${row.workspace_id ?? ''}\u0000${row.scope}\u0000${row.kind}`,
+        partition: `${row.workspace_id ?? ''}\u0000${row.scope}\u0000${row.agent ?? ''}\u0000${row.kind}`,
         polarity: polaritySig(row.title),
         bigrams: bigrams(toks),
         tokenCount: toks.length,
@@ -2052,14 +2052,25 @@ export class KnowledgeStore implements SessionCandidateHook {
 
     let orphanAuxCleaned = 0;
     this.db.transaction(() => {
-      const deadEmbeddingRows = this.db.all<{ record_id: string }>(
-        `SELECT DISTINCT record_id FROM knowledge_embeddings
-         WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
-      );
-      for (const row of deadEmbeddingRows) {
-        this.semanticIndex.deleteRecord(row.record_id);
+      try {
+        const deadEmbCountRow = this.db.get<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM knowledge_embeddings
+           WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
+        );
+        const deadEmbCount = Number(deadEmbCountRow?.cnt ?? 0);
+        if (deadEmbCount > 0) {
+          const deadEmbeddingRows = this.db.all<{ record_id: string }>(
+            `SELECT DISTINCT record_id FROM knowledge_embeddings
+             WHERE record_id NOT IN (SELECT id FROM knowledge_records WHERE state IN ('candidate', 'active'))`,
+          );
+          for (const row of deadEmbeddingRows) {
+            this.semanticIndex.deleteRecord(row.record_id);
+          }
+          orphanAuxCleaned += deadEmbCount;
+        }
+      } catch {
+        // Optional auxiliary table absent — ignore safely (consistent with countOrphanAuxRows).
       }
-      orphanAuxCleaned += deadEmbeddingRows.length;
 
       const auxTables = ['knowledge_usage', 'knowledge_review_extensions', 'knowledge_fts'];
       for (const tbl of auxTables) {

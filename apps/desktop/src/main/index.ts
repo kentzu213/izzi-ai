@@ -661,7 +661,8 @@ function setupIPC() {
 
   // ── Graph & Memory (shared backend /api/aibase/*; token stays in main) ──
   const graphClient = new GraphClient(authManager, dbManager);
-  registerGraphIpc(graphClient);
+  let recallProviderRef: AgentRecallContextProvider | null = null;
+  registerGraphIpc(graphClient, () => recallProviderRef?.invalidate());
 
   // ── Scheduled Sessions (spec: scheduled-sessions) ──
   // The app owns the schedule definition + run history; the OS scheduler owns the trigger and
@@ -709,6 +710,7 @@ function setupIPC() {
       neuralEmbedder: neuralEmbeddingClient,
     },
   );
+  recallProviderRef = recallProvider;
   const memoryToolDeps: MemoryToolDeps = {
     knowledgeStore,
     episodicStore,

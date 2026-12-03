@@ -15,7 +15,11 @@
 
 import { randomBytes } from 'node:crypto';
 import type { KnowledgeRecord } from '../../shared/knowledge-types';
-import type { UnifiedRecallResult } from '../../shared/memory-loop-types';
+import {
+  isValidProcedureId,
+  type InjectedProcedureRef,
+  type UnifiedRecallResult,
+} from '../../shared/memory-loop-types';
 import { containsSensitiveMaterial, redactSensitiveText } from '../../shared/secret-pii-gate';
 
 export interface LocalKnowledgeRecallReader {
@@ -108,6 +112,8 @@ export interface HybridBriefingResult {
   briefing: string;
   /** IDs of current L5 procedures whose summary actually rendered inside `maxChars`. */
   injectedProcedureIds: string[];
+  /** Rich references (id, intent, tools) for rendered L5 procedures used for relevance-checked feedback. */
+  injectedProcedures: InjectedProcedureRef[];
 }
 
 export function assembleHybridAgentBriefing(input: {
@@ -165,7 +171,7 @@ export function assembleHybridAgentBriefingWithMeta(input: {
     graphHints.length === 0 &&
     pinnedMemories.length === 0
   ) {
-    return { briefing: '', injectedProcedureIds: [] };
+    return { briefing: '', injectedProcedureIds: [], injectedProcedures: [] };
   }
 
   const nonce = input.nonce || randomBytes(6).toString('hex');
@@ -235,15 +241,26 @@ export function assembleHybridAgentBriefingWithMeta(input: {
       .map((s) => sanitizeRecalledLine(s, 70))
       .filter(Boolean)
       .join(' -> ');
-    return intent ? [{ id: proc.id, line: `- ${intent}${steps ? `: ${steps}` : ''}` }] : [];
+    return intent
+      ? [
+          {
+            id: proc.id,
+            intent,
+            tools: Array.isArray(proc.tools) ? proc.tools.slice(0, 8) : [],
+            line: `- ${intent}${steps ? `: ${steps}` : ''}`,
+          },
+        ]
+      : [];
   });
   const acceptedProcIndices = pushSection(
     '### Quy trình đã học (L5)',
     procedureEntries.map((entry) => entry.line),
   );
-  const injectedProcedureIds = acceptedProcIndices
-    .map((idx) => procedureEntries[idx]?.id)
-    .filter((id): id is string => typeof id === 'string' && id.startsWith('proc--'));
+  const injectedProcedures: InjectedProcedureRef[] = acceptedProcIndices
+    .map((idx) => procedureEntries[idx])
+    .filter((entry): entry is (typeof procedureEntries)[number] => Boolean(entry && isValidProcedureId(entry.id)))
+    .map((entry) => ({ id: entry.id, intent: entry.intent, tools: entry.tools }));
+  const injectedProcedureIds = injectedProcedures.map((entry) => entry.id);
 
   pushSection(
     '### Phiên gần đây',
@@ -279,9 +296,9 @@ export function assembleHybridAgentBriefingWithMeta(input: {
     }),
   );
 
-  if (seen.size === 0) return { briefing: '', injectedProcedureIds: [] };
+  if (seen.size === 0) return { briefing: '', injectedProcedureIds: [], injectedProcedures: [] };
   lines.push(endFence);
-  return { briefing: lines.join('\n').trim(), injectedProcedureIds };
+  return { briefing: lines.join('\n').trim(), injectedProcedureIds, injectedProcedures };
 }
 
 /**

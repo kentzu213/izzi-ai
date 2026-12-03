@@ -60,6 +60,7 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     while (closers.length > 0) {
       closers.pop()!();
@@ -257,11 +258,15 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
 
     let token: string | null = null;
     const auth = { getAccessToken: vi.fn(async () => token) } as unknown as AuthManager;
-    const db = { logDiagnostic: vi.fn() } as unknown as DatabaseManager;
+    const db = { appendDiagnosticEvent: vi.fn() } as unknown as DatabaseManager;
     const client = new GraphClient(auth, db);
 
     // Invalid procedure IDs fail BEFORE reading token or calling fetch.
     expect(await client.recordProcedureRun('../admin', 'success')).toEqual({
+      ok: false,
+      error: 'Invalid procedure id',
+    });
+    expect(await client.recordProcedureRun('proc--a..b', 'success')).toEqual({
       ok: false,
       error: 'Invalid procedure id',
     });
@@ -277,19 +282,84 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect((await client.listProcedures()).status).toBe('unauthorized');
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Valid token + 429 on /curate -> rate_limited cleanly.
+    // Valid token + 429 on /curate & /health -> rate_limited cleanly.
     token = 'jwt-valid';
     fetchSpy.mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({ error: 'Too many' }) });
-    const rl = await client.curateMemory();
-    expect(rl.status).toBe('rate_limited');
+    expect((await client.curateMemory()).status).toBe('rate_limited');
+    fetchSpy.mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({ error: 'Too many' }) });
+    expect((await client.getMemoryHealth()).status).toBe('rate_limited');
 
-    // Pure parsers ignore prototype properties & clamp numbers.
+    // Pure parsers ignore inherited prototype keys (Object.create) & clamp numbers.
+    const inheritedHealth = Object.create({ healthScore: 99, counts: { duplicateCount: 0 } });
+    expect(parseCloudGraphHealth(inheritedHealth)).toBeNull();
     const polluted = JSON.parse('{"__proto__":{"healthScore":99},"status":"ok","procedures":[{"id":"proc--1","intent":"Test","steps":[{"description":"Step A"}],"stats":{"runCount":5,"successCount":4}}]}');
-    expect(parseCloudGraphHealth(polluted)).toBeNull();
     const parsedList = parseProcedureListPayload(polluted);
     expect(parsedList.status).toBe('ok');
     expect(parsedList.procedures[0].stats).toEqual({ runCount: 5, successCount: 4 });
     expect(parseCloudCurateResult({ status: 'disabled' }).status).toBe('disabled');
+  });
+
+  it('L5-5 (Round 2): blocks passive-injection inflation, excludes transient infra failures, and invalidates recall cache on Cloud delete/curate', async () => {
+    const recordRun = vi.fn().mockResolvedValue({ ok: true });
+    const transport: MemoryLoopTransport = {
+      captureMemorySession: vi.fn().mockResolvedValue({ status: 'written', nodeId: 'session--r2' }),
+      recallMemory: vi.fn().mockResolvedValue({ status: 'empty', sessions: [], insights: [], procedures: [] }),
+      recordProcedureRun: recordRun,
+    };
+    const capturer = new DistilledSessionCapturer(transport);
+
+    // 1. Passive injection with zero relevance overlap and zero tool steps MUST NOT credit procedure.
+    await capturer.capture({
+      agentId: 'codex',
+      agentName: 'Codex',
+      request: 'Hãy viết email cảm ơn đối tác sau hội nghị khách hàng cuối năm',
+      reply: 'Quyết định: gửi thư cảm ơn kèm tổng hợp hình ảnh sự kiện trong vòng 24 giờ.',
+      startedAt: '2026-12-03T01:00:00.000Z',
+      finishedAt: '2026-12-03T01:00:05.000Z',
+      usedProcedureIds: ['proc--docker-deploy'],
+      usedProcedures: [
+        { id: 'proc--docker-deploy', intent: 'Triển khai container docker backend production', tools: ['docker', 'vitest'] },
+      ],
+    });
+    expect(recordRun).not.toHaveBeenCalled();
+
+    // 2. Transient infra/network failure (`skipProcedureFeedback: true`) MUST NOT penalize procedure.
+    await capturer.capture({
+      agentId: 'codex',
+      agentName: 'Codex',
+      request: 'Triển khai container docker backend production ngay bây giờ',
+      reply: 'Lượt chạy công cụ thất bại: network timeout',
+      steps: [{ label: 'docker', status: 'error' }],
+      outcome: 'failed',
+      skipProcedureFeedback: true,
+      startedAt: '2026-12-03T01:05:00.000Z',
+      finishedAt: '2026-12-03T01:05:05.000Z',
+      usedProcedureIds: ['proc--docker-deploy'],
+      usedProcedures: [
+        { id: 'proc--docker-deploy', intent: 'Triển khai container docker backend production', tools: ['docker'] },
+      ],
+    });
+    expect(recordRun).not.toHaveBeenCalled();
+
+    // 3. memory:deleteProcedure and memory:curateCloud trigger onMemoryMutated (invalidating recall cache).
+    const onMemoryMutated = vi.fn();
+    const fakeClient = {
+      deleteMemorySession: vi.fn().mockResolvedValue({ ok: true }),
+      getMemoryHealth: vi.fn().mockResolvedValue({ status: 'ok' }),
+      curateMemory: vi.fn().mockResolvedValue({
+        status: 'curated',
+        duplicateInsightsSuperseded: 1,
+        duplicateProceduresSuperseded: 0,
+        danglingProceduresClosed: 0,
+      }),
+      listProcedures: vi.fn().mockResolvedValue({ status: 'ok', procedures: [] }),
+      deleteProcedure: vi.fn().mockResolvedValue({ ok: true }),
+    } as unknown as GraphClient;
+    registerGraphIpc(fakeClient, onMemoryMutated);
+    const trustedEvt = makeEvent('http://localhost:5173/index.html');
+    await ipcHandlers.get('memory:deleteProcedure')!(trustedEvt, 'proc--docker-deploy');
+    await ipcHandlers.get('memory:curateCloud')!(trustedEvt);
+    expect(onMemoryMutated).toHaveBeenCalledTimes(2);
   });
 
   it('L6-1: KnowledgeStore local self-curator prunes stale inference candidates, deduplicates strict duplicates (sparing active/human/semantic traps), cleans orphan aux rows, and is idempotent', () => {
@@ -502,5 +572,61 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     expect(await ipcHandlers.get('memory:curateCloud')!(trustedEvt)).toMatchObject({ status: 'clean' });
     expect(await ipcHandlers.get('memory:listProcedures')!(trustedEvt)).toMatchObject({ status: 'ok' });
     expect(await ipcHandlers.get('memory:deleteProcedure')!(trustedEvt, 'proc--1')).toEqual({ ok: true });
+  });
+
+  it('L6-3 (Round 2): isolates role-scope candidates across agents, blocks forward clock-skew mass prune, cleans FTS on retract, and fires onMutated when curator mutates', async () => {
+    const nowRef = { current: new Date('2026-12-03T00:00:00.000Z') };
+    const { store } = openTempStore(nowRef);
+
+    // 1. Cross-agent role-scope candidates with identical titles MUST NOT dedupe each other.
+    const roleA = store.capture({
+      scope: 'role',
+      agent: 'builder',
+      kind: 'lesson',
+      title: 'Luôn chạy kiểm thử hồi quy trước khi hợp nhất nhánh mới',
+      summary: 'Bài học dành riêng cho builder.',
+      topicKey: 'role:builder-test',
+      source: { type: 'inference', uri: 'izzi://session/r-a' },
+      author: 'builder',
+      evidence: 'derived',
+      confidence: 0.7,
+    });
+    const roleB = store.capture({
+      scope: 'role',
+      agent: 'reviewer',
+      kind: 'lesson',
+      title: 'Luôn chạy kiểm thử hồi quy trước khi hợp nhất nhánh mới',
+      summary: 'Bài học dành riêng cho reviewer.',
+      topicKey: 'role:reviewer-test',
+      source: { type: 'inference', uri: 'izzi://session/r-b' },
+      author: 'reviewer',
+      evidence: 'derived',
+      confidence: 0.6,
+    });
+    expect(store.getLocalGraphHealth(30).duplicateCandidates).toBe(0);
+
+    // 2. Ordinary user retract immediately removes FTS row -> zero orphanAuxRows inflation!
+    store.retract(roleB.id, 'user', 'Not needed');
+    expect(store.getLocalGraphHealth(30).orphanAuxRows).toBe(0);
+
+    // 3. Forward clock-skew guard: jumping clock to 2028 (>180d past newest record) refuses mass wipe!
+    nowRef.current = new Date('2028-06-01T00:00:00.000Z');
+    const skewCurate = store.runLocalCurator({ maxAgeDays: 30 });
+    expect(skewCurate.stalePruned).toBe(0);
+    const afterSkew = new Map(store.list({ includeInactive: true }).map((r) => [r.id, r]));
+    expect(afterSkew.get(roleA.id)?.state).toBe('candidate');
+
+    // 4. Advance normally by 45 days (<180d) and confirm IPC knowledge:runLocalCurator triggers onMutated.
+    nowRef.current = new Date('2027-01-17T00:00:00.000Z');
+    const onMutated = vi.fn();
+    registerKnowledgeIpc(store, onMutated);
+    const trustedEvt = makeEvent('http://localhost:5173/index.html');
+    const ipcRes = (await ipcHandlers.get('knowledge:runLocalCurator')!(trustedEvt)) as {
+      ok: boolean;
+      stalePruned: number;
+    };
+    expect(ipcRes.ok).toBe(true);
+    expect(ipcRes.stalePruned).toBe(1);
+    expect(onMutated).toHaveBeenCalledTimes(1);
   });
 });

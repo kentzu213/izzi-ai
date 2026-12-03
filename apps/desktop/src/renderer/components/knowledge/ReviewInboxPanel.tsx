@@ -141,20 +141,26 @@ export function ReviewInboxPanel({
   }, [refresh]);
 
   const refreshL56 = useCallback(async () => {
-    try {
-      const [lh, ch, pr] = await Promise.all([
-        knowledgeApi?.localHealth ? knowledgeApi.localHealth() : Promise.resolve(null),
-        memoryApi?.cloudHealth ? memoryApi.cloudHealth() : Promise.resolve(null),
-        memoryApi?.listProcedures ? memoryApi.listProcedures(40) : Promise.resolve(null),
-      ]);
-      if (lh) setLocalHealth(lh);
-      if (ch) setCloudHealth(ch);
-      if (pr) {
-        setProceduresStatus(pr.status);
-        setProcedures(Array.isArray(pr.procedures) ? pr.procedures.filter((p) => p.validTo === null) : []);
-      }
-    } catch {
-      // best-effort L5–L6 UI refresh
+    const [lhRes, chRes, prRes] = await Promise.allSettled([
+      knowledgeApi?.localHealth ? knowledgeApi.localHealth() : Promise.resolve(null),
+      memoryApi?.cloudHealth ? memoryApi.cloudHealth() : Promise.resolve(null),
+      memoryApi?.listProcedures ? memoryApi.listProcedures(40) : Promise.resolve(null),
+    ]);
+    if (lhRes.status === 'fulfilled' && lhRes.value) setLocalHealth(lhRes.value);
+    if (chRes.status === 'fulfilled' && chRes.value) {
+      setCloudHealth(chRes.value);
+    } else if (chRes.status === 'rejected') {
+      setCloudHealth({ status: 'error', error: 'network error' });
+    }
+    if (prRes.status === 'fulfilled' && prRes.value) {
+      setProceduresStatus(prRes.value.status);
+      setProcedures(
+        Array.isArray(prRes.value.procedures)
+          ? prRes.value.procedures.filter((p) => p.validTo === null)
+          : [],
+      );
+    } else if (prRes.status === 'rejected') {
+      setProceduresStatus('error');
     }
   }, [knowledgeApi, memoryApi]);
 
@@ -846,6 +852,8 @@ export function ReviewInboxPanel({
               <p className="ri-card__body">Đăng nhập tài khoản Izzi để xem sức khỏe &amp; tối ưu Cloud MyGraph.</p>
             ) : cloudHealth?.status === 'disabled' ? (
               <p className="ri-card__body">Vòng lặp bộ nhớ Cloud hiện đang tắt trên máy chủ.</p>
+            ) : cloudHealth?.status === 'rate_limited' ? (
+              <p className="ri-card__body">Tạm giới hạn tần suất kiểm tra Cloud (thử lại sau ít phút).</p>
             ) : (
               <p className="ri-card__body">Chưa kết nối được Cloud MyGraph (Local vẫn hoạt động 100% offline).</p>
             )}
@@ -872,6 +880,10 @@ export function ReviewInboxPanel({
             </h3>
             {proceduresStatus === 'unauthorized' ? (
               <div className="ri-empty">Đăng nhập tài khoản Izzi để xem các quy trình L5 đã học.</div>
+            ) : proceduresStatus === 'disabled' ? (
+              <div className="ri-empty">Bộ nhớ quy trình L5 hiện đang tắt trên máy chủ.</div>
+            ) : proceduresStatus === 'error' ? (
+              <div className="ri-empty">Không tải được danh sách quy trình L5 từ Cloud (bấm Làm mới để thử lại).</div>
             ) : procedures.length === 0 ? (
               <div className="ri-empty">
                 Chưa có quy trình L5 nào. Khi Agent hoàn thành lặp lại cùng một quy trình (&gt;= 2 phiên thành công), hệ thống sẽ tự đúc kết và cập nhật độ tin cậy sau mỗi lượt chạy.
