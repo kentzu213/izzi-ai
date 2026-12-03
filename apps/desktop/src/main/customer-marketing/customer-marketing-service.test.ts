@@ -1172,6 +1172,225 @@ describe('Customer Marketing PageSpeed authority', () => {
   });
 });
 
+describe('Customer Marketing server-side Deep Review', () => {
+  const question = 'Có nên tăng giá gói Pro thêm 20%?';
+  const deepReviewCapability = () => remoteCapability({
+    id: 'deep-review',
+    name: 'Deep Review',
+    category: 'research',
+    role: 'Socrates',
+    permission: 'execute',
+    stability: 'preview',
+    creditEstimate: { minimum: 0, maximum: 0, unit: 'credits_per_run' },
+  });
+  type DeepReviewCall = NonNullable<CustomerMarketingWorkspaceGateway['deepReview']>;
+
+  function deepReviewGateway(options: {
+    role?: CustomerRole;
+    capabilities?: CustomerCapability[];
+    catalogStatus?: 'synced' | 'unavailable';
+    deepReview?: DeepReviewCall | null;
+  } = {}) {
+    const remote = marketingResourceGateway(options.role ?? 'owner');
+    const deepReview = options.deepReview === null
+      ? undefined
+      : options.deepReview ?? vi.fn<DeepReviewCall>(async () => ({
+        ok: true,
+        answer: 'PHÁN QUYẾT: CẦN THÊM THÔNG TIN.',
+        creditsCharged: 4,
+        creditsInternal: false,
+      }));
+    const getCapabilities = vi.fn(async () => options.catalogStatus === 'unavailable'
+      ? { status: 'unavailable' as const, revision: null, capabilities: [] }
+      : {
+        status: 'synced' as const,
+        revision: 4,
+        capabilities: options.capabilities ?? [remoteCapability(), deepReviewCapability()],
+      });
+    const gateway: CustomerMarketingWorkspaceGateway = {
+      ...remote.gateway,
+      getCapabilities,
+      ...(deepReview ? { deepReview } : {}),
+    };
+    return { gateway, workspace: remote.workspace, deepReview, getCapabilities };
+  }
+
+  it('returns the server answer and the credits charged for an allowlisted workspace', async () => {
+    const remote = deepReviewGateway();
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await expect(context.service.deepReview({ question })).resolves.toEqual({
+      ok: true,
+      answer: 'PHÁN QUYẾT: CẦN THÊM THÔNG TIN.',
+      creditsCharged: 4,
+      creditsInternal: false,
+    });
+  });
+
+  it('sends only the workspace id, a fresh request id and the question', async () => {
+    const remote = deepReviewGateway();
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await context.service.deepReview({ question });
+    await context.service.deepReview({ question });
+
+    expect(remote.deepReview).toHaveBeenCalledTimes(2);
+    const calls = vi.mocked(remote.deepReview!).mock.calls.map(([call]) => call);
+    for (const call of calls) {
+      expect(Object.keys(call).sort()).toEqual(['question', 'requestId', 'workspaceId']);
+      expect(call.workspaceId).toBe(remote.workspace.id);
+      expect(call.question).toBe(question);
+      expect(call.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    }
+    expect(calls[0].requestId).not.toBe(calls[1].requestId);
+  });
+
+  it('stays local without a connected workspace and sends nothing', async () => {
+    const context = setup();
+
+    await expect(context.service.deepReview({ question })).resolves.toMatchObject({
+      ok: false,
+      reason: 'local',
+    });
+  });
+
+  it('denies a role that cannot run workflows before calling the server', async () => {
+    const remote = deepReviewGateway({ role: 'viewer' });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await expect(context.service.deepReview({ question })).resolves.toMatchObject({
+      ok: false,
+      reason: 'forbidden',
+    });
+    expect(remote.deepReview).not.toHaveBeenCalled();
+  });
+
+  it('hides the capability when the workspace catalog does not list deep-review', async () => {
+    const remote = deepReviewGateway({ capabilities: [remoteCapability()] });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await expect(context.service.deepReview({ question })).resolves.toMatchObject({
+      ok: false,
+      reason: 'not_found',
+    });
+    expect(remote.deepReview).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the catalog cannot be confirmed', async () => {
+    const remote = deepReviewGateway({ catalogStatus: 'unavailable' });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await expect(context.service.deepReview({ question })).resolves.toMatchObject({
+      ok: false,
+      reason: 'unavailable',
+    });
+    expect(remote.deepReview).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the bridge has no deep-review call', async () => {
+    const remote = deepReviewGateway({ deepReview: null });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    await expect(context.service.deepReview({ question })).resolves.toMatchObject({
+      ok: false,
+      reason: 'unavailable',
+    });
+  });
+
+  it('answers a second question sent while the first is pending with busy, not a second charge', async () => {
+    let finish!: (value: Awaited<ReturnType<DeepReviewCall>>) => void;
+    const deepReview = vi.fn<DeepReviewCall>(async () => ({
+      ok: true,
+      answer: 'B',
+      creditsCharged: 1,
+      creditsInternal: false,
+    }));
+    deepReview.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = resolve;
+    }));
+    const remote = deepReviewGateway({ deepReview });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    const first = context.service.deepReview({ question });
+    await vi.waitFor(() => expect(deepReview).toHaveBeenCalledTimes(1));
+    await expect(context.service.deepReview({ question: 'Câu khác' })).resolves.toMatchObject({
+      ok: false,
+      reason: 'busy',
+    });
+    finish({ ok: true, answer: 'A', creditsCharged: 1, creditsInternal: false });
+    await expect(first).resolves.toMatchObject({ ok: true, answer: 'A' });
+
+    await expect(context.service.deepReview({ question: 'Câu khác' })).resolves.toMatchObject({ ok: true });
+    expect(deepReview).toHaveBeenCalledTimes(2);
+  });
+
+  it('explains the credits needed when the workspace cannot pay', async () => {
+    const remote = deepReviewGateway({
+      deepReview: vi.fn<DeepReviewCall>(async () => ({
+        ok: false,
+        reason: 'insufficient_credits',
+        requiredCredits: 12,
+        availableCredits: 3,
+      })),
+    });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    const result = await context.service.deepReview({ question });
+
+    expect(result).toMatchObject({ ok: false, reason: 'insufficient_credits', requiredCredits: 12, availableCredits: 3 });
+    expect(result.ok ? '' : result.error).toContain('12');
+    expect(result.ok ? '' : result.error).toContain('3');
+  });
+
+  it('never tells the user a billing failure was free, because the charge may already be posted', async () => {
+    const remote = deepReviewGateway({
+      deepReview: vi.fn<DeepReviewCall>(async () => ({ ok: false, reason: 'billing_unavailable' })),
+    });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    const result = await context.service.deepReview({ question });
+
+    expect(result).toMatchObject({ ok: false, reason: 'billing_unavailable' });
+    expect(result.ok ? '' : result.error).not.toContain('không bị tính credit');
+  });
+
+  it.each([
+    ['an unknown outcome from the bridge', () => vi.fn<DeepReviewCall>(async () => ({ ok: false, reason: 'unavailable', outcomeUnknown: true }))],
+    ['a thrown bridge error', () => vi.fn<DeepReviewCall>(async () => { throw new Error('boom'); })],
+  ])('warns that %s may already have been charged and never resends', async (_case, makeDeepReview) => {
+    const deepReview = makeDeepReview();
+    const remote = deepReviewGateway({ deepReview });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    const result = await context.service.deepReview({ question });
+
+    expect(result).toMatchObject({ ok: false, reason: 'unavailable', outcomeUnknown: true });
+    expect(result.ok ? '' : result.error).toContain('credit');
+    expect(deepReview).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'forbidden',
+    'not_found',
+    'duplicate_request',
+    'rate_limited',
+    'answer_withheld',
+    'agent_unavailable',
+    'billing_unavailable',
+    'auth_required',
+    'bad_request',
+  ] as const)('gives a Vietnamese message for %s', async (reason) => {
+    const remote = deepReviewGateway({ deepReview: vi.fn<DeepReviewCall>(async () => ({ ok: false, reason })) });
+    const context = setup({ workspaceGateway: remote.gateway });
+
+    const result = await context.service.deepReview({ question });
+
+    expect(result).toMatchObject({ ok: false, reason });
+    expect(result.ok ? '' : result.error).toMatch(/\S/);
+    expect(result.ok ? '' : result.error).not.toContain(reason);
+  });
+});
+
 function mediaRuntimeFixture(): CustomerVideoStudioRuntime {
   const toolchain: CustomerMediaToolchain = {
     hyperframes: { status: 'ready', version: '0.7.57', detail: 'Pinned.' },

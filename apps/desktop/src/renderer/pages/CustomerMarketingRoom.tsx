@@ -54,9 +54,11 @@ import { CustomerMarketingChannels } from './CustomerMarketingChannels';
 import { CustomerCareWorkspace } from './CustomerCareWorkspace';
 import { CustomerCrmPanel } from './CustomerCrmPanel';
 import { CustomerMarketingCapabilityWorkbench, type CapabilityWorkbenchOpenView } from './CustomerMarketingCapabilityWorkbenches';
+import { DeepReviewPanel, resolveDeepReviewGate } from './CustomerMarketingDeepReview';
 
 const CustomerAdsHubPanel = lazy(() => import('./CustomerAdsHubPanel'));
 import {
+  customerCapabilityCardStatus,
   customerPlanMeetsMinimum,
   resolveCustomerCapabilitySurface,
   type CustomerCapabilityAction,
@@ -2383,7 +2385,13 @@ function VideoStudioView({
     </div>
   );
 }
-function TeamView({ capabilities }: { capabilities: CustomerCapability[] }) {
+function TeamView({
+  capabilities,
+  workspace,
+}: {
+  capabilities: CustomerCapability[];
+  workspace: { plan: string; role: CustomerRole };
+}) {
   const team = useMemo(() => {
     const byRole = new Map<string, CustomerCapability[]>();
     capabilities.forEach((capability) => {
@@ -2401,7 +2409,7 @@ function TeamView({ capabilities }: { capabilities: CustomerCapability[] }) {
         {team.map(({ role, items }) => {
           const primary = items[0];
           const Icon = CATEGORY_ICONS[primary.category];
-          return <section className="cmr-panel cmr-team-card" key={role}><div className="cmr-team-card__icon"><Icon className="cmr-icon" /></div><div className="cmr-team-card__copy"><span className="cmr-eyebrow">{CATEGORY_LABELS[primary.category]}</span><h3>{role}</h3><p>{primary.description}</p><div className="cmr-team-card__meta"><span>{items.length} capability</span><span>{primary.automationModes.includes('semi_autonomous') ? 'Bán tự động' : 'AI hỗ trợ'}</span></div></div><StatusPill value={primary.status} /></section>;
+          return <section className="cmr-panel cmr-team-card" key={role}><div className="cmr-team-card__icon"><Icon className="cmr-icon" /></div><div className="cmr-team-card__copy"><span className="cmr-eyebrow">{CATEGORY_LABELS[primary.category]}</span><h3>{role}</h3><p>{primary.description}</p><div className="cmr-team-card__meta"><span>{items.length} capability</span><span>{primary.automationModes.includes('semi_autonomous') ? 'Bán tự động' : 'AI hỗ trợ'}</span></div></div><StatusPill value={customerCapabilityCardStatus(primary, workspace)} /></section>;
         })}
       </div>
     </div>
@@ -3590,6 +3598,7 @@ function CustomerRoom({
 
   if (v2) {
     const analyticsGate = resolveAnalyticsTabGate(snapshot.capabilities, snapshot.workspace);
+    const deepReviewGate = resolveDeepReviewGate(snapshot.capabilities, snapshot.workspace);
     const toConversation = () => setV2Tab('conversation');
     const openFromWorkbench = (view: CapabilityWorkbenchOpenView) => {
       const next = resolveAgentMarketingOpenTab(view);
@@ -3611,13 +3620,16 @@ function CustomerRoom({
             tab={v2Tab}
             onTabChange={setV2Tab}
             conversation={(
-              <DirectorView
-                snapshot={snapshot}
-                onDirector={director}
-                busy={busy}
-                directorChannels={directorChannels}
-                onDirectorChannelsChange={setDirectorChannels}
-              />
+              <>
+                <DirectorView
+                  snapshot={snapshot}
+                  onDirector={director}
+                  busy={busy}
+                  directorChannels={directorChannels}
+                  onDirectorChannelsChange={setDirectorChannels}
+                />
+                {deepReviewGate.ready && <DeepReviewPanel scopeKey={snapshot.workspace.id} />}
+              </>
             )}
             care={<CustomerCareWorkspace scopeKey={snapshot.workspace.id} onOpenCrm={() => setV2Tab('crm')} />}
             crm={<CustomerCrmPanel />}
@@ -3718,7 +3730,7 @@ function CustomerRoom({
           {activeView === 'goals' && <GoalsView snapshot={snapshot} onOpenDirector={() => selectView('director')} />}
           {activeView === 'approvals' && <ApprovalsView snapshot={snapshot} onReview={review} onRunJob={runJob} onCancelJob={cancelJob} onApproveDraft={approveDraft} onOpenChannels={() => selectView('channels')} busy={busy} />}
           {activeView === 'video' && <VideoStudioView snapshot={snapshot} onRepairVoiceStudio={repairVoiceStudio} onImport={onSelectMedia} onPreview={previewMedia} onVoicePreview={previewVoice} onVideoPreview={previewVideo} onOpenVideoPreview={openVideo} onReview={review} busy={busy} />}
-          {activeView === 'team' && <TeamView capabilities={snapshot.capabilities} />}
+          {activeView === 'team' && <TeamView capabilities={snapshot.capabilities} workspace={snapshot.workspace} />}
           {activeView === 'apps' && (
             activeCapability ? (
               <CustomerMarketingCapabilityWorkbench

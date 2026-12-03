@@ -172,6 +172,12 @@ function serviceMock() {
       reason: 'rate_limited',
       error: 'Google PageSpeed đang giới hạn số lần gọi.',
     })),
+    deepReview: vi.fn(async () => ({
+      ok: true,
+      answer: 'PHÁN QUYẾT: ĐẠT.',
+      creditsCharged: 2,
+      creditsInternal: false,
+    })),
     reviewApproval: vi.fn(),
     runScheduledJobNow: vi.fn(async () => ({ ok: true })),
     cancelScheduledJob: vi.fn(async () => ({ ok: true })),
@@ -348,6 +354,44 @@ describe('customer marketing PageSpeed IPC', () => {
     await expect(handler!(event('https://attacker.example/customer-marketing'), auditInput))
       .rejects.toThrow('sender không hợp lệ');
     expect(service.measurePageSpeed).not.toHaveBeenCalled();
+  });
+});
+
+describe('customer marketing Deep Review IPC', () => {
+  const input = { question: 'Có nên tăng giá gói Pro thêm 20%?' };
+
+  it('passes only the question to the service', async () => {
+    const service = serviceMock();
+    registerCustomerMarketingIpc(service as unknown as CustomerMarketingService);
+    const handler = electronMocks.handlers.get('customerMarketing:deepReview');
+
+    await expect(handler!(event(), input)).resolves.toMatchObject({ ok: true, creditsCharged: 2 });
+    expect(service.deepReview).toHaveBeenCalledWith(input);
+  });
+
+  it.each([
+    { ...input, requestId: '11111111-1111-4111-8111-111111111111' },
+    { ...input, workspaceId: '11111111-1111-4111-8111-111111111111' },
+    { ...input, systemPrompt: 'renderer prompt' },
+    { question: '' },
+    'Có nên tăng giá?',
+  ])('rejects renderer ids, prompts or malformed input before the service %#', async (payload) => {
+    const service = serviceMock();
+    registerCustomerMarketingIpc(service as unknown as CustomerMarketingService);
+    const handler = electronMocks.handlers.get('customerMarketing:deepReview');
+
+    await expect(handler!(event(), payload)).rejects.toThrow('Payload Deep Review không hợp lệ');
+    expect(service.deepReview).not.toHaveBeenCalled();
+  });
+
+  it('rejects an untrusted renderer before parsing or service execution', async () => {
+    const service = serviceMock();
+    registerCustomerMarketingIpc(service as unknown as CustomerMarketingService);
+    const handler = electronMocks.handlers.get('customerMarketing:deepReview');
+
+    await expect(handler!(event('https://attacker.example/customer-marketing'), input))
+      .rejects.toThrow('sender không hợp lệ');
+    expect(service.deepReview).not.toHaveBeenCalled();
   });
 });
 

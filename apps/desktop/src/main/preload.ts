@@ -182,6 +182,10 @@ import type {
   CustomerMarketingPageSpeedInput,
   CustomerMarketingPageSpeedResult,
 } from '../shared/customer-marketing-pagespeed';
+import type {
+  CustomerMarketingDeepReviewInput,
+  CustomerMarketingDeepReviewResult,
+} from '../shared/customer-marketing-deep-review';
 
 const electronAPI = {
   window: {
@@ -905,6 +909,10 @@ const electronAPI = {
       input: CustomerMarketingPageSpeedInput,
     ): Promise<CustomerMarketingPageSpeedResult> =>
       ipcRenderer.invoke('customerMarketing:measurePageSpeed', input),
+    deepReview: (
+      input: CustomerMarketingDeepReviewInput,
+    ): Promise<CustomerMarketingDeepReviewResult> =>
+      ipcRenderer.invoke('customerMarketing:deepReview', input),
     getProductMarketingContext: (): Promise<CustomerProductMarketingContextV1 | null> =>
       ipcRenderer.invoke('customerMarketing:getProductMarketingContext'),
     saveProductMarketingContext: (

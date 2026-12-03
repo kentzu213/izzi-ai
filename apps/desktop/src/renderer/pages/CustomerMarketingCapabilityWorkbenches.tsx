@@ -42,6 +42,7 @@ import type {
   CustomerMarketingPageSpeedStrategy,
 } from '../../shared/customer-marketing-pagespeed';
 import type { CustomerCapabilityWorkbenchId } from './customer-capability-actions';
+import { DeepReviewPanel } from './CustomerMarketingDeepReview';
 
 export type CapabilityWorkbenchOpenView =
   | 'assets'
@@ -1814,6 +1815,20 @@ export function CustomerMarketingCapabilityWorkbench({
   }
   if (id === 'analytics-copilot') {
     return <AnalyticsCopilotView onBack={onBack} onDirector={onDirector} />;
+  }
+  if (id === 'deep-review') {
+    return (
+      <div className="cmr-view-stack cmr-workbench">
+        <WorkbenchHeader
+          eyebrow="Deep Review / Chạy trên máy chủ izzi"
+          title="Deep Review"
+          description="Đặt câu hỏi gốc, thử các giả thuyết cạnh tranh và chấm bằng chứng trước khi quyết định."
+          icon={StatusIcon}
+          onBack={onBack}
+        />
+        <DeepReviewPanel scopeKey={snapshot.workspace.id} />
+      </div>
+    );
   }
   if (id === 'brand-guardian') {
     return (

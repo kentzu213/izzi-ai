@@ -150,6 +150,7 @@ describe('Customer Marketing capability workbench helpers', () => {
     ['analytics-copilot', 'Báo cáo workspace đã xác thực'],
     ['brand-guardian', 'Brand Center hiện tại'],
     ['automation-builder', 'Chuẩn bị dry-run cục bộ'],
+    ['deep-review', 'Câu hỏi cần thẩm định'],
   ] as const)('renders %s as a real workbench surface', (id, marker) => {
     const html = renderToStaticMarkup(createElement(
       CustomerMarketingCapabilityWorkbench,

@@ -21,6 +21,12 @@ import type {
   CustomerMarketingPageSpeedInput,
   CustomerMarketingPageSpeedResult,
 } from '../../shared/customer-marketing-pagespeed';
+import type {
+  CustomerMarketingDeepReviewFailure,
+  CustomerMarketingDeepReviewFailureReason,
+  CustomerMarketingDeepReviewInput,
+  CustomerMarketingDeepReviewResult,
+} from '../../shared/customer-marketing-deep-review';
 import { buildCustomerMarketingInvitationLink } from './customer-marketing-invitation-link';
 import {
   CustomerMarketingWorkflowStore,
@@ -482,6 +488,46 @@ function publicMarketingResourceError(status: CustomerMarketingBridgeStatus): st
   if (status === 'conflict') return 'Tài nguyên đã thay đổi; hãy tải lại phiên bản mới nhất.';
   if (status === 'quota_exceeded') return 'Workspace đã đạt giới hạn tài nguyên của gói hiện tại.';
   return 'Không thể xác nhận dữ liệu marketing với IzziAPI.';
+}
+
+const DEEP_REVIEW_CAPABILITY_ID = 'deep-review';
+
+const DEEP_REVIEW_MESSAGES: Record<CustomerMarketingDeepReviewFailureReason, string> = {
+  local: 'Deep Review chỉ chạy khi workspace đã kết nối IzziAPI.',
+  bad_request: 'Câu hỏi không hợp lệ; tối đa 8.000 ký tự.',
+  auth_required: 'Cần đăng nhập lại IzziAPI để dùng Deep Review.',
+  forbidden: 'Vai trò hoặc gói hiện tại không được chạy Deep Review.',
+  not_found: 'Deep Review chưa được mở cho workspace này.',
+  insufficient_credits: 'Không đủ credit để chạy Deep Review.',
+  duplicate_request: 'Yêu cầu này đã được gửi trước đó; hãy gửi câu hỏi lại như một yêu cầu mới.',
+  rate_limited: 'Bạn đã gửi nhiều câu hỏi liên tiếp; vui lòng chờ khoảng một phút.',
+  answer_withheld: 'Câu trả lời bị giữ lại vì lý do an toàn và không bị tính credit. Hãy diễn đạt lại câu hỏi.',
+  agent_unavailable: 'Deep Review tạm thời không khả dụng; yêu cầu không bị tính credit.',
+  billing_unavailable: 'Chưa xác nhận được credit cho yêu cầu này; hãy kiểm tra số dư credit trước khi gửi lại.',
+  busy: 'Một câu hỏi Deep Review đang được xử lý; hãy chờ câu trả lời trước khi gửi câu khác.',
+  unavailable: 'Không thể kết nối Deep Review lúc này.',
+};
+
+const DEEP_REVIEW_OUTCOME_UNKNOWN_MESSAGE = 'Không nhận được câu trả lời. Yêu cầu có thể đã được xử lý và tính credit; '
+  + 'hãy kiểm tra số dư credit trước khi gửi lại.';
+
+function deepReviewFailure(
+  reason: CustomerMarketingDeepReviewFailureReason,
+  details: { requiredCredits?: number; availableCredits?: number; outcomeUnknown?: true } = {},
+): CustomerMarketingDeepReviewFailure {
+  const { requiredCredits, availableCredits, outcomeUnknown } = details;
+  let error = outcomeUnknown ? DEEP_REVIEW_OUTCOME_UNKNOWN_MESSAGE : DEEP_REVIEW_MESSAGES[reason];
+  if (reason === 'insufficient_credits' && requiredCredits !== undefined && availableCredits !== undefined) {
+    error = `Không đủ credit để chạy Deep Review: cần khoảng ${requiredCredits}, hiện có ${availableCredits}.`;
+  }
+  return {
+    ok: false,
+    reason,
+    error,
+    ...(requiredCredits !== undefined ? { requiredCredits } : {}),
+    ...(availableCredits !== undefined ? { availableCredits } : {}),
+    ...(outcomeUnknown ? { outcomeUnknown } : {}),
+  };
 }
 
 function publicLegacyImportError(status: CustomerMarketingBridgeStatus): string {
@@ -1596,6 +1642,7 @@ export class CustomerMarketingService {
   private readonly invitationCreateRequests = new Map<string, { idempotencyKey: string; expiresAt: number }>();
   private readonly marketingCreateRequests = new Map<string, { idempotencyKey: string; expiresAt: number }>();
   private readonly pageSpeedInFlight = new Map<string, Promise<CustomerMarketingPageSpeedResult>>();
+  private readonly deepReviewInFlight = new Set<string>();
   private readonly pageSpeedTargetNextRun = new Map<string, number>();
   private readonly pageSpeedWorkspaceNextRun = new Map<string, number>();
   private readonly recoveredScheduleKeys = new Set<string>();
@@ -2070,6 +2117,65 @@ export class CustomerMarketingService {
     const tracked = request.finally(() => this.pageSpeedInFlight.delete(requestKey));
     this.pageSpeedInFlight.set(requestKey, tracked);
     return tracked;
+  }
+
+  /**
+   * Server-side Deep Review. The agent and its prompt run on izzi servers; this sends only the
+   * question, with the workspace id and a fresh request id. One question at a time per
+   * workspace, and never a resend: each request id is charged on its own.
+   */
+  async deepReview(input: CustomerMarketingDeepReviewInput): Promise<CustomerMarketingDeepReviewResult> {
+    const identity = this.requireIdentity();
+    let record = this.readRecord(identity);
+    const workspaceState = await this.resolveWorkspaceAuthorization(record);
+    if (workspaceState.status === 'local') return deepReviewFailure('local');
+    if (workspaceState.status !== 'synced' || !workspaceState.workspace || !this.workspaceGateway) {
+      return deepReviewFailure('unavailable');
+    }
+    const workspaceId = workspaceState.workspace.id;
+    const syncedRecord = this.applyRemoteWorkspace(record, workspaceState.workspace);
+    if (syncedRecord !== record) {
+      record = syncedRecord;
+      this.writeRecord(identity, record);
+    }
+    if (!MARKETING_AUTHOR_ROLES.has(record.role)) return deepReviewFailure('forbidden');
+
+    let catalog: Awaited<ReturnType<CustomerMarketingWorkspaceGateway['getCapabilities']>>;
+    try {
+      catalog = await this.workspaceGateway.getCapabilities(workspaceId);
+    } catch {
+      catalog = { status: 'unavailable', revision: null, capabilities: [] };
+    }
+    if (catalog.status === 'forbidden') return deepReviewFailure('forbidden');
+    if (catalog.status !== 'synced') return deepReviewFailure('unavailable');
+    const capability = catalog.capabilities.find((item) => item.id === DEEP_REVIEW_CAPABILITY_ID);
+    if (!capability) return deepReviewFailure('not_found');
+    if (
+      capability.source !== 'core'
+      || capability.permission !== 'execute'
+      || !planMeetsMinimum(record.plan, capability.minimumPlan)
+    ) {
+      return deepReviewFailure('forbidden');
+    }
+    const gateway = this.workspaceGateway;
+    if (!gateway.deepReview) return deepReviewFailure('unavailable');
+
+    const inFlightKey = `${identity.id}\u0000${workspaceId}`;
+    if (this.deepReviewInFlight.has(inFlightKey)) return deepReviewFailure('busy');
+    this.deepReviewInFlight.add(inFlightKey);
+    try {
+      const result = await gateway.deepReview({
+        workspaceId,
+        requestId: randomUUID(),
+        question: input.question,
+      });
+      if (result.ok) return result;
+      return deepReviewFailure(result.reason, result);
+    } catch {
+      return deepReviewFailure('unavailable', { outcomeUnknown: true });
+    } finally {
+      this.deepReviewInFlight.delete(inFlightKey);
+    }
   }
 
   async repairVoiceStudio(): Promise<CustomerVoiceStudioRepairResult> {

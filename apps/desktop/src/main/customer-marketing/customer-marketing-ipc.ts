@@ -71,6 +71,10 @@ import {
   type CustomerMarketingPageSpeedResult,
 } from '../../shared/customer-marketing-pagespeed';
 import {
+  parseCustomerMarketingDeepReviewInput,
+  type CustomerMarketingDeepReviewResult,
+} from '../../shared/customer-marketing-deep-review';
+import {
   parseCustomerMarketingLegacyImportConfirmedInput,
   type CustomerMarketingLegacyImportMutationResult,
   type CustomerMarketingLegacyImportSelectionResult,
@@ -238,6 +242,16 @@ export function registerCustomerMarketingIpc(
     const parsed = parseCustomerMarketingPageSpeedInput(payload);
     if (!parsed) throw new Error('Payload PageSpeed không hợp lệ.');
     return service.measurePageSpeed(parsed);
+  });
+
+  ipcMain.handle('customerMarketing:deepReview', async (
+    event,
+    payload: unknown,
+  ): Promise<CustomerMarketingDeepReviewResult> => {
+    trusted(event);
+    const parsed = parseCustomerMarketingDeepReviewInput(payload);
+    if (!parsed) throw new Error('Payload Deep Review không hợp lệ.');
+    return service.deepReview(parsed);
   });
 
   ipcMain.handle('customerMarketing:getProductMarketingContext', async (

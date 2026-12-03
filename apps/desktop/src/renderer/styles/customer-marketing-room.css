@@ -5263,3 +5263,9 @@
     animation: none;
   }
 }
+
+.cmr-deep-review__answer {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
