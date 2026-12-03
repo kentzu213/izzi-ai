@@ -39,16 +39,8 @@
       "to": "customer-marketing-skills"
     },
     {
-      "from": "resources/socrates-knowledge-pack",
-      "to": "socrates-knowledge-pack"
-    },
-    {
       "from": "resources/ads-optimizer-skills",
       "to": "ads-optimizer-skills"
-    },
-    {
-      "from": "resources/hermes-bundles",
-      "to": "hermes-bundles"
     }
   ],
 

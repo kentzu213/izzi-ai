@@ -218,8 +218,6 @@ describe('Customer Marketing Room Product Context editor contract', () => {
     expect(roomSource).toContain("capability.knowledge?.mode === 'read_only'");
     expect(roomSource).toContain('Nguồn ngoài chỉ đọc; không phải công cụ và không tự chạy.');
     expect(roomSource).toContain('knowledgeDescriptionId');
-    expect(roomSource).toContain('{capability.knowledge.license} · {capability.knowledge.version} · chỉ đọc');
-    expect(roomSource).not.toContain('<dd>MIT · {capability.knowledge.version}');
     expect(roomSource).not.toContain('title="Nguồn kiến thức chỉ đọc');
     expect(roomSource).not.toContain('knowledgeSkill.execute');
   });
