@@ -264,12 +264,12 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
   }
   if (error === 'not_configured' || reason === 'not_configured') {
     if (provider === 'youtube_ads') {
-      return 'Máy chủ chưa cấu hình Google Ads OAuth (cần MARKETING_ADS_GOOGLE_CLIENT_ID, MARKETING_ADS_GOOGLE_CLIENT_SECRET, MARKETING_ADS_GOOGLE_DEVELOPER_TOKEN, MARKETING_ADS_GOOGLE_REDIRECT_URI).';
+      return 'Máy chủ IzziAPI chưa bật cấu hình OAuth cho Google & YouTube Ads. Vui lòng liên hệ quản trị viên hệ thống.';
     }
     if (provider === 'tiktok_ads') {
-      return 'Máy chủ chưa cấu hình TikTok Ads OAuth (cần MARKETING_ADS_TIKTOK_APP_ID, MARKETING_ADS_TIKTOK_APP_SECRET, MARKETING_ADS_TIKTOK_REDIRECT_URI).';
+      return 'Máy chủ IzziAPI chưa bật cấu hình OAuth cho TikTok Ads. Vui lòng liên hệ quản trị viên hệ thống.';
     }
-    return 'Máy chủ chưa bật cấu hình Meta Ads OAuth.';
+    return 'Máy chủ IzziAPI chưa bật cấu hình Meta Ads OAuth.';
   }
   switch (error) {
     case 'auth':
@@ -280,6 +280,8 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
       return `Bạn đã đóng hoặc từ chối cấp quyền kết nối ${label}.`;
     case 'expired':
       return `Phiên kết nối ${label} đã hết hạn, vui lòng kết nối lại.`;
+    case 'rejected':
+      return `Yêu cầu kết nối ${label} không khớp hoặc đã bị từ chối. Vui lòng thử kết nối lại.`;
     case 'unsupported':
       return `Máy chủ hiện tại chưa kích hoạt API kết nối ${label}.`;
     case 'unavailable':
@@ -518,6 +520,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const handleOAuthEvent = useCallback((event: {
     ok: boolean;
+    workspaceId?: string;
     provider?: AdsProvider;
     error?: string;
     reason?: string;
@@ -525,6 +528,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   }) => {
     const targetProvider: AdsProvider = event.provider ?? 'facebook_ads';
     setConnectingProvider(null);
+    if (event.workspaceId && event.workspaceId !== workspaceId) {
+      if (event.ok) {
+        setNotice(`Đã hoàn tất kết nối ${PROVIDER_DISPLAY_LABEL[targetProvider]} ở workspace trước đó. Chuyển lại workspace tương ứng để chọn TKQC.`);
+      }
+      return;
+    }
     if (!event.ok) {
       setError(formatAdsErrorMessage(event.error ?? 'unavailable', event.reason, targetProvider));
       return;
@@ -543,7 +552,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setModalOpen(true);
     }
     void loadData(true);
-  }, [loadData]);
+  }, [loadData, workspaceId]);
 
   useEffect(() => {
     const adsApi = getAdsApi();
@@ -1226,7 +1235,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         <div className="v2-ads__command-left">
           <div className="v2-ads__title-row">
             <h2 id="v2-ads-title" className="v2-ads__title">Quảng cáo Ads &amp; Đối soát SĐT CRM</h2>
-            <span className="v2-ads__meta-chip" title="Chỉ sử dụng quyền đọc ads_read, không tự sửa ngân sách hay tắt chiến dịch">
+            <span className="v2-ads__meta-chip" title="IzziAPI chỉ đọc dữ liệu báo cáo quảng cáo, không tự sửa ngân sách hay tắt chiến dịch">
               <StatusIcon className="v2-ads__chip-icon" />
               Chỉ đọc
             </span>

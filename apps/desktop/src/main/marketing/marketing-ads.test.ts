@@ -488,7 +488,11 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
               status: 'connected',
               connectedAt: '2026-12-02T08:00:00.000Z',
               tokenExpiresAt: null,
-              scopes: ['https://www.googleapis.com/auth/adwords'],
+              scopes: [
+                'https://www.googleapis.com/auth/adwords',
+                'https://www.googleapis.com/auth/userinfo.email',
+                'https://unknown.example/scope with spaces',
+              ],
               adAccounts: [{
                 id: 'gads_1317776474',
                 accountId: '1317776474',
@@ -569,7 +573,7 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     if (statusRes.ok) {
       expect(statusRes.value.providers.facebook_ads.status).toBe('connected');
       expect(statusRes.value.providers.youtube_ads.status).toBe('connected');
-      expect(statusRes.value.providers.youtube_ads.scopes).toEqual(['adwords']);
+      expect(statusRes.value.providers.youtube_ads.scopes).toEqual(['adwords', 'userinfo.email']);
       expect(statusRes.value.providers.tiktok_ads.status).toBe('needs_reauth');
       expect(statusRes.value.providers.tiktok_ads.adAccounts).toEqual([]);
     }

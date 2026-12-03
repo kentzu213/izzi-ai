@@ -63,7 +63,7 @@ const MAX_PAGES = 100;
 const MAX_DAILY_POINTS = 120;
 const MAX_SCOPES = 32;
 const SCOPE_PATTERN = /^[a-z0-9._-]{3,64}$/i;
-const GOOGLE_ADWORDS_SCOPE_URL = 'https://www.googleapis.com/auth/adwords';
+const GOOGLE_AUTH_SCOPE_PREFIX = 'https://www.googleapis.com/auth/';
 const ALLOWED_FAILURE_REASONS = new Set<string>([
   'permission_missing',
   'not_configured',
@@ -144,20 +144,21 @@ function sanitizeOptionalText(value: unknown, maxLen: number): string | null | u
 }
 
 function parseScopes(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > MAX_SCOPES) return null;
+  if (!Array.isArray(value)) return null;
   const out: string[] = [];
   for (const item of value) {
+    if (out.length >= MAX_SCOPES) break;
     if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0) {
       const normalized = `scope_${item}`;
       if (!out.includes(normalized)) out.push(normalized);
       continue;
     }
-    if (typeof item !== 'string') return null;
+    if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    const normalized = trimmed === GOOGLE_ADWORDS_SCOPE_URL
-      ? 'adwords'
+    const normalized = trimmed.startsWith(GOOGLE_AUTH_SCOPE_PREFIX)
+      ? trimmed.slice(GOOGLE_AUTH_SCOPE_PREFIX.length)
       : trimmed;
-    if (!SCOPE_PATTERN.test(normalized)) return null;
+    if (!SCOPE_PATTERN.test(normalized)) continue;
     if (!out.includes(normalized)) out.push(normalized);
   }
   return out;
