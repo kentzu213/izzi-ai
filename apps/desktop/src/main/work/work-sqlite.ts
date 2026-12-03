@@ -8,6 +8,15 @@
  * the Electron build while the suite runs on `node:sqlite` — same SQL, same code
  * path, no native rebuild that would break `electron .`.
  *
+ * Phase 1 Hardening:
+ *  - `WorkDb.transaction()` enforces sync-only callbacks at BOTH compile time
+ *    (rejecting `PromiseLike` return types) AND runtime (rolling back and
+ *    throwing `TypeError` if a callback returns a thenable).
+ *  - Prepared-statement cache is bounded LRU (`MAX_STATEMENT_CACHE = 256`) so
+ *    dynamic `IN (?, ...)` statements cannot leak memory unboundedly.
+ *  - `tableColumns()` uses parameterized `SELECT name FROM pragma_table_info(?)`
+ *    instead of interpolating identifiers into `PRAGMA table_info(...)`.
+ *
  * @module main/work/work-sqlite
  */
 
@@ -28,6 +37,19 @@ export interface WorkSqliteDatabase {
   prepare(sql: string): WorkSqliteStatement;
 }
 
+/** Rejects Promise/thenable return values at compile time. */
+export type SyncTransactionReturn<T> = T extends PromiseLike<unknown> ? never : T;
+
+export const MAX_WORKDB_STATEMENT_CACHE = 256;
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
 /**
  * A database handle that owns transaction depth.
  *
@@ -45,18 +67,44 @@ export class WorkDb {
   private depth = 0;
   private savepointCounter = 0;
   private readonly cache = new Map<string, WorkSqliteStatement>();
+  private readonly maxCacheSize: number;
 
-  constructor(private readonly driver: WorkSqliteDatabase) {}
+  constructor(
+    private readonly driver: WorkSqliteDatabase,
+    options?: { maxStatementCache?: number },
+  ) {
+    const requested = options?.maxStatementCache;
+    this.maxCacheSize =
+      typeof requested === 'number' && Number.isSafeInteger(requested) && requested > 0
+        ? requested
+        : MAX_WORKDB_STATEMENT_CACHE;
+  }
 
   exec(sql: string): void {
     this.driver.exec(sql);
   }
 
-  /** Prepared statements are cached: the hot path re-runs the same few inserts. */
+  /** Number of prepared statements currently held in the bounded LRU cache. */
+  get statementCacheSize(): number {
+    return this.cache.size;
+  }
+
+  /** Prepared statements are cached in bounded LRU order to avoid unbounded growth. */
   prepare(sql: string): WorkSqliteStatement {
     const cached = this.cache.get(sql);
-    if (cached) return cached;
+    if (cached) {
+      // Promote to most-recently-used.
+      this.cache.delete(sql);
+      this.cache.set(sql, cached);
+      return cached;
+    }
     const statement = this.driver.prepare(sql);
+    if (this.cache.size >= this.maxCacheSize) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
     this.cache.set(sql, statement);
     return statement;
   }
@@ -78,15 +126,20 @@ export class WorkDb {
     return this.depth > 0;
   }
 
-  transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => SyncTransactionReturn<T>): T {
     if (this.depth === 0) {
       this.driver.exec('BEGIN IMMEDIATE');
       this.depth = 1;
       try {
         const result = fn();
+        if (isThenable(result)) {
+          throw new TypeError(
+            'WorkDb.transaction() callback must be synchronous (returned a Promise/thenable).',
+          );
+        }
         this.driver.exec('COMMIT');
         this.depth = 0;
-        return result;
+        return result as T;
       } catch (error) {
         this.depth = 0;
         try {
@@ -103,9 +156,14 @@ export class WorkDb {
     this.depth += 1;
     try {
       const result = fn();
+      if (isThenable(result)) {
+        throw new TypeError(
+          'WorkDb.transaction() callback must be synchronous (returned a Promise/thenable).',
+        );
+      }
       this.driver.exec(`RELEASE ${name}`);
       this.depth -= 1;
-      return result;
+      return result as T;
     } catch (error) {
       this.depth -= 1;
       try {
@@ -121,7 +179,7 @@ export class WorkDb {
 
 /** Column names of a table, or an empty set when the table does not exist. */
 export function tableColumns(db: WorkDb, table: string): Set<string> {
-  const rows = db.all<{ name: string }>(`PRAGMA table_info(${table})`);
+  const rows = db.all<{ name: string }>('SELECT name FROM pragma_table_info(?)', table);
   return new Set(rows.map((row) => row.name));
 }
 

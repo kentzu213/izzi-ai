@@ -3,11 +3,11 @@
  * Pure: the component only renders what these functions decide.
  */
 import {
-  AGENT_IDS_NOT_READING_PROFILE,
   type AgentProfilesError,
   type AgentProfilesResult,
   type AgentProfilesState,
 } from '../../shared/agent-profile-types';
+import { canAgentReadPersonaProfile } from '../../shared/agent-role-contracts';
 
 const ERROR_TEXT: Record<AgentProfilesError, string> = {
   auth: 'Hãy đăng nhập izzi để cập nhật hồ sơ agent.',
@@ -79,8 +79,9 @@ const DIRECTOR_AGENT_ID = 'customer-marketing-director';
 /** How the agent uses its approved profile, when that is not the usual chat context; null otherwise. */
 export function profileUseNote(agentId: string): string | null {
   if (agentId === 'hermes') return 'Hermes dùng bộ nhớ riêng nên không đọc hồ sơ này.';
-  if (AGENT_IDS_NOT_READING_PROFILE.includes(agentId)) return 'Agent này viết bài công khai nên không đọc hồ sơ này.';
+  if (agentId === 'customer-marketing-content') return 'Agent này viết bài công khai nên không đọc hồ sơ này.';
   if (agentId === DIRECTOR_AGENT_ID) return 'Chỉ dùng làm gợi ý trong kế hoạch, chờ bạn duyệt.';
+  if (!canAgentReadPersonaProfile(agentId)) return 'Agent này không đọc hồ sơ cá nhân theo nguyên tắc giới hạn quyền.';
   return null;
 }
 

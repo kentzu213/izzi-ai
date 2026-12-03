@@ -15,8 +15,20 @@ import { randomUUID } from 'crypto';
 import { buildAuthHeaders, resolveChatCompletionsUrl } from './custom-openai-provider';
 import { buildIzziRequestHeaders, isOfficialIzziApiUrl, modelSupportsTools } from './izzi-request-headers';
 import { resolveReasoningEffort, type CustomProviderConfig } from './provider-settings-store';
-import { HOST_TOOLS, classifyToolRisk, executeHostTool, summarizeToolCall, type OpenAiTool, type ToolRisk } from './agent-tools';
-import { needsApproval, type PermissionMode } from './agent-permissions';
+import {
+  classifyToolRisk,
+  executeHostTool,
+  getHostToolsForRole,
+  summarizeToolCall,
+  type OpenAiTool,
+  type ToolRisk,
+} from './agent-tools';
+import {
+  ApprovalReceiptLedger,
+  authorizeToolCall,
+  type PermissionMode,
+} from './agent-permissions';
+import { canAgentUseHostTool, normalizeAgentRoleId } from '../../shared/agent-role-contracts';
 import { extractSseEvents, type AgentTurnEvent } from '../../shared/agent-turn-events';
 
 const MAX_TOOL_ITERATIONS = 60;
@@ -121,8 +133,18 @@ export interface HostAgentTurnOptions {
   images: string[];
   /** Only the agent modes reach here ('agent' | 'agent-full'). */
   mode: PermissionMode;
-  /** Working directory: default cwd for commands + base for relative file paths. '' = home. */
+  /** Canonical agent role ID enforced via AgentRoleRegistry (defaults to 'host-agent'). */
+  roleId?: string;
+  /** Live permission-mode getter so mid-turn downgrades take effect immediately. */
+  getCurrentMode?: () => PermissionMode;
+  /** Working directory: default cwd for commands + base for relative file paths. */
   workingDir?: string;
+  /** Optional additional allowed workspace roots (validated). */
+  allowedRoots?: readonly string[];
+  /** Optional denied roots (e.g. Electron userData, browser profiles). */
+  deniedRoots?: readonly string[];
+  /** Marks the turn as already carrying untrusted external data (blocks auto-risky). */
+  initiallyTainted?: boolean;
   turnId: string;
   requestApproval: RequestApproval;
   emit?: (evt: AgentTurnEvent) => void;
@@ -285,10 +307,17 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
   const model = config.selectedModel;
   const reasoningEffort = resolveReasoningEffort(config);
   const reasoningBody = reasoningEffort ? { reasoning_effort: reasoningEffort } : {};
+  const roleId = normalizeAgentRoleId(opts.roleId) || 'host-agent';
+  const getCurrentMode = opts.getCurrentMode ?? (() => mode);
+  const runId = turnId || randomUUID();
+  const receiptLedger = new ApprovalReceiptLedger();
   // The production Izzi route currently cannot serve direct Sol tool calls.
   // Keep tools intact for local/custom Codex-LB endpoints that do support them.
   const supportsTools = !isOfficialIzziApiUrl(url) || modelSupportsTools(model);
-  const tools = [...HOST_TOOLS, UPDATE_PLAN_TOOL, ...(opts.extraTools && opts.extraTools.length ? opts.extraTools : [])];
+  const roleHostTools = getHostToolsForRole(roleId);
+  const extraTools = opts.extraTools && opts.extraTools.length ? opts.extraTools : [];
+  const extraToolNames = new Set(extraTools.map((t) => t.function.name));
+  const tools = [...roleHostTools, UPDATE_PLAN_TOOL, ...extraTools];
 
   const baseSystemContent = workingDir
     ? `${SYSTEM_PROMPT}\n\nYour working directory is: ${workingDir}. Use it as the default location for commands and as the base for relative file paths.${buildEnvNote()}`
@@ -303,8 +332,10 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
     { role: 'user', content: buildUserContent(message, images) },
   ];
 
-  // Once the user picks "allow all for this turn", stop prompting for the rest of it.
+  // Once the user picks "allow all for this turn" in an UNTAINTED turn, stop prompting
+  // until untrusted data taints the run. Tainted runs ALWAYS prompt for risky tools.
   let allowAllThisTurn = false;
+  let tainted = Boolean(opts.initiallyTainted || opts.memoryBriefing?.trim() || history.length > 0);
   // Some codex-lb / Codex(ChatGPT-account) models reject streaming+tools with a 400
   // (e.g. gpt-5.6-sol). Flip to non-streaming for the rest of the turn once we hit
   // it, so the same request succeeds instead of dead-ending.
@@ -390,11 +421,26 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
         const name = tc.name || '';
         const stepId = tc.id || `${name}-${Math.random().toString(36).slice(2, 8)}`;
         let args: Record<string, unknown> = {};
+        let argsParseFailed = false;
         try {
           const parsed = JSON.parse(tc.args || '{}');
-          if (parsed && typeof parsed === 'object') args = parsed as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            args = parsed as Record<string, unknown>;
+          } else {
+            argsParseFailed = true;
+          }
         } catch {
-          args = {};
+          argsParseFailed = true;
+        }
+
+        if (argsParseFailed) {
+          emit?.({
+            turnId,
+            kind: 'step',
+            step: { id: stepId, kind: 'tool', label: name || 'tool', status: 'error', detail: 'invalid_args' },
+          });
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: 'error [invalid_args]: malformed tool arguments JSON' });
+          continue;
         }
 
         // Planning meta-tool: publish/update the task plan → live Tasks board.
@@ -412,32 +458,120 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
           continue;
         }
 
-        const risk = opts.classifyExtraRisk?.(name) ?? classifyToolRisk(name);
+        const isExtra = extraToolNames.has(name);
+        const isAllowedHost = canAgentUseHostTool(roleId, name);
+        const risk = isExtra
+          ? (opts.classifyExtraRisk?.(name) ?? classifyToolRisk(name))
+          : classifyToolRisk(name);
         const label = summarizeToolCall(name, args);
         emit?.({ turnId, kind: 'step', step: { id: stepId, kind: 'tool', label, status: 'running' } });
 
-        // Gate risky actions behind the user's approval (unless approved for the turn).
-        if (needsApproval(mode, risk) && !allowAllThisTurn) {
-          const decision = await requestApproval({ tool: name, risk, summary: label, args });
-          if (decision === 'all') {
-            allowAllThisTurn = true;
-          } else if (decision === 'deny') {
-            emit?.({ turnId, kind: 'step', step: { id: stepId, kind: 'tool', label, status: 'error', detail: 'bị từ chối' } });
-            messages.push({ role: 'tool', tool_call_id: tc.id, content: 'error: user denied this action' });
-            continue;
-          }
-          // 'once' → proceed with just this action.
+        if (!isExtra && !isAllowedHost) {
+          const denyMsg = 'error [policy_denied]: tool_not_allowed_for_role';
+          emit?.({
+            turnId,
+            kind: 'step',
+            step: { id: stepId, kind: 'tool', label, status: 'error', detail: 'bị chặn theo quyền vai trò' },
+          });
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: denyMsg });
+          continue;
         }
 
-        let result = opts.executeExtra ? await opts.executeExtra(name, args) : undefined;
-        if (result === undefined) result = await executeHostTool(name, args, { workingDir });
-        const isErr = result.startsWith('error:');
+        const preAuth = authorizeToolCall({
+          roleId,
+          capturedMode: mode,
+          currentMode: getCurrentMode(),
+          tool: name,
+          args,
+          runId,
+          tainted,
+          riskOverride: risk,
+          requireHostRoleAllowlist: !isExtra,
+          consumeReceipt: false,
+        });
+
+        if (preAuth.decision === 'deny') {
+          const denyMsg = `error [policy_denied]: ${preAuth.reason}`;
+          emit?.({
+            turnId,
+            kind: 'step',
+            step: { id: stepId, kind: 'tool', label, status: 'error', detail: preAuth.reason.slice(0, 100) },
+          });
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: denyMsg });
+          continue;
+        }
+
+        let approvalReceiptId: string | undefined;
+        if (preAuth.decision === 'ask') {
+          if (!tainted && allowAllThisTurn) {
+            approvalReceiptId = receiptLedger.issue({ runId, roleId, tool: name, args }).receiptId;
+          } else {
+            const decision = await requestApproval({ tool: name, risk, summary: label, args });
+            if (decision === 'deny') {
+              emit?.({ turnId, kind: 'step', step: { id: stepId, kind: 'tool', label, status: 'error', detail: 'bị từ chối' } });
+              messages.push({ role: 'tool', tool_call_id: tc.id, content: 'error: user denied this action' });
+              continue;
+            }
+            if (decision === 'all' && !tainted) {
+              allowAllThisTurn = true;
+            }
+            approvalReceiptId = receiptLedger.issue({ runId, roleId, tool: name, args }).receiptId;
+          }
+        }
+
+        let isErr = false;
+        let resultText = '';
+        if (isExtra && opts.executeExtra) {
+          // Re-authorize + consume receipt right before executing extra tool (catches mid-dialog downgrade).
+          const execAuth = authorizeToolCall({
+            roleId,
+            capturedMode: mode,
+            currentMode: getCurrentMode(),
+            tool: name,
+            args,
+            runId,
+            tainted,
+            riskOverride: risk,
+            requireHostRoleAllowlist: false,
+            approvalReceiptId,
+            receiptLedger,
+            consumeReceipt: true,
+          });
+          if (execAuth.decision !== 'allow') {
+            isErr = true;
+            resultText = `error [policy_denied]: ${execAuth.reason}`;
+          } else {
+            const extraRes = await opts.executeExtra(name, args);
+            resultText = extraRes ?? `error [unknown_tool]: ${name}`;
+            isErr = resultText.startsWith('error:');
+          }
+        } else {
+          const hostRes = await executeHostTool(name, args, {
+            roleId,
+            capturedMode: mode,
+            getCurrentMode,
+            runId,
+            tainted,
+            workingDir,
+            allowedRoots: opts.allowedRoots,
+            deniedRoots: opts.deniedRoots,
+            approvalReceiptId,
+            receiptLedger,
+          });
+          isErr = !hostRes.ok;
+          resultText = hostRes.ok ? hostRes.data : `error [${hostRes.code}]: ${hostRes.error}`;
+        }
+
+        // Sticky taint: any tool output (file content, shell output, memory/external response)
+        // taints subsequent tool calls in this turn so risky actions require fresh approval.
+        tainted = true;
+
         emit?.({
           turnId,
           kind: 'step',
-          step: { id: stepId, kind: 'tool', label, status: isErr ? 'error' : 'done', detail: isErr ? result.slice(0, 100) : undefined },
+          step: { id: stepId, kind: 'tool', label, status: isErr ? 'error' : 'done', detail: isErr ? resultText.slice(0, 100) : undefined },
         });
-        messages.push({ role: 'tool', tool_call_id: tc.id, content: scrub(result).slice(0, TOOL_RESULT_CAP) });
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: scrub(resultText).slice(0, TOOL_RESULT_CAP) });
       }
     }
     // Step budget reached: ask for a final wrap-up WITHOUT tools so the user always

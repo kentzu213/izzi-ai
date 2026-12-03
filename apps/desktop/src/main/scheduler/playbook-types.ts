@@ -136,14 +136,100 @@ export interface SessionDiagnosis {
   action: string;
 }
 
-/** Validates a playbook shape enough to refuse obviously unrunnable data (R5.1). */
+/** Upper bound on per-step and default playbook timeouts (2 hours; covers 45m weekly templates). */
+export const MAX_PLAYBOOK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const UNC_OR_DEVICE_RE = /^(?:\\\\|\/\/)/;
+const WINDOWS_DRIVE_ABS_RE = /^([A-Za-z]):[\\/]/;
+const WINDOWS_DRIVE_REL_RE = /^[A-Za-z]:(?![\\/])/;
+const PUBLISH_STEP_RE = /\b(?:publish|post)\b|đăng\s*bài|xuất\s*bản/i;
+
+function isValidTimeoutMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    value <= MAX_PLAYBOOK_TIMEOUT_MS
+  );
+}
+
+/** Pure cross-platform path parser so validation works identically on Windows & macOS CI. */
+function parseNormalizedPath(raw: string): { root: string; segments: string[]; caseInsensitive: boolean } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
+  if (UNC_OR_DEVICE_RE.test(trimmed) || WINDOWS_DRIVE_REL_RE.test(trimmed)) return null;
+  const driveMatch = WINDOWS_DRIVE_ABS_RE.exec(trimmed);
+  const afterDrive = driveMatch ? trimmed.slice(3) : trimmed;
+  if (afterDrive.includes(':')) return null;
+
+  const isPosixAbs = !driveMatch && trimmed.startsWith('/');
+  const root = driveMatch ? `${driveMatch[1].toLowerCase()}:/` : isPosixAbs ? '/' : '';
+  const body = driveMatch ? trimmed.slice(3) : isPosixAbs ? trimmed.slice(1) : trimmed;
+  const rawParts = body.split(/[\\/]+/).filter(Boolean);
+  const segments: string[] = [];
+  for (const part of rawParts) {
+    if (part === '.') continue;
+    if (part === '..') {
+      if (segments.length > 0 && segments[segments.length - 1] !== '..') {
+        segments.pop();
+      } else if (!root) {
+        segments.push('..');
+      } else {
+        // Escaped past root
+        return null;
+      }
+      continue;
+    }
+    segments.push(driveMatch ? part.toLowerCase() : part);
+  }
+  return { root, segments, caseInsensitive: Boolean(driveMatch) };
+}
+
+function isStepCwdContainedInWorkingDir(workingDir: string, stepCwd: string): boolean {
+  const base = parseNormalizedPath(workingDir);
+  const target = parseNormalizedPath(stepCwd);
+  if (!base || !target) return false;
+
+  // Relative step.cwd resolves against playbook.workingDir.
+  if (!target.root) {
+    const combined = [...base.segments];
+    for (const seg of target.segments) {
+      if (seg === '..') {
+        if (combined.length <= base.segments.length) return false;
+        combined.pop();
+      } else {
+        combined.push(base.caseInsensitive ? seg.toLowerCase() : seg);
+      }
+    }
+    // Re-check simple escape: if target starts with '..' it already escaped base!
+    if (target.segments[0] === '..') return false;
+    return true;
+  }
+
+  // Absolute step.cwd must share the same root and stay inside base.segments.
+  if (target.root !== base.root) return false;
+  if (target.segments.length < base.segments.length) return false;
+  for (let i = 0; i < base.segments.length; i += 1) {
+    if (target.segments[i] !== base.segments[i]) return false;
+  }
+  return true;
+}
+
+function isPublishStep(step: PlaybookStep): boolean {
+  return PUBLISH_STEP_RE.test(step.id) || PUBLISH_STEP_RE.test(step.label);
+}
+
+/** Validates a playbook shape enough to refuse obviously unrunnable or unsafe data (R5.1). */
 export function validatePlaybook(playbook: Playbook): string[] {
   const problems: string[] = [];
   if (!playbook.id.trim()) problems.push('playbook id is empty');
   if (!playbook.name.trim()) problems.push('playbook name is empty');
   if (!playbook.workingDir.trim()) problems.push('playbook workingDir is empty');
   if (!playbook.steps.length) problems.push('playbook has no steps');
-  if (playbook.defaultTimeoutMs <= 0) problems.push('defaultTimeoutMs must be positive');
+  if (!isValidTimeoutMs(playbook.defaultTimeoutMs)) {
+    problems.push(`defaultTimeoutMs must be finite, positive, and <= ${MAX_PLAYBOOK_TIMEOUT_MS}ms`);
+  }
 
   const seen = new Set<string>();
   for (const [index, step] of playbook.steps.entries()) {
@@ -153,8 +239,16 @@ export function validatePlaybook(playbook: Playbook): string[] {
     else seen.add(step.id);
     if (!step.command.trim()) problems.push(`${where}: command is empty`);
     if (!Array.isArray(step.args)) problems.push(`${where}: args must be an array`);
-    if (step.timeoutMs !== undefined && step.timeoutMs <= 0) {
-      problems.push(`${where}: timeoutMs must be positive`);
+    if (step.timeoutMs !== undefined && !isValidTimeoutMs(step.timeoutMs)) {
+      problems.push(`${where}: timeoutMs must be finite, positive, and <= ${MAX_PLAYBOOK_TIMEOUT_MS}ms`);
+    }
+    if (typeof step.cwd === 'string' && step.cwd.trim()) {
+      if (!playbook.workingDir.trim() || !isStepCwdContainedInWorkingDir(playbook.workingDir, step.cwd)) {
+        problems.push(`${where}: cwd escapes playbook workingDir`);
+      }
+    }
+    if (step.continueOnError === true && isPublishStep(step)) {
+      problems.push(`${where}: publish step cannot set continueOnError=true`);
     }
   }
   return problems;
