@@ -7,10 +7,13 @@ import type { CustomerCapability, CustomerRole } from '../../shared/customer-mar
 import {
   CUSTOMER_MARKETING_DEEP_REVIEW_QUESTION_MAX,
   type CustomerMarketingDeepReviewAnswer,
-  type CustomerMarketingDeepReviewInput,
-  type CustomerMarketingDeepReviewResult,
 } from '../../shared/customer-marketing-deep-review';
 import { resolveCustomerCapabilitySurface } from './customer-capability-actions';
+import {
+  readDeepReviewEntry,
+  runDeepReviewQuestion,
+  subscribeDeepReview,
+} from './customer-marketing-deep-review-store';
 
 const DEEP_REVIEW_ID = 'deep-review';
 
@@ -40,56 +43,6 @@ export function deepReviewCreditsLabel(creditsCharged: number, creditsInternal: 
   return `Đã dùng ${CREDIT_FORMAT.format(creditsCharged)} credit`;
 }
 
-/**
- * Request state per workspace, kept outside the panel: a paid answer that arrives after the
- * panel closed (navigation, snapshot refresh) is still shown when it opens again.
- */
-export interface DeepReviewEntry {
-  busy: boolean;
-  answer: CustomerMarketingDeepReviewAnswer | null;
-  message: string;
-}
-
-const IDLE_ENTRY: DeepReviewEntry = { busy: false, answer: null, message: '' };
-const entries = new Map<string, DeepReviewEntry>();
-const listeners = new Set<() => void>();
-
-function setEntry(scopeKey: string, entry: DeepReviewEntry): void {
-  entries.set(scopeKey, entry);
-  listeners.forEach((listener) => listener());
-}
-
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-export function readDeepReviewEntry(scopeKey: string): DeepReviewEntry {
-  return entries.get(scopeKey) ?? IDLE_ENTRY;
-}
-
-interface DeepReviewBridge {
-  deepReview: (input: CustomerMarketingDeepReviewInput) => Promise<CustomerMarketingDeepReviewResult>;
-}
-
-/** Sends one question for the workspace; ignored while one is pending (main also refuses). */
-export async function runDeepReviewQuestion(
-  scopeKey: string,
-  question: string,
-  api: DeepReviewBridge,
-): Promise<void> {
-  if (readDeepReviewEntry(scopeKey).busy) return;
-  setEntry(scopeKey, { busy: true, answer: null, message: '' });
-  try {
-    const next = await api.deepReview({ question });
-    setEntry(scopeKey, next.ok
-      ? { busy: false, answer: next, message: '' }
-      : { busy: false, answer: null, message: next.error });
-  } catch {
-    setEntry(scopeKey, { busy: false, answer: null, message: 'Không thể gửi câu hỏi Deep Review lúc này.' });
-  }
-}
-
 export function DeepReviewAnswerView({
   answer,
   creditsCharged,
@@ -113,7 +66,7 @@ export function DeepReviewPanel({ scopeKey }: { scopeKey: string }) {
   const [question, setQuestion] = useState('');
   const [unavailable, setUnavailable] = useState(false);
   const entry = useSyncExternalStore(
-    subscribe,
+    subscribeDeepReview,
     () => readDeepReviewEntry(scopeKey),
     () => readDeepReviewEntry(scopeKey),
   );

@@ -11,6 +11,7 @@ import { ChatPage } from './pages/Chat';
 import { useAgentWorkspaceStore } from './store/agentWorkspace';
 import { useAgentGatewayStore } from './store/agentGateway';
 import { applyV2Identity } from './components/v2/identity';
+import { setDeepReviewIdentity } from './pages/customer-marketing-deep-review-store';
 import { vi } from './i18n/vi';
 import { isUiShellV2Enabled } from './uiShellV2';
 
@@ -138,8 +139,10 @@ function MainApp() {
 
   // Gateway chat history is scoped to the signed-in account in main; bind it
   // here so logout/switch drops the previous account's chats from memory.
+  // Deep Review answers kept in the renderer follow the same account (both shells).
   useEffect(() => {
     useAgentGatewayStore.getState().setGatewayIdentity(currentUserId);
+    setDeepReviewIdentity(currentUserId);
   }, [currentUserId]);
 
   useEffect(() => {

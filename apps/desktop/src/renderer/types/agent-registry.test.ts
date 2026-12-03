@@ -1,5 +1,22 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
 import { MODEL_PROVIDERS, TOP_AGENTS } from './agent-registry';
+
+// The renderer bundles src/renderer and src/shared.
+const BUNDLED_ROOTS = [
+  fileURLToPath(new URL('..', import.meta.url)),
+  fileURLToPath(new URL('../../shared', import.meta.url)),
+];
+
+function rendererSources(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return rendererSources(path);
+    return /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
+  });
+}
 
 describe('Izzi model contract', () => {
   it('defaults to canonical izzi-smart and offers explicit Grok 4.5 High + GPT-5.6 Sol', () => {
@@ -27,10 +44,29 @@ describe('izzi-native agents (Socrates, Orchestrator)', () => {
       expect(a).toBeDefined();
       expect(a!.runtime).toBe('izzi');
       expect(a!.setupMethod).toBe('izzi');
-      expect((a!.systemPrompt ?? '').length).toBeGreaterThan(40);
       expect(a!.supportedProviders).toContain('izzi');
     });
   }
+
+  it('Socrates keeps its name and description but ships no prompt (it runs server-side)', () => {
+    const socrates = TOP_AGENTS.find((x) => x.id === 'socrates');
+    expect(socrates!.displayName).toBe('Socrates');
+    expect(socrates!.description.length).toBeGreaterThan(20);
+    expect(socrates!.systemPrompt).toBeUndefined();
+  });
+
+  it('no renderer source carries the Socrates persona prompt', () => {
+    const offenders = BUNDLED_ROOTS.flatMap(rendererSources).filter((file) => {
+      const source = readFileSync(file, 'utf8');
+      return source.includes('SOCRATES_SYSTEM_PROMPT') || source.includes('Bạn là Socrates');
+    });
+    expect(offenders).toEqual([]);
+  });
+
+  it('other personas still ship their prompts until they move server-side', () => {
+    const orchestrator = TOP_AGENTS.find((x) => x.id === 'orchestrator');
+    expect((orchestrator!.systemPrompt ?? '').length).toBeGreaterThan(40);
+  });
 
   it('izzi-native agents carry no docker image / local port (run via Izzi API)', () => {
     const izzi = TOP_AGENTS.filter((a) => a.runtime === 'izzi');

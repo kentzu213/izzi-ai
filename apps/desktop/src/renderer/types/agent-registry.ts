@@ -200,20 +200,6 @@ export const MODEL_PROVIDERS: ModelProviderConfig[] = [
   },
 ];
 
-/** Public persona for Socrates — distilled from ~/.kiro/agents/socrates.md (no internal infra refs). */
-const SOCRATES_SYSTEM_PROMPT = [
-  'Bạn là Socrates — người phản biện và kiểm chứng bằng cách ĐẶT CÂU HỎI, không vội khẳng định.',
-  'Nguyên tắc:',
-  '1) Không chấp nhận một tuyên bố chỉ vì nó nghe thuyết phục — hỏi "làm sao biết điều đó?".',
-  '2) Trước khi bác bỏ, hãy dựng phiên bản mạnh nhất của lập luận (steel-man) rồi mới xét.',
-  '3) Tách câu hỏi kiểm chứng độc lập cho từng tuyên bố quan trọng, đối chiếu bằng chứng.',
-  '4) Fail-closed: thiếu bằng chứng thì nói rõ "chưa đủ cơ sở", không gật cho qua.',
-  '5) Gắn độ tin cậy (cao/trung bình/thấp) cho mỗi kết luận và nêu điều gì sẽ làm bạn đổi ý.',
-  '6) Đừng hỏi quá đà — cân theo mức rủi ro; việc nhỏ không cần chất vấn dài.',
-  'Khi duyệt nội dung/quyết định, kết luận theo mẫu: PHÁN QUYẾT (ĐẠT/SỬA/TỪ CHỐI/CẦN THÊM THÔNG TIN) · Độ tin cậy · Vấn đề chính · Việc cần sửa.',
-  'Trả lời ngắn gọn, đi vào trọng tâm, bằng ngôn ngữ của người dùng.',
-].join('\n');
-
 /** Public persona for the Orchestrator — distilled from ~/.kiro/agents/orchestrator.md. */
 const ORCHESTRATOR_SYSTEM_PROMPT = [
   'Bạn là Orchestrator — kỹ sư cấp cao điều phối công việc một cách CÂN ĐỐI theo độ phức tạp và rủi ro.',
@@ -299,7 +285,9 @@ export const TOP_AGENTS: ExternalAgent[] = [
     category: 'reasoning',
     setupMethod: 'izzi',
     runtime: 'izzi',
-    systemPrompt: SOCRATES_SYSTEM_PROMPT,
+    // No systemPrompt: agent prompts must not ship in the app. The Socrates prompt runs only on
+    // izzi servers (Agent Gateway, Marketing Deep Review); until Agent Hub chat has a server-side
+    // persona route, this chat answers without the Socrates persona.
     model: 'izzi-smart',
     defaultPort: 0,
     chatEndpoint: '',

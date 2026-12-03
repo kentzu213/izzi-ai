@@ -110,8 +110,9 @@ describe('CustomerMarketingWorkspaceClient.deepReview', () => {
     [429, { code: 'rate_limited' }, { ok: false, reason: 'rate_limited' }],
     [502, { code: 'answer_withheld' }, { ok: false, reason: 'answer_withheld' }],
     [503, { code: 'agent_unavailable' }, { ok: false, reason: 'agent_unavailable' }],
-    // The backend also returns billing_unavailable when posting the charge fails after the answer.
-    [503, { code: 'billing_unavailable' }, { ok: false, reason: 'billing_unavailable', outcomeUnknown: true }],
+    // The backend sends this same response before any hold (quote, FX, owner lookup) and after a
+    // failed charge post, so it is reported neutrally rather than as "may have been charged".
+    [503, { code: 'billing_unavailable' }, { ok: false, reason: 'billing_unavailable' }],
   ])('maps HTTP %i %o without retrying or leaking the server message', async (status, error, expected) => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({ error: { ...error, message: 'internal detail must not reach the renderer' } }, status),

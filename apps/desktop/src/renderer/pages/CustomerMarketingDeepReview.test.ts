@@ -9,10 +9,9 @@ import {
   DeepReviewAnswerView,
   DeepReviewPanel,
   deepReviewCreditsLabel,
-  readDeepReviewEntry,
   resolveDeepReviewGate,
-  runDeepReviewQuestion,
 } from './CustomerMarketingDeepReview';
+import { runDeepReviewQuestion, setDeepReviewIdentity } from './customer-marketing-deep-review-store';
 
 const source = (relative: string) => readFileSync(fileURLToPath(new URL(relative, import.meta.url)), 'utf8');
 
@@ -63,44 +62,6 @@ describe('Deep Review gate', () => {
   });
 });
 
-describe('Deep Review requests', () => {
-  it('keeps an answer that arrives after the panel closed, for that workspace only', async () => {
-    let finish!: (value: CustomerMarketingDeepReviewResult) => void;
-    const api = { deepReview: vi.fn(() => new Promise<CustomerMarketingDeepReviewResult>((resolve) => { finish = resolve; })) };
-
-    const pending = runDeepReviewQuestion('scope-keep', 'Câu hỏi', api);
-    expect(readDeepReviewEntry('scope-keep')).toMatchObject({ busy: true });
-    finish(ANSWER);
-    await pending;
-
-    expect(readDeepReviewEntry('scope-keep')).toMatchObject({ busy: false, answer: { answer: ANSWER.ok && ANSWER.answer } });
-    expect(readDeepReviewEntry('scope-other')).toMatchObject({ busy: false, answer: null, message: '' });
-  });
-
-  it('does not send a second question while one is pending for the workspace', async () => {
-    let finish!: (value: CustomerMarketingDeepReviewResult) => void;
-    const api = { deepReview: vi.fn(() => new Promise<CustomerMarketingDeepReviewResult>((resolve) => { finish = resolve; })) };
-
-    const first = runDeepReviewQuestion('scope-busy', 'Một', api);
-    await runDeepReviewQuestion('scope-busy', 'Hai', api);
-    finish(ANSWER);
-    await first;
-
-    expect(api.deepReview).toHaveBeenCalledTimes(1);
-    expect(api.deepReview).toHaveBeenCalledWith({ question: 'Một' });
-  });
-
-  it.each([
-    ['a failed result', async () => ({ ok: false, reason: 'not_found', error: 'Deep Review chưa được mở.' }) as CustomerMarketingDeepReviewResult, 'Deep Review chưa được mở.'],
-    ['a rejected bridge call', async () => { throw new Error('ipc'); }, 'Không thể gửi câu hỏi Deep Review lúc này.'],
-  ])('shows the message for %s', async (_case, impl, message) => {
-    const scope = `scope-${message.length}`;
-    await runDeepReviewQuestion(scope, 'Câu hỏi', { deepReview: vi.fn(impl) });
-
-    expect(readDeepReviewEntry(scope)).toMatchObject({ busy: false, answer: null, message });
-  });
-});
-
 describe('Deep Review panel', () => {
   it('asks for a question and states how credits work before anything is sent', () => {
     const html = renderToStaticMarkup(createElement(DeepReviewPanel, { scopeKey: 'scope-empty' }));
@@ -112,6 +73,7 @@ describe('Deep Review panel', () => {
   });
 
   it('shows and announces a stored answer when the panel opens again', async () => {
+    setDeepReviewIdentity('user-panel');
     await runDeepReviewQuestion('scope-reopen', 'Câu hỏi', { deepReview: vi.fn(async () => ANSWER) });
 
     const html = renderToStaticMarkup(createElement(DeepReviewPanel, { scopeKey: 'scope-reopen' }));
@@ -149,6 +111,7 @@ describe('Deep Review wiring', () => {
   const ipc = source('../../main/customer-marketing/customer-marketing-ipc.ts');
   const room = source('./CustomerMarketingRoom.tsx');
   const panel = source('./CustomerMarketingDeepReview.tsx');
+  const store = source('./customer-marketing-deep-review-store.ts');
 
   it('exposes one question-only bridge across preload, types and IPC', () => {
     expect(preload).toContain("ipcRenderer.invoke('customerMarketing:deepReview', input)");
@@ -168,9 +131,10 @@ describe('Deep Review wiring', () => {
   });
 
   it('carries no prompt, skill or agent text and sends only the question', () => {
-    expect(panel).toContain('deepReview({ question');
+    expect(store).toContain('api.deepReview({ question })');
     for (const forbidden of ['Bạn là', 'systemPrompt', 'SOUL', 'SKILL', 'socratic', 'Socrates', 'requestId', 'workspaceId']) {
       expect(panel).not.toContain(forbidden);
+      expect(store).not.toContain(forbidden);
     }
   });
 

@@ -37,6 +37,29 @@ test('keeps the renderer entry and every lazy chunk within budget', () => {
   );
 });
 
+// Agent prompts run on izzi servers; the Socrates persona prompt must not ship in the renderer.
+const FORBIDDEN_PROMPT_TEXT = ['Bạn là Socrates', 'kiểm chứng bằng cách ĐẶT CÂU HỎI'];
+
+function decodedRendererJavaScript() {
+  return rendererJavaScript().map(({ file }) => ({
+    file,
+    // Minifiers may escape non-ASCII text as \uXXXX, \u{...} or \xHH; decode all three.
+    text: readFileSync(join(ASSETS_DIR, file), 'utf8')
+      .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+      .normalize('NFC'),
+  }));
+}
+
+test('ships no Socrates persona prompt text in the renderer bundle', () => {
+  const offenders = decodedRendererJavaScript()
+    .flatMap(({ file, text }) => FORBIDDEN_PROMPT_TEXT
+      .filter((marker) => text.includes(marker.normalize('NFC')))
+      .map((marker) => `${file}: ${marker}`));
+  assert.deepEqual(offenders, [], 'the renderer bundle must not contain the Socrates persona prompt');
+});
+
 test('runs the renderer budget after build and before test or packaging gates', () => {
   const rootPackage = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   const desktopCi = readFileSync(join(ROOT, '.github', 'workflows', 'desktop-ci.yml'), 'utf8');

@@ -1687,9 +1687,10 @@ function parseProfileEnvelope(raw: unknown, expectedWorkspaceId: string): Remote
 }
 
 /**
- * Known deep-review failures. All but billing_unavailable are decided before any charge;
- * billing_unavailable is also returned when posting the charge fails after the answer, so
- * deepReview reports it as an unknown outcome.
+ * Known deep-review failures. All but billing_unavailable are decided before any charge.
+ * The backend sends the same billing_unavailable response before any hold (quote, FX, owner
+ * lookup) and when posting the charge fails after the answer, so it cannot say whether credit
+ * was used; the service words it neutrally (check the balance) instead of "may have been charged".
  */
 function deepReviewRejection(status: number, code: string): CustomerMarketingDeepReviewFailureReason | null {
   if (status === 400) return 'bad_request';
@@ -2688,7 +2689,6 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
           ok: false,
           reason,
           ...(reason === 'insufficient_credits' ? deepReviewCreditDetails(error) : {}),
-          ...(reason === 'billing_unavailable' ? { outcomeUnknown: true as const } : {}),
         };
       }
       if (response.status === 408 || response.status >= 500) return unknownOutcome(response.status);
