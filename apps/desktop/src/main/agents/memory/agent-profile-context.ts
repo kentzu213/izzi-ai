@@ -9,7 +9,10 @@
  * @module main/agents/memory/agent-profile-context
  */
 import { randomBytes } from 'node:crypto';
-import { AGENT_IDS_NOT_READING_PROFILE } from '../../../shared/agent-profile-types';
+import {
+  canAgentReadDedicatedProfileChannel,
+  canAgentReadPersonaProfile,
+} from '../../../shared/agent-role-contracts';
 import { DIRECTOR_AGENT, PROFILE_MAX_CHARS, PROFILE_SECTIONS } from './agent-profile-digest';
 import { redactPersonalData } from './memory-redact';
 
@@ -24,8 +27,6 @@ const ANGLE_BRACKETS = /[<>«»‹›]/g;
  */
 const ROLE_LINE = /^[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|người dùng|nhà phát triển|công cụ)[\s*_]*:.*$/gimu;
 const BRACKETED_ID = /\[\s*[^\]\s]{1,80}\s*\]/g;
-/** Persona chat never carries these profiles; the Director takes its own only as suggestions. */
-const NOT_IN_PERSONA_CHAT: ReadonlySet<string> = new Set([...AGENT_IDS_NOT_READING_PROFILE, DIRECTOR_AGENT.id]);
 
 /** The block markers for one prompt. The code changes on every call, so a profile cannot copy them. */
 export function profileBlockMarkers(nonce: string): { start: string; end: string } {
@@ -81,12 +82,13 @@ export function withPersonaProfile(
   agentId: unknown,
   approvedProfile: (agentId: string) => string | null,
 ): string {
-  if (typeof systemPrompt !== 'string' || typeof agentId !== 'string' || !agentId || NOT_IN_PERSONA_CHAT.has(agentId)) {
+  const trimmedId = typeof agentId === 'string' ? agentId.trim() : '';
+  if (typeof systemPrompt !== 'string' || !trimmedId || !canAgentReadPersonaProfile(trimmedId)) {
     return systemPrompt;
   }
   let profile: string | null;
   try {
-    profile = approvedProfile(agentId);
+    profile = approvedProfile(trimmedId);
   } catch {
     return systemPrompt;
   }
@@ -120,10 +122,12 @@ export function withDirectorProfile(careReader: DirectorContextReader, reader: A
       care = [];
     }
     let profile: string | null = null;
-    try {
-      profile = reader.approvedProfile(DIRECTOR_AGENT.id, scope.identityId);
-    } catch {
-      profile = null;
+    if (canAgentReadDedicatedProfileChannel(DIRECTOR_AGENT.id)) {
+      try {
+        profile = reader.approvedProfile(DIRECTOR_AGENT.id, scope.identityId);
+      } catch {
+        profile = null;
+      }
     }
     return [...care, ...buildDirectorProfileLines(typeof profile === 'string' ? profile : '')];
   };

@@ -30,6 +30,8 @@ export interface PlaybookStep {
    * the pipeline so later steps cannot publish on top of an incomplete one (R2.2).
    */
   continueOnError?: boolean;
+  /** Optional semantic step kind; `'publish'` triggers strict R2.2 fail-fast guards. */
+  kind?: 'prepare' | 'verify' | 'publish' | 'cleanup';
   /**
    * Browser profile directories this step needs an authenticated session in. Used by session
    * health (R4) to tell the user *which* profile to fix.
@@ -136,25 +138,186 @@ export interface SessionDiagnosis {
   action: string;
 }
 
-/** Validates a playbook shape enough to refuse obviously unrunnable data (R5.1). */
+/** Upper bound on per-step and default playbook timeouts (2 hours; covers 45m weekly templates). */
+export const MAX_PLAYBOOK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const MIXED_UNC_OR_DEVICE_RE = /^[\\/]{2}/;
+const WINDOWS_DRIVE_ABS_RE = /^([A-Za-z]):[\\/]/;
+const WINDOWS_DRIVE_REL_RE = /^[A-Za-z]:(?![\\/])/;
+const WILDCARD_RE = /[?*]/;
+const WINDOWS_SHORT_NAME_RE = /~\d+(?:\.[^.]+)?$/i;
+const PUBLISH_STEP_RE = /(?:^|[^a-z0-9])(?:publish|post)(?:$|[^a-z0-9])|đăng\s*bài|xuất\s*bản/i;
+
+function isValidTimeoutMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    value <= MAX_PLAYBOOK_TIMEOUT_MS
+  );
+}
+
+/** Pure cross-platform path parser so validation works identically on Windows & macOS CI. */
+function parseNormalizedPath(raw: unknown): { root: string; segments: string[]; caseInsensitive: boolean } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
+  if (MIXED_UNC_OR_DEVICE_RE.test(trimmed) || WINDOWS_DRIVE_REL_RE.test(trimmed)) return null;
+  if (WILDCARD_RE.test(trimmed)) return null;
+  // Reject Windows drive-root-relative paths like "\Windows" that look relative lexically
+  // but resolve to the drive root (e.g. C:\Windows) at runtime.
+  if (trimmed.startsWith('\\')) return null;
+  const driveMatch = WINDOWS_DRIVE_ABS_RE.exec(trimmed);
+  const afterDrive = driveMatch ? trimmed.slice(3) : trimmed;
+  if (afterDrive.includes(':')) return null;
+
+  const isPosixAbs = !driveMatch && trimmed.startsWith('/');
+  const root = driveMatch ? `${driveMatch[1].toLowerCase()}:/` : isPosixAbs ? '/' : '';
+  const body = driveMatch ? trimmed.slice(3) : isPosixAbs ? trimmed.slice(1) : trimmed;
+  const rawParts = body.split(/[\\/]+/).filter(Boolean);
+  const segments: string[] = [];
+  for (const part of rawParts) {
+    if (part === '.') continue;
+    if (part !== '..' && /[. ]$/.test(part)) return null;
+    if (driveMatch && WINDOWS_SHORT_NAME_RE.test(part)) return null;
+    if (part === '..') {
+      if (segments.length > 0 && segments[segments.length - 1] !== '..') {
+        segments.pop();
+      } else if (!root) {
+        segments.push('..');
+      } else {
+        // Escaped past root
+        return null;
+      }
+      continue;
+    }
+    segments.push(driveMatch ? part.toLowerCase() : part);
+  }
+  return { root, segments, caseInsensitive: Boolean(driveMatch) };
+}
+
+/** Validate playbook.workingDir purely (must be absolute, non-root, non-system, non-home-parent). */
+function isSafePlaybookWorkingDir(workingDir: unknown): boolean {
+  const parsed = parseNormalizedPath(workingDir);
+  if (!parsed || !parsed.root || parsed.segments.length === 0) return false;
+  const first = parsed.segments[0];
+  if (parsed.caseInsensitive) {
+    if (first === 'windows' || first === 'program files' || first === 'program files (x86)' || first === 'programdata') {
+      return false;
+    }
+    // Reject C:/Users and C:/Users/<user> (must be at least a subdirectory under user or another dir)
+    if (first === 'users' && parsed.segments.length <= 2) return false;
+  } else {
+    if (
+      first === 'etc' ||
+      first === 'usr' ||
+      first === 'bin' ||
+      first === 'sbin' ||
+      first === 'System' ||
+      first === 'Library' ||
+      first === 'proc' ||
+      first === 'sys' ||
+      first === 'dev' ||
+      (first === 'private' && (parsed.segments.length === 1 || parsed.segments[1] === 'etc')) ||
+      ((first === 'Users' || first === 'home') && parsed.segments.length <= 2)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isStepCwdContainedInWorkingDir(workingDir: string, stepCwd: string): boolean {
+  const base = parseNormalizedPath(workingDir);
+  const target = parseNormalizedPath(stepCwd);
+  if (!base || !target || !base.root) return false;
+
+  // Relative step.cwd resolves against playbook.workingDir.
+  if (!target.root) {
+    if (target.segments[0] === '..') return false;
+    return true;
+  }
+
+  // Absolute step.cwd must share the same root and stay inside base.segments.
+  if (target.root !== base.root) return false;
+  if (target.segments.length < base.segments.length) return false;
+  for (let i = 0; i < base.segments.length; i += 1) {
+    if (target.segments[i] !== base.segments[i]) return false;
+  }
+  return true;
+}
+
+function isPublishStep(step: PlaybookStep): boolean {
+  if (step.kind === 'publish') return true;
+  const id = typeof step.id === 'string' ? step.id : '';
+  const label = typeof step.label === 'string' ? step.label : '';
+  const command = typeof step.command === 'string' ? step.command : '';
+  const argsText = Array.isArray(step.args)
+    ? step.args.filter((a): a is string => typeof a === 'string').join(' ')
+    : '';
+  return (
+    PUBLISH_STEP_RE.test(id) ||
+    PUBLISH_STEP_RE.test(label) ||
+    PUBLISH_STEP_RE.test(command) ||
+    PUBLISH_STEP_RE.test(argsText)
+  );
+}
+
+/**
+ * Validates a playbook shape enough to refuse obviously unrunnable or unsafe data (R5.1).
+ * Note: this module is pure; the runtime scheduler must ALSO `realpath`-verify `workingDir`
+ * and `step.cwd` before spawning processes.
+ */
 export function validatePlaybook(playbook: Playbook): string[] {
   const problems: string[] = [];
-  if (!playbook.id.trim()) problems.push('playbook id is empty');
-  if (!playbook.name.trim()) problems.push('playbook name is empty');
-  if (!playbook.workingDir.trim()) problems.push('playbook workingDir is empty');
-  if (!playbook.steps.length) problems.push('playbook has no steps');
-  if (playbook.defaultTimeoutMs <= 0) problems.push('defaultTimeoutMs must be positive');
+  const id = typeof playbook?.id === 'string' ? playbook.id.trim() : '';
+  const name = typeof playbook?.name === 'string' ? playbook.name.trim() : '';
+  const workingDir = typeof playbook?.workingDir === 'string' ? playbook.workingDir.trim() : '';
+  const steps = Array.isArray(playbook?.steps) ? playbook.steps : [];
+
+  if (!id) problems.push('playbook id is empty');
+  if (!name) problems.push('playbook name is empty');
+  if (!workingDir) problems.push('playbook workingDir is empty');
+  else if (!isSafePlaybookWorkingDir(workingDir)) {
+    problems.push('playbook workingDir is invalid or points at a root/system/home directory');
+  }
+  if (!steps.length) problems.push('playbook has no steps');
+  if (!isValidTimeoutMs(playbook?.defaultTimeoutMs)) {
+    problems.push(`defaultTimeoutMs must be finite, positive, and <= ${MAX_PLAYBOOK_TIMEOUT_MS}ms`);
+  }
+
+  // R2.2: identify the last publish step so NO earlier step can set continueOnError=true
+  // and allow a downstream publish to fire on top of an incomplete pipeline.
+  let lastPublishIndex = -1;
+  for (let i = 0; i < steps.length; i += 1) {
+    if (isPublishStep(steps[i])) lastPublishIndex = i;
+  }
 
   const seen = new Set<string>();
-  for (const [index, step] of playbook.steps.entries()) {
+  for (const [index, step] of steps.entries()) {
     const where = `step ${index + 1}`;
-    if (!step.id.trim()) problems.push(`${where}: id is empty`);
-    else if (seen.has(step.id)) problems.push(`${where}: duplicate id "${step.id}"`);
-    else seen.add(step.id);
-    if (!step.command.trim()) problems.push(`${where}: command is empty`);
-    if (!Array.isArray(step.args)) problems.push(`${where}: args must be an array`);
-    if (step.timeoutMs !== undefined && step.timeoutMs <= 0) {
-      problems.push(`${where}: timeoutMs must be positive`);
+    const stepId = typeof step?.id === 'string' ? step.id.trim() : '';
+    const stepCmd = typeof step?.command === 'string' ? step.command.trim() : '';
+    if (!stepId) problems.push(`${where}: id is empty`);
+    else if (seen.has(stepId)) problems.push(`${where}: duplicate id "${stepId}"`);
+    else seen.add(stepId);
+    if (!stepCmd) problems.push(`${where}: command is empty`);
+    if (!Array.isArray(step?.args)) problems.push(`${where}: args must be an array`);
+    if (step?.timeoutMs !== undefined && !isValidTimeoutMs(step.timeoutMs)) {
+      problems.push(`${where}: timeoutMs must be finite, positive, and <= ${MAX_PLAYBOOK_TIMEOUT_MS}ms`);
+    }
+    if (typeof step?.cwd === 'string' && step.cwd.trim()) {
+      if (!workingDir || !isStepCwdContainedInWorkingDir(workingDir, step.cwd)) {
+        problems.push(`${where}: cwd escapes playbook workingDir`);
+      }
+    }
+    if (step?.continueOnError === true && lastPublishIndex >= 0) {
+      if (index === lastPublishIndex || isPublishStep(step)) {
+        problems.push(`${where}: publish step cannot set continueOnError=true`);
+      } else if (index < lastPublishIndex) {
+        problems.push(`${where}: step preceding a publish step cannot set continueOnError=true (R2.2)`);
+      }
     }
   }
   return problems;

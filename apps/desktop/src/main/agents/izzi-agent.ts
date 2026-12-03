@@ -33,8 +33,7 @@ import {
 import { createStreamCollector, type AgentTurnEvent } from '../../shared/agent-turn-events';
 import type { SessionRecorder } from './agent-session-recorder';
 import type { AgentRecallContextProvider } from './session-distiller';
-import { AGENT_IDS_NOT_READING_PROFILE } from '../../shared/agent-profile-types';
-import { DIRECTOR_AGENT } from './memory/agent-profile-digest';
+import { canAgentReadPersonaProfile } from '../../shared/agent-role-contracts';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import { isValidProcedureId, type InjectedProcedureRef } from '../../shared/memory-loop-types';
@@ -404,12 +403,10 @@ export class IzziAgent {
     // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
     const hasPriorHistory = history.length > 0;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
-    // Deny-by-default: only named, non-excluded interactive persona agents receive MyGraph recall
-    // (internal single-shot callers like Care selectFacts, Sales Coach, Ads Optimizer omit agentId).
-    const allowRecall =
-      normalizedAgentId.length > 0 &&
-      !AGENT_IDS_NOT_READING_PROFILE.includes(normalizedAgentId) &&
-      normalizedAgentId !== DIRECTOR_AGENT.id.toLowerCase();
+    // Strict opt-in allowlist (AgentRoleRegistry): only registered interactive personas
+    // with `readsProfile: true` receive MyGraph recall (unknown roles, external containers,
+    // public content agents, and omitted-agentId internal callers all fail closed).
+    const allowRecall = normalizedAgentId.length > 0 && canAgentReadPersonaProfile(normalizedAgentId);
     const canUseMemoryTools = Boolean(
       payload.enableTools && allowRecall && this.memoryToolDeps && modelSupportsTools(model),
     );

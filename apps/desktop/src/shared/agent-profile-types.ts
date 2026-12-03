@@ -3,6 +3,7 @@
  * this machine from the account's own activity. A new profile waits for the owner's review
  * ("Dùng" / "Bỏ") before anything may use it.
  */
+import { REGISTERED_NON_PROFILE_READER_IDS } from './agent-role-contracts';
 
 export interface AgentProfileVersion {
   text: string;
@@ -45,10 +46,12 @@ export type AgentProfilesResult =
   | { ok: false; error: AgentProfilesError };
 
 /**
- * Agents that never read their profile (S4): Hermes keeps its own memory, and the Content Agent writes
- * public posts. The profile may still be reviewed; it is simply not used.
+ * Registered agents that never read their profile (derived from the canonical
+ * AgentRoleRegistry — e.g. Hermes, Content Agent, external containers, and
+ * opt-in-false roles like Saler/Accountant). Profile access itself is strictly
+ * opt-in via `canAgentReadPersonaProfile()` so unknown agents also fail closed.
  */
-export const AGENT_IDS_NOT_READING_PROFILE: readonly string[] = ['hermes', 'customer-marketing-content'];
+export const AGENT_IDS_NOT_READING_PROFILE: readonly string[] = REGISTERED_NON_PROFILE_READER_IDS;
 
 /** Renderer input for approve / discard / forget; main validates it. */
 export interface AgentProfileActionInput {

@@ -242,8 +242,8 @@ describe('Desktop L5–L6: Closed-Loop Procedure Feedback, Local L6 Curator & IP
     const chatRes = (await handler(trustedEvt, {
       systemPrompt: 'Bạn là trợ lý vận hành.',
       message: 'Hướng dẫn quy trình đóng gói hàng dễ vỡ gửi đi tỉnh',
-      agentId: 'ops-assistant',
-      agentName: 'Ops Assistant',
+      agentId: 'orchestrator',
+      agentName: 'Orchestrator',
       turnId: 'turn-l5-e2e',
     })) as { reply: string };
 

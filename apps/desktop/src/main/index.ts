@@ -98,7 +98,7 @@ import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
 import { redactSensitiveText } from '../shared/secret-pii-gate';
-import { AGENT_IDS_NOT_READING_PROFILE } from '../shared/agent-profile-types';
+import { canAgentReadPersonaProfile } from '../shared/agent-role-contracts';
 import { QuickCaptureMiniController } from './quick-capture-window';
 import { registerMarketingIpc } from './marketing/marketing-ipc';
 import { MarketingWorkspaceService } from './marketing/marketing-workspace';
@@ -1614,9 +1614,9 @@ function setupIPC() {
       const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
       const startedAt = new Date().toISOString();
       const dockerAgentId = (payload?.id ?? '').trim().toLowerCase();
-      // S4 isolation: agents on AGENT_IDS_NOT_READING_PROFILE (e.g. Hermes third-party container)
-      // must NOT receive local knowledge, graph hints, or pinned memories.
-      const allowDockerRecall = dockerAgentId.length > 0 && !AGENT_IDS_NOT_READING_PROFILE.includes(dockerAgentId);
+      // Strict opt-in isolation (AgentRoleRegistry): external Docker containers (e.g. Hermes)
+      // and unregistered agents MUST NOT receive local knowledge, graph hints, or pinned memories.
+      const allowDockerRecall = dockerAgentId.length > 0 && canAgentReadPersonaProfile(dockerAgentId);
       let memoryBriefing = '';
       if (allowDockerRecall) {
         try {
@@ -1833,7 +1833,7 @@ function setupIPC() {
   ipcMain.handle('agentPermission:getWorkingDir', async (): Promise<{ dir: string }> => {
     return { dir: new AgentPermissionStore(dbManager).getWorkingDir() };
   });
-  ipcMain.handle('agentPermission:pickWorkingDir', async (event): Promise<{ dir: string }> => {
+  ipcMain.handle('agentPermission:pickWorkingDir', async (event): Promise<{ dir: string; error?: string }> => {
     const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     const store = new AgentPermissionStore(dbManager);
     if (!win || win.isDestroyed()) return { dir: store.getWorkingDir() };
@@ -1842,8 +1842,14 @@ function setupIPC() {
       title: 'Chọn thư mục làm việc cho agent',
     });
     if (r.canceled || !r.filePaths[0]) return { dir: store.getWorkingDir() };
-    store.setWorkingDir(r.filePaths[0]);
-    return { dir: r.filePaths[0] };
+    const saved = store.setWorkingDir(r.filePaths[0], [app.getPath('userData')]);
+    if (!saved) {
+      return {
+        dir: store.getWorkingDir(),
+        error: 'Không thể chọn ổ gốc, thư mục hệ thống, AppData hoặc thư mục người dùng làm thư mục làm việc.',
+      };
+    }
+    return { dir: store.getWorkingDir() };
   });
   ipcMain.handle('agentPermission:clearWorkingDir', async (): Promise<{ dir: string }> => {
     new AgentPermissionStore(dbManager).setWorkingDir('');
@@ -2190,7 +2196,10 @@ function setupIPC() {
           history,
           images,
           mode: permMode,
+          roleId: 'host-agent',
+          getCurrentMode: () => permStore.getMode(),
           workingDir: permStore.getWorkingDir(),
+          deniedRoots: [app.getPath('userData')],
           turnId,
           signal: controller.signal,
           pollInjection: () => control.queue.shift(),
@@ -2243,17 +2252,25 @@ function setupIPC() {
           emit: collector.onEvent,
           requestApproval: async (req) => {
             if (!win || win.isDestroyed()) return 'deny';
+            // Hide "allow all" whenever the turn is tainted so the UI never offers a no-op button.
+            const buttons = req.tainted
+              ? ['Từ chối', 'Cho phép lần này']
+              : ['Từ chối', 'Cho phép', 'Cho phép hết (lượt này)'];
+            const message = req.tainted
+              ? 'Phiên đang chứa dữ liệu từ nguồn bên ngoài — hãy xác nhận riêng hành động này:'
+              : 'Agent muốn thực hiện hành động trên máy của bạn:';
             const r = await dialog.showMessageBox(win, {
               type: 'warning',
-              buttons: ['Từ chối', 'Cho phép', 'Cho phép hết (lượt này)'],
+              buttons,
               defaultId: 0,
               cancelId: 0,
               noLink: true,
               title: 'Agent yêu cầu quyền',
-              message: 'Agent muốn thực hiện hành động trên máy của bạn:',
+              message,
               detail: req.summary,
             });
-            return r.response === 2 ? 'all' : r.response === 1 ? 'once' : 'deny';
+            if (!req.tainted && r.response === 2) return 'all';
+            return r.response === 1 ? 'once' : 'deny';
           },
         });
         if (turnId) activeAgentTurns.delete(turnId);

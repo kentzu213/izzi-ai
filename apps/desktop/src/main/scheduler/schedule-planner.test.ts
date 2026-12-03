@@ -15,6 +15,7 @@ import {
   taskNameFor,
 } from './schedule-planner.js';
 import { playbookProfiles, validatePlaybook, type Playbook } from './playbook-types.js';
+import { BUILTIN_PLAYBOOKS } from './playbook-templates.js';
 
 const playbook: Playbook = {
   id: 'demo',
@@ -240,6 +241,12 @@ describe('playbook model (R2.1, R4.3)', () => {
 
   it('collects the distinct profiles the playbook needs', () => {
     expect(playbookProfiles(playbook)).toEqual(['C:/p1', 'C:/p2']);
+  });
+
+  it('accepts all built-in playbook templates once given a valid workingDir', () => {
+    for (const template of BUILTIN_PLAYBOOKS) {
+      expect(validatePlaybook({ ...template, workingDir: 'C:/work/pipeline' }), template.id).toEqual([]);
+    }
   });
 });
 
