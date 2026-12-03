@@ -738,6 +738,51 @@ describe('CustomerMarketingWorkspaceClient', () => {
     );
   });
 
+  it.each(['live', 'coming_next'])(
+    'accepts the backend release status %s and token metering without exposing them',
+    async (releaseStatus) => {
+      const body = capabilityEnvelope({
+        capabilities: [capability({ status: releaseStatus, metering: 'tokens' })],
+      });
+      const client = new CustomerMarketingWorkspaceClient(
+        { getAccessToken: vi.fn(async () => 'test-token') },
+        { enabled: true, fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(body)) },
+      );
+
+      await expect(client.getCapabilities(WORKSPACE_ID)).resolves.toEqual({
+        status: 'synced',
+        revision: 1,
+        capabilities: [{ ...capability(), status: 'available' }],
+      });
+    },
+  );
+
+  it.each([
+    ['unknown release status', capabilityEnvelope({
+      capabilities: [capability({ status: 'internal_only', metering: 'tokens' })],
+    })],
+    ['local install status from the backend', capabilityEnvelope({
+      capabilities: [capability({ status: 'installed', metering: 'tokens' })],
+    })],
+    ['unknown metering', capabilityEnvelope({
+      capabilities: [capability({ status: 'live', metering: 'internal_rate' })],
+    })],
+    ['non-string metering', capabilityEnvelope({
+      capabilities: [capability({ status: 'live', metering: { unit: 'tokens' } })],
+    })],
+  ])('fails closed for an invalid backend release field: %s', async (_case, body) => {
+    const client = new CustomerMarketingWorkspaceClient(
+      { getAccessToken: vi.fn(async () => 'test-token') },
+      { enabled: true, fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(body)) },
+    );
+
+    await expect(client.getCapabilities(WORKSPACE_ID)).resolves.toEqual({
+      status: 'unavailable',
+      revision: null,
+      capabilities: [],
+    });
+  });
+
   it.each([
     ['wrong workspace', capabilityEnvelope({ workspaceId: OTHER_WORKSPACE_ID })],
     ['string revision', capabilityEnvelope({ revision: '1' })],

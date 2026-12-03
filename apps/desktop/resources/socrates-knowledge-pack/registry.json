@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "AgentPacks/socrates (local package)",
+    "revision": "66041a0937308e2622b2c37066e337caef700c16",
+    "license": "Proprietary (izzi)",
+    "licenseFile": "LICENSE",
+    "licenseSha256": "30e842db0ef3d8d9aba3abf304a4e6b15a092417881b99565699a64804a7b019"
+  },
+  "skills": [
+    {
+      "id": "socratic-deep-inquiry",
+      "version": "1.0.0",
+      "capabilityId": "deep-review",
+      "relativePath": "skills/socratic-deep-inquiry/SKILL.md",
+      "sha256": "e5c11935b9122ac496826611867bba02c8c10f6313aa7e50246feaade5cbb5b0",
+      "matchTerms": [
+        "phản biện",
+        "kiểm chứng",
+        "đánh giá quyết định",
+        "phân tích sâu",
+        "đào sâu",
+        "devil's advocate",
+        "deep review",
+        "critical review",
+        "evidence check",
+        "second opinion",
+        "kiểm tra giả định"
+      ],
+      "promptCharacterLimit": 16000
+    }
+  ]
+}

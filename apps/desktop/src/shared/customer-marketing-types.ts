@@ -209,12 +209,14 @@ export interface CustomerCapability {
   knowledge?: CustomerCapabilityKnowledge;
 }
 
+export type CustomerKnowledgeSkillLicense = 'MIT' | 'Proprietary (izzi)';
+
 export interface CustomerCapabilityKnowledge {
   kind: 'agent_skill';
   mode: 'read_only';
   skillId: string;
   version: string;
-  license: 'MIT';
+  license: CustomerKnowledgeSkillLicense;
   sourceRepository: string;
   sourceRevision: string;
   sha256: string;

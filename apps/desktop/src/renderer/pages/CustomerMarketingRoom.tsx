@@ -2623,7 +2623,7 @@ function AppsView({
                             {knowledgeLabel && capability.knowledge && (
                               <div>
                                 <dt>Knowledge</dt>
-                                <dd>MIT · {capability.knowledge.version} · chỉ đọc</dd>
+                                <dd>{capability.knowledge.license} · {capability.knowledge.version} · chỉ đọc</dd>
                               </div>
                             )}
                           </dl>

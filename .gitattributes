@@ -6,3 +6,7 @@ apps/desktop/resources/ads-optimizer-skills/LICENSE -text
 apps/desktop/resources/ads-optimizer-skills/NOTICE.txt -text
 apps/desktop/resources/ads-optimizer-skills/registry.json -text
 apps/desktop/resources/ads-optimizer-skills/skills/**/SKILL.md -text
+apps/desktop/resources/socrates-knowledge-pack/LICENSE -text
+apps/desktop/resources/socrates-knowledge-pack/registry.json -text
+apps/desktop/resources/socrates-knowledge-pack/skills/**/SKILL.md -text
+apps/desktop/resources/hermes-bundles/** -text
