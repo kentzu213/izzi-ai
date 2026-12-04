@@ -1342,7 +1342,7 @@ describe('Customer Marketing server-side Deep Review', () => {
     expect(result.ok ? '' : result.error).toContain('3');
   });
 
-  it('never tells the user a billing failure was free, because the charge may already be posted', async () => {
+  it('words a billing failure neutrally: neither free nor charged, since the backend cannot say which', async () => {
     const remote = deepReviewGateway({
       deepReview: vi.fn<DeepReviewCall>(async () => ({ ok: false, reason: 'billing_unavailable' })),
     });
@@ -1350,8 +1350,15 @@ describe('Customer Marketing server-side Deep Review', () => {
 
     const result = await context.service.deepReview({ question });
 
-    expect(result).toMatchObject({ ok: false, reason: 'billing_unavailable' });
-    expect(result.ok ? '' : result.error).not.toContain('không bị tính credit');
+    expect(result).toEqual({
+      ok: false,
+      reason: 'billing_unavailable',
+      error: expect.any(String),
+    });
+    const error = result.ok ? '' : result.error;
+    expect(error).not.toContain('không bị tính credit');
+    expect(error).not.toContain('có thể đã được xử lý');
+    expect(error).toContain('kiểm tra số dư');
   });
 
   it.each([
