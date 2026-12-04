@@ -15,7 +15,15 @@ const SENSITIVITY_RANK: Readonly<Record<DataSensitivityClass, number>> = Object.
   finance_confidential: 3,
 });
 
+/**
+ * Normalize a data sensitivity label.
+ * Absent/null defaults to `'general'`; ANY unknown non-empty value fails CLOSED
+ * to `'finance_confidential'` (highest sensitivity tier, P3).
+ */
 export function normalizeDataSensitivity(value: unknown): DataSensitivityClass {
+  if (value === undefined || value === null || value === '') {
+    return 'general';
+  }
   if (
     value === 'general' ||
     value === 'internal' ||
@@ -24,7 +32,7 @@ export function normalizeDataSensitivity(value: unknown): DataSensitivityClass {
   ) {
     return value;
   }
-  return 'general';
+  return 'finance_confidential';
 }
 
 /** Sticky upward lattice join for data sensitivity (general < internal < crm_pii < finance_confidential). */

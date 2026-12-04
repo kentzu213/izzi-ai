@@ -282,7 +282,10 @@ const MAX_REVIEW_DEPTH = 8;
 const MAX_REVIEW_COLLECTION_ITEMS = 200;
 const MAX_REVIEW_STRING_LEN = 6_000;
 
-function sanitizeUntrustedString(text: string, maxLen: number): { value: string; truncated: boolean } {
+function sanitizeUntrustedString(
+  text: string,
+  maxLen: number,
+): { value: string; truncated: boolean; modified: boolean } {
   const cleaned = text
     .normalize('NFKC')
     .replace(/\p{Cf}/gu, '')
@@ -294,51 +297,59 @@ function sanitizeUntrustedString(text: string, maxLen: number): { value: string;
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{2,}/g, '\n')
     .trim();
+  const modified = cleaned !== text;
   if (cleaned.length > maxLen) {
-    return { value: cleaned.slice(0, maxLen), truncated: true };
+    return { value: cleaned.slice(0, maxLen), truncated: true, modified: true };
   }
-  return { value: cleaned, truncated: false };
+  return { value: cleaned, truncated: false, modified };
 }
 
 /**
  * Recursively sanitize an arbitrary artifact without hiding `__proto__` (uses
- * `Object.create(null)` + `Object.defineProperty`, P2-1) and flag whether ANY
- * field exceeded the review budget so Socrates NEVER approves a truncated payload.
+ * `Object.create(null)` + `Object.defineProperty`, P2-1) and flag BOTH truncation
+ * AND lossy edits (`modified`, R2 P1-3) so Socrates NEVER approves an artifact whose
+ * raw bytes differ from what it reviewed!
  */
 function sanitizeStructuredValueWithMeta(
   val: unknown,
   depth = 0,
   seen = new WeakSet<object>(),
-): { value: unknown; truncated: boolean } {
-  if (depth > MAX_REVIEW_DEPTH) return { value: '[truncated]', truncated: true };
+): { value: unknown; truncated: boolean; modified: boolean } {
+  if (depth > MAX_REVIEW_DEPTH) return { value: '[truncated]', truncated: true, modified: true };
   if (typeof val === 'string') return sanitizeUntrustedString(val, MAX_REVIEW_STRING_LEN);
   if (val === null || typeof val === 'number' || typeof val === 'boolean') {
-    return { value: val, truncated: false };
+    return { value: val, truncated: false, modified: false };
   }
   if (typeof val !== 'object') {
-    return sanitizeUntrustedString(String(val), 200);
+    return { ...sanitizeUntrustedString(String(val), 200), modified: true };
   }
-  if (seen.has(val)) return { value: '[circular]', truncated: true };
+  if (seen.has(val)) return { value: '[circular]', truncated: true, modified: true };
   seen.add(val);
   if (Array.isArray(val)) {
     let truncated = val.length > MAX_REVIEW_COLLECTION_ITEMS;
+    let modified = truncated;
     const outArr: unknown[] = [];
     for (const item of val.slice(0, MAX_REVIEW_COLLECTION_ITEMS)) {
       const res = sanitizeStructuredValueWithMeta(item, depth + 1, seen);
       if (res.truncated) truncated = true;
+      if (res.modified) modified = true;
       outArr.push(res.value);
     }
-    return { value: outArr, truncated };
+    return { value: outArr, truncated, modified };
   }
   const ownKeys = Object.keys(val as Record<string, unknown>);
   let truncated = ownKeys.length > MAX_REVIEW_COLLECTION_ITEMS;
+  let modified = truncated;
   const out = Object.create(null) as Record<string, unknown>;
   for (const k of ownKeys.slice(0, MAX_REVIEW_COLLECTION_ITEMS)) {
     const keyRes = sanitizeUntrustedString(k, 120);
     if (keyRes.truncated) truncated = true;
+    if (keyRes.modified) modified = true;
     const cleanKey = keyRes.value || 'field';
+    if (!keyRes.value) modified = true;
     const valRes = sanitizeStructuredValueWithMeta((val as Record<string, unknown>)[k], depth + 1, seen);
     if (valRes.truncated) truncated = true;
+    if (valRes.modified) modified = true;
     Object.defineProperty(out, cleanKey, {
       value: valRes.value,
       enumerable: true,
@@ -346,10 +357,10 @@ function sanitizeStructuredValueWithMeta(
       configurable: true,
     });
   }
-  return { value: out, truncated };
+  return { value: out, truncated, modified };
 }
 
-/** Build a nonce-delimited Socrates review prompt and report truncation + canonical artifact digest (P2-1). */
+/** Build a nonce-delimited Socrates review prompt and report truncation, lossy sanitization, & canonical digest (R2 P1-3). */
 export function buildSocratesReviewPromptWithMeta(
   input: {
     goal: string;
@@ -359,13 +370,14 @@ export function buildSocratesReviewPromptWithMeta(
     blackboardSummary?: string;
   },
   nonce: string = randomBytes(6).toString('hex'),
-): { prompt: string; truncated: boolean; artifactDigest: string } {
+): { prompt: string; truncated: boolean; sanitizedModified: boolean; artifactDigest: string; estimatedInputTokens: number } {
   const artifactDigest = sha256CanonicalJson(input.workerOutput);
   const safeGoal = sanitizeUntrustedString(input.goal, 400).value;
   const structured = sanitizeStructuredValueWithMeta(input.workerOutput);
   const serialized = JSON.stringify(structured.value);
   const safeOutputRes = sanitizeUntrustedString(serialized, SOCRATES_MAX_REVIEW_CHARS);
   const truncated = structured.truncated || safeOutputRes.truncated;
+  const sanitizedModified = structured.modified || safeOutputRes.modified;
   const safeBb = input.blackboardSummary ? sanitizeUntrustedString(input.blackboardSummary, 2_000).value : '';
 
   const prompt = [
@@ -381,7 +393,10 @@ export function buildSocratesReviewPromptWithMeta(
     `<<<END_ARTIFACT_REVIEW_${nonce}>>>`,
   ].join('\n');
 
-  return { prompt, truncated, artifactDigest };
+  // Conservative input token estimate (~3 chars/token for Vietnamese+JSON, R2 P3).
+  const estimatedInputTokens = Math.max(SOCRATES_ESTIMATED_INPUT_TOKENS, Math.ceil(prompt.length / 3));
+
+  return { prompt, truncated, sanitizedModified, artifactDigest, estimatedInputTokens };
 }
 
 /** Wrap untrusted worker artifacts in a fresh nonce-delimited block for Socrates review. */
@@ -409,6 +424,7 @@ export type SocratesModelExecutor = (params: {
   route: HarnessRouteDecision;
   prompt: string;
   roleId: 'socrates';
+  estimatedInputTokens: number;
   maxOutputTokens: number;
   signal?: AbortSignal;
 }) => Promise<SocratesModelCallResult>;
@@ -455,7 +471,7 @@ export async function runSocratesVerificationGate(
     throw new Error('Canonical socrates role missing or violates read-only invariant');
   }
 
-  // Build prompt first so oversized artifacts fail closed BEFORE spending model tokens (P2-1).
+  // Build prompt first so oversized OR lossy-sanitized artifacts fail closed BEFORE spending model tokens (R2 P1-3).
   const promptMeta = buildSocratesReviewPromptWithMeta({
     goal: input.goal,
     workerRole: input.workerRole,
@@ -464,20 +480,25 @@ export async function runSocratesVerificationGate(
     blackboardSummary: input.blackboardSummary,
   });
 
-  if (promptMeta.truncated) {
-    const truncatedVerdict: SocratesVerdict = {
+  if (promptMeta.truncated || promptMeta.sanitizedModified) {
+    const blockerCode = promptMeta.truncated
+      ? 'artifact_exceeds_socrates_review_limit'
+      : 'artifact_modified_by_sanitizer';
+    const failVerdict: SocratesVerdict = {
       verdict: 'ESCALATE',
       confidence: 'low',
-      blockers: ['artifact_exceeds_socrates_review_limit'],
+      blockers: [blockerCode],
       evidenceChecked: [],
-      fixBrief: 'Đầu ra vượt giới hạn kích thước kiểm định toàn phần của Socrates; chuyển chủ doanh nghiệp rà soát.',
+      fixBrief: promptMeta.truncated
+        ? 'Đầu ra vượt giới hạn kích thước kiểm định toàn phần của Socrates; chuyển chủ doanh nghiệp rà soát.'
+        : 'Đầu ra chứa ký tự điều khiển / nhãn vai trò bị lọc khiến bản kiểm định khác bản gốc; chuyển chủ doanh nghiệp rà soát.',
       reviewerModel: 'none',
       reviewerFamily: 'unknown',
       distinctFamilyFromWorker: false,
       artifactDigest: promptMeta.artifactDigest,
     };
     return {
-      decision: applySocratesGateDecision(truncatedVerdict, {
+      decision: applySocratesGateDecision(failVerdict, {
         currentSendBackRound: input.currentSendBackRound,
         downstreamRequiresHumanApproval: input.downstreamRequiresHumanApproval,
       }),
@@ -494,7 +515,7 @@ export async function runSocratesVerificationGate(
     preferCustom: input.preferCustom,
     allowSensitiveCustomEndpoint: input.allowSensitiveCustomEndpoint,
     excludeFamily: input.workerFamily,
-    estimatedInputTokens: SOCRATES_ESTIMATED_INPUT_TOKENS,
+    estimatedInputTokens: promptMeta.estimatedInputTokens,
     estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
     profiles: input.profiles,
   });
@@ -527,6 +548,7 @@ export async function runSocratesVerificationGate(
       route: routeRes.route,
       prompt: promptMeta.prompt,
       roleId: 'socrates',
+      estimatedInputTokens: promptMeta.estimatedInputTokens,
       maxOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
       signal: input.signal,
     });

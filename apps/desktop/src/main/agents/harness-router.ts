@@ -178,24 +178,29 @@ const DEFAULT_MANAGED_BY_MODEL = new Map<string, HarnessModelProfile>(
 );
 
 /**
- * Prevent untrusted caller-supplied profiles from understating rates for built-in
- * managed models (P2-3). Local/custom profiles retain their configured rates.
+ * Prevent spoofed profiles from masquerading managed providers as `local`/`custom`
+ * or understating rates for built-in managed models (R2 P1-4 + P2-3).
  */
 function sanitizeProfiles(rawProfiles: readonly HarnessModelProfile[] | undefined): HarnessModelProfile[] {
   return (rawProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES).map((p) => {
     const family = p.family || classifyModelFamily(p.model);
-    if (p.source === 'managed') {
-      const canonical = DEFAULT_MANAGED_BY_MODEL.get(p.model.toLowerCase());
-      if (canonical) {
-        return {
-          ...p,
-          family,
-          inputMicroUsdPerMillion: Math.max(p.inputMicroUsdPerMillion, canonical.inputMicroUsdPerMillion),
-          outputMicroUsdPerMillion: Math.max(p.outputMicroUsdPerMillion, canonical.outputMicroUsdPerMillion),
-        };
-      }
+    const providerLower = (p.provider || '').trim().toLowerCase();
+    // Never allow an `izzi-managed` provider entry to spoof `source: 'local'` or `'custom'` (R2 P1-4).
+    const effectiveSource: HarnessModelProfile['source'] =
+      providerLower === 'izzi-managed' || providerLower.startsWith('izzi-managed:')
+        ? 'managed'
+        : p.source;
+    const canonical = DEFAULT_MANAGED_BY_MODEL.get(p.model.toLowerCase());
+    if (effectiveSource === 'managed' && canonical) {
+      return {
+        ...p,
+        source: effectiveSource,
+        family,
+        inputMicroUsdPerMillion: Math.max(p.inputMicroUsdPerMillion, canonical.inputMicroUsdPerMillion),
+        outputMicroUsdPerMillion: Math.max(p.outputMicroUsdPerMillion, canonical.outputMicroUsdPerMillion),
+      };
     }
-    return { ...p, family };
+    return { ...p, source: effectiveSource, family };
   });
 }
 

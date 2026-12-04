@@ -128,6 +128,7 @@ export interface WorkStepRecord {
   output: Record<string, unknown> | null;
   pausedOutput: Record<string, unknown> | null;
   pausedArtifactDigest: string | null;
+  approvalGranted: boolean;
   receiptDigest: string | null;
   lastError: string | null;
   createdAt: string;
@@ -244,10 +245,19 @@ export class WorkKernelConflictError extends Error {
 }
 
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** Step IDs capped at 100 chars so derived blackboard keys (`${stepId}:socrates:r99`) stay <= 128 chars (R2 P1-2). */
+const VALID_STEP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 
 function assertId(value: unknown, label: string): string {
   if (typeof value !== 'string' || !VALID_ID_RE.test(value.trim())) {
     throw new WorkKernelValidationError(`${label} is invalid`);
+  }
+  return value.trim();
+}
+
+function assertStepId(value: unknown, label = 'Step id'): string {
+  if (typeof value !== 'string' || !VALID_STEP_ID_RE.test(value.trim())) {
+    throw new WorkKernelValidationError(`${label} is invalid or exceeds 100 characters`);
   }
   return value.trim();
 }
@@ -393,6 +403,7 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       output_json TEXT,
       paused_output_json TEXT,
       paused_artifact_digest TEXT,
+      approval_granted INTEGER NOT NULL DEFAULT 0,
       receipt_digest TEXT,
       last_error TEXT,
       created_at TEXT NOT NULL,
@@ -446,6 +457,7 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
   ensureColumn(db, 'work_blackboard', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
   ensureColumn(db, 'work_steps', 'paused_output_json', `paused_output_json TEXT`);
   ensureColumn(db, 'work_steps', 'paused_artifact_digest', `paused_artifact_digest TEXT`);
+  ensureColumn(db, 'work_steps', 'approval_granted', `approval_granted INTEGER NOT NULL DEFAULT 0`);
 }
 
 interface RawRunRow {
@@ -495,6 +507,7 @@ interface RawStepRow {
   output_json: string | null;
   paused_output_json?: string | null;
   paused_artifact_digest?: string | null;
+  approval_granted?: number;
   receipt_digest: string | null;
   last_error: string | null;
   created_at: string;
@@ -577,6 +590,7 @@ function mapStep(row: RawStepRow): WorkStepRecord {
     output: row.output_json ? parseJsonObject(row.output_json) : null,
     pausedOutput: row.paused_output_json ? parseJsonObject(row.paused_output_json) : null,
     pausedArtifactDigest: row.paused_artifact_digest ?? null,
+    approvalGranted: row.approval_granted === 1,
     receiptDigest: row.receipt_digest,
     lastError: row.last_error,
     createdAt: row.created_at,
@@ -640,7 +654,7 @@ export class WorkKernel {
     const seenStepIds = new Set<string>();
     const seenIdem = new Set<string>();
     const normalizedSteps = input.steps.map((s) => {
-      const id = assertId(s.id, 'Step id');
+      const id = assertStepId(s.id, 'Step id');
       if (seenStepIds.has(id)) throw new WorkKernelValidationError(`Duplicate step id "${id}"`);
       seenStepIds.add(id);
 
@@ -756,8 +770,8 @@ export class WorkKernel {
     nowMs?: number,
   ): WorkStepRecord {
     const cleanRunId = assertId(runId, 'Run id');
-    const cleanParentId = assertId(parentStepId, 'Parent step id');
-    const stepId = assertId(step.id, 'Step id');
+    const cleanParentId = assertStepId(parentStepId, 'Parent step id');
+    const stepId = assertStepId(step.id, 'Step id');
     const roleContract = getAgentRoleContract(step.roleId);
     if (!roleContract) {
       throw new WorkKernelValidationError(`Unknown roleId "${String(step.roleId)}"`);
@@ -1212,7 +1226,14 @@ export class WorkKernel {
       if (step.status !== 'awaiting_approval') {
         throw new WorkKernelConflictError(`Step "${cleanStepId}" is not awaiting approval`);
       }
-      if (
+      // When a paused artifact digest exists, human approval MUST explicitly bind to it (R2 P2).
+      if (input.approved && step.pausedArtifactDigest !== null) {
+        if (!input.expectedArtifactDigest || step.pausedArtifactDigest !== input.expectedArtifactDigest) {
+          throw new WorkKernelConflictError(
+            `Approval artifact digest required or mismatched for step "${cleanStepId}"`,
+          );
+        }
+      } else if (
         input.expectedArtifactDigest !== undefined &&
         step.pausedArtifactDigest !== input.expectedArtifactDigest
       ) {
@@ -1236,6 +1257,7 @@ export class WorkKernel {
           this.db.run(
             `UPDATE work_steps
              SET status = 'completed',
+                 approval_granted = 1,
                  output_json = ?,
                  receipt_digest = ?,
                  last_error = NULL,
@@ -1250,11 +1272,17 @@ export class WorkKernel {
             cleanStepId,
           );
         } else {
-          // Ensure resumed step is claimable even when initial maxAttempts === 1 (P2-6).
+          // Guard hard attempt ceiling so resume never stalls in unclaimable `pending` (R2 P2).
+          if (step.attempts >= 10) {
+            throw new WorkKernelConflictError(
+              `Step "${cleanStepId}" reached maximum approval resume attempts (10)`,
+            );
+          }
           const nextMaxAttempts = Math.min(10, Math.max(step.maxAttempts, step.attempts + 1));
           this.db.run(
             `UPDATE work_steps
              SET status = 'pending',
+                 approval_granted = 1,
                  max_attempts = ?,
                  last_error = NULL,
                  updated_at = ?

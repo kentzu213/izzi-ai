@@ -247,13 +247,16 @@ interface RawLedgerRow {
 export class BudgetLedger {
   constructor(
     private readonly db: WorkDb,
-    ownerCeilings?: Partial<BudgetLimitsPolicy>,
+    initialOwnerCeilings?: Partial<BudgetLimitsPolicy>,
   ) {
     ensureBudgetLedgerSchema(db);
-    if (ownerCeilings) {
-      this.setOwnerCeilings(ownerCeilings);
-    } else {
-      this.ensureDefaultCeilingsRow();
+    // Only initialize ceilings when the singleton row does not exist yet so subsequent
+    // instantiations cannot silently overwrite persisted owner ceilings (P2).
+    const existing = this.db.get<{ id: number }>('SELECT id FROM budget_policy_ceilings WHERE id = 1');
+    if (!existing) {
+      this.setOwnerCeilings(initialOwnerCeilings ?? DEFAULT_OWNER_BUDGET_CEILINGS, {
+        ownerAuthorized: true,
+      });
     }
   }
 
@@ -272,8 +275,18 @@ export class BudgetLedger {
     };
   }
 
-  /** Explicitly update owner-level hard budget ceilings (persisted in `WorkDb`). */
-  setOwnerCeilings(next: Partial<BudgetLimitsPolicy>, nowMs = Date.now()): BudgetLimitsPolicy {
+  /**
+   * Explicitly update owner-level hard budget ceilings (persisted in `WorkDb`).
+   * Requires explicit `ownerAuthorized: true` to prevent accidental/unprivileged mutations (P2).
+   */
+  setOwnerCeilings(
+    next: Partial<BudgetLimitsPolicy>,
+    opts: { ownerAuthorized: true; nowMs?: number },
+  ): BudgetLimitsPolicy {
+    if (!opts || opts.ownerAuthorized !== true) {
+      throw new Error('Owner authorization required to modify budget ceilings');
+    }
+    const nowMs = opts.nowMs ?? Date.now();
     if (!Number.isFinite(nowMs)) throw new RangeError('Invalid nowMs');
     const timestamp = new Date(nowMs).toISOString();
     return this.db.transaction(() => {
@@ -312,13 +325,6 @@ export class BudgetLedger {
       );
       return merged;
     });
-  }
-
-  private ensureDefaultCeilingsRow(): void {
-    const row = this.db.get<{ id: number }>('SELECT id FROM budget_policy_ceilings WHERE id = 1');
-    if (!row) {
-      this.setOwnerCeilings(DEFAULT_OWNER_BUDGET_CEILINGS);
-    }
   }
 
   /**

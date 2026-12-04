@@ -6,22 +6,26 @@
  * Security & operational invariants (fail-closed):
  *  - Conservative Phase 2 bounds: `maxDepth <= 2`, `maxParallel <= 2`,
  *    `maxLoops <= 2` (max Socrates send-backs = 2).
- *  - Active step leases are renewed on a background heartbeat around BOTH worker
- *    and Socrates awaits (P1-1), stale leases are reaped before each claim pass,
- *    and `WorkKernelConflictError` returns a clean trace instead of crashing the batch.
+ *  - Per-step `AbortController` linked one-way to the run kill-switch controller
+ *    so losing a single step's lease aborts ONLY that step and NEVER poisons sibling
+ *    steps or strands subsequent claims (R2 P1-1).
+ *  - Concurrent `executeRun`/`resumeRun` calls on the same `runId` are rejected
+ *    fail-closed so `runControllers` can never be clobbered (R2 P2).
+ *  - Catch-all error boundary around `runClaimedStep` calls `safeFailStep` on ANY
+ *    error (validation, non-integer cost `RangeError`, non-finite output, conflict)
+ *    so `Promise.all` never rejects and leaves steps stranded in `running` (R2 P1-2).
+ *  - Trusted owner routing policy (`ownerRoutingPolicy` sourced from main-process
+ *    settings) and trusted model profiles (`trustedProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES`)
+ *    cannot be overridden or weakened by untrusted per-request flags (R2 P1-4).
  *  - Sticky data sensitivity propagates across run & `WorkBlackboard` (P1-3);
- *    every worker AND Socrates call routes at `max(step, run, blackboard)` sensitivity
- *    and honors `customEnabled` / `allowSensitiveCustomEndpoint` fail-closed (P1-2).
+ *    unreviewed/send-back/denied worker artifacts are NOT published to the shared
+ *    blackboard before Socrates approves (R2 P2).
  *  - Every step marked `requiresSocratesGate` fails closed to `awaiting_approval`
  *    (`socrates_unavailable`) if no Socrates reviewer is wired (P1-5).
  *  - Every step reserves budget atomically via `BudgetLedger.reserve()` across
  *    all 5 axes (clamped by persisted owner ceilings) BEFORE model I/O, passes
  *    `maxOutputTokens` derived from the reservation (P2-3), and on executor error
  *    settles actual or conservative reserved spend unless `requestSent === false` (P2-2).
- *  - Kill Switch threads an `AbortSignal` into both executors and re-checks run
- *    status after every await (P2-5).
- *  - Approval pauses persist `pausedOutput` + RFC 8785 digest (P2-6) and expose
- *    `resumeRun()` to continue after human approval.
  *
  * @module main/agents/orchestrator-runtime
  */
@@ -51,6 +55,7 @@ import {
   type WorkStepRecord,
 } from '../work/work-kernel';
 import {
+  DEFAULT_HARNESS_MODEL_PROFILES,
   routeHarnessStep,
   type HarnessModelProfile,
   type HarnessRouteDecision,
@@ -58,7 +63,6 @@ import {
 } from './harness-router';
 import {
   runSocratesVerificationGate,
-  SOCRATES_ESTIMATED_INPUT_TOKENS,
   SOCRATES_ESTIMATED_OUTPUT_TOKENS,
   type SocratesGateDecision,
   type SocratesModelExecutor,
@@ -150,12 +154,19 @@ export interface OrchestratorExecutionErrorUsage {
   actualOutputTokens?: number;
 }
 
+/**
+ * Trusted owner-level routing policy sourced strictly from main-process settings
+ * (e.g. `ProviderSettingsStore`), NEVER from untrusted per-request payloads (R2 P1-4).
+ */
+export interface OwnerRoutingPolicy {
+  customEnabled: boolean;
+  allowSensitiveCustomEndpoint: boolean;
+}
+
 export interface OrchestratorStepSpec extends CreateWorkStepInput {
   tier?: TaskComplexityTier;
   sensitivity?: DataSensitivityClass;
-  customEnabled?: boolean;
   preferCustom?: boolean;
-  allowSensitiveCustomEndpoint?: boolean;
   requiresSocratesGate?: boolean;
   downstreamRequiresHumanApproval?: boolean;
   estimatedInputTokens?: number;
@@ -168,9 +179,7 @@ export interface OrchestratorRunRequest {
   department?: string;
   tier?: TaskComplexityTier;
   sensitivity?: DataSensitivityClass;
-  customEnabled?: boolean;
   preferCustom?: boolean;
-  allowSensitiveCustomEndpoint?: boolean;
   initiallyTainted?: boolean;
   maxDepth?: number;
   maxParallel?: number;
@@ -180,7 +189,6 @@ export interface OrchestratorRunRequest {
   /** Optional per-step lease duration (ms) for heartbeat renewal; bounded [100ms, 10m]. */
   stepLeaseMs?: number;
   budgetPolicy?: Partial<BudgetLimitsPolicy>;
-  profiles?: readonly HarnessModelProfile[];
   steps: readonly OrchestratorStepSpec[];
 }
 
@@ -196,7 +204,7 @@ export interface RoleStepExecutionInput {
   round: number;
   /** Output token ceiling derived directly from the budget reservation (P2-3). */
   maxOutputTokens: number;
-  /** AbortSignal tripped immediately on Run Cancel / Kill Switch or lease loss (P2-5). */
+  /** Step-scoped AbortSignal tripped on run kill-switch OR this step's lease loss (R2 P1-1). */
   signal: AbortSignal;
 }
 
@@ -216,8 +224,16 @@ export interface OrchestratorRuntimeDeps {
   ledger: BudgetLedger;
   executeRoleStep: RoleStepExecutor;
   executeSocratesReview?: SocratesModelExecutor;
-  /** Trusted model profiles configured in main process (takes precedence over untrusted request profiles). */
+  /**
+   * Trusted main-process model profiles (R2 P1-4). Requests can NEVER supply or
+   * override profile pricing/sources; defaults to canonical `DEFAULT_HARNESS_MODEL_PROFILES`.
+   */
   trustedProfiles?: readonly HarnessModelProfile[];
+  /**
+   * Trusted owner-level routing flags sourced from `ProviderSettingsStore` (R2 P1-4).
+   * Defaults fail-closed to `{ customEnabled: false, allowSensitiveCustomEndpoint: false }`.
+   */
+  ownerRoutingPolicy?: OwnerRoutingPolicy | (() => OwnerRoutingPolicy);
   nowMs?: () => number;
 }
 
@@ -270,6 +286,20 @@ export class OrchestratorRuntime {
 
   constructor(private readonly deps: OrchestratorRuntimeDeps) {
     this.nowMs = deps.nowMs ?? Date.now;
+  }
+
+  private resolveOwnerRoutingPolicy(): OwnerRoutingPolicy {
+    if (!this.deps.ownerRoutingPolicy) {
+      return { customEnabled: false, allowSensitiveCustomEndpoint: false };
+    }
+    const raw =
+      typeof this.deps.ownerRoutingPolicy === 'function'
+        ? this.deps.ownerRoutingPolicy()
+        : this.deps.ownerRoutingPolicy;
+    return {
+      customEnabled: Boolean(raw?.customEnabled),
+      allowSensitiveCustomEndpoint: Boolean(raw?.allowSensitiveCustomEndpoint),
+    };
   }
 
   /**
@@ -331,18 +361,23 @@ export class OrchestratorRuntime {
     request: OrchestratorRunRequest,
     startMs: number,
   ): Promise<OrchestratorRunResult> {
-    // Normalize step IDs when building lookup map (P3).
+    // Reject concurrent drivers on the same runId so kill-switch controller is never clobbered (R2 P2).
+    if (this.runControllers.has(runId)) {
+      throw new WorkKernelConflictError(`Run "${runId}" is already actively executing`);
+    }
     const specById = new Map<string, OrchestratorStepSpec>(
       request.steps.map((s) => [s.id.trim(), s]),
     );
-    const controller = new AbortController();
-    this.runControllers.set(runId, controller);
+    const runController = new AbortController();
+    this.runControllers.set(runId, runController);
     const traces: OrchestratorStepTrace[] = [];
     let totalLoops = 0;
 
     try {
       while (true) {
-        // Reap stale leases before each claim cycle so stuck workers never deadlock the run (P1-1).
+        if (runController.signal.aborted) break;
+
+        // Reap stale leases before each claim cycle so expired workers never deadlock the run (P1-1).
         this.deps.kernel.recoverStaleLeases(runId, this.nowMs());
 
         const currentRun = this.deps.kernel.getRun(runId);
@@ -351,8 +386,8 @@ export class OrchestratorRuntime {
           TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) ||
           currentRun.status === 'awaiting_approval'
         ) {
-          if (currentRun && TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) && !controller.signal.aborted) {
-            controller.abort(currentRun.cancelReason ?? currentRun.status);
+          if (currentRun && TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) && !runController.signal.aborted) {
+            runController.abort(currentRun.cancelReason ?? currentRun.status);
           }
           break;
         }
@@ -370,6 +405,7 @@ export class OrchestratorRuntime {
           runSensitivity: DataSensitivityClass;
         }> = [];
         for (let slot = 0; slot < currentRun.maxParallel; slot += 1) {
+          if (runController.signal.aborted) break;
           const claimed = this.deps.kernel.claimNextStep(runId, {
             workerId: `orch-slot-${slot}`,
             leaseMs: stepLeaseMs,
@@ -380,7 +416,6 @@ export class OrchestratorRuntime {
         }
 
         if (batch.length === 0) {
-          // If only future-scheduled retries remain, exit cleanly without spinning.
           break;
         }
 
@@ -398,7 +433,7 @@ export class OrchestratorRuntime {
               request,
               runStartMs: startMs,
               stepLeaseMs,
-              controller,
+              runController,
               getLoops: () => totalLoops,
               incrementLoops: () => {
                 totalLoops += 1;
@@ -410,7 +445,9 @@ export class OrchestratorRuntime {
         traces.push(...batchTraces);
       }
     } finally {
-      this.runControllers.delete(runId);
+      if (this.runControllers.get(runId) === runController) {
+        this.runControllers.delete(runId);
+      }
     }
 
     const finalRun = this.deps.kernel.getRun(runId)!;
@@ -431,11 +468,11 @@ export class OrchestratorRuntime {
     request: OrchestratorRunRequest;
     runStartMs: number;
     stepLeaseMs: number;
-    controller: AbortController;
+    runController: AbortController;
     getLoops: () => number;
     incrementLoops: () => number;
   }): Promise<OrchestratorStepTrace> {
-    const { run, claimed, spec, request, stepLeaseMs, controller } = ctx;
+    const { run, claimed, spec, request, stepLeaseMs, runController } = ctx;
     const step = claimed.step;
     const role = getAgentRoleContract(step.roleId);
     if (!role) {
@@ -443,36 +480,49 @@ export class OrchestratorRuntime {
       return { stepId: step.id, roleId: step.roleId, status: 'failed', route: null };
     }
 
+    // Per-step AbortController linked one-way to run kill-switch so a single step's
+    // lease loss NEVER aborts sibling steps or strands later claims (R2 P1-1).
+    const stepController = new AbortController();
+    const onRunAbort = () => {
+      if (!stepController.signal.aborted) {
+        stepController.abort(runController.signal.reason ?? 'run_cancelled');
+      }
+    };
+    if (runController.signal.aborted) {
+      onRunAbort();
+    } else {
+      runController.signal.addEventListener('abort', onRunAbort, { once: true });
+    }
+
     const tier = spec.tier ?? request.tier ?? 'T1';
-    const customEnabled = spec.customEnabled ?? request.customEnabled ?? false;
     const preferCustom = spec.preferCustom ?? request.preferCustom ?? false;
-    const allowSensitiveCustomEndpoint =
-      spec.allowSensitiveCustomEndpoint ?? request.allowSensitiveCustomEndpoint ?? false;
     const estIn = spec.estimatedInputTokens ?? 2_000;
     const estOut = spec.estimatedOutputTokens ?? 1_000;
-    const profiles = this.deps.trustedProfiles ?? request.profiles;
+    // Trusted profiles & owner routing policy strictly come from main-process deps (R2 P1-4).
+    const profiles = this.deps.trustedProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES;
 
     let sendBackRound = 0;
     let fixBrief: string | undefined;
     let lastSocratesDecision: SocratesGateDecision | undefined;
     let lastRoute: HarnessRouteDecision | null = null;
+    let openReservationId: string | null = null;
+    let openReservationFallback: { estimatedMicroUsd: number; estimatedInputTokens: number; estimatedOutputTokens: number } | null = null;
 
-    // Periodic lease-renewal heartbeat around long worker & Socrates awaits (P1-1 + P2-5).
     const heartbeatIntervalMs = Math.max(15, Math.floor(stepLeaseMs / 3));
     const heartbeat = setInterval(() => {
       try {
         const live = this.deps.kernel.getRun(run.id);
         if (!live || TERMINAL_WORK_RUN_STATUSES.has(live.status)) {
-          if (!controller.signal.aborted) {
-            controller.abort(live?.cancelReason ?? 'run_terminated');
+          if (!stepController.signal.aborted) {
+            stepController.abort(live?.cancelReason ?? 'run_terminated');
           }
           return;
         }
         this.deps.kernel.renewLease(run.id, step.id, claimed.leaseToken, stepLeaseMs, this.nowMs());
       } catch {
-        // Lease was lost or run cancelled; trip signal so executors stop side effects.
-        if (!controller.signal.aborted) {
-          controller.abort('lease_lost');
+        // Only abort THIS step (never runController!) when its lease is lost (R2 P1-1).
+        if (!stepController.signal.aborted) {
+          stepController.abort('step_lease_lost');
         }
       }
     }, heartbeatIntervalMs);
@@ -481,7 +531,7 @@ export class OrchestratorRuntime {
     try {
       while (true) {
         const liveRun = this.deps.kernel.getRun(run.id);
-        if (!liveRun || TERMINAL_WORK_RUN_STATUSES.has(liveRun.status) || controller.signal.aborted) {
+        if (!liveRun || TERMINAL_WORK_RUN_STATUSES.has(liveRun.status)) {
           return {
             stepId: step.id,
             roleId: role.id,
@@ -489,8 +539,13 @@ export class OrchestratorRuntime {
             route: lastRoute,
           };
         }
+        if (stepController.signal.aborted) {
+          // Never exit a claimed step while leaving it stuck in `running` (R2 P1-1).
+          this.safeFailStep(run.id, step.id, claimed.leaseToken, String(stepController.signal.reason ?? 'step_aborted'), true);
+          return { stepId: step.id, roleId: role.id, status: 'failed', route: lastRoute };
+        }
 
-        // Compute sticky sensitivity across step spec, run, AND blackboard BEFORE routing (P1-3).
+        const ownerPolicy = this.resolveOwnerRoutingPolicy();
         const bbEntries = this.deps.kernel.readBlackboard(run.id);
         const bbBlock = buildDelimitedBlackboardBlock(bbEntries);
         const effectiveSensitivity = maxDataSensitivity(
@@ -505,9 +560,9 @@ export class OrchestratorRuntime {
           roleId: role.id,
           tier,
           sensitivity: effectiveSensitivity,
-          customEnabled,
+          customEnabled: ownerPolicy.customEnabled,
           preferCustom,
-          allowSensitiveCustomEndpoint,
+          allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
           estimatedInputTokens: estIn,
           estimatedOutputTokens: estOut,
           profiles,
@@ -546,6 +601,12 @@ export class OrchestratorRuntime {
             budgetDenied: reservation.reason,
           };
         }
+        openReservationId = reservation.reservationId;
+        openReservationFallback = {
+          estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
+          estimatedInputTokens: estIn,
+          estimatedOutputTokens: estOut,
+        };
 
         const stepTainted = claimed.runTainted || liveRun.tainted || bbBlock.anyTainted;
 
@@ -562,37 +623,38 @@ export class OrchestratorRuntime {
             fixBrief,
             round: sendBackRound,
             maxOutputTokens: estOut,
-            signal: controller.signal,
+            signal: stepController.signal,
           });
         } catch (err) {
           settleOrReleaseOnError(
             this.deps.ledger,
-            reservation.reservationId,
+            openReservationId,
             run.id,
-            {
-              estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
-              estimatedInputTokens: estIn,
-              estimatedOutputTokens: estOut,
-            },
+            openReservationFallback,
             err,
             this.nowMs(),
           );
+          openReservationId = null;
+          openReservationFallback = null;
           const msg = err instanceof Error ? err.message : String(err);
           this.safeFailStep(run.id, step.id, claimed.leaseToken, msg, false);
           return { stepId: step.id, roleId: role.id, status: 'failed', route: routeRes.route };
         }
 
-        this.deps.ledger.settle(reservation.reservationId, {
+        // Validate/settle executor usage; if malformed (e.g. non-integer cost), catch block settles fallback & fails cleanly (R2 P1-2).
+        this.deps.ledger.settle(openReservationId, {
           actualMicroUsd: execResult.actualMicroUsd,
           actualInputTokens: execResult.actualInputTokens,
           actualOutputTokens: execResult.actualOutputTokens,
           expectedRunId: run.id,
           nowMs: this.nowMs(),
         });
+        openReservationId = null;
+        openReservationFallback = null;
 
         // Re-check run status after worker await (P2-5).
         const postRun = this.deps.kernel.getRun(run.id);
-        if (!postRun || TERMINAL_WORK_RUN_STATUSES.has(postRun.status) || controller.signal.aborted) {
+        if (!postRun || TERMINAL_WORK_RUN_STATUSES.has(postRun.status)) {
           return {
             stepId: step.id,
             roleId: role.id,
@@ -600,27 +662,17 @@ export class OrchestratorRuntime {
             route: routeRes.route,
           };
         }
+        if (stepController.signal.aborted) {
+          this.safeFailStep(run.id, step.id, claimed.leaseToken, String(stepController.signal.reason ?? 'step_aborted'), true);
+          return { stepId: step.id, roleId: role.id, status: 'failed', route: routeRes.route };
+        }
 
         const outputTainted = Boolean(stepTainted || execResult.taintedOutput);
         const outputSensitivity = maxDataSensitivity(effectiveSensitivity, execResult.outputSensitivity);
+        const needsHumanApproval = Boolean(spec.downstreamRequiresHumanApproval) && !step.approvalGranted;
 
-        this.deps.kernel.writeBlackboard(
-          {
-            runId: run.id,
-            stepId: step.id,
-            key: `${step.id}:r${sendBackRound}`,
-            authorRole: role.id,
-            kind: 'artifact',
-            content: execResult.output,
-            tainted: outputTainted,
-            sensitivity: outputSensitivity,
-            sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
-          },
-          this.nowMs(),
-        );
-
-        // Mandatory Socrates verification gate (fail-closed if reviewer is missing: P1-5).
-        if (spec.requiresSocratesGate) {
+        // Mandatory Socrates verification gate — runs BEFORE publishing worker output to shared blackboard (R2 P2)!
+        if (spec.requiresSocratesGate && !step.approvalGranted) {
           if (!this.deps.executeSocratesReview) {
             this.deps.kernel.pauseStepForApproval(
               run.id,
@@ -649,7 +701,7 @@ export class OrchestratorRuntime {
                 provider: socParams.route.provider,
                 model: socParams.route.model,
                 estimatedMicroUsd: socParams.route.estimatedMicroUsd,
-                estimatedInputTokens: SOCRATES_ESTIMATED_INPUT_TOKENS,
+                estimatedInputTokens: socParams.estimatedInputTokens,
                 estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
                 currentRunSteps: Math.max(0, postRun.stepCount - 1),
                 elapsedWallMs: Math.max(0, callNow - ctx.runStartMs),
@@ -679,7 +731,7 @@ export class OrchestratorRuntime {
                   run.id,
                   {
                     estimatedMicroUsd: socParams.route.estimatedMicroUsd,
-                    estimatedInputTokens: SOCRATES_ESTIMATED_INPUT_TOKENS,
+                    estimatedInputTokens: socParams.estimatedInputTokens,
                     estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
                   },
                   e,
@@ -692,28 +744,38 @@ export class OrchestratorRuntime {
               goal: request.goal,
               tier,
               sensitivity: outputSensitivity,
-              customEnabled,
+              customEnabled: ownerPolicy.customEnabled,
               preferCustom,
-              allowSensitiveCustomEndpoint,
+              allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
               workerRole: role.id,
               workerFamily: routeRes.route.family,
               workerOutput: execResult.output,
               tainted: outputTainted,
               blackboardSummary: bbBlock.text,
               currentSendBackRound: sendBackRound,
-              downstreamRequiresHumanApproval: Boolean(spec.downstreamRequiresHumanApproval),
+              downstreamRequiresHumanApproval: needsHumanApproval,
               profiles,
-              signal: controller.signal,
+              signal: stepController.signal,
             },
           );
 
           // Re-check run cancellation/termination right after Socrates await (P2-5).
           const postSocRun = this.deps.kernel.getRun(run.id);
-          if (!postSocRun || TERMINAL_WORK_RUN_STATUSES.has(postSocRun.status) || controller.signal.aborted) {
+          if (!postSocRun || TERMINAL_WORK_RUN_STATUSES.has(postSocRun.status)) {
             return {
               stepId: step.id,
               roleId: role.id,
               status: postSocRun?.status === 'cancelled' ? 'cancelled' : 'failed',
+              route: routeRes.route,
+              socratesDecision: socRes.decision,
+            };
+          }
+          if (stepController.signal.aborted) {
+            this.safeFailStep(run.id, step.id, claimed.leaseToken, String(stepController.signal.reason ?? 'step_aborted'), true);
+            return {
+              stepId: step.id,
+              roleId: role.id,
+              status: 'failed',
               route: routeRes.route,
               socratesDecision: socRes.decision,
             };
@@ -755,6 +817,23 @@ export class OrchestratorRuntime {
             socRes.decision.nextAction === 'await_human_approval' ||
             socRes.decision.nextAction === 'escalate_to_founder'
           ) {
+            // Only publish artifact to blackboard if Socrates approved it; escalated/unapproved drafts stay paused only.
+            if (socRes.decision.effectiveVerdict === 'APPROVE') {
+              this.deps.kernel.writeBlackboard(
+                {
+                  runId: run.id,
+                  stepId: step.id,
+                  key: `${step.id}:r${sendBackRound}`,
+                  authorRole: role.id,
+                  kind: 'artifact',
+                  content: execResult.output,
+                  tainted: outputTainted,
+                  sensitivity: outputSensitivity,
+                  sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
+                },
+                this.nowMs(),
+              );
+            }
             this.deps.kernel.pauseStepForApproval(
               run.id,
               step.id,
@@ -771,7 +850,7 @@ export class OrchestratorRuntime {
               socratesDecision: lastSocratesDecision,
             };
           }
-        } else if (spec.downstreamRequiresHumanApproval) {
+        } else if (needsHumanApproval) {
           // Even without Socrates gate, a step marked for human approval NEVER auto-completes (P2-6).
           this.deps.kernel.pauseStepForApproval(
             run.id,
@@ -788,6 +867,22 @@ export class OrchestratorRuntime {
             route: routeRes.route,
           };
         }
+
+        // Write verified/approved artifact to shared blackboard before completing step (R2 P2).
+        this.deps.kernel.writeBlackboard(
+          {
+            runId: run.id,
+            stepId: step.id,
+            key: `${step.id}:r${sendBackRound}`,
+            authorRole: role.id,
+            kind: 'artifact',
+            content: execResult.output,
+            tainted: outputTainted,
+            sensitivity: outputSensitivity,
+            sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
+          },
+          this.nowMs(),
+        );
 
         const completed = this.deps.kernel.completeStep(run.id, step.id, claimed.leaseToken, {
           output: execResult.output,
@@ -807,20 +902,35 @@ export class OrchestratorRuntime {
         };
       }
     } catch (err) {
-      // Catch lease-expiry / concurrent-cancel WorkKernelConflictError without crashing the batch (P1-1).
-      if (err instanceof WorkKernelConflictError) {
-        const live = this.deps.kernel.getRun(run.id);
-        return {
-          stepId: step.id,
-          roleId: role.id,
-          status: live?.status === 'cancelled' ? 'cancelled' : 'failed',
-          route: lastRoute,
-          socratesDecision: lastSocratesDecision,
-        };
+      // Catch ALL deterministic/runtime errors so Promise.all NEVER rejects and strands siblings (R2 P1-2).
+      if (openReservationId && openReservationFallback) {
+        try {
+          this.deps.ledger.settle(openReservationId, {
+            actualMicroUsd: openReservationFallback.estimatedMicroUsd,
+            actualInputTokens: openReservationFallback.estimatedInputTokens,
+            actualOutputTokens: openReservationFallback.estimatedOutputTokens,
+            expectedRunId: run.id,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          /* reservation may already be closed */
+        }
+        openReservationId = null;
+        openReservationFallback = null;
       }
-      throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.safeFailStep(run.id, step.id, claimed.leaseToken, msg, true);
+      const live = this.deps.kernel.getRun(run.id);
+      return {
+        stepId: step.id,
+        roleId: role.id,
+        status: live?.status === 'cancelled' ? 'cancelled' : 'failed',
+        route: lastRoute,
+        socratesDecision: lastSocratesDecision,
+      };
     } finally {
       clearInterval(heartbeat);
+      runController.signal.removeEventListener('abort', onRunAbort);
     }
   }
 
