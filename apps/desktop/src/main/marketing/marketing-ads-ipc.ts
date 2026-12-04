@@ -24,6 +24,7 @@ const METHODS = [
   'getGoogleSearchTerms',
   'getGoogleKeywords',
   'getGooglePlacements',
+  'getGooglePaidOrganic',
   'takeOAuthEvent',
 ] as const;
 
@@ -64,6 +65,7 @@ export function registerMarketingAdsIpc(
       | 'getGoogleSearchTerms'
       | 'getGoogleKeywords'
       | 'getGooglePlacements'
+      | 'getGooglePaidOrganic'
     >
   >,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
@@ -118,6 +120,10 @@ export function registerMarketingAdsIpc(
         if (method === 'getGooglePlacements') {
           if (!service.getGooglePlacements) return { ok: false, error: 'unsupported' };
           return await service.getGooglePlacements(input);
+        }
+        if (method === 'getGooglePaidOrganic') {
+          if (!service.getGooglePaidOrganic) return { ok: false, error: 'unsupported' };
+          return await service.getGooglePaidOrganic(input);
         }
         return oauth.takeOAuthEvent();
       } catch {

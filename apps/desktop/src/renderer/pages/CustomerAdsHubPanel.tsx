@@ -19,7 +19,10 @@ import {
   type AdsStatusPayload,
   type GoogleAdsSubView,
   type GoogleKeywordsPayload,
+  type GooglePaidOrganicPayload,
+  type GooglePlacementRow,
   type GooglePlacementsPayload,
+  type GoogleSearchTermRow,
   type GoogleSearchTermsPayload,
   type MarketingAdsExecuteActionInput,
   type UnifiedAdAccount,
@@ -67,18 +70,22 @@ type AdsSubView =
   | 'google_search_terms'
   | 'google_keywords'
   | 'youtube_placements'
+  | 'google_paid_organic'
   | 'goals';
 
 function resolveGoogleTelemetryTab(subView: AdsSubView): AdsGoogleTelemetryTab | null {
   if (subView === 'google_search_terms') return 'search_terms';
   if (subView === 'google_keywords') return 'keywords';
   if (subView === 'youtube_placements') return 'placements';
+  if (subView === 'google_paid_organic') return 'paid_organic';
   return null;
 }
 
 export interface CustomerAdsHubPanelProps {
   workspaceId: string;
   role: CustomerRole;
+  onOpenSeoGeo?: () => void;
+  onPushSeoBrief?: (keyword: string, context: string) => void;
 }
 
 export const ADS_HEALTH_META: Record<AdsHealthStatus, { label: string; tone: 'good' | 'warn' | 'danger' | 'neutral' }> = {
@@ -287,7 +294,19 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
     return `Tài khoản ${label} chưa có quyền chỉnh sửa chiến dịch. Vui lòng kết nối lại.`;
   }
   if (reason === GOOGLE_ADS_PHASE0_LOCK_REASON) {
-    return 'Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.';
+    return 'Quyền chỉnh ngân sách và bật/tắt chiến dịch Google & YouTube Ads đang tạm khóa an toàn (chỉ cho phép lệnh loại trừ cấp chiến dịch có hoàn tác 1 chạm).';
+  }
+  if (reason === 'google_exclusions_disabled') {
+    return 'Tính năng loại trừ trực tiếp Google & YouTube Ads hiện đang tắt công tắc bảo vệ trên máy chủ IzziAPI.';
+  }
+  if (reason === 'exclusion_cap_exceeded') {
+    return 'Chiến dịch này đã đạt trần bảo vệ tối đa 20 lệnh loại trừ trong 24 giờ qua.';
+  }
+  if (reason === 'channel_type_unsupported') {
+    return 'Loại chiến dịch này không hỗ trợ thao tác loại trừ đã chọn (từ khóa phủ định chỉ áp dụng cho Search; loại vị trí chỉ áp dụng cho YouTube Video).';
+  }
+  if (reason === 'already_reverted') {
+    return 'Lệnh loại trừ này đã được hoàn tác trước đó.';
   }
   if (reason === 'budget_cap_exceeded') {
     return 'Mức tăng ngân sách vượt trần bảo vệ +30% trong 24 giờ cho chiến dịch này.';
@@ -574,7 +593,12 @@ function mergePageOptions(prev: PageOption[], incoming: PageOption[]): PageOptio
     .sort((a, b) => a.pageName.localeCompare(b.pageName, 'vi'));
 }
 
-export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelProps) {
+export function CustomerAdsHubPanel({
+  workspaceId,
+  role,
+  onOpenSeoGeo,
+  onPushSeoBrief,
+}: CustomerAdsHubPanelProps) {
   const [datePreset, setDatePreset] = useState<AdsDatePreset>('last_7d');
   const [platform, setPlatform] = useState<AdsProvider | 'all'>('all');
   const [accountId, setAccountId] = useState<string>('all');
@@ -629,11 +653,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [watchSnapshot, setWatchSnapshot] = useState<AdsWatchSchedulerSnapshot | null>(null);
   const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
-  // Phase 1 Google Ads API v26 read-only drilldown telemetry state (Search Terms, Quality Score, YouTube Placements).
+  // Phase 1+2 Google Ads API v26 drilldown telemetry state (Search Terms, Quality Score, YouTube Placements, Paid x Organic).
   const [googleSubView, setGoogleSubView] = useState<GoogleAdsSubView>('all');
   const [googleSearchTerms, setGoogleSearchTerms] = useState<GoogleSearchTermsPayload | null>(null);
   const [googleKeywords, setGoogleKeywords] = useState<GoogleKeywordsPayload | null>(null);
   const [googlePlacements, setGooglePlacements] = useState<GooglePlacementsPayload | null>(null);
+  const [googlePaidOrganic, setGooglePaidOrganic] = useState<GooglePaidOrganicPayload | null>(null);
   const [drilldownLoading, setDrilldownLoading] = useState<boolean>(false);
   const [drilldownError, setDrilldownError] = useState<string | null>(null);
   const [actionAudits, setActionAudits] = useState<AdsCampaignActionAuditEntry[]>([]);
@@ -667,6 +692,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setGoogleSearchTerms(null);
     setGoogleKeywords(null);
     setGooglePlacements(null);
+    setGooglePaidOrganic(null);
     setDrilldownLoading(false);
     setDrilldownError(null);
     setError(null);
@@ -1060,6 +1086,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setGoogleSearchTerms(null);
     setGoogleKeywords(null);
     setGooglePlacements(null);
+    setGooglePaidOrganic(null);
     setDrilldownLoading(false);
     setDrilldownError(null);
     setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) ? 'ai_home' : prev));
@@ -1346,6 +1373,18 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           return;
         }
         setGoogleKeywords(res.payload);
+      } else if (tab === 'paid_organic') {
+        if (!adsApi.getGooglePaidOrganic) {
+          setDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Paid x Organic.');
+          return;
+        }
+        const res = await adsApi.getGooglePaidOrganic(input);
+        if (reqSeq !== drilldownSeqRef.current) return;
+        if (!res.ok) {
+          setDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'youtube_ads'));
+          return;
+        }
+        setGooglePaidOrganic(res.payload);
       } else {
         if (!adsApi.getGooglePlacements) {
           setDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Vị trí hiển thị YouTube.');
@@ -1376,6 +1415,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setGoogleSearchTerms(null);
     setGoogleKeywords(null);
     setGooglePlacements(null);
+    setGooglePaidOrganic(null);
     setDrilldownLoading(false);
     setDrilldownError(null);
   }, [accountId, datePreset, isGoogleConnected, workspaceId]);
@@ -1494,13 +1534,23 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     const fb = status?.providers.facebook_ads;
     const tt = status?.providers.tiktok_ads;
     // Fail-closed: only trust explicit backend canMutate === true (plus ads_management scope for Meta).
-    // Phase 0 Security Gate (ADR 2026-12-04): Google Ads mutations remain locked (false) until Phase 1
-    // v26 conversion/video telemetry and exclusion undo invariants are verified.
+    // Budget & status changes on Google Ads remain locked (`false`); Phase 2 unlocks only campaign-level
+    // exclusions & undo gated separately via `canMutateGoogleExclusions`.
     return {
       facebook_ads: Boolean(fb?.connected && fb.status === 'connected' && fb.canMutate === true && fb.scopes.includes('ads_management')),
       youtube_ads: false,
       tiktok_ads: Boolean(tt?.connected && tt.status === 'connected' && tt.canMutate === true),
     };
+  }, [status]);
+
+  const canMutateGoogleExclusions = useMemo(() => {
+    const gg = status?.providers.youtube_ads;
+    return Boolean(
+      gg?.connected
+      && gg.status === 'connected'
+      && gg.canMutateExclusions === true
+      && gg.scopes.includes('adwords'),
+    );
   }, [status]);
 
   const makeClientIdempotencyKey = useCallback((): string => {
@@ -1630,21 +1680,132 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     });
   }, [actionAudits, allAccounts, canManage, canMutateByProvider, makeClientIdempotencyKey]);
 
+  const openExcludeKeywordModal = useCallback((row: GoogleSearchTermRow) => {
+    if (!canManage) return;
+    if (row.channelType !== 'SEARCH') {
+      setError('Chỉ chiến dịch Google Search mới hỗ trợ thêm từ khóa phủ định cấp chiến dịch.');
+      return;
+    }
+    setError(null);
+    setExecError(null);
+    setExecDraft({
+      provider: 'youtube_ads',
+      accountId: row.adAccountId,
+      campaignId: row.campaignId,
+      campaignName: row.campaignName,
+      action: 'add_campaign_negative_keyword',
+      currency: reportingCurrency,
+      currentStatus: 'ACTIVE',
+      currentDailyBudget: null,
+      baseline24hBudget: null,
+      suggestedDailyBudget: null,
+      channelType: row.channelType,
+      keywordText: row.searchTerm,
+      defaultMatchType: 'EXACT',
+      defaultReason: `Loại trừ cụm tìm kiếm lãng phí "${row.searchTerm.slice(0, 60)}" trên chiến dịch Search "${row.campaignName.slice(0, 60)}"`,
+      revertsAuditId: null,
+      idempotencyKey: makeClientIdempotencyKey(),
+      sourceLabel: 'Loại trừ cấp chiến dịch',
+      canMutateProvider: canMutateGoogleExclusions,
+    });
+  }, [canManage, canMutateGoogleExclusions, makeClientIdempotencyKey, reportingCurrency]);
+
+  const openExcludePlacementModal = useCallback((row: GooglePlacementRow) => {
+    if (!canManage) return;
+    if (row.channelType !== 'VIDEO') {
+      setError('Chỉ chiến dịch YouTube Video mới hỗ trợ loại trừ vị trí cấp chiến dịch.');
+      return;
+    }
+    if (
+      row.placementType !== 'YOUTUBE_CHANNEL'
+      && row.placementType !== 'YOUTUBE_VIDEO'
+      && row.placementType !== 'MOBILE_APPLICATION'
+    ) {
+      setError('Chỉ hỗ trợ loại trừ Kênh YouTube, Video YouTube hoặc Ứng dụng di động ở cấp chiến dịch.');
+      return;
+    }
+    setError(null);
+    setExecError(null);
+    setExecDraft({
+      provider: 'youtube_ads',
+      accountId: row.adAccountId,
+      campaignId: row.campaignId,
+      campaignName: row.campaignName,
+      action: 'exclude_youtube_placement',
+      currency: reportingCurrency,
+      currentStatus: 'ACTIVE',
+      currentDailyBudget: null,
+      baseline24hBudget: null,
+      suggestedDailyBudget: null,
+      channelType: row.channelType,
+      placement: row.placement,
+      placementDisplayName: row.displayName,
+      placementType: row.placementType,
+      defaultReason: `Loại trừ vị trí YouTube/App "${row.displayName.slice(0, 60)}" khỏi chiến dịch Video "${row.campaignName.slice(0, 60)}"`,
+      revertsAuditId: null,
+      idempotencyKey: makeClientIdempotencyKey(),
+      sourceLabel: 'Loại vị trí cấp chiến dịch',
+      canMutateProvider: canMutateGoogleExclusions,
+    });
+  }, [canManage, canMutateGoogleExclusions, makeClientIdempotencyKey, reportingCurrency]);
+
   const openUndoAuditModal = useCallback((audit: AdsCampaignActionAuditEntry) => {
     if (!canManage || audit.status !== 'succeeded' || audit.revertsAuditId) return;
-    if (isGoogleAdsMutationLocked(audit.provider)) {
-      setError('Quyền chỉnh sửa và hoàn tác trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc).');
+    const reverseAction: AdsCampaignMutationAction | null =
+      audit.action === 'pause_campaign'
+        ? 'enable_campaign'
+        : audit.action === 'enable_campaign'
+          ? 'pause_campaign'
+          : audit.action === 'update_daily_budget'
+            ? 'update_daily_budget'
+            : audit.action === 'add_campaign_negative_keyword'
+              ? 'remove_campaign_negative_keyword'
+              : audit.action === 'exclude_youtube_placement'
+                ? 'remove_youtube_placement_exclusion'
+                : null;
+    if (!reverseAction) return;
+    if (isGoogleAdsMutationLocked(audit.provider, reverseAction)) {
+      setError('Quyền chỉnh ngân sách và trạng thái Google & YouTube Ads đang tạm khóa an toàn.');
+      return;
+    }
+    if (
+      reverseAction === 'remove_campaign_negative_keyword'
+      || reverseAction === 'remove_youtube_placement_exclusion'
+    ) {
+      const criterionResourceName = audit.newValue.criterionResourceName;
+      if (!criterionResourceName) {
+        setError('Thiếu mã định danh criterionResourceName trong nhật ký để hoàn tác an toàn.');
+        return;
+      }
+      setError(null);
+      setExecError(null);
+      setExecDraft({
+        provider: audit.provider,
+        accountId: audit.accountId,
+        campaignId: audit.campaignId,
+        campaignName: audit.campaignName,
+        action: reverseAction,
+        currency: audit.currency ?? reportingCurrency,
+        currentStatus: 'ACTIVE',
+        currentDailyBudget: null,
+        baseline24hBudget: null,
+        suggestedDailyBudget: null,
+        keywordText: audit.newValue.keywordText ?? undefined,
+        defaultMatchType: audit.newValue.matchType ?? undefined,
+        placement: audit.newValue.placement ?? undefined,
+        placementType: audit.newValue.placementType ?? undefined,
+        criterionResourceName,
+        defaultReason: `Hoàn tác lệnh loại trừ trước (${audit.reason.slice(0, 120)})`,
+        revertsAuditId: audit.id,
+        idempotencyKey: makeClientIdempotencyKey(),
+        sourceLabel: 'Hoàn tác 1 chạm',
+        canMutateProvider: canMutateGoogleExclusions,
+      });
       return;
     }
     const liveCamp = overview?.campaigns.find(
       (c) => c.provider === audit.provider && c.adAccountId === audit.accountId && c.id === audit.campaignId,
     );
-    const reverseAction: AdsCampaignMutationAction =
-      audit.action === 'pause_campaign'
-        ? 'enable_campaign'
-        : audit.action === 'enable_campaign'
-          ? 'pause_campaign'
-          : 'update_daily_budget';
     const liveConfiguredStatus = liveCamp ? resolveConfiguredCampaignStatus(liveCamp.status) : null;
     if (liveCamp && reverseAction !== 'update_daily_budget' && !liveConfiguredStatus) {
       setError(`Chiến dịch "${liveCamp.name}" đang ở trạng thái "${liveCamp.status}" nên không thể hoàn tác trạng thái lúc này.`);
@@ -1694,7 +1855,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       sourceLabel: 'Hoàn tác 1 chạm',
       canMutateProvider: canMutateByProvider[audit.provider],
     });
-  }, [actionAudits, allAccounts, canManage, canMutateByProvider, makeClientIdempotencyKey, overview?.campaigns]);
+  }, [actionAudits, allAccounts, canManage, canMutateByProvider, canMutateGoogleExclusions, makeClientIdempotencyKey, overview?.campaigns, reportingCurrency]);
 
   const handleConfirmCampaignExecute = useCallback(async (payload: MarketingAdsExecuteActionInput) => {
     const adsApi = getAdsApi();
@@ -1702,10 +1863,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       setExecError('Bản Desktop hiện tại chưa kích hoạt API áp dụng chiến dịch.');
       return;
     }
-    if (isGoogleAdsMutationLocked(payload.provider)) {
+    if (isGoogleAdsMutationLocked(payload.provider, payload.action)) {
       setExecDraft(null);
       setExecError(null);
-      setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
+      setError('Quyền chỉnh ngân sách và trạng thái Google & YouTube Ads đang tạm khóa an toàn (chỉ mở lệnh loại trừ cấp chiến dịch).');
       return;
     }
     setExecSubmitting(true);
@@ -1748,6 +1909,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       if (outcome.shouldRefreshOverview) {
         void loadData(true, { suppressCooldownError: true });
+        if (activeGoogleTelemetryTab) {
+          void loadGoogleDrilldown(activeGoogleTelemetryTab, true);
+        }
       }
     } catch {
       // Transport exception is ambiguous: keep idempotencyKey and reload audits for reconciliation.
@@ -1758,7 +1922,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     } finally {
       setExecSubmitting(false);
     }
-  }, [canManage, loadData, makeClientIdempotencyKey, refreshActionAudits]);
+  }, [activeGoogleTelemetryTab, canManage, loadData, loadGoogleDrilldown, makeClientIdempotencyKey, refreshActionAudits]);
 
   const toggleCampaignSelected = useCallback((id: string) => {
     setSelectedCampaignIds((prev) =>
@@ -1961,14 +2125,18 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             <span
               className="v2-ads__meta-chip"
               title={platform === 'youtube_ads' && !canMutateByProvider.youtube_ads
-                ? 'Google & YouTube Ads đang chạy chế độ Chỉ đọc an toàn (Pha 0) để chống cắt nhầm khi chưa có dữ liệu Conversion & Video v26'
+                ? (canMutateGoogleExclusions
+                  ? 'Google & YouTube Ads cho phép loại trừ từ khóa/vị trí cấp chiến dịch có hoàn tác 1 chạm (ngân sách và bật/tắt chiến dịch vẫn khóa an toàn)'
+                  : 'Google & YouTube Ads đang chạy chế độ Chỉ đọc an toàn (chưa mở công tắc loại trừ cấp chiến dịch)')
                 : canManage
                   ? 'AI đề xuất tối ưu, chỉ áp dụng thật sau khi bạn bấm xác nhận (+30% tối đa/24h, không bao giờ xóa chiến dịch)'
                   : 'Vai trò hiện tại chỉ được xem số liệu quảng cáo'}
             >
               <StatusIcon className="v2-ads__chip-icon" />
               {platform === 'youtube_ads' && !canMutateByProvider.youtube_ads
-                ? 'Google Ads · Chỉ đọc (Pha 0)'
+                ? (canMutateGoogleExclusions
+                  ? 'Google Ads · Loại trừ cấp CD'
+                  : 'Google Ads · Chỉ đọc')
                 : canManage
                   ? 'AI đề xuất · Duyệt 1 chạm (+30%)'
                   : 'Chỉ xem'}
@@ -2122,7 +2290,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           onKeyDown={(e) => {
             const order: AdsSubView[] =
               platform === 'youtube_ads' && isGoogleConnected
-                ? ['ai_home', 'campaigns', 'google_search_terms', 'google_keywords', 'youtube_placements', 'goals']
+                ? ['ai_home', 'campaigns', 'google_search_terms', 'google_keywords', 'youtube_placements', 'google_paid_organic', 'goals']
                 : ['ai_home', 'campaigns', 'goals'];
             const idx = order.indexOf(activeSubView);
             if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -2216,6 +2384,22 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 <span>Vị trí YouTube</span>
                 {(googlePlacements?.summary.riskyPlacementsCount ?? 0) > 0 && (
                   <span className="v2-ads__badge-count">{googlePlacements!.summary.riskyPlacementsCount}</span>
+                )}
+              </button>
+              <button
+                id="v2-ads-subtab-google_paid_organic"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'google_paid_organic' ? 0 : -1}
+                aria-selected={activeSubView === 'google_paid_organic'}
+                aria-controls={activeSubView === 'google_paid_organic' ? 'v2-ads-subpanel-google_paid_organic' : undefined}
+                className={`v2-tab${activeSubView === 'google_paid_organic' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('google_paid_organic')}
+              >
+                <SparkIcon className="v2-ads__btn-icon" />
+                <span>Paid x SEO</span>
+                {(googlePaidOrganic?.summary.paidConvertingNoOrganicCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{googlePaidOrganic!.summary.paidConvertingNoOrganicCount}</span>
                 )}
               </button>
             </>
@@ -2464,6 +2648,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           canAnalyze={canAnalyze}
           canManage={canManage}
           canMutateByProvider={canMutateByProvider}
+          canMutateGoogleExclusions={canMutateGoogleExclusions}
           recentAudits={actionAudits}
           connectingProvider={connectingProvider}
           skills={optimizerSkills}
@@ -2511,7 +2696,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             searchTerms={googleSearchTerms}
             keywords={googleKeywords}
             placements={googlePlacements}
+            paidOrganic={googlePaidOrganic}
             canAnalyze={canAnalyze}
+            canManage={canManage}
+            canMutateExclusions={canMutateGoogleExclusions}
             analyzingAi={analyzingAi}
             formatCurrency={formatAdsCurrency}
             formatMetricCost={formatAdsMetricCost}
@@ -2520,6 +2708,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               openOptimizerFor(campaignIds ?? []);
               void runOptimizerPrompt(prompt, campaignIds ?? []);
             }}
+            onExcludeSearchTerm={openExcludeKeywordModal}
+            onExcludePlacement={openExcludePlacementModal}
+            onOpenSeoGeo={onOpenSeoGeo}
+            onPushSeoBrief={onPushSeoBrief}
           />
         </div>
       ) : activeSubView === 'goals' ? (

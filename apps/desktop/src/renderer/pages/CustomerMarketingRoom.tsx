@@ -57,6 +57,7 @@ import { CustomerMarketingCapabilityWorkbench, type CapabilityWorkbenchOpenView 
 import { DeepReviewPanel, resolveDeepReviewGate } from './CustomerMarketingDeepReview';
 
 const CustomerAdsHubPanel = lazy(() => import('./CustomerAdsHubPanel'));
+const CustomerSeoGeoHubPanel = lazy(() => import('./CustomerSeoGeoHubPanel'));
 import {
   customerCapabilityCardStatus,
   customerPlanMeetsMinimum,
@@ -994,6 +995,7 @@ interface DirectorComposerProps {
   compact?: boolean;
   channels?: CustomerChannel[];
   onChannelsChange?: (channels: CustomerChannel[]) => void;
+  draftPrefill?: { id: number; text: string } | null;
 }
 
 export function DirectorComposer({
@@ -1002,6 +1004,7 @@ export function DirectorComposer({
   compact = false,
   channels,
   onChannelsChange,
+  draftPrefill = null,
 }: DirectorComposerProps) {
   const [goal, setGoal] = useState('');
   const [localError, setLocalError] = useState('');
@@ -1020,6 +1023,12 @@ export function DirectorComposer({
     const prefill = consumeMarketingPrefill();
     if (prefill !== null) setGoal(prefill);
   }, []);
+
+  useEffect(() => {
+    if (draftPrefill && draftPrefill.text.trim()) {
+      setGoal(draftPrefill.text);
+    }
+  }, [draftPrefill]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -1852,12 +1861,14 @@ function DirectorView({
   busy,
   directorChannels,
   onDirectorChannelsChange,
+  draftPrefill = null,
 }: {
   snapshot: CustomerMarketingSnapshot;
   onDirector: (goal: string) => Promise<boolean | void>;
   busy: boolean;
   directorChannels?: CustomerChannel[];
   onDirectorChannelsChange?: (channels: CustomerChannel[]) => void;
+  draftPrefill?: { id: number; text: string } | null;
 }) {
   const latestWithReply = snapshot.runs.find((run) => run.directorReply);
   return (
@@ -1872,6 +1883,7 @@ function DirectorView({
         busy={busy}
         channels={directorChannels}
         onChannelsChange={onDirectorChannelsChange}
+        draftPrefill={draftPrefill}
       />
       {latestWithReply?.directorReply ? (
         <section className="cmr-panel cmr-director-result">
@@ -3459,6 +3471,12 @@ function CustomerRoom({
     useState<CustomerCapabilityWorkbenchId | null>(null);
   // B: channels chosen for the next brief. Seeded from onboarding, editable per brief.
   const [directorChannels, setDirectorChannels] = useState<CustomerChannel[]>(() => form.channels);
+  const [directorPrefill, setDirectorPrefill] = useState<{ id: number; text: string } | null>(null);
+  const pushSeoBriefToDirector = useCallback((_keyword: string, context: string) => {
+    setDirectorPrefill({ id: Date.now(), text: context });
+    setDirectorChannels((prev) => (prev.includes('seo') ? prev : [...prev, 'seo']));
+    setV2Tab('conversation');
+  }, []);
   const videoStudioAvailable = customerPlanMeetsMinimum(snapshot.workspace.plan, 'pro')
     || snapshot.media.jobs.some((job) => Boolean(job.videoPreview));
   const activeView = view === 'video' && !videoStudioAvailable ? 'home' : view;
@@ -3627,6 +3645,7 @@ function CustomerRoom({
                   busy={busy}
                   directorChannels={directorChannels}
                   onDirectorChannelsChange={setDirectorChannels}
+                  draftPrefill={directorPrefill}
                 />
                 {deepReviewGate.ready && <DeepReviewPanel scopeKey={snapshot.workspace.id} />}
               </>
@@ -3634,8 +3653,23 @@ function CustomerRoom({
             care={<CustomerCareWorkspace scopeKey={snapshot.workspace.id} onOpenCrm={() => setV2Tab('crm')} />}
             crm={<CustomerCrmPanel />}
             ads={(
-              <Suspense fallback={<div className="v2-empty">Đang tải Quản lý Quảng cáo…</div>}>
-                <CustomerAdsHubPanel workspaceId={snapshot.workspace.id} role={snapshot.workspace.role} />
+              <Suspense fallback={<div className="v2-empty">Đang tải Quản lý Quảng cáo...</div>}>
+                <CustomerAdsHubPanel
+                  workspaceId={snapshot.workspace.id}
+                  role={snapshot.workspace.role}
+                  onOpenSeoGeo={() => setV2Tab('seo_geo')}
+                  onPushSeoBrief={pushSeoBriefToDirector}
+                />
+              </Suspense>
+            )}
+            seoGeo={(
+              <Suspense fallback={<div className="v2-empty">Đang tải SEO &amp; GEO Command Center...</div>}>
+                <CustomerSeoGeoHubPanel
+                  workspaceId={snapshot.workspace.id}
+                  role={snapshot.workspace.role}
+                  defaultWebsiteUrl={snapshot.onboarding?.business?.website || ''}
+                  onPushSeoBrief={pushSeoBriefToDirector}
+                />
               </Suspense>
             )}
             plan={(

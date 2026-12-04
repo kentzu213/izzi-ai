@@ -50,6 +50,7 @@ export interface AdsAiCommandViewProps {
   canAnalyze: boolean;
   canManage?: boolean;
   canMutateByProvider?: Partial<Record<AdsProvider, boolean>>;
+  canMutateGoogleExclusions?: boolean;
   recentAudits?: AdsCampaignActionAuditEntry[];
   connectingProvider?: AdsProvider | null;
   skills: AdsOptimizerSkillSummary[];
@@ -174,6 +175,7 @@ export function AdsAiCommandView({
   canAnalyze,
   canManage = false,
   canMutateByProvider = {},
+  canMutateGoogleExclusions = false,
   recentAudits = [],
   connectingProvider = null,
   skills,
@@ -1781,7 +1783,7 @@ export function AdsAiCommandView({
             <div>
               <h3 className="v2-ads__panel-title">Lịch sử áp dụng AI &amp; Hoàn tác ({recentAudits.length})</h3>
               <p className="v2-ads__panel-hint">
-                Nhật ký bất biến mọi thao tác duyệt chỉnh chiến dịch. Hỗ trợ Hoàn tác 1 chạm trong 24 giờ.
+                Nhật ký bất biến mọi thao tác duyệt chỉnh chiến dịch. Hỗ trợ Hoàn tác 1 chạm (24 giờ cho ngân sách/trạng thái; 30 ngày cho từ khóa phủ định và vị trí YouTube).
               </p>
             </div>
           </div>
@@ -1809,11 +1811,27 @@ export function AdsAiCommandView({
                     ? 'Tạm dừng'
                     : audit.action === 'enable_campaign'
                       ? 'Bật lại'
-                      : 'Chỉnh NS ngày';
+                      : audit.action === 'update_daily_budget'
+                        ? 'Chỉnh NS ngày'
+                        : audit.action === 'add_campaign_negative_keyword'
+                          ? 'Loại trừ từ khóa (CD)'
+                          : audit.action === 'remove_campaign_negative_keyword'
+                            ? 'Gỡ từ khóa phủ định'
+                            : audit.action === 'exclude_youtube_placement'
+                              ? 'Loại vị trí YouTube (CD)'
+                              : 'Gỡ loại vị trí YouTube';
                 const valueDiff =
                   audit.action === 'update_daily_budget'
                     ? `${typeof audit.previousValue.dailyBudget === 'number' ? formatCurrency(audit.previousValue.dailyBudget, cur) : '-'} -> ${typeof audit.newValue.dailyBudget === 'number' ? formatCurrency(audit.newValue.dailyBudget, cur) : '-'}`
-                    : `${audit.previousValue.status ?? '-'} -> ${audit.newValue.status ?? '-'}`;
+                    : audit.action === 'add_campaign_negative_keyword'
+                      ? `${audit.newValue.keywordText ?? '-'} [${audit.newValue.matchType ?? 'EXACT'}]`
+                      : audit.action === 'remove_campaign_negative_keyword'
+                        ? `Gỡ ${audit.previousValue.keywordText ?? audit.previousValue.criterionResourceName ?? '-'}`
+                        : audit.action === 'exclude_youtube_placement'
+                          ? `${audit.newValue.placement ?? '-'}`
+                          : audit.action === 'remove_youtube_placement_exclusion'
+                            ? `Gỡ ${audit.previousValue.placement ?? audit.previousValue.criterionResourceName ?? '-'}`
+                            : `${audit.previousValue.status ?? '-'} -> ${audit.newValue.status ?? '-'}`;
                 const statusTone =
                   audit.status === 'succeeded'
                     ? 'good'
@@ -1828,18 +1846,37 @@ export function AdsAiCommandView({
                       : audit.status === 'unknown'
                         ? 'Cần đối chiếu'
                         : 'Đang xử lý';
-                const within24h = Number.isFinite(Date.parse(audit.createdAt))
-                  && (Date.now() - Date.parse(audit.createdAt) <= 24 * 60 * 60_000);
+                const isExclusionAdd =
+                  audit.action === 'add_campaign_negative_keyword'
+                  || audit.action === 'exclude_youtube_placement';
+                const reverseAction: AdsCampaignMutationAction | null =
+                  audit.action === 'pause_campaign'
+                    ? 'enable_campaign'
+                    : audit.action === 'enable_campaign'
+                      ? 'pause_campaign'
+                      : audit.action === 'update_daily_budget'
+                        ? 'update_daily_budget'
+                        : audit.action === 'add_campaign_negative_keyword'
+                          ? 'remove_campaign_negative_keyword'
+                          : audit.action === 'exclude_youtube_placement'
+                            ? 'remove_youtube_placement_exclusion'
+                            : null;
+                const undoWindowMs = isExclusionAdd ? 30 * 24 * 60 * 60_000 : 24 * 60 * 60_000;
+                const withinUndoWindow = Number.isFinite(Date.parse(audit.createdAt))
+                  && (Date.now() - Date.parse(audit.createdAt) <= undoWindowMs);
                 const alreadyReverted = succeededRevertIds.has(audit.id);
                 const revertInFlightOrUncertain = !alreadyReverted && blockedRevertIds.has(audit.id);
-                const hasBudgetPrior = audit.action !== 'update_daily_budget'
-                  || (typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0);
+                const hasUndoTarget = audit.action === 'update_daily_budget'
+                  ? (typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0)
+                  : isExclusionAdd
+                    ? (typeof audit.newValue.criterionResourceName === 'string' && audit.newValue.criterionResourceName.length > 0)
+                    : true;
                 // Hide Undo if the live campaign already equals audit.previousValue
                 const liveCamp = overview.campaigns.find(
                   (c) => c.provider === audit.provider && c.adAccountId === audit.accountId && c.id === audit.campaignId,
                 );
                 const liveAlreadyAtPrior = (() => {
-                  if (!liveCamp) return false;
+                  if (!liveCamp || isExclusionAdd) return false;
                   if (audit.action === 'update_daily_budget') {
                     return (
                       typeof liveCamp.dailyBudget === 'number'
@@ -1856,13 +1893,15 @@ export function AdsAiCommandView({
                 const canUndo = Boolean(
                   canManage
                   && onUndoAudit
-                  && !isGoogleAdsMutationLocked(audit.provider)
+                  && reverseAction !== null
+                  && !isGoogleAdsMutationLocked(audit.provider, reverseAction)
+                  && (audit.provider !== 'youtube_ads' || canMutateGoogleExclusions)
                   && audit.status === 'succeeded'
-                  && within24h
+                  && withinUndoWindow
                   && !alreadyReverted
                   && !revertInFlightOrUncertain
                   && !audit.revertsAuditId
-                  && hasBudgetPrior
+                  && hasUndoTarget
                   && !liveAlreadyAtPrior,
                 );
                 return (

@@ -67,6 +67,7 @@ function renderWorkspace(tab: AgentMarketingTab, options: {
       care: createElement('div', { id: 'slot-care' }, 'care'),
       crm: createElement('div', { id: 'slot-crm' }, 'crm'),
       ads: createElement('div', { id: 'slot-ads' }, 'ads'),
+      seoGeo: createElement('div', { id: 'slot-seo_geo' }, 'seo_geo'),
       plan: createElement('div', { id: 'slot-plan' }, 'plan'),
       content: createElement('div', { id: 'slot-content' }, 'content'),
       analytics: createElement('div', { id: 'slot-analytics' }, 'analytics'),
@@ -83,9 +84,9 @@ function count(html: string, needle: string): number {
 }
 
 describe('Agent Marketing V2 tabs', () => {
-  it('exposes customer care, CRM and ads beside the existing tabs and opens on the Director conversation', () => {
+  it('exposes customer care, CRM, ads and SEO & GEO beside the existing tabs and opens on the Director conversation', () => {
     expect(AGENT_MARKETING_TABS.map((item) => item.id)).toEqual([
-      'conversation', 'care', 'crm', 'ads', 'plan', 'content', 'analytics', 'channels', 'files',
+      'conversation', 'care', 'crm', 'ads', 'seo_geo', 'plan', 'content', 'analytics', 'channels', 'files',
     ]);
     expect(DEFAULT_AGENT_MARKETING_TAB).toBe('conversation');
   });
@@ -100,10 +101,10 @@ describe('Agent Marketing V2 tabs', () => {
     expect(html).toContain(`aria-labelledby="v2-am-tab-${tab}"`);
     expect(count(html, 'aria-selected="true"')).toBe(1);
     expect(html).toMatch(new RegExp(`id="v2-am-tab-${tab}"[^>]*aria-selected="true"`));
-    for (const other of ['conversation', 'care', 'crm', 'ads', 'plan', 'content', 'analytics', 'channels']) {
+    for (const other of ['conversation', 'care', 'crm', 'ads', 'seo_geo', 'plan', 'content', 'analytics', 'channels']) {
       expect(html.includes(`id="slot-${other}"`)).toBe(other === tab);
     }
-    if (tab === 'care' || tab === 'crm' || tab === 'ads') {
+    if (tab === 'care' || tab === 'crm' || tab === 'ads' || tab === 'seo_geo') {
       // Wide tabs collapse the right inspector by default and expose a toggle button.
       expect(html).toContain('v2-agent-marketing--wide');
       expect(html).toContain('Hiện thanh kiểm soát');

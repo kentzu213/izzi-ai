@@ -49,6 +49,9 @@ import {
   type GoogleAdsChannelType,
   type GoogleKeywordQualityRow,
   type GoogleKeywordsPayload,
+  type GooglePaidOrganicOpportunity,
+  type GooglePaidOrganicPayload,
+  type GooglePaidOrganicRow,
   type GooglePlacementRiskFlag,
   type GooglePlacementRow,
   type GooglePlacementsPayload,
@@ -111,6 +114,10 @@ const ALLOWED_FAILURE_REASONS = new Set<string>([
   'action_in_progress',
   'idempotency_conflict',
   'developer_token_not_approved',
+  'exclusion_cap_exceeded',
+  'channel_type_unsupported',
+  'already_reverted',
+  'google_exclusions_disabled',
   GOOGLE_ADS_PHASE0_LOCK_REASON,
 ]);
 const CAMPAIGN_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -327,6 +334,7 @@ function parseProviderConnectionStatus(provider: AdsProvider, raw: unknown): Ads
     connected: item.connected,
     status: item.status,
     ...(typeof item.canMutate === 'boolean' ? { canMutate: item.canMutate } : {}),
+    ...(typeof item.canMutateExclusions === 'boolean' ? { canMutateExclusions: item.canMutateExclusions } : {}),
     connectedAt: (item.connectedAt as string | null | undefined) ?? null,
     tokenExpiresAt: (item.tokenExpiresAt as string | null | undefined) ?? null,
     scopes,
@@ -1101,7 +1109,121 @@ function parseMutationValue(raw: unknown): AdsCampaignMutationValue {
   } else if (isFiniteNumber(rec.dailyBudget) && rec.dailyBudget >= 0) {
     out.dailyBudget = rec.dailyBudget;
   }
+  if (rec.criterionResourceName === null) {
+    out.criterionResourceName = null;
+  } else if (typeof rec.criterionResourceName === 'string') {
+    const clean = sanitizeText(rec.criterionResourceName, 160);
+    if (clean) out.criterionResourceName = clean;
+  }
+  if (rec.keywordText === null) {
+    out.keywordText = null;
+  } else if (typeof rec.keywordText === 'string') {
+    const clean = sanitizeText(rec.keywordText, 120);
+    if (clean) out.keywordText = clean;
+  }
+  if (rec.matchType === 'EXACT' || rec.matchType === 'PHRASE' || rec.matchType === null) {
+    out.matchType = rec.matchType;
+  }
+  if (rec.placement === null) {
+    out.placement = null;
+  } else if (typeof rec.placement === 'string') {
+    const clean = sanitizeText(rec.placement, 220);
+    if (clean) out.placement = clean;
+  }
+  if (
+    rec.placementType === 'YOUTUBE_CHANNEL'
+    || rec.placementType === 'YOUTUBE_VIDEO'
+    || rec.placementType === 'MOBILE_APPLICATION'
+    || rec.placementType === null
+  ) {
+    out.placementType = rec.placementType;
+  }
   return out;
+}
+
+const VALID_PAID_ORGANIC_OPPORTUNITIES: ReadonlySet<string> = new Set([
+  'paid_and_top_organic',
+  'paid_converting_no_organic',
+  'organic_quick_win_4_15',
+  'balanced',
+]);
+
+function parseGooglePaidOrganicPayload(body: unknown, workspaceId: string): GooglePaidOrganicPayload | null {
+  const envelope = asRecord(body);
+  if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId) return null;
+  const datePreset = parseDatePreset(envelope.datePreset);
+  const summary = asRecord(envelope.summary);
+  if (!datePreset || !isIso(envelope.syncedAt) || typeof envelope.cached !== 'boolean' || !summary || !Array.isArray(envelope.rows)) {
+    return null;
+  }
+  const rows: GooglePaidOrganicRow[] = [];
+  for (const raw of envelope.rows.slice(0, 250)) {
+    const item = asRecord(raw);
+    if (!item) continue;
+    const rawTerm = sanitizeText(item.searchTerm, 180);
+    const searchTerm = rawTerm ? redactSensitiveText(rawTerm).text : null;
+    const adAccountId = typeof item.adAccountId === 'string' && GOOGLE_AD_ACCOUNT_ID_PATTERN.test(item.adAccountId)
+      ? item.adAccountId
+      : null;
+    const campaignId = typeof item.campaignId === 'string' && CAMPAIGN_ID_PATTERN.test(item.campaignId)
+      ? item.campaignId
+      : null;
+    if (!searchTerm || !adAccountId || !campaignId) continue;
+    const rawSerp = typeof item.serpType === 'string' ? item.serpType.trim().toUpperCase() : '';
+    const serpType: GooglePaidOrganicRow['serpType'] =
+      rawSerp === 'PAID_AND_ORGANIC' || rawSerp === 'PAID_ONLY' || rawSerp === 'ORGANIC_ONLY'
+        ? rawSerp
+        : 'UNKNOWN';
+    const rawOpp = typeof item.opportunity === 'string' ? item.opportunity.trim() : '';
+    const opportunity: GooglePaidOrganicOpportunity = VALID_PAID_ORGANIC_OPPORTUNITIES.has(rawOpp)
+      ? (rawOpp as GooglePaidOrganicOpportunity)
+      : 'balanced';
+    rows.push({
+      searchTerm,
+      adAccountId,
+      adAccountName: sanitizeText(item.adAccountName, 160) ?? adAccountId,
+      campaignId,
+      campaignName: sanitizeText(item.campaignName, 200) ?? campaignId,
+      serpType,
+      paidClicks: isFiniteNumber(item.paidClicks) && item.paidClicks >= 0 ? Math.round(item.paidClicks) : 0,
+      paidImpressions: isFiniteNumber(item.paidImpressions) && item.paidImpressions >= 0 ? Math.round(item.paidImpressions) : 0,
+      paidSpend: isFiniteNumber(item.paidSpend) && item.paidSpend >= 0 ? item.paidSpend : 0,
+      paidConversions: isFiniteNumber(item.paidConversions) && item.paidConversions >= 0 ? item.paidConversions : 0,
+      organicClicks: isFiniteNumber(item.organicClicks) && item.organicClicks >= 0 ? Math.round(item.organicClicks) : 0,
+      organicImpressions: isFiniteNumber(item.organicImpressions) && item.organicImpressions >= 0 ? Math.round(item.organicImpressions) : 0,
+      organicQueries: isFiniteNumber(item.organicQueries) && item.organicQueries >= 0 ? Math.round(item.organicQueries) : 0,
+      combinedClicks: isFiniteNumber(item.combinedClicks) && item.combinedClicks >= 0 ? Math.round(item.combinedClicks) : 0,
+      opportunity,
+    });
+  }
+  const reportingCurrency =
+    typeof envelope.reportingCurrency === 'string' && CURRENCY_CODE_PATTERN.test(envelope.reportingCurrency.trim().toUpperCase())
+      ? envelope.reportingCurrency.trim().toUpperCase()
+      : 'VND';
+  return {
+    workspaceId,
+    datePreset,
+    accountId: typeof envelope.accountId === 'string' && GOOGLE_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)
+      ? envelope.accountId
+      : null,
+    campaignId: typeof envelope.campaignId === 'string' && CAMPAIGN_ID_PATTERN.test(envelope.campaignId)
+      ? envelope.campaignId
+      : null,
+    reportingCurrency,
+    syncedAt: envelope.syncedAt,
+    cached: envelope.cached,
+    gscLinked: envelope.gscLinked === true,
+    gscLinkNote: sanitizeOptionalText(envelope.gscLinkNote, 320) ?? null,
+    summary: {
+      totalTermsCount: isFiniteNumber(summary.totalTermsCount) ? Math.round(summary.totalTermsCount) : rows.length,
+      paidAndTopOrganicCount: isFiniteNumber(summary.paidAndTopOrganicCount) ? Math.round(summary.paidAndTopOrganicCount) : 0,
+      paidConvertingNoOrganicCount: isFiniteNumber(summary.paidConvertingNoOrganicCount) ? Math.round(summary.paidConvertingNoOrganicCount) : 0,
+      paidOverlapSpendVnd: isFiniteNumber(summary.paidOverlapSpendVnd) ? summary.paidOverlapSpendVnd : 0,
+      totalPaidSpendVnd: isFiniteNumber(summary.totalPaidSpendVnd) ? summary.totalPaidSpendVnd : 0,
+      totalOrganicClicks: isFiniteNumber(summary.totalOrganicClicks) ? Math.round(summary.totalOrganicClicks) : 0,
+    },
+    rows,
+  };
 }
 
 function parseMutationAuditEntry(raw: unknown, expectedWorkspaceId: string): AdsCampaignActionAuditEntry | null {
@@ -1468,6 +1590,10 @@ export class MarketingAdsClient {
             ? { expectedCurrentDailyBudget: input.expectedCurrentDailyBudget }
             : {}),
           ...(input.nextDailyBudget !== undefined ? { nextDailyBudget: input.nextDailyBudget } : {}),
+          ...(input.keywordText ? { keywordText: input.keywordText } : {}),
+          ...(input.matchType ? { matchType: input.matchType } : {}),
+          ...(input.placement ? { placement: input.placement } : {}),
+          ...(input.placementType ? { placementType: input.placementType } : {}),
           ...(input.revertsAuditId ? { revertsAuditId: input.revertsAuditId } : {}),
         }),
       },
@@ -1567,6 +1693,23 @@ export class MarketingAdsClient {
     const res = await this.request('google-placements', `/google/placements?${params.toString()}`, {}, timeout);
     if (!res.ok) return res;
     const parsed = parseGooglePlacementsPayload(res.body, workspaceId);
+    return parsed ? { ok: true, value: parsed } : INVALID_RESPONSE;
+  }
+
+  async getGooglePaidOrganic(
+    workspaceId: string,
+    input: MarketingAdsGoogleDrilldownInput = {},
+  ): Promise<MarketingAdsClientResult<GooglePaidOrganicPayload>> {
+    if (!UUID_PATTERN.test(workspaceId)) return INVALID_REQUEST;
+    const params = new URLSearchParams({ workspaceId });
+    if (input.datePreset) params.set('datePreset', input.datePreset);
+    if (input.accountId) params.set('accountId', input.accountId);
+    if (input.campaignId) params.set('campaignId', input.campaignId);
+    if (input.refresh) params.set('refresh', '1');
+    const timeout = input.refresh ? Math.max(this.timeoutMs, MARKETING_ADS_SYNC_TIMEOUT_MS) : this.timeoutMs;
+    const res = await this.request('google-paid-organic', `/google/paid-organic?${params.toString()}`, {}, timeout);
+    if (!res.ok) return res;
+    const parsed = parseGooglePaidOrganicPayload(res.body, workspaceId);
     return parsed ? { ok: true, value: parsed } : INVALID_RESPONSE;
   }
 

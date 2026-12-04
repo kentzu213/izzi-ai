@@ -10,6 +10,7 @@ import type {
   MarketingAdsExecuteActionResult,
   MarketingAdsGoogleDrilldownInput,
   MarketingAdsGoogleKeywordsResult,
+  MarketingAdsGooglePaidOrganicResult,
   MarketingAdsGooglePlacementsResult,
   MarketingAdsGoogleSearchTermsResult,
   MarketingAdsOAuthEvent,
@@ -21,6 +22,16 @@ import type {
   MarketingAdsSaveProviderAccountsResult,
   MarketingAdsStatusResult,
 } from '../shared/marketing-ads-types';
+import type {
+  MarketingSeoGeoAuditResult,
+  MarketingSeoGeoConfigInput,
+  MarketingSeoGeoConnectResult,
+  MarketingSeoGeoDisconnectResult,
+  MarketingSeoGeoOAuthEvent,
+  MarketingSeoGeoOverviewInput,
+  MarketingSeoGeoOverviewResult,
+  MarketingSeoGeoStatusResult,
+} from '../shared/marketing-seo-geo-types';
 import type {
   AdsOptimizationAnalysisResult,
   AdsOptimizerConfigResult,
@@ -860,6 +871,8 @@ const electronAPI = {
       ipcRenderer.invoke('marketingAds:getGoogleKeywords', input),
     getGooglePlacements: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePlacementsResult> =>
       ipcRenderer.invoke('marketingAds:getGooglePlacements', input),
+    getGooglePaidOrganic: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePaidOrganicResult> =>
+      ipcRenderer.invoke('marketingAds:getGooglePaidOrganic', input),
     takeOAuthEvent: (): Promise<MarketingAdsOAuthEvent | null> =>
       ipcRenderer.invoke('marketingAds:takeOAuthEvent'),
     onOAuthEvent: (listener: (event: MarketingAdsOAuthEvent) => void) => {
@@ -907,6 +920,27 @@ const electronAPI = {
       const handler = (_event: Electron.IpcRendererEvent, payload: AdsWatchEvent) => listener(payload);
       ipcRenderer.on('marketingAds:watchEvent', handler);
       return () => { ipcRenderer.removeListener('marketingAds:watchEvent', handler); };
+    },
+  },
+  marketingSeoGeo: {
+    getStatus: (): Promise<MarketingSeoGeoStatusResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:getStatus'),
+    connectGoogle: (): Promise<MarketingSeoGeoConnectResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:connectGoogle'),
+    updateConfig: (input: MarketingSeoGeoConfigInput): Promise<MarketingSeoGeoStatusResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:updateConfig', input),
+    disconnect: (): Promise<MarketingSeoGeoDisconnectResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:disconnect'),
+    getOverview: (input?: MarketingSeoGeoOverviewInput): Promise<MarketingSeoGeoOverviewResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:getOverview', input),
+    auditUrl: (input: { url: string }): Promise<MarketingSeoGeoAuditResult> =>
+      ipcRenderer.invoke('marketingSeoGeo:auditUrl', input),
+    takeOAuthEvent: (): Promise<MarketingSeoGeoOAuthEvent | null> =>
+      ipcRenderer.invoke('marketingSeoGeo:takeOAuthEvent'),
+    onOAuthEvent: (listener: (event: MarketingSeoGeoOAuthEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: MarketingSeoGeoOAuthEvent) => listener(payload);
+      ipcRenderer.on('marketingSeoGeo:oauthEvent', handler);
+      return () => { ipcRenderer.removeListener('marketingSeoGeo:oauthEvent', handler); };
     },
   },
   // Agent profiles (MyGraph agent memory, S2): distilled on request, used only after the owner approves.

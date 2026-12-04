@@ -20,10 +20,15 @@ import {
   META_CAMPAIGN_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
   isGoogleAdsMutationLocked,
+  isGoogleExclusionMutationAction,
   normalizeLegacyAdsProvider,
+  parseClientGoogleNegativeKeyword,
+  parseClientGooglePlacementExclusion,
   type AdsCampaignMutationAction,
   type AdsDatePreset,
   type AdsProvider,
+  type GoogleExclusionPlacementType,
+  type GoogleNegativeKeywordMatchType,
   type MarketingAdsAuditListResult,
   type MarketingAdsConnectResult,
   type MarketingAdsDisconnectResult,
@@ -32,6 +37,7 @@ import {
   type MarketingAdsFailure,
   type MarketingAdsGoogleDrilldownInput,
   type MarketingAdsGoogleKeywordsResult,
+  type MarketingAdsGooglePaidOrganicResult,
   type MarketingAdsGooglePlacementsResult,
   type MarketingAdsGoogleSearchTermsResult,
   type MarketingAdsOAuthEvent,
@@ -69,6 +75,10 @@ export interface MarketingAdsMutationConfirmRequest {
   expectedCurrentStatus?: 'ACTIVE' | 'PAUSED';
   expectedCurrentDailyBudget?: number;
   nextDailyBudget?: number;
+  keywordText?: string;
+  matchType?: GoogleNegativeKeywordMatchType;
+  placement?: string;
+  placementType?: GoogleExclusionPlacementType;
   /** Exact percentage change for budget updates (rounded to 1 decimal, null when not applicable). */
   budgetDeltaPct: number | null;
   revertsAuditId: string | null;
@@ -104,6 +114,7 @@ export interface MarketingAdsServiceOptions {
         | 'getGoogleSearchTerms'
         | 'getGoogleKeywords'
         | 'getGooglePlacements'
+        | 'getGooglePaidOrganic'
       >
     >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
@@ -250,6 +261,10 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
     'expectedCurrentStatus',
     'expectedCurrentDailyBudget',
     'nextDailyBudget',
+    'keywordText',
+    'matchType',
+    'placement',
+    'placementType',
     'revertsAuditId',
   ]);
   for (const key of Object.keys(raw)) {
@@ -289,6 +304,54 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
   if (raw.revertsAuditId !== undefined && raw.revertsAuditId !== null) {
     if (typeof raw.revertsAuditId !== 'string' || !UUID_PATTERN.test(raw.revertsAuditId)) return null;
     revertsAuditId = raw.revertsAuditId;
+  }
+
+  if (isGoogleExclusionMutationAction(action)) {
+    if (provider !== 'youtube_ads') return null;
+    if (action === 'add_campaign_negative_keyword') {
+      if (revertsAuditId) return null;
+      const parsedKw = parseClientGoogleNegativeKeyword(raw.keywordText, raw.matchType);
+      if (!parsedKw) return null;
+      return {
+        provider,
+        accountId: raw.accountId,
+        campaignId: raw.campaignId,
+        action,
+        confirm: true,
+        idempotencyKey: raw.idempotencyKey,
+        reason,
+        keywordText: parsedKw.keywordText,
+        matchType: parsedKw.matchType,
+      };
+    }
+    if (action === 'exclude_youtube_placement') {
+      if (revertsAuditId) return null;
+      const parsedPlace = parseClientGooglePlacementExclusion(raw.placement, raw.placementType);
+      if (!parsedPlace) return null;
+      return {
+        provider,
+        accountId: raw.accountId,
+        campaignId: raw.campaignId,
+        action,
+        confirm: true,
+        idempotencyKey: raw.idempotencyKey,
+        reason,
+        placement: parsedPlace.placement,
+        placementType: parsedPlace.placementType,
+      };
+    }
+    // remove_campaign_negative_keyword / remove_youtube_placement_exclusion: strictly verified 1-click Undo
+    if (!revertsAuditId) return null;
+    return {
+      provider,
+      accountId: raw.accountId,
+      campaignId: raw.campaignId,
+      action,
+      confirm: true,
+      idempotencyKey: raw.idempotencyKey,
+      reason,
+      revertsAuditId,
+    };
   }
 
   if (action === 'pause_campaign' || action === 'enable_campaign') {
@@ -680,9 +743,9 @@ export class MarketingAdsService {
     if (!parsed) return { ok: false, error: 'invalid_input' };
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
-    // Phase 0 Security Gate (ADR 2026-12-04): fail-closed main-process mutation lock for Google & YouTube Ads
-    // across both `youtube_ads` and `google_ads` aliases until Phase 1 v26 telemetry & Phase 2 undo/cost-cap pass.
-    if (isGoogleAdsMutationLocked(parsed.provider)) {
+    // Phase 0/2 Security Gate (ADR 2026-12-04): fail-closed main-process mutation lock for Google & YouTube
+    // budget/status mutations; strictly reversible campaign-level exclusions pass into native owner confirmation.
+    if (isGoogleAdsMutationLocked(parsed.provider, parsed.action)) {
       return { ok: false, error: 'forbidden', reason: GOOGLE_ADS_PHASE0_LOCK_REASON };
     }
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
@@ -717,6 +780,10 @@ export class MarketingAdsService {
         expectedCurrentStatus: parsed.expectedCurrentStatus,
         expectedCurrentDailyBudget: parsed.expectedCurrentDailyBudget,
         nextDailyBudget: parsed.nextDailyBudget,
+        keywordText: parsed.keywordText,
+        matchType: parsed.matchType,
+        placement: parsed.placement,
+        placementType: parsed.placementType,
         budgetDeltaPct,
         revertsAuditId: parsed.revertsAuditId ?? null,
       })) === true;
@@ -793,6 +860,18 @@ export class MarketingAdsService {
     if (!this.options.client.getGooglePlacements) return { ok: false, error: 'unsupported' };
     const fetchPlacements = this.options.client.getGooglePlacements.bind(this.options.client);
     const res = await this.runCall(g.authority, () => fetchPlacements(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
+  }
+
+  async getGooglePaidOrganic(input?: unknown): Promise<MarketingAdsGooglePaidOrganicResult> {
+    const parsed = parseGoogleDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getGooglePaidOrganic) return { ok: false, error: 'unsupported' };
+    const fetchPaidOrganic = this.options.client.getGooglePaidOrganic.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchPaidOrganic(g.authority.workspaceId, parsed));
     if (!res.ok) return res;
     return { ok: true, payload: res.value };
   }

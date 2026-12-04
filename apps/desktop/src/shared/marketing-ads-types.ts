@@ -84,13 +84,89 @@ export function normalizeLegacyAdsProvider(raw: unknown): AdsProvider | null {
 
 export const GOOGLE_ADS_PHASE0_LOCK_REASON = 'google_phase0_readonly_lock' as const;
 
+export const GOOGLE_EXCLUSION_MUTATION_ACTIONS = [
+  'add_campaign_negative_keyword',
+  'remove_campaign_negative_keyword',
+  'exclude_youtube_placement',
+  'remove_youtube_placement_exclusion',
+] as const;
+
+export type GoogleExclusionMutationAction = (typeof GOOGLE_EXCLUSION_MUTATION_ACTIONS)[number];
+
+export type GoogleNegativeKeywordMatchType = 'EXACT' | 'PHRASE';
+export type GoogleExclusionPlacementType = 'YOUTUBE_CHANNEL' | 'YOUTUBE_VIDEO' | 'MOBILE_APPLICATION';
+
+export function isGoogleExclusionMutationAction(action: unknown): action is GoogleExclusionMutationAction {
+  return typeof action === 'string' && (GOOGLE_EXCLUSION_MUTATION_ACTIONS as readonly string[]).includes(action);
+}
+
 /**
- * Phase 0 Security Gate (ADR 2026-12-04): fail-closed mutation lock for Google & YouTube Ads
- * across both `youtube_ads` and canonical `google_ads` aliases until Phase 1 v26 telemetry
- * and Phase 2 exclusion undo + cost cap gates pass.
+ * Phase 0/2 Security Gate (ADR 2026-12-04):
+ * - Keeps Google/YouTube budget & status mutations fail-closed locked (`google_phase0_readonly_lock`).
+ * - Unlocks ONLY the 4 Socrates-R1 verified, strictly reversible campaign-level exclusion actions
+ *   (negative keywords on SEARCH / placement exclusions on VIDEO, with validateOnly + 1-click Undo;
+ *   NEVER Shared Lists).
  */
-export function isGoogleAdsMutationLocked(provider: unknown): boolean {
-  return normalizeLegacyAdsProvider(provider) === 'youtube_ads';
+export function isGoogleAdsMutationLocked(provider: unknown, action?: unknown): boolean {
+  if (normalizeLegacyAdsProvider(provider) !== 'youtube_ads') return false;
+  if (isGoogleExclusionMutationAction(action)) return false;
+  return true;
+}
+
+const CLIENT_NEG_KW_FORBIDDEN_RE = /[[\]{}"<>\\|;~`^]/;
+const CLIENT_YT_CHANNEL_RE = /^(?:(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\/channel\/)?(UC[A-Za-z0-9_-]{20,30})(?:[/?#].*)?$/i;
+const CLIENT_YT_VIDEO_RE = /^(?:(?:https?:\/\/)?(?:(?:www\.|m\.)?youtube\.com\/(?:video\/|watch\?v=|shorts\/)|youtu\.be\/))?([A-Za-z0-9_-]{11})(?:[&#/?].*)?$/i;
+const CLIENT_MOBILE_APP_RE = /^(?:mobileapp::)?(1-[0-9]{5,20}|2-[A-Za-z0-9._]{3,120})$/i;
+
+export function parseClientGoogleNegativeKeyword(
+  rawKeywordText: unknown,
+  rawMatchType: unknown,
+): { keywordText: string; matchType: GoogleNegativeKeywordMatchType } | null {
+  if (typeof rawKeywordText !== 'string') return null;
+  if (rawMatchType !== 'EXACT' && rawMatchType !== 'PHRASE') return null;
+  const cleaned = rawKeywordText
+    .normalize('NFKC')
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > 80) return null;
+  if (CLIENT_NEG_KW_FORBIDDEN_RE.test(cleaned)) return null;
+  const words = cleaned.split(' ').filter(Boolean);
+  if (words.length === 0 || words.length > 10) return null;
+  if (rawMatchType === 'PHRASE' && words.length < 2) return null;
+  return { keywordText: cleaned, matchType: rawMatchType };
+}
+
+export function parseClientGooglePlacementExclusion(
+  rawPlacement: unknown,
+  rawPlacementType: unknown,
+): { placement: string; placementType: GoogleExclusionPlacementType } | null {
+  if (typeof rawPlacement !== 'string') return null;
+  if (
+    rawPlacementType !== 'YOUTUBE_CHANNEL'
+    && rawPlacementType !== 'YOUTUBE_VIDEO'
+    && rawPlacementType !== 'MOBILE_APPLICATION'
+  ) {
+    return null;
+  }
+  const cleaned = rawPlacement
+    .normalize('NFKC')
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u0000-\u001f\u007f-\u009f]/g, '')
+    .trim();
+  if (!cleaned || cleaned.length > 200) return null;
+  if (rawPlacementType === 'YOUTUBE_CHANNEL') {
+    const m = CLIENT_YT_CHANNEL_RE.exec(cleaned);
+    if (!m || !m[1] || !m[1].startsWith('UC')) return null;
+    return { placement: `youtube.com/channel/${m[1]}`, placementType: 'YOUTUBE_CHANNEL' };
+  }
+  if (rawPlacementType === 'YOUTUBE_VIDEO') {
+    const m = CLIENT_YT_VIDEO_RE.exec(cleaned);
+    if (!m || !m[1]) return null;
+    return { placement: `youtube.com/video/${m[1]}`, placementType: 'YOUTUBE_VIDEO' };
+  }
+  const m = CLIENT_MOBILE_APP_RE.exec(cleaned);
+  if (!m || !m[1]) return null;
+  return { placement: `mobileapp::${m[1]}`, placementType: 'MOBILE_APPLICATION' };
 }
 
 export const GOOGLE_ADS_CHANNEL_TYPES = [
@@ -469,8 +545,57 @@ export type MarketingAdsGoogleKeywordsResult =
   | { ok: true; payload: GoogleKeywordsPayload }
   | MarketingAdsFailure;
 
+export type GooglePaidOrganicOpportunity =
+  | 'paid_and_top_organic'
+  | 'paid_converting_no_organic'
+  | 'organic_quick_win_4_15'
+  | 'balanced';
+
+export interface GooglePaidOrganicRow {
+  searchTerm: string;
+  adAccountId: string;
+  adAccountName: string;
+  campaignId: string;
+  campaignName: string;
+  serpType: 'PAID_AND_ORGANIC' | 'PAID_ONLY' | 'ORGANIC_ONLY' | 'UNKNOWN';
+  paidClicks: number;
+  paidImpressions: number;
+  paidSpend: number;
+  paidConversions: number;
+  organicClicks: number;
+  organicImpressions: number;
+  organicQueries: number;
+  combinedClicks: number;
+  opportunity: GooglePaidOrganicOpportunity;
+}
+
+export interface GooglePaidOrganicPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  gscLinked: boolean;
+  gscLinkNote: string | null;
+  summary: {
+    totalTermsCount: number;
+    paidAndTopOrganicCount: number;
+    paidConvertingNoOrganicCount: number;
+    paidOverlapSpendVnd: number;
+    totalPaidSpendVnd: number;
+    totalOrganicClicks: number;
+  };
+  rows: GooglePaidOrganicRow[];
+}
+
 export type MarketingAdsGooglePlacementsResult =
   | { ok: true; payload: GooglePlacementsPayload }
+  | MarketingAdsFailure;
+
+export type MarketingAdsGooglePaidOrganicResult =
+  | { ok: true; payload: GooglePaidOrganicPayload }
   | MarketingAdsFailure;
 
 export interface AdsProviderConnectionStatus {
@@ -479,6 +604,7 @@ export interface AdsProviderConnectionStatus {
   connected: boolean;
   status: 'connected' | 'ready_to_connect' | 'needs_reauth';
   canMutate?: boolean;
+  canMutateExclusions?: boolean;
   connectedAt: string | null;
   tokenExpiresAt: string | null;
   scopes: string[];
@@ -577,6 +703,10 @@ export const ADS_CAMPAIGN_MUTATION_ACTIONS = [
   'pause_campaign',
   'enable_campaign',
   'update_daily_budget',
+  'add_campaign_negative_keyword',
+  'remove_campaign_negative_keyword',
+  'exclude_youtube_placement',
+  'remove_youtube_placement_exclusion',
 ] as const;
 
 export type AdsCampaignMutationAction = (typeof ADS_CAMPAIGN_MUTATION_ACTIONS)[number];
@@ -611,6 +741,11 @@ export function maxAllowedAdsDailyBudget(currentDailyBudget: number, currency: s
 export interface AdsCampaignMutationValue {
   status?: string | null;
   dailyBudget?: number | null;
+  criterionResourceName?: string | null;
+  keywordText?: string | null;
+  matchType?: GoogleNegativeKeywordMatchType | null;
+  placement?: string | null;
+  placementType?: GoogleExclusionPlacementType | null;
 }
 
 export interface AdsCampaignActionAuditEntry {
@@ -645,6 +780,10 @@ export interface MarketingAdsExecuteActionInput {
   expectedCurrentStatus?: 'ACTIVE' | 'PAUSED';
   expectedCurrentDailyBudget?: number;
   nextDailyBudget?: number;
+  keywordText?: string;
+  matchType?: GoogleNegativeKeywordMatchType;
+  placement?: string;
+  placementType?: GoogleExclusionPlacementType;
   revertsAuditId?: string | null;
 }
 

@@ -42,6 +42,7 @@ import type {
   MarketingAdsExecuteActionResult,
   MarketingAdsGoogleDrilldownInput,
   MarketingAdsGoogleKeywordsResult,
+  MarketingAdsGooglePaidOrganicResult,
   MarketingAdsGooglePlacementsResult,
   MarketingAdsGoogleSearchTermsResult,
   MarketingAdsOAuthEvent,
@@ -53,6 +54,16 @@ import type {
   MarketingAdsSaveProviderAccountsResult,
   MarketingAdsStatusResult,
 } from '../../shared/marketing-ads-types';
+import type {
+  MarketingSeoGeoAuditResult,
+  MarketingSeoGeoConfigInput,
+  MarketingSeoGeoConnectResult,
+  MarketingSeoGeoDisconnectResult,
+  MarketingSeoGeoOAuthEvent,
+  MarketingSeoGeoOverviewInput,
+  MarketingSeoGeoOverviewResult,
+  MarketingSeoGeoStatusResult,
+} from '../../shared/marketing-seo-geo-types';
 import type {
   AdsOptimizationAnalysisResult,
   AdsOptimizerConfigResult,
@@ -869,6 +880,7 @@ declare global {
       getGoogleSearchTerms?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleSearchTermsResult>;
       getGoogleKeywords?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleKeywordsResult>;
       getGooglePlacements?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePlacementsResult>;
+      getGooglePaidOrganic?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePaidOrganicResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
       getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
@@ -896,6 +908,16 @@ declare global {
         datePreset?: AdsDatePreset;
       }): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot; run: AdsWatchRunRecord } | AdsOptimizerFailure>;
       onWatchEvent?(listener: (event: AdsWatchEvent) => void): () => void;
+    };
+    marketingSeoGeo?: {
+      getStatus(): Promise<MarketingSeoGeoStatusResult>;
+      connectGoogle(): Promise<MarketingSeoGeoConnectResult>;
+      updateConfig(input: MarketingSeoGeoConfigInput): Promise<MarketingSeoGeoStatusResult>;
+      disconnect(): Promise<MarketingSeoGeoDisconnectResult>;
+      getOverview(input?: MarketingSeoGeoOverviewInput): Promise<MarketingSeoGeoOverviewResult>;
+      auditUrl(input: { url: string }): Promise<MarketingSeoGeoAuditResult>;
+      takeOAuthEvent(): Promise<MarketingSeoGeoOAuthEvent | null>;
+      onOAuthEvent(listener: (event: MarketingSeoGeoOAuthEvent) => void): () => void;
     };
     agentProfiles?: {
       get(): Promise<AgentProfilesResult>;

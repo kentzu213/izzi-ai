@@ -1428,4 +1428,84 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(badPlRes.value.rows[0]?.videoTrueViewViewRate).toBeNull();
     }
   });
+
+  it('Phase 2 Google Ads exclusions & Paid x Organic: locks budget/status, unlocks campaign-level exclusions, enforces >=2-word PHRASE, and serves Paid x Organic', async () => {
+    const {
+      isGoogleAdsMutationLocked,
+      parseClientGoogleNegativeKeyword,
+      parseClientGooglePlacementExclusion,
+    } = await import('../../shared/marketing-ads-types');
+
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'pause_campaign')).toBe(true);
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'update_daily_budget')).toBe(true);
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'add_campaign_negative_keyword')).toBe(false);
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'remove_campaign_negative_keyword')).toBe(false);
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'exclude_youtube_placement')).toBe(false);
+    expect(isGoogleAdsMutationLocked('youtube_ads', 'remove_youtube_placement_exclusion')).toBe(false);
+
+    // 1-word PHRASE rejected, 1-word EXACT allowed, 2-word PHRASE allowed
+    expect(parseClientGoogleNegativeKeyword('free', 'PHRASE')).toBeNull();
+    expect(parseClientGoogleNegativeKeyword('free', 'EXACT')).toEqual({ keywordText: 'free', matchType: 'EXACT' });
+    expect(parseClientGoogleNegativeKeyword('mien phi', 'PHRASE')).toEqual({ keywordText: 'mien phi', matchType: 'PHRASE' });
+
+    // Canonical YouTube channel / mobile app placement validation
+    expect(parseClientGooglePlacementExclusion('youtube.com/channel/UC1234567890abcdefghijkl', 'YOUTUBE_CHANNEL')).toEqual({
+      placement: 'youtube.com/channel/UC1234567890abcdefghijkl',
+      placementType: 'YOUTUBE_CHANNEL',
+    });
+    expect(parseClientGooglePlacementExclusion('mobileapp::2-com.example.kidsgame', 'MOBILE_APPLICATION')).toEqual({
+      placement: 'mobileapp::2-com.example.kidsgame',
+      placementType: 'MOBILE_APPLICATION',
+    });
+    expect(parseClientGooglePlacementExclusion('example.com/bad-display-site', 'YOUTUBE_CHANNEL')).toBeNull();
+
+    const poClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_30d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-05T00:00:00.000Z',
+          cached: false,
+          gscLinked: true,
+          gscLinkNote: null,
+          summary: {
+            totalTermsCount: 1,
+            paidAndTopOrganicCount: 0,
+            paidConvertingNoOrganicCount: 1,
+            paidOverlapSpendVnd: 0,
+            totalPaidSpendVnd: 500_000,
+            totalOrganicClicks: 0,
+          },
+          rows: [{
+            searchTerm: 'đồ đồng thờ cúng 0987654321',
+            serpType: 'PAID_ONLY',
+            adAccountId: 'gads_1317776474',
+            adAccountName: 'Google Ads',
+            campaignId: 'gads_201',
+            campaignName: 'Search Camp',
+            paidClicks: 20,
+            paidImpressions: 300,
+            paidSpend: 500_000,
+            paidConversions: 1,
+            organicClicks: 0,
+            organicImpressions: 0,
+            organicQueries: 0,
+            combinedClicks: 20,
+            opportunity: 'paid_converting_no_organic',
+          }],
+        })) as unknown as typeof fetch,
+      },
+    );
+    const poRes = await poClient.getGooglePaidOrganic(WORKSPACE, { datePreset: 'last_30d' });
+    expect(poRes.ok).toBe(true);
+    if (poRes.ok) {
+      expect(poRes.value.gscLinked).toBe(true);
+      expect(poRes.value.rows).toHaveLength(1);
+    }
+  });
 });

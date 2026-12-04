@@ -25,7 +25,6 @@ import {
   ADS_DATE_PRESETS,
   ADS_PROVIDERS,
   GOOGLE_ADS_CHANNEL_TYPES,
-  UNIFIED_CAMPAIGN_ID_PATTERN,
   isValidAdsCampaignId,
   isValidAdsCampaignIdForProvider,
   normalizeLegacyAdsProvider,

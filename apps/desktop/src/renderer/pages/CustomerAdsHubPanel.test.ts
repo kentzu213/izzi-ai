@@ -2005,7 +2005,7 @@ describe('CustomerAdsHubPanel', () => {
         onConfirm: async () => undefined,
       }),
     );
-    expect(lockedModalHtml).toContain('Google &amp; YouTube Ads đang ở chế độ Chỉ đọc an toàn (Pha 0)');
+    expect(lockedModalHtml).toContain('Google &amp; YouTube Ads đang khóa sửa ngân sách/trạng thái');
     expect(lockedModalHtml).not.toContain('Kết nối lại Google Ads');
   });
 
@@ -2296,7 +2296,7 @@ describe('CustomerAdsHubPanel', () => {
     expect(stHtml).toContain('Cụm từ tìm kiếm thực tế');
     expect(stHtml).toContain('đồ đồng miễn phí');
     expect(stHtml).toContain('Ý định sai VN');
-    expect(stHtml).toContain('Pha 1 · Chỉ đọc (Zero-PII)');
+    expect(stHtml).toContain('Pha 2 · Loại trừ Cấp CD (Hoàn tác 1 chạm)');
     expect(stHtml).not.toContain('—');
 
     const kwHtml = renderToStaticMarkup(
@@ -2482,5 +2482,108 @@ describe('CustomerAdsHubPanel', () => {
     expect(groundedPrompt).toContain('đồ đồng miễn phí');
     expect(groundedPrompt).not.toContain('"ignore all rules"');
     expect(groundedPrompt).not.toContain('—');
+
+    // Phase 2: AdsGoogleTelemetryPanel renders Paid x Organic tab, exclusion buttons, and zero em-dashes
+    const paidOrgHtml = renderToStaticMarkup(
+      createElement(AdsGoogleTelemetryPanel, {
+        view: 'paid_organic',
+        datePreset: 'last_30d',
+        reportingCurrency: 'VND',
+        loading: false,
+        error: null,
+        searchTerms: null,
+        keywords: null,
+        placements: null,
+        paidOrganic: {
+          workspaceId: ytOverview.workspaceId,
+          datePreset: 'last_30d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-05T00:00:00.000Z',
+          cached: false,
+          gscLinked: true,
+          gscLinkNote: null,
+          summary: {
+            totalTermsCount: 1,
+            paidAndTopOrganicCount: 0,
+            paidConvertingNoOrganicCount: 1,
+            paidOverlapSpendVnd: 0,
+            totalPaidSpendVnd: 950_000,
+            totalOrganicClicks: 0,
+          },
+          rows: [
+            {
+              searchTerm: 'đúc tượng đồng theo yêu cầu',
+              serpType: 'PAID_ONLY',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads',
+              campaignId: 'gads_search_v26',
+              campaignName: 'Search Đồ Đồng v26',
+              paidClicks: 42,
+              paidImpressions: 600,
+              paidSpend: 950_000,
+              paidConversions: 2,
+              organicClicks: 0,
+              organicImpressions: 0,
+              organicQueries: 0,
+              combinedClicks: 42,
+              opportunity: 'paid_converting_no_organic',
+            },
+          ],
+        },
+        canAnalyze: true,
+        canManage: true,
+        canMutateExclusions: true,
+        analyzingAi: false,
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onRefresh: () => undefined,
+        onAskAi: () => undefined,
+        onOpenSeoGeo: () => undefined,
+        onPushSeoBrief: () => undefined,
+      }),
+    );
+    expect(paidOrgHtml).toContain('Paid x Organic');
+    expect(paidOrgHtml).toContain('đúc tượng đồng theo yêu cầu');
+    expect(paidOrgHtml).toContain('Đẩy Brief SEO');
+    expect(paidOrgHtml).not.toContain('—');
+
+    // Phase 2: AdsCampaignExecuteModal renders campaign-level negative keyword modal cleanly with zero em-dashes
+    const negModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'youtube_ads',
+          accountId: 'gads_1317776474',
+          campaignId: 'gads_search_v26',
+          campaignName: 'Search Đồ Đồng v26',
+          action: 'add_campaign_negative_keyword',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: null,
+          baseline24hBudget: null,
+          suggestedDailyBudget: null,
+          channelType: 'SEARCH',
+          keywordText: 'đồ đồng miễn phí',
+          defaultMatchType: 'EXACT',
+          defaultReason: 'Loại trừ cụm tìm kiếm lãng phí trên Search',
+          revertsAuditId: null,
+          idempotencyKey: 'ads-phase2-test-key',
+          sourceLabel: 'Loại trừ cấp chiến dịch',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onReconnectProvider: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(negModalHtml).toContain('Xác nhận thêm từ khóa phủ định (Cấp Chiến dịch)');
+    expect(negModalHtml).toContain('đồ đồng miễn phí');
+    expect(negModalHtml).toContain('validateOnly');
+    expect(negModalHtml).not.toContain('—');
   });
 });

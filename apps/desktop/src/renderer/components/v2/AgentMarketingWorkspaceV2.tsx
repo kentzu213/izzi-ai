@@ -18,6 +18,7 @@ export const AGENT_MARKETING_TABS = [
   { id: 'care', label: 'Chăm sóc khách hàng' },
   { id: 'crm', label: 'CRM Khách hàng' },
   { id: 'ads', label: 'Quảng cáo Ads' },
+  { id: 'seo_geo', label: 'SEO & GEO' },
   { id: 'plan', label: 'Kế hoạch' },
   { id: 'content', label: 'Nội dung' },
   { id: 'analytics', label: 'Phân tích' },
@@ -125,6 +126,7 @@ export interface AgentMarketingWorkspaceV2Props {
   care: ReactNode;
   crm: ReactNode;
   ads: ReactNode;
+  seoGeo?: ReactNode;
   plan: ReactNode;
   content: ReactNode;
   analytics: ReactNode;
@@ -141,6 +143,7 @@ export function AgentMarketingWorkspaceV2({
   care,
   crm,
   ads,
+  seoGeo = null,
   plan,
   content,
   analytics,
@@ -153,7 +156,7 @@ export function AgentMarketingWorkspaceV2({
   const [mountedTabs, setMountedTabs] = useState<ReadonlySet<AgentMarketingTab>>(() => new Set([tab]));
   const [wideInspectorOpen, setWideInspectorOpen] = useState(false);
   const activeIndex = AGENT_MARKETING_TABS.findIndex((item) => item.id === tab);
-  const isWideTab = tab === 'care' || tab === 'crm' || tab === 'ads';
+  const isWideTab = tab === 'care' || tab === 'crm' || tab === 'ads' || tab === 'seo_geo';
   const inspectorVisible = !isWideTab || wideInspectorOpen;
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -178,6 +181,7 @@ export function AgentMarketingWorkspaceV2({
     care,
     crm,
     ads,
+    seo_geo: seoGeo,
     plan,
     content,
     analytics,

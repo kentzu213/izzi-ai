@@ -5,10 +5,15 @@ import {
   ADS_PROVIDER_LABELS,
   ADS_ZERO_DECIMAL_CURRENCIES,
   isGoogleAdsMutationLocked,
+  isGoogleExclusionMutationAction,
   maxAllowedAdsDailyBudget,
+  parseClientGoogleNegativeKeyword,
+  parseClientGooglePlacementExclusion,
   quantizeAdsBudgetAmount,
   type AdsCampaignMutationAction,
   type AdsProvider,
+  type GoogleExclusionPlacementType,
+  type GoogleNegativeKeywordMatchType,
   type MarketingAdsExecuteActionInput,
 } from '../../shared/marketing-ads-types';
 import { CloseIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
@@ -26,6 +31,13 @@ export interface AdsCampaignExecuteDraft {
   /** Oldest pre-mutation budget in the rolling 24h window for cumulative +30% cap display. */
   baseline24hBudget?: number | null;
   suggestedDailyBudget?: number | null;
+  /** Phase 2 R1 campaign-level Google Search negative keyword fields. */
+  keywordText?: string | null;
+  matchType?: GoogleNegativeKeywordMatchType | null;
+  /** Phase 2 R1 campaign-level YouTube/MobileApp placement exclusion fields. */
+  placement?: string | null;
+  placementType?: GoogleExclusionPlacementType | null;
+  placementDisplayName?: string | null;
   defaultReason: string;
   revertsAuditId?: string | null;
   idempotencyKey: string;
@@ -50,7 +62,7 @@ function initialBudgetTextForDraft(draft: AdsCampaignExecuteDraft | null): strin
   return initial > 0 ? String(quantizeAdsBudgetAmount(initial, draft.currency)) : '';
 }
 
-function providerScopeNotice(provider: AdsProvider): { title: string; body: string; cta: string } {
+function providerScopeNotice(provider: AdsProvider, action: AdsCampaignMutationAction): { title: string; body: string; cta: string } {
   if (provider === 'facebook_ads') {
     return {
       title: 'Cần cấp thêm quyền chỉnh sửa Meta (ads_management)',
@@ -58,11 +70,18 @@ function providerScopeNotice(provider: AdsProvider): { title: string; body: stri
       cta: 'Cấp quyền sửa (Meta)',
     };
   }
-  if (isGoogleAdsMutationLocked(provider)) {
+  if (isGoogleAdsMutationLocked(provider, action)) {
     return {
-      title: 'Google & YouTube Ads đang ở chế độ Chỉ đọc an toàn (Pha 0)',
-      body: 'Quyền chỉnh sửa trực tiếp chiến dịch Google & YouTube Ads đang tạm khóa ở Pha 0 cho tới khi hoàn tất đo lường Conversion & Video v26 và cơ chế hoàn tác Pha 2.',
+      title: 'Google & YouTube Ads đang khóa sửa ngân sách/trạng thái',
+      body: 'Chỉnh sửa ngân sách và bật/tắt chiến dịch Google & YouTube Ads vẫn đang khóa an toàn. Chỉ thao tác Loại trừ cấp Chiến dịch (từ khóa phủ định / vị trí YouTube có Hoàn tác 1 chạm) được mở khi máy chủ bật cờ bảo vệ.',
       cta: '',
+    };
+  }
+  if (provider === 'youtube_ads' && isGoogleExclusionMutationAction(action)) {
+    return {
+      title: 'Loại trừ trực tiếp Google Ads chưa được bật trên máy chủ hoặc thiếu quyền adwords',
+      body: 'Để áp dụng từ khóa phủ định / loại kênh YouTube trực tiếp từ Izzi, cần kết nối Google Ads hợp lệ và bật cờ an toàn MARKETING_ADS_GOOGLE_EXCLUSIONS_ENABLED trên máy chủ.',
+      cta: 'Kết nối lại Google Ads',
     };
   }
   if (provider === 'youtube_ads') {
@@ -80,6 +99,10 @@ function providerScopeNotice(provider: AdsProvider): { title: string; body: stri
 }
 
 function actionHeading(action: AdsCampaignMutationAction, isUndo: boolean): string {
+  if (action === 'add_campaign_negative_keyword') return 'Xác nhận thêm từ khóa phủ định (Cấp Chiến dịch)';
+  if (action === 'remove_campaign_negative_keyword') return 'Xác nhận hoàn tác từ khóa phủ định';
+  if (action === 'exclude_youtube_placement') return 'Xác nhận loại trừ vị trí YouTube (Cấp Chiến dịch)';
+  if (action === 'remove_youtube_placement_exclusion') return 'Xác nhận hoàn tác loại trừ vị trí YouTube';
   if (isUndo) return 'Xác nhận hoàn tác thay đổi chiến dịch';
   if (action === 'pause_campaign') return 'Xác nhận tạm dừng chiến dịch';
   if (action === 'enable_campaign') return 'Xác nhận bật lại chiến dịch';
@@ -98,10 +121,11 @@ export function AdsCampaignExecuteModal({
 }: AdsCampaignExecuteModalProps) {
   const [draftDailyAmount, setDraftDailyAmount] = useState<string>(() => initialBudgetTextForDraft(draft));
   const [reasonText, setReasonText] = useState<string>(() => draft?.defaultReason ?? '');
+  const [negMatchType, setNegMatchType] = useState<GoogleNegativeKeywordMatchType>(() => draft?.matchType ?? 'EXACT');
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const submittingRef = useRef<boolean>(false);
   const draftIdentity = draft
-    ? `${draft.provider}:${draft.accountId}:${draft.campaignId}:${draft.action}:${draft.revertsAuditId ?? ''}:${draft.currentDailyBudget ?? ''}:${draft.suggestedDailyBudget ?? ''}:${draft.currency ?? ''}`
+    ? `${draft.provider}:${draft.accountId}:${draft.campaignId}:${draft.action}:${draft.revertsAuditId ?? ''}:${draft.currentDailyBudget ?? ''}:${draft.suggestedDailyBudget ?? ''}:${draft.currency ?? ''}:${draft.keywordText ?? ''}:${draft.placement ?? ''}`
     : '';
   const prevDraftIdentityRef = useRef<string>('');
 
@@ -115,6 +139,7 @@ export function AdsCampaignExecuteModal({
       prevDraftIdentityRef.current = draftIdentity;
       setReasonText(draft.defaultReason);
       setDraftDailyAmount(initialBudgetTextForDraft(draft));
+      setNegMatchType(draft.matchType ?? 'EXACT');
       window.setTimeout(() => closeBtnRef.current?.focus(), 0);
     }
   }, [draft, draftIdentity, open]);
@@ -132,6 +157,19 @@ export function AdsCampaignExecuteModal({
 
   const isUndo = Boolean(draft.revertsAuditId);
   const isBudgetAction = draft.action === 'update_daily_budget';
+  const isExclusionAction = isGoogleExclusionMutationAction(draft.action);
+  const isAddNegKeyword = draft.action === 'add_campaign_negative_keyword';
+  const isAddPlacement = draft.action === 'exclude_youtube_placement';
+  const parsedNegKw = isAddNegKeyword ? parseClientGoogleNegativeKeyword(draft.keywordText, negMatchType) : null;
+  const negKeywordWordCount = (draft.keywordText ?? '').trim().split(/\s+/).filter(Boolean).length;
+  const parsedPlacement = isAddPlacement
+    ? parseClientGooglePlacementExclusion(draft.placement, draft.placementType)
+    : null;
+  const exclusionTargetValid =
+    !isExclusionAction
+    || (isAddNegKeyword && parsedNegKw !== null)
+    || (isAddPlacement && parsedPlacement !== null)
+    || ((draft.action === 'remove_campaign_negative_keyword' || draft.action === 'remove_youtube_placement_exclusion') && isUndo);
   const normalizedCurrency = draft.currency ? draft.currency.trim().toUpperCase() : '';
   const currencyUnknown = isBudgetAction && !normalizedCurrency;
   const currentBudget = draft.currentDailyBudget;
@@ -161,14 +199,15 @@ export function AdsCampaignExecuteModal({
   const budgetUnavailable = isBudgetAction && (currencyUnknown || currentBudget === null || currentBudget <= 0);
   const cleanReason = reasonText.replace(/\s+/g, ' ').trim();
   const reasonValid = cleanReason.length >= 4 && cleanReason.length <= 300;
-  const isGooglePhase0Locked = isGoogleAdsMutationLocked(draft.provider);
+  const isGooglePhase0Locked = isGoogleAdsMutationLocked(draft.provider, draft.action);
   const needsProviderWriteScope = isGooglePhase0Locked || !draft.canMutateProvider;
-  const scopeNotice = needsProviderWriteScope ? providerScopeNotice(draft.provider) : null;
+  const scopeNotice = needsProviderWriteScope ? providerScopeNotice(draft.provider, draft.action) : null;
 
   const canSubmit =
     !submitting
     && !needsProviderWriteScope
     && reasonValid
+    && exclusionTargetValid
     && (!isBudgetAction || (!budgetUnavailable && quantizedBudget !== null && !budgetUnchanged && !budgetOverCap));
 
   const applyBudgetPreset = (multiplier: number) => {
@@ -196,9 +235,21 @@ export function AdsCampaignExecuteModal({
               expectedCurrentDailyBudget: currentBudget!,
               nextDailyBudget: quantizedBudget!,
             }
-          : {
-              expectedCurrentStatus: draft.currentStatus,
-            }),
+          : isAddNegKeyword && parsedNegKw
+            ? {
+                keywordText: parsedNegKw.keywordText,
+                matchType: parsedNegKw.matchType,
+              }
+            : isAddPlacement && parsedPlacement
+              ? {
+                  placement: parsedPlacement.placement,
+                  placementType: parsedPlacement.placementType,
+                }
+              : isExclusionAction
+                ? {}
+                : {
+                    expectedCurrentStatus: draft.currentStatus,
+                  }),
         ...(draft.revertsAuditId ? { revertsAuditId: draft.revertsAuditId } : {}),
       };
       await onConfirm(payload);
@@ -271,7 +322,15 @@ export function AdsCampaignExecuteModal({
                   : currencyUnknown
                     ? 'Chưa xác định tiền tệ gốc của TKQC'
                     : 'Không có ngân sách ngày cấp chiến dịch')
-                : (draft.currentStatus === 'ACTIVE' ? 'Đang chạy (ACTIVE)' : 'Tạm dừng (PAUSED)')}
+                : isAddNegKeyword
+                  ? `Đang cho phép khớp "${draft.keywordText ?? ''}"`
+                  : isAddPlacement
+                    ? `Đang hiển thị trên ${draft.placementDisplayName ?? draft.placement ?? ''}`
+                    : draft.action === 'remove_campaign_negative_keyword'
+                      ? `Đang loại trừ "${draft.keywordText ?? ''}" [${draft.matchType ?? 'EXACT'}]`
+                      : draft.action === 'remove_youtube_placement_exclusion'
+                        ? `Đang loại trừ ${draft.placement ?? ''}`
+                        : (draft.currentStatus === 'ACTIVE' ? 'Đang chạy (ACTIVE)' : 'Tạm dừng (PAUSED)')}
             </strong>
           </div>
           <span className="v2-ads__exec-arrow" aria-hidden="true">-&gt;</span>
@@ -284,7 +343,15 @@ export function AdsCampaignExecuteModal({
                   : currencyUnknown
                     ? 'Đã khóa (thiếu tiền tệ gốc)'
                     : 'Nhập mức ngân sách mới')
-                : (draft.action === 'pause_campaign' ? 'Tạm dừng (PAUSED)' : 'Đang chạy (ACTIVE)')}
+                : isAddNegKeyword
+                  ? `Phủ định cấp chiến dịch: "${draft.keywordText ?? ''}" [${negMatchType}]`
+                  : isAddPlacement
+                    ? `Loại trừ cấp chiến dịch: ${parsedPlacement?.placement ?? draft.placement ?? ''}`
+                    : draft.action === 'remove_campaign_negative_keyword'
+                      ? 'Gỡ từ khóa phủ định (Khôi phục gốc)'
+                      : draft.action === 'remove_youtube_placement_exclusion'
+                        ? 'Gỡ loại trừ vị trí YouTube (Khôi phục gốc)'
+                        : (draft.action === 'pause_campaign' ? 'Tạm dừng (PAUSED)' : 'Đang chạy (ACTIVE)')}
             </strong>
             {isBudgetAction && deltaPct !== null && (
               <span
@@ -301,6 +368,32 @@ export function AdsCampaignExecuteModal({
             )}
           </div>
         </div>
+
+        {isAddNegKeyword && (
+          <div className="v2-ads__exec-field">
+            <span>Kiểu khớp từ khóa phủ định (Cấm Broad Match và Cấm Shared List)</span>
+            <div className="v2-ads__exec-presets">
+              <button
+                type="button"
+                className={`v2-ads__filter-chip${negMatchType === 'EXACT' ? ' is-active' : ''}`}
+                aria-pressed={negMatchType === 'EXACT'}
+                onClick={() => setNegMatchType('EXACT')}
+              >
+                EXACT (Chính xác - An toàn nhất)
+              </button>
+              <button
+                type="button"
+                className={`v2-ads__filter-chip${negMatchType === 'PHRASE' ? ' is-active' : ''}`}
+                aria-pressed={negMatchType === 'PHRASE'}
+                disabled={negKeywordWordCount < 2}
+                title={negKeywordWordCount < 2 ? 'Từ đơn bắt buộc dùng EXACT để tránh chặn lan rộng' : undefined}
+                onClick={() => setNegMatchType('PHRASE')}
+              >
+                PHRASE (Cụm từ &ge; 2 từ)
+              </button>
+            </div>
+          </div>
+        )}
 
         {isBudgetAction && (
           <div className="v2-ads__exec-field">
@@ -382,7 +475,9 @@ export function AdsCampaignExecuteModal({
         <div className="v2-ads__exec-guard-note">
           <StatusIcon className="v2-ads__chip-icon" />
           <span>
-            Chế độ duyệt an toàn: thay đổi sẽ gửi trực tiếp lên {ADS_PROVIDER_LABELS[draft.provider]} sau khi bạn bấm Xác nhận. Tuyệt đối không xóa chiến dịch, tự động chặn tăng quá +{ADS_MAX_BUDGET_INCREASE_PCT}% trong 24h và có nút Hoàn tác 1 chạm.
+            {isExclusionAction
+              ? 'Phạm vi: Chỉ cấp Chiến dịch (Cấm Shared List). Hệ thống chạy validateOnly trước khi áp dụng thật, giới hạn 20 lần/24h mỗi chiến dịch và lưu criterionResourceName để Hoàn tác 1 chạm.'
+              : `Chế độ duyệt an toàn: thay đổi sẽ gửi trực tiếp lên ${ADS_PROVIDER_LABELS[draft.provider]} sau khi bạn bấm Xác nhận. Tuyệt đối không xóa chiến dịch, tự động chặn tăng quá +${ADS_MAX_BUDGET_INCREASE_PCT}% trong 24h và có nút Hoàn tác 1 chạm.`}
           </span>
         </div>
 

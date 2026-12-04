@@ -152,6 +152,10 @@ import { MarketingAdsOptimizerService } from './marketing/marketing-ads-optimize
 import { AdsWatchdogService } from './marketing/marketing-ads-watchdog';
 import { resolveAdsOptimizerSkillsRoot } from './marketing/marketing-ads-skills';
 import { registerMarketingAdsIpc } from './marketing/marketing-ads-ipc';
+import { MarketingSeoGeoClient } from './marketing/marketing-seo-geo-client';
+import { MarketingSeoGeoService } from './marketing/marketing-seo-geo-service';
+import { MarketingSeoGeoOAuthCoordinator } from './marketing/marketing-seo-geo-oauth';
+import { registerMarketingSeoGeoIpc } from './marketing/marketing-seo-geo-ipc';
 import { CustomerMarketingService } from './customer-marketing/customer-marketing-service';
 import { MarketingScheduler } from './customer-marketing/marketing-scheduler';
 import {
@@ -278,6 +282,7 @@ const pendingNativeMarketingOAuth = new Map<string, {
 let careFacebookOAuth: CareFacebookOAuthCoordinator | null = null;
 // Owns the Meta Ads OAuth pending states; claims the shared Marketing OAuth deep link after Care.
 let marketingAdsOAuth: MarketingAdsOAuthCoordinator | null = null;
+let marketingSeoGeoOAuth: MarketingSeoGeoOAuthCoordinator | null = null;
 // Background "new lead" notifications for Customer Care (Phase B1); never carries a phone.
 let careLeadNotifier: CareLeadNotifier | null = null;
 // Keeps the count-only Care nodes in MyGraph fresh for izzi agents (docs/CARE-GRAPH-AGENTS.md).
@@ -1369,13 +1374,21 @@ function setupIPC() {
         : req.provider === 'youtube_ads'
           ? 'Google & YouTube Ads'
           : 'TikTok Ads';
-      const actionLabel = req.revertsAuditId
-        ? 'Hoàn tác thao tác trước'
-        : req.action === 'pause_campaign'
-          ? 'Tạm dừng chiến dịch'
-          : req.action === 'enable_campaign'
-            ? 'Bật lại chiến dịch'
-            : 'Điều chỉnh ngân sách ngày';
+      const actionLabel = req.action === 'add_campaign_negative_keyword'
+        ? 'Thêm từ khóa phủ định (Cấp Chiến dịch)'
+        : req.action === 'remove_campaign_negative_keyword'
+          ? 'Hoàn tác từ khóa phủ định (Cấp Chiến dịch)'
+          : req.action === 'exclude_youtube_placement'
+            ? 'Loại trừ vị trí YouTube (Cấp Chiến dịch)'
+            : req.action === 'remove_youtube_placement_exclusion'
+              ? 'Hoàn tác loại trừ vị trí YouTube (Cấp Chiến dịch)'
+              : req.revertsAuditId
+                ? 'Hoàn tác thao tác trước'
+                : req.action === 'pause_campaign'
+                  ? 'Tạm dừng chiến dịch'
+                  : req.action === 'enable_campaign'
+                    ? 'Bật lại chiến dịch'
+                    : 'Điều chỉnh ngân sách ngày';
       const detailLines = [
         `Kênh: ${providerLabel}`,
         `Tài khoản QC: ${sanitizeLine(req.accountId, 64)}`,
@@ -1391,15 +1404,26 @@ function setupIPC() {
         detailLines.push(
           `Ngân sách ngày: ${req.expectedCurrentDailyBudget ?? 'N/A'}${curLabel} -> ${req.nextDailyBudget ?? 'N/A'}${curLabel}${deltaLabel}`,
         );
+      } else if (req.action === 'add_campaign_negative_keyword' && req.keywordText) {
+        detailLines.push(`Từ khóa phủ định: "${sanitizeLine(req.keywordText, 80)}" [${req.matchType ?? 'EXACT'}]`);
+      } else if (req.action === 'exclude_youtube_placement' && req.placement) {
+        detailLines.push(`Vị trí loại trừ: ${sanitizeLine(req.placement, 160)} (${req.placementType ?? 'YOUTUBE_CHANNEL'})`);
       } else if (req.expectedCurrentStatus) {
         const nextStatus = req.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE';
         detailLines.push(`Trạng thái: ${req.expectedCurrentStatus} -> ${nextStatus}`);
       }
       detailLines.push(`Lý do: ${sanitizeLine(req.reason, 200)}`);
+      const isExclusionAction =
+        req.action === 'add_campaign_negative_keyword'
+        || req.action === 'remove_campaign_negative_keyword'
+        || req.action === 'exclude_youtube_placement'
+        || req.action === 'remove_youtube_placement_exclusion';
       detailLines.push(
-        req.revertsAuditId
-          ? 'Bảo vệ Hoàn tác: máy chủ sẽ đối chiếu chính xác giá trị gốc trong biên lai kiểm toán (hiệu lực 24h, dùng 1 lần).'
-          : 'Bảo vệ: Cấm xóa chiến dịch; giới hạn tăng tối đa +30% trong 24h; hỗ trợ Hoàn tác trong 24h.',
+        isExclusionAction
+          ? 'Bảo vệ Loại trừ Cấp Chiến dịch: CẤM Shared List; chạy validateOnly trước khi áp dụng thật; giới hạn tối đa 20 lần/24h và hỗ trợ Hoàn tác 1 chạm.'
+          : req.revertsAuditId
+            ? 'Bảo vệ Hoàn tác: máy chủ sẽ đối chiếu chính xác giá trị gốc trong biên lai kiểm toán (hiệu lực 24h, dùng 1 lần).'
+            : 'Bảo vệ: Cấm xóa chiến dịch; giới hạn tăng tối đa +30% trong 24h; hỗ trợ Hoàn tác trong 24h.',
       );
       const dialogOpts = {
         type: 'warning' as const,
@@ -1474,6 +1498,27 @@ function setupIPC() {
     log: (message, error) => console.warn('[MarketingAdsWatchdog]', message, error),
   });
   registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService, marketingAdsWatchdog);
+  const marketingSeoGeoClient = new MarketingSeoGeoClient(authManager, {
+    baseUrl: DESKTOP_RUNTIME_PROFILE.marketingApiBaseUrl
+      ?? process.env.IZZI_NATIVE_MARKETING_API_URL,
+    allowLoopback: DESKTOP_RUNTIME_PROFILE.customerMarketingStaging,
+  });
+  const marketingSeoGeoService = new MarketingSeoGeoService({
+    client: marketingSeoGeoClient,
+    resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
+    currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+  });
+  marketingSeoGeoOAuth = new MarketingSeoGeoOAuthCoordinator({
+    service: marketingSeoGeoService,
+    openExternal: (url) => shell.openExternal(url),
+    notify: (event) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('marketingSeoGeo:oauthEvent', event);
+      }
+    },
+    currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+  });
+  registerMarketingSeoGeoIpc(marketingSeoGeoService, marketingSeoGeoOAuth);
   marketingAdsWatchdog.start();
   powerMonitor.on('resume', () => void marketingAdsWatchdog.tick());
   powerMonitor.on('unlock-screen', () => void marketingAdsWatchdog.tick());
@@ -2974,6 +3019,7 @@ function handleProtocolUrl(url: string): void {
     return;
   }
   if (url.startsWith('openclaw://marketing/oauth/callback')) {
+    if (marketingSeoGeoOAuth?.handleCallbackUrl(url)) return;
     // Care claims its own state first, then Meta Ads, otherwise Native Marketing handles it.
     routeMarketingOAuthCallback(url, careFacebookOAuth, handleNativeMarketingOAuthCallback, marketingAdsOAuth);
     return;
