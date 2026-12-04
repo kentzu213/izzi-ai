@@ -1477,6 +1477,9 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     // R5d best-effort post-commit capture: if `captureToMyGraph` throws AFTER the consume-once connector commits,
     // the run MUST still complete (`capturedId: null`) and the connector MUST execute strictly once!
     const throwingCaptureConnector = vi.fn(async () => ({ ok: true as const, externalRef: 'draft-best-effort-1' }));
+    const throwingCapture = vi.fn(async () => {
+      throw new Error('simulated_capture_storage_error');
+    });
     const engineThrowingCapture = new WorkflowEngine({
       db,
       kernel,
@@ -1485,9 +1488,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       recallProvider: {
         requiresWorkspaceId: true,
         recall: recallProvider.recall,
-        capture: async () => {
-          throw new Error('simulated_capture_storage_error');
-        },
+        capture: throwingCapture,
       },
       connectorExecutors: { crm_draft: throwingCaptureConnector },
       executeAgentNode: async () => ({
@@ -1512,8 +1513,11 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       approved: true,
     });
     expect(bestEffortDone.status).toBe('completed');
+    expect(throwingCapture).toHaveBeenCalledTimes(1);
     expect(throwingCaptureConnector).toHaveBeenCalledTimes(1);
     expect(bestEffortDone.nodeTraces.find((t) => t.nodeId === 'c1')?.status).toBe('completed');
+    const c1Step = kernel.getSteps(bestEffortDone.runId).find((s) => s.id === 'c1');
+    expect(c1Step?.output).toMatchObject({ externalRef: 'draft-best-effort-1', capturedId: null });
 
     // Absent workspaceId MUST fail closed on recall & capture (R3d P1-1 — never reads/writes 'default'!):
     const missingWsRecall = await recallProvider.recall({
@@ -1801,7 +1805,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     //    restart + new-clean-chat + old-history (R4b P2-1), eviction, and fallback recall control!
     try {
       let fetchCall = 0;
-      let nextResponseMode: 'clean' | 'decision_nows' | 'memory_get_clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
+      let nextResponseMode: 'clean' | 'decision_nows_omitted' | 'decision_nows_blank' | 'memory_get_clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => {
@@ -1858,14 +1862,26 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
                 },
               ],
             };
-          } else if (nextResponseMode === 'decision_nows') {
+          } else if (nextResponseMode === 'decision_nows_omitted') {
             nextResponseMode = 'clean';
             body = {
               choices: [
                 {
                   message: {
                     content:
-                      'Quyết định: SentinelUnscopedSecretToken chỉ thuộc phạm vi không-workspace và tuyệt đối không được xuất hiện trong workspace thực.',
+                      'Quyết định: SentinelUnscopedSecretToken (omitted-ws) chỉ thuộc phạm vi không-workspace và tuyệt đối không được xuất hiện trong workspace thực.',
+                  },
+                },
+              ],
+            };
+          } else if (nextResponseMode === 'decision_nows_blank') {
+            nextResponseMode = 'clean';
+            body = {
+              choices: [
+                {
+                  message: {
+                    content:
+                      'Quyết định: SentinelBlankWsSecretToken (whitespace-ws) cũng chỉ thuộc phạm vi không-workspace và tuyệt đối không lọt sang workspace thực.',
                   },
                 },
               ],
@@ -2158,7 +2174,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       const noWsEpisodic = new EpisodicStore(noWsDb);
       const noWsDistiller = new DistilledSessionCapturer(
         {
-          captureMemorySession: vi.fn(async () => ({ status: 'ok' as const, nodeId: 'cloud-nows' })),
+          captureMemorySession: vi.fn(async () => ({ status: 'written' as const, nodeId: 'cloud-nows' })),
           recallMemory: async () => ({ status: 'ok' as const, insights: [], procedures: [], sessions: [] }),
         },
         { capture: vi.fn(async () => null) } as never,
@@ -2180,7 +2196,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         },
       } as never);
       const noWsHandler = ipcHandlers.get('izziAgent:chat')!;
-      nextResponseMode = 'decision_nows';
+      nextResponseMode = 'decision_nows_omitted';
       await noWsHandler(
         { sender: { send: vi.fn() } },
         {
@@ -2192,7 +2208,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
           turnId: 'turn-no-ws-omitted',
         },
       );
-      nextResponseMode = 'decision_nows';
+      nextResponseMode = 'decision_nows_blank';
       await noWsHandler(
         { sender: { send: vi.fn() } },
         {
@@ -2209,15 +2225,20 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(noWsRecordedInputs).toHaveLength(2);
       expect(noWsRecordedInputs[0]!.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
       expect(noWsRecordedInputs[1]!.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
-      // End-to-end: distilled candidates recorded from `noWsHandler` live ONLY under NO_ACTIVE_WORKSPACE_SCOPE
-      // and NEVER leak to a real workspace via KnowledgeStore.search OR memory_search!
-      const sentinelCandidates = noWsStore.list({ state: 'candidate', workspaceId: NO_ACTIVE_WORKSPACE_SCOPE });
-      expect(sentinelCandidates.length).toBeGreaterThanOrEqual(1);
-      for (const hit of sentinelCandidates) {
+      // End-to-end: unfiltered candidate list proves EVERY distilled candidate recorded from `noWsHandler`
+      // (both omitted and blank workspaceId turns) lives ONLY under NO_ACTIVE_WORKSPACE_SCOPE
+      // and NEVER leaks to a real workspace via KnowledgeStore.search OR memory_search!
+      const allNoWsCandidates = noWsStore.list({ state: 'candidate' });
+      expect(allNoWsCandidates.length).toBeGreaterThanOrEqual(2);
+      for (const hit of allNoWsCandidates) {
         expect(hit.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
       }
-      // Also promote one candidate so active-only search/memory_search paths are exercised end-to-end:
-      noWsStore.promote({ id: sentinelCandidates[0]!.id, reviewer: 'user', basis: 'user_approval' });
+      expect(allNoWsCandidates.some((c) => c.source.uri.includes('turn-no-ws-omitted'))).toBe(true);
+      expect(allNoWsCandidates.some((c) => c.source.uri.includes('turn-no-ws-blank'))).toBe(true);
+      // Promote all sentinel candidates so active-only search/memory_search paths are exercised for BOTH turns:
+      for (const hit of allNoWsCandidates) {
+        noWsStore.promote({ id: hit.id, reviewer: 'user', basis: 'user_approval' });
+      }
       const sentinelHits = noWsStore.search('SentinelUnscopedSecretToken', 5, {
         workspaceId: NO_ACTIVE_WORKSPACE_SCOPE,
       });
