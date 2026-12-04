@@ -385,6 +385,11 @@ export class DepartmentEventBus {
     ensureDepartmentEventBusSchema(db);
   }
 
+  /** Verify caller shares the exact same WorkDb handle before atomic in-transaction event inserts. */
+  usesSameDb(otherDb: WorkDb): boolean {
+    return this.db === otherDb;
+  }
+
   subscribe<T extends DepartmentEventTopic>(
     topic: T | '*',
     listener: DepartmentEventListener<T>,

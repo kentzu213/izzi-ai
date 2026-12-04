@@ -116,8 +116,10 @@ export function createElectronFinanceConfirmationPresenter(
 ): FinanceOwnerConfirmationPresenter {
   return async (request: FinanceOwnerConfirmationRequest) => {
     const win = getParentWindow();
+    // Preserve up to 28 detail lines (header + all MAX_LINES_PER_ENTRY=20 Dr/Cr lines + FX provenance)
+    // so NO journal line can ever be silently truncated from the owner confirmation dialog!
     const safeLines = request.detailLines
-      .slice(0, 12)
+      .slice(0, 28)
       .map((line) => sanitizeSingleLineForDialog(line, 200));
     safeLines.push('Lưu ý: Sổ Quản Trị nội bộ — không thực hiện chuyển tiền hay thanh toán ra ngân hàng.');
 

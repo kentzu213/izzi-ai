@@ -362,6 +362,9 @@ export class ManagementLedger {
     private readonly db: WorkDb,
     private readonly options: ManagementLedgerOptions,
   ) {
+    if (options.eventBus && !options.eventBus.usesSameDb(db)) {
+      throw new Error('DepartmentEventBus must share the same WorkDb as ManagementLedger for atomic event persistence');
+    }
     this.nowMs = options.nowMs ?? Date.now;
     ensureManagementLedgerSchema(db);
   }
@@ -509,19 +512,17 @@ export class ManagementLedger {
       { allowReversal: false },
     );
 
+    // Show EVERY Dr/Cr line verbatim (no truncation!) so renderer cannot hide extra balanced lines!
     const detailLines = [
       `Ngày bút toán: ${preChecked.entryDate}`,
       `Diễn giải: ${preChecked.description}`,
-      `Tổng cân bằng Nợ = Có: ${preChecked.totalDebitVnd.toLocaleString('vi-VN')} VND`,
-      ...preChecked.lines.slice(0, 5).map((l) => {
+      `Tổng cân bằng Nợ = Có: ${preChecked.totalDebitVnd.toLocaleString('vi-VN')} VND (${preChecked.lines.length} dòng)`,
+      ...preChecked.lines.map((l) => {
         const side = l.debitVnd > 0 ? `Nợ ${l.debitVnd.toLocaleString('vi-VN')}` : `Có ${l.creditVnd.toLocaleString('vi-VN')}`;
         const skuPart = l.productSku ? ` [SKU:${l.productSku}]` : '';
-        return `• ${l.accountCode}: ${side} VND (${l.department})${skuPart}`;
+        return `#${l.lineNo} ${l.accountCode}: ${side} VND (${l.department})${skuPart}`;
       }),
     ];
-    if (preChecked.lines.length > 5) {
-      detailLines.push(`… và ${preChecked.lines.length - 5} dòng bổ sung`);
-    }
     if (preChecked.sourceMicroUsd !== null && preChecked.fxRateVndPerUsd !== null) {
       detailLines.push(
         `Nguồn USD: ${preChecked.sourceMicroUsd} micro-USD @ ${preChecked.fxRateVndPerUsd} VND/USD (${preChecked.fxRateSource}, ${preChecked.fxRateDate})`,
@@ -858,31 +859,13 @@ export class ManagementLedger {
     const created: ReconciliationDraftRecord[] = [];
 
     this.db.transaction(() => {
-      for (const tx of unmatched) {
-        let matched: ExpectedOrderMatchCandidate | null = null;
-        let matchMethod: ReconciliationDraftRecord['matchMethod'] = 'deterministic_order_code';
-        let confidence = 0;
-
-        if (tx.extracted_order_code) {
-          const codeKey = tx.extracted_order_code.toUpperCase();
-          if (byCode.has(codeKey) && !claimedOrderRefs.has(codeKey)) {
-            matched = byCode.get(codeKey)!;
-            matchMethod = 'deterministic_order_code';
-            confidence = matched.expectedAmountVnd === tx.amount_vnd ? 0.99 : 0.85;
-          }
-        }
-        if (!matched && unmatchedCountByAmount.get(tx.amount_vnd) === 1) {
-          const sameAmt = (byExactAmount.get(tx.amount_vnd) ?? []).filter(
-            (c) => !claimedOrderRefs.has(c.orderRef.toUpperCase()),
-          );
-          if (sameAmt.length === 1) {
-            matched = sameAmt[0];
-            matchMethod = 'deterministic_exact_amount';
-            confidence = 0.78;
-          }
-        }
-        if (!matched) continue;
-
+      const matchedTxIds = new Set<string>();
+      const tryCreateDraft = (
+        tx: RawBankTxRow,
+        matched: ExpectedOrderMatchCandidate,
+        matchMethod: ReconciliationDraftRecord['matchMethod'],
+        confidence: number,
+      ) => {
         const draftId = `rcd-${randomUUID()}`;
         const ins = this.db.run(
           `INSERT OR IGNORE INTO mgmt_reconciliation_drafts (
@@ -900,6 +883,7 @@ export class ManagementLedger {
         );
         if (Number(ins.changes ?? 0) === 1) {
           claimedOrderRefs.add(matched.orderRef.toUpperCase());
+          matchedTxIds.add(tx.id);
           this.db.run(
             `UPDATE mgmt_bank_transactions SET reconciliation_status = 'draft_matched' WHERE id = ? AND reconciliation_status = 'unmatched'`,
             tx.id,
@@ -917,6 +901,30 @@ export class ManagementLedger {
             createdAt,
             decidedAt: null,
           });
+        }
+      };
+
+      // Pass 1: Explicit VietQR / order-code matches ALWAYS run first so weak amount fallbacks never steal them!
+      for (const tx of unmatched) {
+        if (!tx.extracted_order_code) continue;
+        const codeKey = tx.extracted_order_code.toUpperCase();
+        if (byCode.has(codeKey) && !claimedOrderRefs.has(codeKey)) {
+          const matched = byCode.get(codeKey)!;
+          const confidence = matched.expectedAmountVnd === tx.amount_vnd ? 0.99 : 0.85;
+          tryCreateDraft(tx, matched, 'deterministic_order_code', confidence);
+        }
+      }
+
+      // Pass 2: Exact-amount fallback ONLY for remaining unmatched transactions with NO explicit order code
+      // and unique unmatched inflow amount (prevents ambiguous matches or overriding unknown order codes!).
+      for (const tx of unmatched) {
+        if (matchedTxIds.has(tx.id) || tx.extracted_order_code) continue;
+        if (unmatchedCountByAmount.get(tx.amount_vnd) !== 1) continue;
+        const sameAmt = (byExactAmount.get(tx.amount_vnd) ?? []).filter(
+          (c) => !claimedOrderRefs.has(c.orderRef.toUpperCase()),
+        );
+        if (sameAmt.length === 1) {
+          tryCreateDraft(tx, sameAmt[0], 'deterministic_exact_amount', 0.78);
         }
       }
     });

@@ -260,7 +260,8 @@ export interface FounderCommandCenterSnapshot {
 // ── Pure Exact Integer Arithmetic, PII Scrubbing & Deterministic CSV / VietQR Parsers ──
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const VIETQR_ORDER_CODE_RE = /\b((?:DH|ORD|DEAL|IZZI|INV)[-_]?[A-Z0-9]{2,16})\b/i;
+// Require at least one digit in the suffix so English words ("ORDER", "DEALER", "INVEST") never match!
+const VIETQR_ORDER_CODE_RE = /\b((?:DH|ORD|DEAL|IZZI|INV)[-_]?(?=[A-Z0-9]*\d)[A-Z0-9]{2,16})\b/i;
 
 // Covers mobile (03/05/07/08/09, +84, (+84) with spaces/dots/dashes/slashes),
 // landlines (02x, 10-11 digits), emails, and 9-19 digit CMND/CCCD/bank account numbers.
@@ -525,8 +526,13 @@ export function parseBankStatementCsv(
   const findCol = (candidates: string[]) => headers.findIndex((h) => candidates.some((c) => h.includes(c)));
 
   const dateCol = findCol(['date', 'ngay', 'time', 'thoigian']);
-  // Deliberately exclude generic 'code' so headers like "Order code" never hijack tx_ref!
-  const refCol = findCol(['ref', 'txid', 'magiaodich', 'sogiaodich', 'trace', 'ftno', 'docno']);
+  // Deliberately exclude generic 'code' and order-reference headers so "Order code"/"Order ref" never hijack tx_ref!
+  const refCol = headers.findIndex(
+    (h) =>
+      !h.includes('order') &&
+      !h.includes('donhang') &&
+      ['ref', 'txid', 'magiaodich', 'sogiaodich', 'trace', 'ftno', 'docno'].some((c) => h.includes(c)),
+  );
   const descCol = findCol(['desc', 'memo', 'noidung', 'mota', 'diengiai', 'remark']);
   const amountCol = findCol(['amount', 'sotien']);
   const creditCol = findCol(['credit', 'ghico', 'tienvao', 'inflow']);
@@ -606,8 +612,8 @@ export function parseBankStatementCsv(
       refCol !== -1 && cols[refCol]
         ? cols[refCol]
             .trim()
-            .replace(/^[\s=+\-@]+/, '')
             .replace(/[^A-Za-z0-9._:-]/g, '')
+            .replace(/^[=+\-@]+/, '')
             .slice(0, 64)
         : '';
 

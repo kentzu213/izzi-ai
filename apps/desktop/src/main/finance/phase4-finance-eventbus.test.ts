@@ -375,14 +375,43 @@ describe('Phase 4 — Append-Only Double-Entry ManagementLedger & Reconciliation
     allowOwner = true;
     const manual = await ledger.postOwnerConfirmedEntry({
       entryDate: '2026-12-04',
-      description: 'Owner confirmed manual entry',
+      description: 'Owner confirmed 6-line manual entry',
       lines: [
-        { accountCode: 'cash_bank', debitVnd: 500_000, creditVnd: 0 },
-        { accountCode: 'revenue_sales', debitVnd: 0, creditVnd: 500_000 },
+        { accountCode: 'cash_bank', debitVnd: 200_000, creditVnd: 0, department: 'finance' },
+        { accountCode: 'accounts_receivable', debitVnd: 150_000, creditVnd: 0, department: 'sales' },
+        { accountCode: 'expense_operating', debitVnd: 150_000, creditVnd: 0, department: 'ops' },
+        { accountCode: 'revenue_sales', debitVnd: 0, creditVnd: 350_000, department: 'sales', productSku: 'SKU-6LINE' },
+        { accountCode: 'inventory', debitVnd: 0, creditVnd: 100_000, department: 'ops' },
+        { accountCode: 'owner_equity', debitVnd: 0, creditVnd: 50_000, department: 'finance' },
       ],
     });
     expect(manual.sourceType).toBe('manual');
     expect(manual.approvedBy).toBe('founder-nghia');
+    // R2 P2-A regression: EVERY SINGLE ONE of all 6 Dr/Cr lines MUST appear verbatim in detailLines!
+    const postDialog = capturedDialogs.at(-1)!;
+    expect(postDialog.kind).toBe('post_entry');
+    for (const tag of ['#1 cash_bank', '#2 accounts_receivable', '#3 expense_operating', '#4 revenue_sales', '#5 inventory', '#6 owner_equity']) {
+      expect(postDialog.detailLines.some((l) => l.includes(tag)), `missing ${tag} in dialog`).toBe(true);
+    }
+
+    // R2 P3-3 + P3-8: English words like "order" never hijack VietQR code, and "(-1+2" strips leading '-'!
+    const englishWordCsv = [
+      'Date,Ref,Description,Amount',
+      '2026-12-04,(-1+2,"Payment order DH1001 dealer invest",320000',
+    ].join('\n');
+    const parsedEng = parseBankStatementCsv(englishWordCsv);
+    expect(parsedEng.ok).toBe(true);
+    if (parsedEng.ok) {
+      expect(parsedEng.rows[0].extractedOrderCode).toBe('DH1001');
+      expect(parsedEng.rows[0].txRef).toBe('12');
+    }
+
+    // R2 P3-7: Wiring an EventBus on a DIFFERENT WorkDb fails closed in ManagementLedger constructor!
+    const otherDb = makeWorkDb().db;
+    const otherBus = new DepartmentEventBus(otherDb);
+    expect(() => new ManagementLedger(db, { confirmOwnerAction: async () => ({ approved: true, reviewerId: 'x' }), eventBus: otherBus })).toThrow(
+      /same WorkDb/i,
+    );
 
     // P2-3: Reversal rejects backdating before orig.entryDate and shows reversalDate in dialog!
     await expect(
