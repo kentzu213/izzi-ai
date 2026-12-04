@@ -714,16 +714,22 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       client,
       resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
       currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => true,
     });
     const editorService = new MarketingAdsService({
       client,
       resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'editor' }),
       currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => true,
     });
     const viewerService = new MarketingAdsService({
       client,
       resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'viewer' }),
       currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => true,
     });
 
     const validInput = {
@@ -896,22 +902,131 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     })).toEqual({ ok: false, error: 'invalid_input' });
 
     // H1: Post-call authority outage MUST NOT convert a real succeeded mutation into access_changed
+    // (resolveAuthority runs twice BEFORE dispatch: pre-confirm and post-confirm; zero times after dispatch)
     let resolveCount = 0;
     const flakyAuthorityService = new MarketingAdsService({
       client,
       resolveAuthority: async () => {
         resolveCount += 1;
-        return resolveCount === 1
+        return resolveCount <= 2
           ? { identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }
           : 'unavailable';
       },
       currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => true,
     });
     const postOutageRes = await flakyAuthorityService.executeCampaignAction({
       ...validInput,
       idempotencyKey: 'ads-flaky-auth-0123456789',
     });
     expect(postOutageRes.ok).toBe(true);
+    expect(resolveCount).toBe(2);
+
+    // F5 + Kill Switch: fail-closed when confirmMutation is missing, declined, kill-switched, or identity changes mid-dialog
+    const spyExec = vi.fn(client.executeCampaignAction.bind(client));
+    const spyClient = { ...client, executeCampaignAction: spyExec };
+    const noConfirmService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+    });
+    expect(await noConfirmService.executeCampaignAction(validInput)).toEqual({
+      ok: false,
+      error: 'declined',
+      reason: 'confirmation_unavailable',
+    });
+    expect(spyExec).not.toHaveBeenCalled();
+
+    const cancelledService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => false,
+    });
+    expect(await cancelledService.executeCampaignAction(validInput)).toEqual({
+      ok: false,
+      error: 'declined',
+      reason: 'owner_cancelled',
+    });
+    expect(spyExec).not.toHaveBeenCalled();
+
+    const confirmSpy = vi.fn(async () => true);
+    const envKillService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: { IZZI_MARKETING_KILL_SWITCH: '1' } },
+      confirmMutation: confirmSpy,
+    });
+    expect(await envKillService.executeCampaignAction(validInput)).toEqual({
+      ok: false,
+      error: 'kill_switch_engaged',
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(spyExec).not.toHaveBeenCalled();
+
+    const fileKillService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {}, killSwitchFilePath: '/tmp/marketing-kill-switch', probeFile: () => 'present' },
+      confirmMutation: confirmSpy,
+    });
+    expect(await fileKillService.executeCampaignAction(validInput)).toEqual({
+      ok: false,
+      error: 'kill_switch_engaged',
+    });
+    expect(spyExec).not.toHaveBeenCalled();
+
+    let midDialogIdentity = 'u1';
+    const identitySwapService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: midDialogIdentity, workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => midDialogIdentity,
+      killSwitchOptions: { env: {} },
+      confirmMutation: async () => {
+        midDialogIdentity = 'u2-other';
+        return true;
+      },
+    });
+    expect(await identitySwapService.executeCampaignAction(validInput)).toEqual({
+      ok: false,
+      error: 'access_changed',
+    });
+    expect(spyExec).not.toHaveBeenCalled();
+
+    // M5: Single-flight lock blocks stacked concurrent native confirmation dialogs (`declined/busy`)
+    // and passes server-verified campaignName, currency, and exact budgetDeltaPct into confirmMutation
+    let releaseConfirm!: (ok: boolean) => void;
+    let receivedReq: unknown = null;
+    const singleFlightService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async (req) => {
+        receivedReq = req;
+        return new Promise<boolean>((resolve) => { releaseConfirm = resolve; });
+      },
+    });
+    const firstCall = singleFlightService.executeCampaignAction(validInput);
+    await Promise.resolve();
+    await Promise.resolve();
+    const stackedCall = await singleFlightService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-stacked-0123456789abc',
+    });
+    expect(stackedCall).toEqual({ ok: false, error: 'declined', reason: 'busy' });
+    expect(receivedReq).toMatchObject({
+      campaignId: '12345678',
+      budgetDeltaPct: 15,
+    });
+    releaseConfirm(false);
+    expect(await firstCall).toEqual({ ok: false, error: 'declined', reason: 'owner_cancelled' });
+    expect(spyExec).not.toHaveBeenCalled();
 
     // M: Client rejects mismatched audit response (campaignId/idempotencyKey mismatch -> invalid-response)
     const mismatchedClient = new MarketingAdsClient(

@@ -14,6 +14,7 @@ export const AD_ACCOUNT_ID_PATTERN = /^(?:act_[0-9]{5,30}|gads_[0-9]{7,20}|tt_[0
 export const META_CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
 export const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
 export const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
+export const UNIFIED_CAMPAIGN_ID_PATTERN = /^(?:[0-9]{5,30}|gads_[0-9]{1,30}|tt_[0-9]{1,30})$/;
 
 export function isValidAdsCampaignId(id: string, provider?: AdsProvider): boolean {
   if (typeof id !== 'string' || id.length === 0 || id.length > 64) return false;
@@ -25,6 +26,10 @@ export function isValidAdsCampaignId(id: string, provider?: AdsProvider): boolea
     || GOOGLE_CAMPAIGN_ID_PATTERN.test(id)
     || TIKTOK_CAMPAIGN_ID_PATTERN.test(id)
   );
+}
+
+export function isValidAdsCampaignIdForProvider(provider: AdsProvider, campaignId: string): boolean {
+  return isValidAdsCampaignId(campaignId, provider);
 }
 
 export const ADS_DATE_PRESETS = [
@@ -497,6 +502,7 @@ export type MarketingAdsErrorCode =
   | 'unavailable'
   | 'not_configured'
   | 'rejected'
+  | 'kill_switch_engaged'
   | 'invalid-response';
 
 export interface MarketingAdsFailure {

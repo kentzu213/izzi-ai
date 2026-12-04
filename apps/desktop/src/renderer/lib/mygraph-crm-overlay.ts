@@ -642,7 +642,8 @@ export function createMyGraphWithCrmApi(
     inFlightGen = loadGen;
     const startedAt = now();
 
-    const run = (async (): Promise<CrmOverlayDataset | null> => {
+    let run: Promise<CrmOverlayDataset | null> | undefined = undefined;
+  run = (async (): Promise<CrmOverlayDataset | null> => {
       try {
         const snapshotPromise = api?.customerCare?.getSnapshot?.().catch(() => null);
         const rows: CustomerCareCrmRow[] = [];

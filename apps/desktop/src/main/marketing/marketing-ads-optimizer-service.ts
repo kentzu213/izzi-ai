@@ -21,9 +21,13 @@ import type {
   CustomerCareRole,
 } from '../../shared/customer-care-types';
 import {
+  AD_ACCOUNT_ID_PATTERN,
   ADS_DATE_PRESETS,
+  ADS_PROVIDERS,
   GOOGLE_ADS_CHANNEL_TYPES,
+  UNIFIED_CAMPAIGN_ID_PATTERN,
   isValidAdsCampaignId,
+  isValidAdsCampaignIdForProvider,
   normalizeLegacyAdsProvider,
   type AdsDailyPoint,
   type AdsDatePreset,
@@ -32,6 +36,7 @@ import {
   type AdsPageBreakdown,
   type AdsProvider,
   type GoogleAdsChannelType,
+  type UnifiedAdAccount,
   type UnifiedAdCampaign,
   type UnifiedChannelRollup,
 } from '../../shared/marketing-ads-types';
@@ -41,6 +46,8 @@ import {
   type AdsPancakePosSnapshot,
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
+  isPancakeObservedMarginCovered,
+  isPancakeReturnRateMature,
   resolveEffectiveAdsPlatform,
   validateAdsOptimizerConfig,
   type AdsOptimizationAnalysisResult,
@@ -74,7 +81,9 @@ import {
   type AdsOptimizerKnowledgeSkill,
 } from './marketing-ads-skills';
 
-const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor', 'reviewer', 'viewer']);
+// F9: Align read authority with `ADS_READ_ROLES` (`owner`/`manager`/`editor`) so
+// viewer/reviewer roles cannot read whole-shop Pancake revenue/COGS/margin while blocked from Ads overview.
+const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const ANALYZE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const CONFIG_MANAGE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager']);
 const VALID_GOOGLE_CHANNEL_TYPES: ReadonlySet<string> = new Set(GOOGLE_ADS_CHANNEL_TYPES);
@@ -180,6 +189,38 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
     });
   }
 
+  const accounts: UnifiedAdAccount[] = [];
+  if (Array.isArray(raw.accounts)) {
+    for (const item of raw.accounts.slice(0, 200)) {
+      if (!isPlainRecord(item)) continue;
+      const id = clampStr(item.id, 64);
+      if (!AD_ACCOUNT_ID_PATTERN.test(id)) continue;
+      const provider: AdsProvider = typeof item.provider === 'string' && (ADS_PROVIDERS as readonly string[]).includes(item.provider)
+        ? (item.provider as AdsProvider)
+        : (id.startsWith('gads_') ? 'youtube_ads' : (id.startsWith('tt_') ? 'tiktok_ads' : 'facebook_ads'));
+      const currency = typeof item.currency === 'string' && /^[A-Z]{3}$/.test(item.currency.trim().toUpperCase())
+        ? item.currency.trim().toUpperCase()
+        : reportingCurrency;
+      accounts.push({
+        id,
+        accountId: clampStr(item.accountId, 64) || id.replace(/^(?:act_|gads_|tt_)/, ''),
+        provider,
+        name: clampStr(item.name, 120) || id,
+        currency,
+        timezoneName: typeof item.timezoneName === 'string' ? item.timezoneName.trim().slice(0, 64) : null,
+        businessName: typeof item.businessName === 'string' && item.businessName.trim()
+          ? item.businessName.trim().slice(0, 120)
+          : null,
+        accountStatus: typeof item.accountStatus === 'number' && Number.isFinite(item.accountStatus) ? item.accountStatus : 1,
+        amountSpent: finiteNonNeg(item.amountSpent),
+        enabled: Boolean(item.enabled),
+        defaultPageId: typeof item.defaultPageId === 'string' && item.defaultPageId.trim()
+          ? item.defaultPageId.trim().slice(0, 64)
+          : null,
+      });
+    }
+  }
+
   const campaigns: UnifiedAdCampaign[] = [];
   let droppedUnknownCount = 0;
   let droppedUnknownSpend = 0;
@@ -199,8 +240,8 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
       continue;
     }
     const id = clampStr(item.id, 64);
-    // Multi-provider campaign ID validation (closes H5: preserves Meta numeric, Google gads_*, TikTok tt_*).
-    if (!isValidAdsCampaignId(id, provider)) continue;
+    // Multi-provider campaign ID validation (closes H5 & F2: preserves Meta numeric, Google gads_*, TikTok tt_*).
+    if (!isValidAdsCampaignIdForProvider(provider, id)) continue;
     const health: AdsHealthStatus = typeof item.health === 'string' && VALID_HEALTH.has(item.health as AdsHealthStatus)
       ? (item.health as AdsHealthStatus)
       : 'good';
@@ -248,7 +289,9 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
       lifetimeBudget: finiteNullableNonNeg(item.lifetimeBudget),
       pageId: typeof item.pageId === 'string' && item.pageId.trim() ? item.pageId.trim().slice(0, 64) : null,
       pageName: typeof item.pageName === 'string' && item.pageName.trim() ? item.pageName.trim().slice(0, 120) : null,
-      currency: typeof item.currency === 'string' ? item.currency.trim().toUpperCase().slice(0, 6) : undefined,
+      currency: typeof item.currency === 'string' && /^[A-Z]{3}$/.test(item.currency.trim().toUpperCase())
+        ? item.currency.trim().toUpperCase()
+        : undefined,
       spend: finiteNonNeg(item.spend),
       impressions: finiteNonNeg(item.impressions),
       clicks: finiteNonNeg(item.clicks),
@@ -281,6 +324,7 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
     ? 'all'
     : (normalizeLegacyAdsProvider(raw.platform) ?? 'all');
 
+  // F2: Preserve sanitized `connectedProviders` instead of hardcoding `['facebook_ads']`.
   const connectedProviders: AdsProvider[] = [];
   if (Array.isArray(raw.connectedProviders)) {
     for (const rawProv of raw.connectedProviders.slice(0, 8)) {
@@ -293,6 +337,9 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
   if (connectedProviders.length === 0) {
     for (const camp of campaigns) {
       if (!connectedProviders.includes(camp.provider)) connectedProviders.push(camp.provider);
+    }
+    for (const acc of accounts) {
+      if (!connectedProviders.includes(acc.provider)) connectedProviders.push(acc.provider);
     }
     if (connectedProviders.length === 0 && normalizedPlatform !== 'all') {
       connectedProviders.push(normalizedPlatform);
@@ -396,7 +443,6 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
   const adjImpressions = droppedUnknownCount > 0 ? Math.max(0, rawImpressions - droppedUnknownImpressions) : rawImpressions;
   const adjClicks = droppedUnknownCount > 0 ? Math.max(0, rawClicks - droppedUnknownClicks) : rawClicks;
   const adjMessages = droppedUnknownCount > 0 ? Math.max(0, rawMessages - droppedUnknownMessages) : rawMessages;
-
   return {
     workspaceId: expectedWorkspaceId,
     datePreset: raw.datePreset as AdsDatePreset,
@@ -438,7 +484,7 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
       costPerDeposit: finiteNullableNonNeg(b.costPerDeposit),
     },
     channels,
-    accounts: [],
+    accounts,
     pages,
     campaigns,
     daily,
@@ -717,6 +763,7 @@ export class MarketingAdsOptimizerService {
       g.authority.identityId,
       requestedPreset,
       false,
+      true,
     );
     if (syncRes.ok) {
       return {
@@ -774,7 +821,11 @@ export class MarketingAdsOptimizerService {
       pancakeSnapshotsByPreset: {},
       updatedAt: new Date(this.now()).toISOString(),
     };
-    this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
+    try {
+      this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
+    } catch {
+      return { ok: false, error: 'unavailable', message: 'Đã xóa khóa Pancake POS nhưng không lưu được cấu hình workspace. Vui lòng thử lại.' };
+    }
     return {
       ok: true,
       summary: this.pancakeStore.getSummary(g.authority.workspaceId),
@@ -796,6 +847,7 @@ export class MarketingAdsOptimizerService {
     identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
+    verifiedVnd = false,
   ): Promise<AdsPancakePosSyncResult> {
     const liveCred = this.pancakeStore.readCredential(workspaceId);
     const connectionKey = liveCred ? `${liveCred.shopId}:${liveCred.connectedAt}` : 'disconnected';
@@ -803,7 +855,7 @@ export class MarketingAdsOptimizerService {
     const existingFlight = this.pancakeSyncInFlight.get(dedupKey);
     if (existingFlight) return existingFlight;
 
-    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics, liveCred).finally(() => {
+    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics, liveCred, verifiedVnd).finally(() => {
       if (this.pancakeSyncInFlight.get(dedupKey) === run) {
         this.pancakeSyncInFlight.delete(dedupKey);
       }
@@ -812,12 +864,30 @@ export class MarketingAdsOptimizerService {
     return run;
   }
 
+  private recordPancakeSyncFailure(
+    workspaceId: string,
+    cred: { shopId: string; connectedAt: string },
+    error: 'auth' | 'invalid_input' | 'unavailable',
+    message: string,
+  ): AdsPancakePosSyncResult {
+    const liveAfterFailure = this.pancakeStore.readCredential(workspaceId);
+    if (
+      liveAfterFailure
+      && liveAfterFailure.shopId === cred.shopId
+      && liveAfterFailure.connectedAt === cred.connectedAt
+    ) {
+      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: message });
+    }
+    return { ok: false, error, message };
+  }
+
   private async executePancakeSync(
     workspaceId: string,
     identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
     initialCred?: ReturnType<PancakePosCredentialStore['readCredential']>,
+    verifiedVnd = false,
   ): Promise<AdsPancakePosSyncResult> {
     const cred = initialCred !== undefined ? initialCred : this.pancakeStore.readCredential(workspaceId);
     if (!cred) {
@@ -831,6 +901,26 @@ export class MarketingAdsOptimizerService {
       };
     }
 
+    if (!verifiedVnd) {
+      const currencyRes = await this.pancakeClient.getShopCurrency(cred.apiKey, cred.shopId);
+      if (!currencyRes.ok) {
+        return this.recordPancakeSyncFailure(
+          workspaceId,
+          cred,
+          currencyRes.error === 'auth' ? 'auth' : 'unavailable',
+          currencyRes.message,
+        );
+      }
+      if (currencyRes.value !== 'VND') {
+        return this.recordPancakeSyncFailure(
+          workspaceId,
+          cred,
+          'invalid_input',
+          `Shop "${cred.shopName}" dùng tiền tệ ${currencyRes.value ?? 'chưa rõ'}; hiện chỉ hỗ trợ đồng bộ trực tiếp shop Pancake POS dùng VND.`,
+        );
+      }
+    }
+
     const res = await this.pancakeClient.syncOrdersAggregate({
       apiKey: cred.apiKey,
       shopId: cred.shopId,
@@ -838,19 +928,12 @@ export class MarketingAdsOptimizerService {
       datePreset,
     });
     if (!res.ok) {
-      const liveAfterFailure = this.pancakeStore.readCredential(workspaceId);
-      if (
-        liveAfterFailure
-        && liveAfterFailure.shopId === cred.shopId
-        && liveAfterFailure.connectedAt === cred.connectedAt
-      ) {
-        this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: res.message });
-      }
-      return {
-        ok: false,
-        error: res.error === 'auth' ? 'auth' : 'unavailable',
-        message: res.message,
-      };
+      return this.recordPancakeSyncFailure(
+        workspaceId,
+        cred,
+        res.error === 'auth' ? 'auth' : 'unavailable',
+        res.message,
+      );
     }
 
     // Re-check authority AND confirm the exact same Pancake connection is still active before persisting
@@ -876,19 +959,25 @@ export class MarketingAdsOptimizerService {
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     const current = this.readWorkspaceConfig(workspaceId);
-    const validObservedMargin =
-      snapshot.observedGrossMarginPct !== null
-      && snapshot.observedGrossMarginPct >= 5
-      && snapshot.observedGrossMarginPct <= 95
-        ? snapshot.observedGrossMarginPct
-        : null;
+    // F7/R2-H1: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
+    // and enforce BOTH COD maturity window AND >=85% settled order ratio (`isPancakeReturnRateMature`)
+    // before persisting returnRatePct so immature windows full of in-transit COD orders never inflate POAS.
+    const validObservedMargin = isPancakeObservedMarginCovered(snapshot)
+      ? snapshot.observedGrossMarginPct
+      : null;
+    const returnRateIsMature = isPancakeReturnRateMature(
+      snapshot,
+      datePreset,
+      current.economics.codMaturityDays,
+      this.now(),
+    );
     const nextEconomics = applyToEconomics
       ? {
         ...current.economics,
         avgOrderValueVnd: snapshot.avgOrderValueVnd && snapshot.avgOrderValueVnd > 0
           ? Math.min(500_000_000, snapshot.avgOrderValueVnd)
           : current.economics.avgOrderValueVnd,
-        returnRatePct: snapshot.observedReturnRatePct !== null
+        returnRatePct: returnRateIsMature && snapshot.observedReturnRatePct !== null
           ? Math.min(80, Math.max(0, snapshot.observedReturnRatePct))
           : current.economics.returnRatePct,
         grossMarginPct: validObservedMargin !== null
@@ -994,7 +1083,7 @@ export class MarketingAdsOptimizerService {
     const effectiveSkillPlatform = resolveEffectiveAdsPlatform(overview.platform, selectedCampaigns);
 
     const safePrompt = redactSensitiveText(rawPrompt).text;
-    const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config);
+    const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config, this.now());
     const triggeredLayers = deterministic.findings
       .filter((f) => f.state === 'fail' || f.state === 'unknown')
       .map((f) => f.layer);
@@ -1137,7 +1226,7 @@ export class MarketingAdsOptimizerService {
       .replace(/[^a-z0-9:-]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 80);
-    const topicKey = slug.startsWith('ads-') ? slug : `ads-lesson:${slug || 'general'}`;
+    const topicKey = `ads-lesson:${slug || 'general'}`;
 
     try {
       const record = this.options.knowledgeStore.capture({

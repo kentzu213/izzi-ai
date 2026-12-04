@@ -1,12 +1,13 @@
 /**
- * Pure, deterministic Multi-Channel Ads Optimization Engine (Read-Only / Draft-First).
+ * Pure, deterministic Multi-Platform Ads Optimization Engine (Meta, Google/YouTube & TikTok — Read-Only / Draft-First).
  *
  * Runs identically in Renderer and Main without Node crypto or network I/O:
  * - Polymorphic per-channel diagnosis (Facebook Messenger/POAS vs Google Search/PMax vs YouTube Video vs TikTok)
  * - Unit Economics & Profit Calculator (Break-Even ROAS, Gross/Net ROAS, MER, Contribution Margin, POAS, True ROI)
- * - 3-Tier KPI Evaluation (not_met / met / good) + 4th honest state (insufficient_data) with Minimum Sample Gate
+ * - Provider- & Objective-Aware 3-Tier KPI Evaluation (not_met / met / good) + 4th honest state (insufficient_data) with Minimum Sample Gate
+ * - 5-Layer Root-Cause Diagnostic Tree (Tracking -> Creative -> Auction/Targeting -> Messenger/CRM -> Sales/Profit)
  * - Non-destructive Draft Action Cards (--draft default, forbids permanent delete, includes Learning Phase risk & rollback)
- * - 3 Built-in Monitoring Schedule Previews (R5.1 declarative templates ready for scheduler wiring)
+ * - 3 Built-in Monitoring Schedule Evaluators (R5.1 declarative templates wired to AdsWatchdogService)
  *
  * @module shared/marketing-ads-optimizer
  */
@@ -46,6 +47,11 @@ export type AdsDiagnosticLayerId =
   | 'sales_profit_poas';
 
 export type AdsEvidenceCheckState = 'pass' | 'fail' | 'unknown' | 'not_applicable';
+
+export const HIGH_UNATTRIBUTED_THRESHOLD_PCT = 40;
+export const PANCAKE_OBSERVED_MARGIN_MIN_PCT = -100;
+export const PANCAKE_OBSERVED_MARGIN_MAX_PCT = 95;
+export const PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT = 5;
 
 export interface AdsKpiConfig {
   targetCostPerMessageVnd: number;
@@ -177,6 +183,7 @@ export interface AdsWatchScheduleRule {
   includeAiSummary: boolean;
   lastRunAt: string | null;
   lastSlotKey: string | null;
+  lastAlertSignature?: string | null;
 }
 
 export interface AdsWatchRunRecord {
@@ -263,6 +270,8 @@ export interface AdsCampaignKpiEvaluation {
   label: string;
   tone: 'good' | 'warn' | 'danger' | 'neutral';
   sampleSufficient: boolean;
+  /** True ONLY when Cost-per-Message exceeded >125% target or an explicit MESSAGES campaign spent >= sample with 0 messages (M2). */
+  costPerMessageRedFlag?: boolean;
   reasons: string[];
   costPerMessageVnd: number | null;
   pagePhoneCaptureRatePct: number | null;
@@ -1074,7 +1083,7 @@ export function resolveVndMultiplier(
 const VN_TZ_OFFSET_MS = 7 * 60 * 60 * 1_000;
 const PANCAKE_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
-const DATE_PRESET_MIN_DAYS: Readonly<Record<AdsDatePreset, number>> = {
+export const DATE_PRESET_MIN_DAYS: Readonly<Record<AdsDatePreset, number>> = {
   today: 1,
   yesterday: 1,
   last_7d: 7,
@@ -1083,6 +1092,72 @@ const DATE_PRESET_MIN_DAYS: Readonly<Record<AdsDatePreset, number>> = {
   this_month: 7,
   last_90d: 90,
 };
+
+/**
+ * Shared F7/H2 gate: Pancake POS observed gross margin is eligible ONLY when >=80% of confirmed
+ * orders carry SKU COGS and observed margin falls inside `[minPct, maxPct]`.
+ * Live economics passes `PANCAKE_OBSERVED_MARGIN_MIN_PCT` (-100) so real losses are not hidden;
+ * persisted config (`applyToEconomics`) defaults to `[5, 95]` matching `validateAdsOptimizerConfig`.
+ */
+export function isPancakeObservedMarginCovered(
+  snapshot: Pick<AdsPancakePosSnapshot, 'confirmedOrders' | 'cogsCoveredOrders' | 'observedGrossMarginPct'> | null | undefined,
+  minPct = 5,
+  maxPct = PANCAKE_OBSERVED_MARGIN_MAX_PCT,
+): boolean {
+  if (!snapshot) return false;
+  if (snapshot.confirmedOrders <= 0 || snapshot.observedGrossMarginPct === null) return false;
+  if ((snapshot.cogsCoveredOrders / snapshot.confirmedOrders) < 0.8) return false;
+  return snapshot.observedGrossMarginPct >= minPct && snapshot.observedGrossMarginPct <= maxPct;
+}
+
+/**
+ * Shared F7/H2/M4 gate: a reporting window is COD-mature enough to use observed return rate
+ * ONLY when its actual elapsed span covers at least `codMaturityDays`.
+ * For `this_month`, computes actual VN (UTC+7) day-of-month elapsed rather than hardcoding 7 days.
+ */
+export function isPancakeWindowMature(
+  datePreset: AdsDatePreset,
+  codMaturityDays: number,
+  referenceNowMs?: number,
+): boolean {
+  if (datePreset === 'this_month') {
+    const nowMs = typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
+      ? referenceNowMs
+      : Date.now();
+    const elapsedDaysInMonth = new Date(nowMs + VN_TZ_OFFSET_MS).getUTCDate();
+    return elapsedDaysInMonth >= codMaturityDays;
+  }
+  return DATE_PRESET_MIN_DAYS[datePreset] >= codMaturityDays;
+}
+
+export const PANCAKE_COD_MATURED_RATIO_MIN = 0.85;
+
+/**
+ * Shared R2-H1 gate: Pancake POS observed return rate is eligible for live unit economics
+ * AND persisted `applyToEconomics` ONLY when BOTH:
+ * 1. The reporting window covers at least `codMaturityDays` (`isPancakeWindowMature`), AND
+ * 2. At least 85% of confirmed orders in the snapshot have actually settled
+ *    (`(deliveredOrders + returningOrReturnedOrders) / confirmedOrders >= 0.85`).
+ * Prevents immature `last_7d` / `last_14d` / `this_month` windows full of in-transit COD orders
+ * from understating return rate and inflating live or persisted POAS.
+ */
+export function isPancakeReturnRateMature(
+  snapshot: Pick<
+    AdsPancakePosSnapshot,
+    'confirmedOrders' | 'deliveredOrders' | 'returningOrReturnedOrders' | 'observedReturnRatePct'
+  > | null | undefined,
+  datePreset: AdsDatePreset,
+  codMaturityDays: number,
+  referenceNowMs?: number,
+): boolean {
+  if (!snapshot || snapshot.confirmedOrders <= 0 || snapshot.observedReturnRatePct === null) return false;
+  const maturedRatio =
+    (snapshot.deliveredOrders + snapshot.returningOrReturnedOrders) / snapshot.confirmedOrders;
+  return (
+    isPancakeWindowMature(datePreset, codMaturityDays, referenceNowMs)
+    && maturedRatio >= PANCAKE_COD_MATURED_RATIO_MIN
+  );
+}
 
 function vnCalendarDayKey(ms: number): string {
   const vn = new Date(ms + VN_TZ_OFFSET_MS);
@@ -1171,23 +1246,49 @@ export function computeAdsUnitEconomics(
     && (usablePancake?.confirmedOrders ?? 0) > 0
     && usablePancake?.observedGrossMarginPct !== null
     && (usablePancake!.cogsCoveredOrders / usablePancake!.confirmedOrders) >= 0.8;
-  const observedMarginInBounds =
-    hasCoveredObservedMargin
-    && usablePancake!.observedGrossMarginPct! >= 5
-    && usablePancake!.observedGrossMarginPct! <= 95;
+  const observedMarginInBounds = isPancakeObservedMarginCovered(
+    usablePancake,
+    PANCAKE_OBSERVED_MARGIN_MIN_PCT,
+    PANCAKE_OBSERVED_MARGIN_MAX_PCT,
+  );
   const effectiveGrossMarginPct = observedMarginInBounds
     ? usablePancake!.observedGrossMarginPct!
     : economics.grossMarginPct;
   if (hasCoveredObservedMargin && !observedMarginInBounds) {
     assumptions.push(
-      `Biên gộp quan sát từ Pancake POS (${usablePancake!.observedGrossMarginPct}%) nằm ngoài dải hợp lệ 5% đến 95% nên tạm dùng biên gộp cấu hình (${economics.grossMarginPct}%) để tránh sai lệch POAS.`,
+      `Biên gộp quan sát từ Pancake POS (${usablePancake!.observedGrossMarginPct}%) nằm ngoài dải hợp lệ ${PANCAKE_OBSERVED_MARGIN_MIN_PCT}% đến ${PANCAKE_OBSERVED_MARGIN_MAX_PCT}% nên tạm dùng biên gộp cấu hình (${economics.grossMarginPct}%) để tránh sai lệch POAS.`,
+    );
+  } else if (observedMarginInBounds && usablePancake!.observedGrossMarginPct! < PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT) {
+    assumptions.push(
+      `Biên gộp quan sát từ Pancake POS đang rất thấp/âm (${usablePancake!.observedGrossMarginPct}% < ${PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT}%); giữ nguyên số thực tế trong tính toán POAS — kiểm tra lại giá vốn/giảm giá trước khi tăng ngân sách.`,
     );
   }
   const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
-  const effectiveReturnRateForMargin =
-    usablePancake && usablePancake.observedReturnRatePct !== null
-      ? usablePancake.observedReturnRatePct
-      : economics.returnRatePct;
+  // H2/M4/R2-H1: Gate observed Pancake return rate on BOTH window length (`codMaturityDays`)
+  // AND actual order maturity (`maturedRatio >= 0.85`) so immature `today`/`last_7d`/`last_14d`/`this_month`
+  // snapshots full of in-transit COD orders NEVER understate return rate or inflate break-even ROAS / POAS.
+  const windowMeetsCodMaturity = isPancakeWindowMature(overview.datePreset, economics.codMaturityDays, nowMs);
+  const returnRateMeetsCodMaturity = isPancakeReturnRateMature(
+    usablePancake,
+    overview.datePreset,
+    economics.codMaturityDays,
+    nowMs,
+  );
+  const effectiveReturnRateForMargin = returnRateMeetsCodMaturity
+    ? usablePancake!.observedReturnRatePct!
+    : economics.returnRatePct;
+  if (usablePancake && usablePancake.observedReturnRatePct !== null && !returnRateMeetsCodMaturity) {
+    const maturedRatioPct = usablePancake.confirmedOrders > 0
+      ? Math.round(
+        ((usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders) / usablePancake.confirmedOrders) * 100,
+      )
+      : 0;
+    assumptions.push(
+      !windowMeetsCodMaturity
+        ? `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" chưa đủ độ chín COD (${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`
+        : `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" mới có ${maturedRatioPct}% đơn đã chín (< ${Math.round(PANCAKE_COD_MATURED_RATIO_MIN * 100)}%, độ trễ COD ${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`,
+    );
+  }
   const aov =
     usablePancake
     && usablePancake.avgOrderValueVnd !== null
@@ -1273,7 +1374,6 @@ export function computeAdsUnitEconomics(
     const maturedOrders = usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders;
     const inTransitOrders = Math.max(0, confirmedOrdersUsed - maturedOrders);
     const maturedRatio = confirmedOrdersUsed > 0 ? maturedOrders / confirmedOrdersUsed : 0;
-    const windowMeetsCodMaturity = DATE_PRESET_MIN_DAYS[overview.datePreset] >= economics.codMaturityDays;
 
     if (usablePancake.deliveredOrders > 0 && usablePancake.deliveredRevenueVnd > 0) {
       deliveredOrdersUsed = usablePancake.deliveredOrders;
@@ -1282,11 +1382,11 @@ export function computeAdsUnitEconomics(
       // Charge outbound shipping strictly on matured orders (delivered + returned) so in-transit orders
       // whose revenue has not settled yet do not distort realized contribution margin.
       shippingOrdersCharged = maturedOrders;
-      pancakePartial = usablePancake.truncated || maturedRatio < 0.85 || !windowMeetsCodMaturity;
+      pancakePartial = usablePancake.truncated || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN || !windowMeetsCodMaturity;
       assumptions.push(
         `Đồng bộ trực tiếp toàn shop từ Pancake POS (${usablePancake.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn đã xác nhận, ${deliveredOrdersUsed} đơn giao thành công, ${usablePancake.returningOrReturnedOrders} đơn hoàn${inTransitOrders > 0 ? `, ${inTransitOrders} đơn đang giao (chưa tính vào doanh thu thực & phí ship đã chín)` : ''}. Chỉ số phản ánh toàn shop (Blended MER / Blended POAS), không tách riêng đơn Ads.`,
       );
-      if (!windowMeetsCodMaturity || maturedRatio < 0.85) {
+      if (!windowMeetsCodMaturity || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN) {
         assumptions.push(
           `Độ chín đơn COD đạt ${Math.round(maturedRatio * 100)}% (cửa sổ độ trễ ${economics.codMaturityDays} ngày) nên dữ liệu lợi nhuận đang ở mức một phần.`,
         );
@@ -1586,7 +1686,7 @@ export function computePhoneCirSummary(
     || hasZeroOutcomeEvidence
     || spendVnd === null
     || (spendVnd < config.kpi.minSpendSampleVnd && msgs < config.kpi.minMessagesSample)
-    || (unattributedRatioPct !== null && unattributedRatioPct >= 40)
+    || (unattributedRatioPct !== null && unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT)
   ) {
     overallStatus = 'insufficient_data';
   } else {
@@ -1635,6 +1735,57 @@ export function computePhoneCirSummary(
  * Evaluates a single campaign against customer-defined 3-tier KPI thresholds
  * with currency validation and an explicit Minimum Sample Gate (`insufficient_data`).
  */
+export const NON_MESSAGING_FACEBOOK_OBJECTIVES: ReadonlySet<string> = new Set([
+  'OUTCOME_SALES',
+  'CONVERSIONS',
+  'PRODUCT_CATALOG_SALES',
+  'OUTCOME_TRAFFIC',
+  'LINK_CLICKS',
+  'OUTCOME_AWARENESS',
+  'BRAND_AWARENESS',
+  'REACH',
+  'OUTCOME_APP_PROMOTION',
+  'APP_INSTALLS',
+  'VIDEO_VIEWS',
+  'STORE_VISITS',
+  'OUTCOME_LEADS',
+  'LEAD_GENERATION',
+  'POST_ENGAGEMENT',
+  'PAGE_LIKES',
+  'EVENT_RESPONSES',
+  'OFFER_CLAIMS',
+  'LOCAL_AWARENESS',
+]);
+
+export const EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES: ReadonlySet<string> = new Set([
+  'MESSAGES',
+]);
+
+/**
+ * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3).
+ * - Google/YouTube & TikTok: NEVER messaging-optimized.
+ * - Explicit non-messaging Facebook objectives: NEVER messaging-optimized (even if incidental messages occurred - M3).
+ * - Explicit `MESSAGES` objective: ALWAYS messaging-optimized.
+ * - Ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`, unknown): ONLY messaging-optimized
+ *   when actual `messagingConversations > 0`; at 0 messages, fail-closed to `false` (`insufficient_data`)
+ *   so non-messaging engagement/unknown campaigns NEVER receive false `not_met` cuts (H1).
+ */
+export function isMessagingOptimizedCampaign(
+  campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'>,
+): boolean {
+  if (campaign.provider !== 'facebook_ads') return false;
+  const normalizedObj = typeof campaign.objective === 'string'
+    ? campaign.objective.trim().toUpperCase()
+    : '';
+  if (normalizedObj && NON_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
+    return false;
+  }
+  if (normalizedObj && EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
+    return true;
+  }
+  return campaign.messagingConversations > 0;
+}
+
 export function evaluateCampaignKpi(
   campaign: UnifiedAdCampaign,
   page: AdsPageBreakdown | undefined,
@@ -1746,6 +1897,38 @@ export function evaluateCampaignKpi(
     ? page.costPerPhoneLead * fx.multiplier
     : null;
 
+  // F1: Non-messaging campaigns (Google/YouTube, TikTok, or FB non-messaging objectives with 0 messages)
+  // must NEVER be marked `not_met` due to `messagingConversations === 0`.
+  if (!isMessagingOptimizedCampaign(campaign)) {
+    if (campaign.provider === 'facebook_ads') {
+      const objLabel = (campaign.objective ?? '').trim().toUpperCase() || 'không tối ưu Tin nhắn';
+      reasons.push(
+        `Chiến dịch Facebook dùng mục tiêu ${objLabel} nên không áp dụng ngưỡng Giá/Tin nhắn Messenger.`,
+      );
+    } else {
+      const channelLabel = campaign.provider === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads';
+      reasons.push(
+        `${channelLabel} không dùng chỉ số Tin nhắn Messenger làm KPI chính; theo dõi theo CTR/CPC/chuyển đổi riêng của kênh.`,
+      );
+    }
+    if (campaign.impressions >= kpi.minImpressionsSample && campaign.frequency >= kpi.maxFrequencyDanger) {
+      reasons.push(
+        `Lưu ý tần suất hiển thị (${campaign.frequency.toFixed(2)}) vượt ngưỡng theo dõi mỏi creative (${kpi.maxFrequencyDanger.toFixed(1)}).`,
+      );
+    }
+    return {
+      campaignId: campaign.id,
+      status: 'insufficient_data',
+      label: ADS_KPI_STATUS_META.insufficient_data.label,
+      tone: ADS_KPI_STATUS_META.insufficient_data.tone,
+      sampleSufficient: false,
+      reasons,
+      costPerMessageVnd: null,
+      pagePhoneCaptureRatePct: null,
+      pageCostPerPhoneLeadVnd: null,
+    };
+  }
+
   const sampleSufficient =
     (spendVnd > 0 && spendVnd >= kpi.minSpendSampleVnd)
     || campaign.messagingConversations >= kpi.minMessagesSample;
@@ -1770,14 +1953,17 @@ export function evaluateCampaignKpi(
   let redFlags = 0;
   let greenFlags = 0;
   let primaryCostMet = false;
+  let costPerMessageRedFlag = false;
 
   // 1. Cost per Message check
   if (spendVnd >= kpi.minSpendSampleVnd && campaign.messagingConversations === 0) {
     redFlags += 2;
+    costPerMessageRedFlag = true;
     reasons.push(`Đã chi ${fmtVnd(spendVnd)} nhưng chưa phát sinh tin nhắn nào.`);
   } else if (costPerMsg !== null) {
     if (costPerMsg > kpi.targetCostPerMessageVnd * 1.25) {
       redFlags += 1;
+      costPerMessageRedFlag = true;
       reasons.push(`Giá/Tin (${fmtVnd(costPerMsg)}) vượt >25% mục tiêu (${fmtVnd(kpi.targetCostPerMessageVnd)}).`);
     } else if (costPerMsg <= kpi.targetCostPerMessageVnd * 0.85) {
       greenFlags += 1;
@@ -1840,6 +2026,7 @@ export function evaluateCampaignKpi(
     label: ADS_KPI_STATUS_META[status].label,
     tone: ADS_KPI_STATUS_META[status].tone,
     sampleSufficient: true,
+    costPerMessageRedFlag,
     reasons,
     costPerMessageVnd: costPerMsg,
     pagePhoneCaptureRatePct: pageCaptureRate,
@@ -1850,6 +2037,7 @@ export function evaluateCampaignKpi(
 export function evaluateAccountKpiSummary(
   overview: AdsOverviewPayload,
   config: AdsWorkspaceOptimizerConfig,
+  referenceNowMs?: number,
 ): AdsAccountKpiSummary {
   const pageById = new Map<string, AdsPageBreakdown>();
   for (const p of overview.pages) {
@@ -1865,7 +2053,7 @@ export function evaluateAccountKpiSummary(
     ? overview.blended.unattributedCrmPhoneLeads
     : Math.max(0, totalCrm - attributedLeads);
   const unattributedRatioPct = computeUnattributedRatioPct(totalCrm, unattributedLeads);
-  const attributionIncomplete = unattributedRatioPct !== null && unattributedRatioPct >= 40;
+  const attributionIncomplete = unattributedRatioPct !== null && unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT;
 
   const counts: Record<AdsKpiStatus, number> = {
     not_met: 0,
@@ -1894,25 +2082,27 @@ export function evaluateAccountKpiSummary(
   }
 
   const matchedPancake = resolvePancakeSnapshotForPreset(config, overview.datePreset) ?? config.pancakeSync ?? null;
-  const economics = computeAdsUnitEconomics(overview, config.economics, matchedPancake);
+  const economics = computeAdsUnitEconomics(overview, config.economics, matchedPancake, referenceNowMs);
   const phoneCir = computePhoneCirSummary(overview, config);
 
   // Honest coverage score (0-100): channel-aware so Google/YouTube or TikTok campaigns without
-  // Facebook Pages never falsely drag down coverage or trigger Meta Page repair prompts.
+  // Facebook Pages never falsely drag down coverage or trigger Meta Page repair prompts (F6).
   let coveragePoints = 0;
+  const hasAnySpending = overview.campaigns.some((c) => c.spend > 0);
   const isNonMetaPlatform = overview.platform === 'youtube_ads' || overview.platform === 'tiktok_ads';
   if (isNonMetaPlatform) {
-    if (overview.campaigns.some((c) => c.spend > 0)) coveragePoints += 25;
+    if (hasAnySpending) coveragePoints += 25;
     if (overview.campaigns.some((c) => c.impressions > 0 || c.clicks > 0)) coveragePoints += 25;
     if (economics.dataCoverageStatus === 'complete') coveragePoints += 25;
     else if (economics.dataCoverageStatus === 'partial') coveragePoints += 15;
-    // Remaining 25-50% reserved for verified Google Ads v26 Conversions / Video TrueView / Search Terms telemetry (Phase 1).
   } else {
-    if (overview.campaigns.some((c) => c.spend > 0)) coveragePoints += 25;
+    if (hasAnySpending) coveragePoints += 25;
     const metaSpendingCamps = overview.campaigns.filter((c) => c.provider === 'facebook_ads' && c.spend > 0);
-    const mappedSpending = metaSpendingCamps.filter((c) => c.pageId !== null).length;
     if (metaSpendingCamps.length > 0) {
+      const mappedSpending = metaSpendingCamps.filter((c) => c.pageId !== null).length;
       coveragePoints += Math.round((mappedSpending / metaSpendingCamps.length) * 25);
+    } else if (hasAnySpending) {
+      coveragePoints += 25;
     }
     if (totalCrm > 0) {
       coveragePoints += Math.round((attributedLeads / totalCrm) * 25);
@@ -2517,13 +2707,14 @@ export function diagnoseAdsSnapshot(
   overview: AdsOverviewPayload,
   selectedCampaignIds: readonly string[],
   config: AdsWorkspaceOptimizerConfig,
+  referenceNowMs?: number,
 ): {
   accountSummary: AdsAccountKpiSummary;
   findings: AdsDiagnosticFinding[];
   draftActions: AdsDraftActionCard[];
   scopeLabel: string;
 } {
-  const accountSummary = evaluateAccountKpiSummary(overview, config);
+  const accountSummary = evaluateAccountKpiSummary(overview, config, referenceNowMs);
   const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
   const vndMult = fx.multiplier;
   const selectedSet = new Set(selectedCampaignIds);
@@ -2564,12 +2755,12 @@ export function diagnoseAdsSnapshot(
   const findings: AdsDiagnosticFinding[] = [];
   const draftActions: AdsDraftActionCard[] = [];
 
-  // LAYER 0: Tracking & CRM/Pancake Attribution (strictly scoped to Facebook Ads presence)
+  // LAYER 0: Tracking & CRM/Pancake Attribution (strictly scoped to Facebook Ads presence - F6)
   const hasMetaSurface = metaTargetCampaigns.length > 0 || overview.pages.length > 0;
   const unmappedCamps = metaTargetCampaigns.filter((c) => c.spend > 0 && !c.pageId);
   const unnamedPages = overview.pages.filter((p) => !p.pageName && (p.spend > 0 || p.crmPhoneLeads > 0));
   const hasHighUnattributed =
-    accountSummary.unattributedRatioPct !== null && accountSummary.unattributedRatioPct >= 40;
+    accountSummary.unattributedRatioPct !== null && accountSummary.unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT;
   const missingSales = accountSummary.economics.dataCoverageStatus === 'missing_sales_data';
 
   if (!hasMetaSurface) {
@@ -2590,7 +2781,7 @@ export function diagnoseAdsSnapshot(
       gapBits.push(`${accountSummary.unattributedLeads}/${overview.blended.crmPhoneLeads} SĐT CRM (${accountSummary.unattributedRatioPct}%) chưa gắn nguồn Ads`);
     }
     if (unmappedCamps.length > 0) {
-      gapBits.push(`${unmappedCamps.length} chiến dịch có chi tiêu chưa gán Page đối soát`);
+      gapBits.push(`${unmappedCamps.length} chiến dịch Facebook có chi tiêu chưa gán Page đối soát`);
     }
     if (unnamedPages.length > 0) {
       gapBits.push(`${unnamedPages.length} Page chưa đồng bộ tên`);
@@ -2605,8 +2796,8 @@ export function diagnoseAdsSnapshot(
       state: 'unknown',
       title: 'Phát hiện điểm mù đối soát dữ liệu (DATA_GAP)',
       observation: `${gapBits.join('; ')}. Độ phủ dữ liệu hiện tại đạt ${accountSummary.dataCoveragePct}%.`,
-      diagnosis: 'Khi thiếu dữ liệu gán nguồn SĐT (ad_id/ctwa_clid/Page) hoặc thiếu đơn hàng POS/Pancake, việc tắt chiến dịch chỉ dựa trên giá/tin nhắn có rủi ro tắt nhầm chiến dịch đang ra đơn thật.',
-      recommendation: 'Gán đủ Page đối soát cho từng chiến dịch, đồng bộ tên Page và nhập Hồ sơ Giá vốn / kết nối Pancake POS trước khi ra quyết định cắt ngân sách mạnh.',
+      diagnosis: 'Khi thiếu ánh xạ Page đối soát cho chiến dịch Facebook hoặc thiếu đơn hàng Pancake POS/nhập tay khớp kỳ, việc tắt chiến dịch chỉ dựa trên giá/tin nhắn có rủi ro tắt nhầm chiến dịch đang ra đơn thật.',
+      recommendation: 'Gán đủ Page đối soát cho từng chiến dịch Facebook, đồng bộ tên Page và nhập Hồ sơ Giá vốn / kết nối Pancake POS trước khi ra quyết định cắt ngân sách mạnh.',
       confidence: 'high',
       affectedCampaignIds: unmappedCamps.map((c) => c.id),
     });
@@ -2647,7 +2838,8 @@ export function diagnoseAdsSnapshot(
   const highCtrHighCostCamps = vndMult !== null
     ? metaTargetCampaigns.filter(
       (c) =>
-        c.ctr >= 2.8
+        isMessagingOptimizedCampaign(c)
+        && c.ctr >= 2.8
         && c.costPerMessagingConversation !== null
         && (c.costPerMessagingConversation * vndMult) > config.kpi.targetCostPerMessageVnd * 1.25,
     )
@@ -2743,15 +2935,20 @@ export function diagnoseAdsSnapshot(
   const poasIsUnprofitable =
     (accountSummary.economics.poas !== null && accountSummary.economics.poas < 1.0)
     || (accountSummary.economics.blendedPoas !== null && accountSummary.economics.blendedPoas < 1.0);
+  // M2: Only allow executable budget-cut / pause proposals for Facebook campaigns with an actual
+  // Cost-per-Message red flag - NEVER escalate to pause/cut solely on frequency or page-level soft signals.
   const activeNotMetCamps = metaTargetCampaigns.filter(
     (c) =>
       c.effectiveStatus.toUpperCase() === 'ACTIVE'
+      && isMessagingOptimizedCampaign(c)
       && accountSummary.evaluationsById[c.id]?.status === 'not_met'
+      && accountSummary.evaluationsById[c.id]?.costPerMessageRedFlag === true
       && !highCtrHighCostCamps.some((h) => h.id === c.id),
   );
   const pausedPool = (selectedSet.size > 0 ? metaTargetCampaigns : overview.campaigns.filter((c) => c.provider === 'facebook_ads'));
   const pausedWinners = vndMult !== null
     ? pausedPool.filter((c) => {
+      if (!isMessagingOptimizedCampaign(c)) return false;
       const st = c.effectiveStatus.trim().toUpperCase();
       const isPausedOnly = st === 'PAUSED' || st === 'CAMPAIGN_PAUSED';
       const spendVnd = c.spend * vndMult;
@@ -2769,6 +2966,7 @@ export function diagnoseAdsSnapshot(
   const activeWinners = metaTargetCampaigns.filter(
     (c) =>
       c.effectiveStatus.toUpperCase() === 'ACTIVE'
+      && isMessagingOptimizedCampaign(c)
       && accountSummary.evaluationsById[c.id]?.status === 'good',
   );
 
@@ -2781,7 +2979,8 @@ export function diagnoseAdsSnapshot(
   );
 
   if (activeNotMetCamps.length > 0 && vndMult !== null) {
-    const worst = [...activeNotMetCamps].sort((a, b) => b.spend - a.spend)[0];
+    // M1: `camp.spend` is already normalized into `overview.reportingCurrency`; multiply once by `vndMult` (never double-convert).
+    const worst = [...activeNotMetCamps].sort((a, b) => (b.spend * vndMult) - (a.spend * vndMult))[0];
     const worstSpendVnd = worst.spend * vndMult;
     const worstCostVnd = (worst.costPerMessagingConversation ?? 0) * vndMult;
     const worstCurrency = resolveCampaignCurrency(worst);
@@ -2818,8 +3017,10 @@ export function diagnoseAdsSnapshot(
       state: 'fail',
       title: `${activeNotMetCamps.length} chiến dịch đang chạy vượt ngưỡng KPI`,
       observation: `Đứng đầu là "${worst.name}" đã chi ${fmtVnd(worstSpendVnd)} với Giá/Tin ${fmtVnd(worstCostVnd)} (mục tiêu ${fmtVnd(config.kpi.targetCostPerMessageVnd)}).`,
-      diagnosis: 'Chiến dịch đã vượt ngưỡng mẫu tối thiểu nhưng chi phí phân phối vẫn cao hơn biên mục tiêu, cần giảm áp lực ngân sách hoặc cắt nhóm QC yếu bên trong.',
-      recommendation: 'Đề xuất giảm 15-20% ngân sách ngày (tránh chỉnh quá sâu gây reset Learning Phase) hoặc tạm dừng nhóm QC đốt tiền không ra SĐT.',
+      diagnosis: 'Chiến dịch đã vượt ngưỡng mẫu tối thiểu nhưng chi phí phân phối vẫn cao hơn biên mục tiêu, cần giảm áp lực ngân sách hoặc tạm dừng để cắt lỗ.',
+      recommendation: hasEditableDailyBudget
+        ? 'Đề xuất giảm 20% ngân sách ngày (tránh chỉnh quá sâu gây reset Learning Phase) hoặc rà soát nhóm QC yếu bên trong.'
+        : 'Chiến dịch không có ngân sách ngày cấp chiến dịch để giảm trực tiếp; đề xuất tạm dừng cắt lỗ (không xóa) rồi kiểm tra lại trong Ads Manager.',
       confidence: 'high',
       affectedCampaignIds: activeNotMetCamps.map((c) => c.id),
     });
@@ -2835,10 +3036,16 @@ export function diagnoseAdsSnapshot(
       targetCampaignName: worst.name,
       observation: `Chi ${fmtVnd(worstSpendVnd)} | ${worst.messagingConversations} tin | Giá/Tin ${fmtVnd(worstCostVnd)}.`,
       diagnosis: 'Chi phí vượt >25% KPI đặt ra trên cỡ mẫu đủ tin cậy.',
-      proposedChange: 'Giảm ngân sách ngày 15-20% (giữ nguyên chiến dịch không xóa), đồng thời rà soát Ad Set kém nhất trong Ads Manager trước khi tạm dừng cục bộ.',
-      expectedImpact: 'Cắt phần chi tiêu biên kém hiệu quả và giữ ổn định thuật toán phân phối.',
-      learningPhaseRisk: 'low',
-      rollbackNote: 'Ghi lại mức ngân sách hiện tại để tăng lại +15% sau 48h nếu Giá/SĐT về dưới mục tiêu.',
+      proposedChange: hasEditableDailyBudget
+        ? 'Giảm ngân sách ngày 20% (giữ nguyên chiến dịch không xóa), đồng thời rà soát nhóm QC kém nhất trong Ads Manager trước khi tạm dừng cục bộ.'
+        : 'Tạm dừng chiến dịch vượt KPI (không xóa chiến dịch) do chiến dịch không có ngân sách ngày cấp chiến dịch để giảm trực tiếp.',
+      expectedImpact: hasEditableDailyBudget
+        ? 'Cắt phần chi tiêu biên kém hiệu quả và giữ ổn định thuật toán phân phối.'
+        : 'Chặn ngay chi tiêu vượt ngưỡng KPI trước khi rà soát lại target và mẫu quảng cáo.',
+      learningPhaseRisk: hasEditableDailyBudget ? 'low' : 'high',
+      rollbackNote: hasEditableDailyBudget
+        ? 'Ghi lại mức ngân sách hiện tại để hoàn tác trong 24h hoặc tăng lại +15% sau 48h nếu Giá/SĐT về dưới mục tiêu.'
+        : 'Có thể bật lại chiến dịch bằng nút Hoàn tác 1 chạm trong vòng 24 giờ sau khi đã điều chỉnh target/creative.',
       executionMode: 'draft_only',
       executableAction: throttleProposal,
     });
@@ -2931,61 +3138,78 @@ export function diagnoseAdsSnapshot(
   }
 
   // LAYER 3: Messenger & CRM Phone Capture Funnel (Ads vs Page/Sale isolation)
-  const weakFunnelPages = overview.pages.filter(
-    (p) =>
-      p.messagingConversations >= config.kpi.minMessagesSample
-      && p.phoneCaptureRate !== null
-      && p.phoneCaptureRate < config.kpi.targetPhoneCaptureRatePct,
-  );
-  if (weakFunnelPages.length > 0) {
-    const worstPage = [...weakFunnelPages].sort((a, b) => (a.phoneCaptureRate ?? 100) - (b.phoneCaptureRate ?? 100))[0];
-    const pageDisplay = worstPage.pageName || `Page ${worstPage.pageId.slice(-6)}`;
-    const pageCostMsgOk =
-      vndMult !== null
-      && worstPage.costPerMessagingConversation !== null
-      && (worstPage.costPerMessagingConversation * vndMult) <= config.kpi.targetCostPerMessageVnd * 1.15;
+  // Gate on !hasHighUnattributed so incomplete attribution (>=40%) does not falsely blame Pages/Sale or emit a false pass.
+  if (hasHighUnattributed) {
+    if (overview.blended.messagingConversations > 0) {
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'unknown',
+        title: 'Chưa đủ dữ liệu gán nguồn để đánh giá phễu Tin nhắn -> SĐT',
+        observation: `${accountSummary.unattributedLeads}/${overview.blended.crmPhoneLeads} SĐT CRM (${accountSummary.unattributedRatioPct}% >= ${HIGH_UNATTRIBUTED_THRESHOLD_PCT}%) chưa gắn được nguồn chiến dịch/Page nên tỷ lệ chuyển đổi Page đang bị thiếu mẫu đối soát.`,
+        diagnosis: 'Tạm dừng kết luận yếu hay đạt ở tầng Sale/Page để tránh đổ lỗi nhầm khi tỷ lệ SĐT chưa rõ nguồn vượt ngưỡng 40%.',
+        recommendation: 'Hoàn thiện gán nguồn Page đối soát cho từng chiến dịch rồi đánh giá lại tỷ lệ ra SĐT theo từng Page.',
+        confidence: 'medium',
+        affectedCampaignIds: [],
+      });
+    }
+  } else {
+    const weakFunnelPages = overview.pages.filter(
+      (p) =>
+        p.messagingConversations >= config.kpi.minMessagesSample
+        && p.phoneCaptureRate !== null
+        && p.phoneCaptureRate < config.kpi.targetPhoneCaptureRatePct,
+    );
+    if (weakFunnelPages.length > 0) {
+      const worstPage = [...weakFunnelPages].sort((a, b) => (a.phoneCaptureRate ?? 100) - (b.phoneCaptureRate ?? 100))[0];
+      const pageDisplay = worstPage.pageName || `Page ${worstPage.pageId.slice(-6)}`;
+      const pageCostMsgOk =
+        vndMult !== null
+        && worstPage.costPerMessagingConversation !== null
+        && (worstPage.costPerMessagingConversation * vndMult) <= config.kpi.targetCostPerMessageVnd * 1.15;
 
-    findings.push({
-      layer: 'messenger_crm_funnel',
-      layerLabel: LAYER_LABELS.messenger_crm_funnel,
-      state: 'fail',
-      title: `Nút thắt phễu Hội thoại -> SĐT tại ${pageDisplay}`,
-      observation: `${pageDisplay} có ${worstPage.messagingConversations} tin nhắn Ads nhưng chỉ thu được ${worstPage.crmPhoneLeads} SĐT (tỷ lệ ${worstPage.phoneCaptureRate?.toFixed(1)}% < KPI ${config.kpi.targetPhoneCaptureRatePct}%).`,
-      diagnosis: pageCostMsgOk
-        ? 'Giá/Tin nhắn đang tốt -> Lỗi KHÔNG nằm ở việc mua traffic Ads, mà nằm ở tốc độ phản hồi Saler, kịch bản xin SĐT hoặc tỷ lệ khách hỏi dạo (Persona P4).'
-        : 'Cả chi phí đầu vào lẫn tỷ lệ thu SĐT đều kém -> cần kiểm tra đồng thời nhóm khách hàng mục tiêu và kịch bản tư vấn Page.',
-      recommendation: 'Đẩy nhiệm vụ rà soát tốc độ phản hồi & kịch bản tư vấn sang tab Chăm sóc khách hàng (AI Sales Coach) và lọc tệp khách có nhu cầu thật (P1/P2) để tạo Lookalike.',
-      confidence: 'high',
-      affectedCampaignIds: targetCampaigns.filter((c) => c.pageId === worstPage.pageId).map((c) => c.id),
-    });
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'fail',
+        title: `Nút thắt phễu Hội thoại -> SĐT tại ${pageDisplay}`,
+        observation: `${pageDisplay} có ${worstPage.messagingConversations} tin nhắn Ads nhưng chỉ thu được ${worstPage.crmPhoneLeads} SĐT (tỷ lệ ${worstPage.phoneCaptureRate?.toFixed(1)}% < KPI ${config.kpi.targetPhoneCaptureRatePct}%).`,
+        diagnosis: pageCostMsgOk
+          ? 'Giá/Tin nhắn đang tốt -> Lỗi KHÔNG nằm ở việc mua traffic Ads, mà nằm ở tốc độ phản hồi tư vấn, kịch bản xin SĐT hoặc tỷ lệ khách chỉ hỏi giá.'
+          : 'Cả chi phí đầu vào lẫn tỷ lệ thu SĐT đều kém -> cần kiểm tra đồng thời nhóm khách hàng mục tiêu và kịch bản tư vấn Page.',
+        recommendation: 'Rà soát tốc độ phản hồi & kịch bản xin SĐT trong tab Chăm sóc khách hàng và đối chiếu tệp khách đã chốt trên CRM.',
+        confidence: 'high',
+        affectedCampaignIds: targetCampaigns.filter((c) => c.pageId === worstPage.pageId).map((c) => c.id),
+      });
 
-    draftActions.push({
-      id: `draft-funnel-${worstPage.pageId}`,
-      title: `Tối ưu kịch bản xin SĐT & tốc độ phản hồi trên ${pageDisplay}`,
-      category: 'sales_funnel',
-      priority: 'high',
-      targetCampaignId: null,
-      targetCampaignName: pageDisplay,
-      observation: `Tỷ lệ ra SĐT đạt ${worstPage.phoneCaptureRate?.toFixed(1)}% (${worstPage.crmPhoneLeads}/${worstPage.messagingConversations} tin).`,
-      diagnosis: 'Khách có nhắn tin từ quảng cáo nhưng bị rơi ở khâu tư vấn, làm đội Giá/SĐT lên cao.',
-      proposedChange: 'Mở Tab Chăm sóc khách hàng / AI Sales Coach để chuẩn hóa câu mở đầu 3 phút đầu, bổ sung câu hỏi phân loại nhu cầu và kiểm tra tỷ lệ tin chưa được rep kịp.',
-      expectedImpact: `Nâng tỷ lệ ra SĐT từ ${worstPage.phoneCaptureRate?.toFixed(1)}% lên >= ${config.kpi.targetPhoneCaptureRatePct}% sẽ giảm trực tiếp 20-35% Giá/SĐT mà không cần tốn thêm tiền Ads.`,
-      learningPhaseRisk: 'none',
-      rollbackNote: 'Chỉ điều chỉnh kịch bản tư vấn nội bộ, không tác động tới chiến dịch Meta.',
-      executionMode: 'draft_only',
-    });
-  } else if (overview.blended.messagingConversations > 0) {
-    findings.push({
-      layer: 'messenger_crm_funnel',
-      layerLabel: LAYER_LABELS.messenger_crm_funnel,
-      state: 'pass',
-      title: 'Phễu chuyển đổi Tin nhắn -> SĐT đạt chuẩn',
-      observation: `Tỷ lệ ra SĐT toàn cục đạt ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%.`,
-      diagnosis: 'Đội ngũ tư vấn đang chuyển hóa tin nhắn Ads sang SĐT ở mức chấp nhận được.',
-      recommendation: 'Tiếp tục theo dõi tỷ lệ chuyển từ SĐT sang Cọc/Chốt đơn để hoàn thiện phễu.',
-      confidence: 'medium',
-      affectedCampaignIds: [],
-    });
+      draftActions.push({
+        id: `draft-funnel-${worstPage.pageId}`,
+        title: `Tối ưu kịch bản xin SĐT & tốc độ phản hồi trên ${pageDisplay}`,
+        category: 'sales_funnel',
+        priority: 'high',
+        targetCampaignId: null,
+        targetCampaignName: pageDisplay,
+        observation: `Tỷ lệ ra SĐT đạt ${worstPage.phoneCaptureRate?.toFixed(1)}% (${worstPage.crmPhoneLeads}/${worstPage.messagingConversations} tin).`,
+        diagnosis: 'Khách có nhắn tin từ quảng cáo nhưng bị rơi ở khâu tư vấn, làm đội Giá/SĐT lên cao.',
+        proposedChange: 'Mở Tab Chăm sóc khách hàng để chuẩn hóa câu mở đầu 3 phút đầu, bổ sung câu hỏi phân loại nhu cầu và kiểm tra tỷ lệ tin chưa được phản hồi kịp.',
+        expectedImpact: `Nâng tỷ lệ ra SĐT từ ${worstPage.phoneCaptureRate?.toFixed(1)}% lên >= ${config.kpi.targetPhoneCaptureRatePct}% sẽ giảm trực tiếp 20-35% Giá/SĐT mà không cần tốn thêm tiền Ads.`,
+        learningPhaseRisk: 'none',
+        rollbackNote: 'Chỉ điều chỉnh kịch bản tư vấn nội bộ, không tác động tới chiến dịch Meta.',
+        executionMode: 'draft_only',
+      });
+    } else if (overview.blended.messagingConversations > 0) {
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'pass',
+        title: 'Phễu chuyển đổi Tin nhắn -> SĐT đạt chuẩn',
+        observation: `Tỷ lệ ra SĐT toàn cục đạt ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%.`,
+        diagnosis: 'Đội ngũ tư vấn đang chuyển hóa tin nhắn Ads sang SĐT ở mức chấp nhận được.',
+        recommendation: 'Tiếp tục theo dõi tỷ lệ chuyển từ SĐT sang Cọc/Chốt đơn để hoàn thiện phễu.',
+        confidence: 'medium',
+        affectedCampaignIds: [],
+      });
+    }
   }
 
   // LAYER 4: Sales Profit, COD & POAS / ROAS (or Phone-First CIR 15% benchmark when POS not yet linked)
@@ -3003,7 +3227,7 @@ export function diagnoseAdsSnapshot(
       observation: `${cirNote}${cir.estimatedMarketingCostPct !== null ? ` % MKT ước tính từ SĐT hiện là ${cir.estimatedMarketingCostPct}% (chỉ mang tính ước lượng).` : ''}`,
       diagnosis: 'Chưa đồng bộ đơn hàng chốt/giao từ Pancake POS nên hệ thống ưu tiên đánh giá theo Tỷ lệ ra SĐT và Trần Giá/SĐT theo mốc chi phí Marketing mục tiêu.',
       recommendation: cir.capSource === 'cir_formula'
-        ? 'Giữ Giá/SĐT dưới trần MKT mục tiêu, hoặc nhập thêm số đơn thực / chờ Pha 2 nối Pancake POS để mở khóa POAS thực.'
+        ? 'Giữ Giá/SĐT dưới trần MKT mục tiêu, hoặc nhập thêm số đơn thực / kết nối Pancake POS trong mục "Mục tiêu 15% & Lịch" để mở khóa POAS toàn shop.'
         : 'Vào mục "Mục tiêu 15% & Lịch" nhập Giá trị đơn TB (AOV) và % chốt từ SĐT để tự tính Trần Giá/SĐT chuẩn xưởng.',
       confidence: 'high',
       affectedCampaignIds: [],
@@ -3332,6 +3556,9 @@ export function normalizeAdsWatchSchedulerSnapshot(raw: unknown): AdsWatchSchedu
           includeAiSummary: typeof item.includeAiSummary === 'boolean' ? item.includeAiSummary : base.includeAiSummary,
           lastRunAt: typeof item.lastRunAt === 'string' && item.lastRunAt.length <= 64 ? item.lastRunAt : null,
           lastSlotKey: typeof item.lastSlotKey === 'string' && item.lastSlotKey.length <= 32 ? item.lastSlotKey : null,
+          lastAlertSignature: typeof item.lastAlertSignature === 'string' && item.lastAlertSignature.length <= 256
+            ? item.lastAlertSignature
+            : null,
         });
       }
     }

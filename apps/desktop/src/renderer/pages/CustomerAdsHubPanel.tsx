@@ -342,7 +342,18 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
       return 'Cần đăng nhập lại tài khoản để đồng bộ Quảng cáo.';
     case 'forbidden':
       return 'Vai trò hiện tại chỉ được xem số liệu, không có quyền cấu hình TKQC.';
+    case 'kill_switch_engaged':
+      return 'Công tắc dừng khẩn cấp Marketing (Kill Switch) đang được bật. Mọi thao tác chỉnh sửa chiến dịch Ads tạm thời bị chặn.';
     case 'declined':
+      if (reason === 'owner_cancelled') {
+        return 'Bạn đã hủy xác nhận thao tác trên hộp thoại hệ thống.';
+      }
+      if (reason === 'busy') {
+        return 'Đang có hộp thoại xác nhận thao tác khác chờ phản hồi. Vui lòng hoàn tất trước khi gửi yêu cầu mới.';
+      }
+      if (reason === 'confirmation_unavailable') {
+        return 'Hộp thoại xác nhận chủ tài khoản ở tiến trình chính chưa sẵn sàng nên thao tác bị chặn để bảo vệ ngân sách.';
+      }
       return `Bạn đã đóng hoặc từ chối cấp quyền kết nối ${label}.`;
     case 'expired':
       return `Phiên kết nối ${label} đã hết hạn, vui lòng kết nối lại.`;
@@ -441,6 +452,16 @@ export function classifyExecuteFailure(
       message: base,
     };
   }
+  if (res.error === 'kill_switch_engaged') {
+    return {
+      ambiguous: false,
+      shouldRotateKey: true,
+      shouldCloseModal: true,
+      shouldRefreshAudits: false,
+      shouldRefreshOverview: false,
+      message: formatAdsErrorMessage(res.error, res.reason, provider),
+    };
+  }
   if (res.reason === 'state_changed') {
     return {
       ambiguous: false,
@@ -490,13 +511,14 @@ export function classifyExecuteSuccess(
     };
   }
   if (res.audit.status === 'failed') {
+    const isStateChanged = res.audit.failureReason === 'state_changed';
     const reasonText = formatAdsErrorMessage('rejected', res.audit.failureReason ?? undefined, provider);
     const replayPrefix = res.replayed ? 'Yêu cầu trước đó đã thất bại: ' : '';
     return {
       kind: 'failed',
-      shouldCloseModal: false,
+      shouldCloseModal: isStateChanged,
       shouldRotateKey: true,
-      shouldRefreshOverview: false,
+      shouldRefreshOverview: isStateChanged,
       notice: null,
       error: `${replayPrefix}${reasonText}`,
     };

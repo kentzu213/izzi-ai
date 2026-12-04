@@ -26,6 +26,7 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type OnNodeDrag,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import '../styles/workflow-studio.css';
@@ -309,7 +310,7 @@ export function WorkflowStudioPage() {
     [workflow, setRfEdges],
   );
 
-  const handleNodeDragStop = useCallback((_evt: React.MouseEvent, node: StudioRfNode) => {
+  const handleNodeDragStop: OnNodeDrag<StudioRfNode> = useCallback((_evt, node) => {
     setWorkflow((prev) => ({
       ...prev,
       nodes: prev.nodes.map((n) => (n.id === node.id ? { ...n, position: node.position } : n)),

@@ -1318,7 +1318,7 @@ function setupIPC() {
       const result = await izziAgent.chat({
         systemPrompt: system,
         message: user,
-        model: 'gpt-5.6-sol',
+        model: 'gpt-5.6-luna',
         enableTools: false,
         maxTokens: 512,
       }, undefined, { signal });
@@ -1358,6 +1358,65 @@ function setupIPC() {
     client: marketingAdsClient,
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    killSwitchOptions: {
+      killSwitchFilePath: path.join(app.getPath('userData'), 'marketing-kill-switch'),
+    },
+    confirmMutation: async (req) => {
+      const sanitizeLine = (text: string, maxLen: number) =>
+        text.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+      const providerLabel = req.provider === 'facebook_ads'
+        ? 'Facebook Ads'
+        : req.provider === 'youtube_ads'
+          ? 'Google & YouTube Ads'
+          : 'TikTok Ads';
+      const actionLabel = req.revertsAuditId
+        ? 'Hoàn tác thao tác trước'
+        : req.action === 'pause_campaign'
+          ? 'Tạm dừng chiến dịch'
+          : req.action === 'enable_campaign'
+            ? 'Bật lại chiến dịch'
+            : 'Điều chỉnh ngân sách ngày';
+      const detailLines = [
+        `Kênh: ${providerLabel}`,
+        `Tài khoản QC: ${sanitizeLine(req.accountId, 64)}`,
+        ...(req.campaignName ? [`Chiến dịch: ${sanitizeLine(req.campaignName, 140)}`] : []),
+        `Mã chiến dịch: ${sanitizeLine(req.campaignId, 64)}`,
+        `Hành động: ${actionLabel}`,
+      ];
+      if (req.action === 'update_daily_budget') {
+        const curLabel = req.currency ? ` ${sanitizeLine(req.currency, 8)}` : '';
+        const deltaLabel = req.budgetDeltaPct !== null
+          ? ` (${req.budgetDeltaPct >= 0 ? '+' : ''}${req.budgetDeltaPct}%)`
+          : '';
+        detailLines.push(
+          `Ngân sách ngày: ${req.expectedCurrentDailyBudget ?? 'N/A'}${curLabel} -> ${req.nextDailyBudget ?? 'N/A'}${curLabel}${deltaLabel}`,
+        );
+      } else if (req.expectedCurrentStatus) {
+        const nextStatus = req.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE';
+        detailLines.push(`Trạng thái: ${req.expectedCurrentStatus} -> ${nextStatus}`);
+      }
+      detailLines.push(`Lý do: ${sanitizeLine(req.reason, 200)}`);
+      detailLines.push(
+        req.revertsAuditId
+          ? 'Bảo vệ Hoàn tác: máy chủ sẽ đối chiếu chính xác giá trị gốc trong biên lai kiểm toán (hiệu lực 24h, dùng 1 lần).'
+          : 'Bảo vệ: Cấm xóa chiến dịch; giới hạn tăng tối đa +30% trong 24h; hỗ trợ Hoàn tác trong 24h.',
+      );
+      const dialogOpts = {
+        type: 'warning' as const,
+        buttons: ['Hủy', 'Xác nhận áp dụng thật'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        title: 'Izzi Marketing Ads — Xác nhận Chủ tài khoản',
+        message: `${actionLabel} trên ${providerLabel}?`,
+        detail: detailLines.join('\n'),
+      };
+      const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+      const res = win
+        ? await dialog.showMessageBox(win, dialogOpts)
+        : await dialog.showMessageBox(dialogOpts);
+      return res.response === 1;
+    },
   });
   marketingAdsOAuth = new MarketingAdsOAuthCoordinator({
     service: marketingAdsService,

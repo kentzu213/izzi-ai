@@ -39,6 +39,14 @@ import {
   type CarePageFlowStep,
 } from './customer-care-page-flow';
 import '../styles/customer-care.css';
+import {
+  deleteSnapshotCache,
+  readSnapshotCache,
+  setCustomerCareWorkspaceIdentity,
+  writeSnapshotCache,
+} from './customer-care-snapshot-cache';
+
+export { setCustomerCareWorkspaceIdentity, readSnapshotCache, writeSnapshotCache, deleteSnapshotCache };
 
 type CustomerCareApi = {
   getSnapshot: () => Promise<CustomerCareSnapshot>;
@@ -72,23 +80,6 @@ const EMPTY_SETUP: CustomerCareSetup = {
   handoffTarget: '',
   facts: [],
 };
-
-const MAX_SNAPSHOT_CACHE_ENTRIES = 20;
-const SNAPSHOT_CACHE = new Map<string, CustomerCareSnapshot>();
-
-function writeSnapshotCache(scopeKey: string, snapshot: CustomerCareSnapshot): void {
-  if (SNAPSHOT_CACHE.has(scopeKey)) SNAPSHOT_CACHE.delete(scopeKey);
-  SNAPSHOT_CACHE.set(scopeKey, snapshot);
-  while (SNAPSHOT_CACHE.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
-    const oldest = SNAPSHOT_CACHE.keys().next().value;
-    if (oldest === undefined) break;
-    SNAPSHOT_CACHE.delete(oldest);
-  }
-}
-
-function deleteSnapshotCache(scopeKey: string): void {
-  SNAPSHOT_CACHE.delete(scopeKey);
-}
 
 function getCustomerCareApi(): CustomerCareApi | null {
   const electronApi = window.electronAPI as typeof window.electronAPI & {
@@ -178,9 +169,18 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
   // Mirrors pageFlow and snapshot so async callbacks and the IPC listener always transition from the latest state.
   const pageFlowRef = useRef<CarePageFlowState>(INITIAL_PAGE_FLOW);
   const snapshotRef = useRef<CustomerCareSnapshot | null>(null);
+  const setupDirtyRef = useRef(false);
   const lastPolledLeadsRef = useRef(0);
   const operationRef = useRef(0);
   const shadowSafe = snapshot?.mode === 'shadow' && snapshot.outboundEnabled === false;
+
+  const mutateSetup = useCallback(
+    (updater: CustomerCareSetup | ((current: CustomerCareSetup) => CustomerCareSetup)) => {
+      setupDirtyRef.current = true;
+      setSetup(updater);
+    },
+    [],
+  );
 
   const showSuccessNotice = useCallback((text: string) => {
     setNoticeTone('success');
@@ -190,7 +190,8 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
   const loadSnapshot = useCallback(async () => {
     const operation = ++operationRef.current;
     const api = getCustomerCareApi();
-    const cached = SNAPSHOT_CACHE.get(scopeKey) ?? null;
+    setupDirtyRef.current = false;
+    const cached = readSnapshotCache(scopeKey);
     const hasCached = Boolean(cached && cached.workspaceId === scopeKey);
     if (hasCached && cached) {
       snapshotRef.current = cached;
@@ -236,7 +237,9 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
       writeSnapshotCache(scopeKey, next);
       snapshotRef.current = next;
       setSnapshot(next);
-      setSetup(next.setup ?? EMPTY_SETUP);
+      if (!setupDirtyRef.current) {
+        setSetup(next.setup ?? EMPTY_SETUP);
+      }
       if (!hasCached) {
         const hasNoFacts = (next.setup?.facts.length ?? 0) === 0;
         setSetupOpen(hasNoFacts);
@@ -488,7 +491,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
   };
 
   const updateFact = (id: string, patch: Partial<CustomerCareFact>) => {
-    setSetup((current) => ({
+    mutateSetup((current) => ({
       ...current,
       facts: current.facts.map((fact) => (fact.id === id ? { ...fact, ...patch } : fact)),
     }));
@@ -518,6 +521,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
         setSnapshot(response.snapshot);
         setSetup(response.snapshot.setup ?? setup);
       }
+      setupDirtyRef.current = false;
       const scriptNotice = autoReplyScriptNotice(response.autoReplyScript);
       if (scriptNotice?.kind === 'error') setError(scriptNotice.text);
       showSuccessNotice(scriptNotice?.kind === 'success'
@@ -740,7 +744,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
               <button
                 type="button"
                 className="cmr-button"
-                onClick={() => setSetup((current) => ({ ...current, merchantName: 'Đồ Đồng Hoàng Hưng' }))}
+                onClick={() => mutateSetup((current) => ({ ...current, merchantName: 'Đồ Đồng Hoàng Hưng' }))}
               >
                 Thiết lập mẫu Hoàng Hưng
               </button>
@@ -749,11 +753,11 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
             <div className="ccw__fields">
               <label>
                 <span>Tên người bán</span>
-                <input value={setup.merchantName} onChange={(event) => setSetup({ ...setup, merchantName: event.currentTarget.value })} />
+                <input value={setup.merchantName} onChange={(event) => mutateSetup({ ...setup, merchantName: event.currentTarget.value })} />
               </label>
               <label>
                 <span>Đích bàn giao cho Sale</span>
-                <input value={setup.handoffTarget} onChange={(event) => setSetup({ ...setup, handoffTarget: event.currentTarget.value })} placeholder="Ví dụ: Nhóm Sale miền Bắc" />
+                <input value={setup.handoffTarget} onChange={(event) => mutateSetup({ ...setup, handoffTarget: event.currentTarget.value })} placeholder="Ví dụ: Nhóm Sale miền Bắc" />
               </label>
             </div>
 
@@ -762,7 +766,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
                 <h3>Tri thức đã duyệt</h3>
                 <p>Mỗi thông tin cần nguồn và một thao tác phê duyệt rõ ràng.</p>
               </div>
-              <button type="button" className="cmr-button" onClick={() => setSetup((current) => ({ ...current, facts: [...current.facts, newFact()] }))}>
+              <button type="button" className="cmr-button" onClick={() => mutateSetup((current) => ({ ...current, facts: [...current.facts, newFact()] }))}>
                 Thêm thông tin
               </button>
             </div>
@@ -798,7 +802,7 @@ export function CustomerCareWorkspace({ scopeKey, onOpenCrm }: { scopeKey: strin
                     </label>
                     <div className="ccw__fact-actions">
                       <button type="button" className="cmr-button" onClick={() => updateFact(fact.id, { approvedAt: new Date().toISOString() })}>Phê duyệt hôm nay</button>
-                      <button type="button" className="cmr-text-button" onClick={() => setSetup((current) => ({ ...current, facts: current.facts.filter((item) => item.id !== fact.id) }))}>Xóa</button>
+                      <button type="button" className="cmr-text-button" onClick={() => mutateSetup((current) => ({ ...current, facts: current.facts.filter((item) => item.id !== fact.id) }))}>Xóa</button>
                     </div>
                   </fieldset>
                 ))}

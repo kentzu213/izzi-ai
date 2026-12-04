@@ -116,9 +116,10 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
       now: () => nowMs,
     });
 
-    // Viewer cannot enable schedules
+    // Viewer cannot enable schedules or read snapshots (F9)
     const denied = await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true });
     expect(denied.ok).toBe(false);
+    expect(await service.getSnapshot()).toMatchObject({ ok: false, error: 'forbidden' });
 
     // Owner enables Pacing & Stop-Loss (10:00, 15:00, 21:00)
     role = 'owner';
@@ -308,5 +309,135 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
       expect(multiSnap.snapshot.recentRuns[0]?.status).toBe('ok');
       expect(multiSnap.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
     }
+  });
+
+  it('closes F6 & F11: suppresses steady-state alert fatigue, excludes passive data-gap drafts from hasAlert, and ignores Google/TikTok msgs=0', async () => {
+    const store = new Map<string, string>();
+    let nowMs = new Date(2026, 11, 2, 10, 5, 0).getTime(); // 10:00 slot
+    let currentOverview: AdsOverviewPayload = {
+      ...buildAlertingOverview(),
+      connectedProviders: ['youtube_ads', 'tiktok_ads'],
+      pages: [],
+      blended: {
+        ...buildAlertingOverview().blended,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+      campaigns: [
+        {
+          ...buildAlertingOverview().campaigns[0],
+          id: 'gads_12013132306',
+          adAccountId: 'gads_1317776474',
+          provider: 'youtube_ads',
+          pageId: null,
+          pageName: null,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+      ],
+    };
+
+    const notifyDesktop = vi.fn();
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: currentOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop,
+      now: () => nowMs,
+    });
+    await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false });
+
+    // Slot 1 (10:00): Google campaign with 0 messages + missing sales data-gap -> status ok, 0 OS popups!
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(0);
+    const snap1 = await service.getSnapshot();
+    expect(snap1.ok && snap1.snapshot.recentRuns[0]?.status).toBe('ok');
+    expect(snap1.ok && snap1.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
+
+    // Slot 2 (15:00): Manual runNow FIRST must NOT suppress the scheduled 15:00 OS notification (L2)!
+    currentOverview = buildAlertingOverview();
+    nowMs = new Date(2026, 11, 2, 15, 5, 0).getTime();
+    expect((await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' })).ok).toBe(true);
+    expect(notifyDesktop).toHaveBeenCalledTimes(0);
+
+    // Scheduled tick at 15:05 STILL fires the OS notification because manual runNow did not overwrite lastAlertSignature
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 3 (21:00): Identical steady alert state -> NO duplicate OS notification (deduplicated!)
+    nowMs = new Date(2026, 11, 2, 21, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 4 (next day 10:00): A DIFFERENT campaign goes red (same count=1, different ID!) -> fires OS notification (L2)
+    currentOverview = {
+      ...buildAlertingOverview(),
+      campaigns: [{ ...buildAlertingOverview().campaigns[0], id: '10000099' }],
+    };
+    nowMs = new Date(2026, 11, 3, 10, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes R2-L2: hashes full alert signature with SHA-256 so changes beyond 12+ red campaigns are never silently truncated', async () => {
+    const store = new Map<string, string>();
+    let nowMs = new Date(2026, 11, 2, 10, 5, 0).getTime();
+    const baseCamp = buildAlertingOverview().campaigns[0];
+    const makeManyRed = (tailId: string): AdsOverviewPayload => ({
+      ...buildAlertingOverview(),
+      campaigns: [
+        ...Array.from({ length: 14 }, (_, i) => ({
+          ...baseCamp,
+          id: `1202491717166800${String(i + 10)}`,
+          name: `Red Camp ${i + 1}`,
+        })),
+        {
+          ...baseCamp,
+          id: tailId,
+          name: 'Tail Red Camp',
+        },
+      ],
+    });
+
+    let currentOverview = makeManyRed('120249171716680091');
+    const notifyDesktop = vi.fn();
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: currentOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop,
+      now: () => nowMs,
+    });
+    await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false });
+
+    // Slot 1: fires initial notification (raw signature > 300 chars, hashed to 64-char SHA-256)
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+    const snap = await service.getSnapshot();
+    expect(snap.ok && snap.snapshot.rules[0]?.lastAlertSignature?.length).toBe(64);
+
+    // Slot 2: same 15 red campaigns -> deduplicated
+    nowMs = new Date(2026, 11, 2, 15, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 3: ONLY the 15th campaign ID at the tail changes -> SHA-256 changes -> fires notification #2!
+    currentOverview = makeManyRed('120249171716680099');
+    nowMs = new Date(2026, 11, 2, 21, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(2);
   });
 });

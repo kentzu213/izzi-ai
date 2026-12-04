@@ -21,6 +21,7 @@ import {
   getAdsOneClickPromptsForChannel,
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
+  isPancakeReturnRateMature,
   resolveEffectiveAdsPlatform,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
@@ -418,8 +419,9 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(result.findings.some((f) => f.layer === 'creative_attention' && f.title.includes('CTR cao'))).toBe(true);
     // Layer 2 detects Paused Winner (TN Đồng ĐL 26.6k/tin) + Active Not Met (Khung Đồng T11)
     expect(result.findings.some((f) => f.layer === 'auction_targeting' && f.title.includes('Tạm dừng'))).toBe(true);
-    // Layer 3 isolates weak Page funnel (Đông Thờ Hồng Hưng 17.7% < 22%)
-    expect(result.findings.some((f) => f.layer === 'messenger_crm_funnel' && f.state === 'fail')).toBe(true);
+    // Layer 3 pauses Page/Sale bottleneck blame when unattributed CRM leads >= 40% (74.4% here)
+    expect(result.findings.some((f) => f.layer === 'messenger_crm_funnel' && f.state === 'unknown')).toBe(true);
+    expect(result.draftActions.some((c) => c.id.startsWith('draft-funnel-'))).toBe(false);
     // Layer 4 flags missing sales data honestly
     expect(result.findings.some((f) => f.layer === 'sales_profit_poas' && f.state === 'unknown')).toBe(true);
 
@@ -626,7 +628,7 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       refNowMs,
     );
     expect(implausibleMarginEcon.orderSource).toBe('pancake_pos');
-    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('nằm ngoài dải hợp lệ 5% đến 95%'))).toBe(true);
+    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('nằm ngoài dải hợp lệ -100% đến 95%'))).toBe(true);
     expect(implausibleMarginEcon.assumptions.some((a) => a.includes('Biên gộp 45%'))).toBe(true);
     expect(implausibleMarginEcon.blendedPoas).not.toBeNull();
     expect(implausibleMarginEcon.blendedPoas!).toBeLessThan(econ.blendedPoas!);
@@ -1179,5 +1181,505 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       searchRankLostImpressionShare: 12.0,
     }]), [], cfg);
     expect(healthySplitsDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('pass');
+  });
+
+  it('triggers high-unattributed gating at >=40% (and suppresses Layer 3 weakFunnelPages) without triggering at 39.9% or 0 CRM leads', () => {
+    const baseOverview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    // Exact 40.0% unattributed -> incomplete attribution: phoneCir insufficient_data, Layer 0 & Layer 3 unknown, zero draft-funnel cards
+    const at40Overview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 100,
+        attributedCrmPhoneLeads: 60,
+        unattributedCrmPhoneLeads: 40,
+      },
+    };
+    const at40Diag = diagnoseAdsSnapshot(at40Overview, [], cfg);
+    expect(at40Diag.accountSummary.unattributedRatioPct).toBe(40);
+    expect(at40Diag.accountSummary.phoneCir.overallStatus).toBe('insufficient_data');
+    expect(at40Diag.findings.find((f) => f.layer === 'tracking_attribution')?.state).toBe('unknown');
+    expect(at40Diag.findings.find((f) => f.layer === 'messenger_crm_funnel')?.state).toBe('unknown');
+    expect(at40Diag.draftActions.some((c) => c.id.startsWith('draft-funnel-'))).toBe(false);
+
+    // 39.9% unattributed -> below threshold, Layer 3 isolates weak Page Đông Thờ Hồng Hưng (17.7% < 22%)
+    const below40Overview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 1000,
+        attributedCrmPhoneLeads: 601,
+        unattributedCrmPhoneLeads: 399,
+      },
+    };
+    const below40Diag = diagnoseAdsSnapshot(below40Overview, [], cfg);
+    expect(below40Diag.accountSummary.unattributedRatioPct).toBe(39.9);
+    expect(below40Diag.findings.find((f) => f.layer === 'messenger_crm_funnel')?.state).toBe('fail');
+    expect(below40Diag.draftActions.some((c) => c.id === 'draft-funnel-100001')).toBe(true);
+
+    // 0 CRM leads -> unattributedRatioPct is null and Layer 0 does not mention unattributed SĐT
+    const zeroLeadsOverview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+    };
+    const zeroLeadsDiag = diagnoseAdsSnapshot(zeroLeadsOverview, [], cfg);
+    expect(zeroLeadsDiag.accountSummary.unattributedRatioPct).toBeNull();
+    expect(zeroLeadsDiag.findings.find((f) => f.layer === 'tracking_attribution')?.observation ?? '').not.toContain('chưa gắn nguồn Ads');
+  });
+
+  it('retains real low and negative Pancake observed gross margin [-100, 95] with warning, and rejects >95%', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-01T09:20:00.000Z');
+    const baseSnap = {
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-01T09:10:00.000Z',
+      totalOrdersFetched: 20,
+      truncated: false,
+      confirmedOrders: 20,
+      deliveredOrders: 15,
+      returningOrReturnedOrders: 1,
+      canceledOrders: 0,
+      grossRevenueVnd: 100_000_000,
+      deliveredRevenueVnd: 75_000_000,
+      totalCogsVnd: 97_000_000,
+      cogsCoveredOrders: 20,
+      avgOrderValueVnd: 5_000_000,
+      observedReturnRatePct: 5,
+      observedGrossMarginPct: 3,
+    };
+
+    const lowMarginEcon = computeAdsUnitEconomics(overview, cfg.economics, baseSnap, nowMs);
+    expect(lowMarginEcon.assumptions.some((a) => a.includes('Biên gộp 3%'))).toBe(true);
+    expect(lowMarginEcon.assumptions.some((a) => a.includes('< 5%'))).toBe(true);
+
+    const negMarginEcon = computeAdsUnitEconomics(
+      overview,
+      cfg.economics,
+      { ...baseSnap, observedGrossMarginPct: -10 },
+      nowMs,
+    );
+    expect(negMarginEcon.assumptions.some((a) => a.includes('Biên gộp -10%'))).toBe(true);
+    expect(negMarginEcon.assumptions.some((a) => a.includes('< 5%'))).toBe(true);
+    expect(negMarginEcon.netContributionMarginPct).not.toBeNull();
+    expect(negMarginEcon.netContributionMarginPct!).toBeLessThan(0);
+    expect(negMarginEcon.breakEvenRoas).toBeNull();
+
+    const over95Econ = computeAdsUnitEconomics(
+      overview,
+      cfg.economics,
+      { ...baseSnap, observedGrossMarginPct: 96 },
+      nowMs,
+    );
+    expect(over95Econ.assumptions.some((a) => a.includes(`Biên gộp ${cfg.economics.grossMarginPct}%`))).toBe(true);
+    expect(over95Econ.assumptions.some((a) => a.includes('-100% đến 95%'))).toBe(true);
+  });
+
+  it('closes F1, F6, F8, F12: never flags Google/TikTok/FB non-messaging campaigns as not_met on msgs=0, skips pageId requirement for non-FB, and aligns pause narrative with executableAction', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const mixedOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      connectedProviders: ['facebook_ads', 'youtube_ads', 'tiktok_ads'],
+      pages: [],
+      blended: {
+        ...buildRealisticOverview().blended,
+        spend: 4_500_000,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+      campaigns: [
+        {
+          id: 'gads_12013132306',
+          adAccountId: 'gads_1317776474',
+          adAccountName: 'Google Ads Main',
+          provider: 'youtube_ads',
+          name: 'Google Search Brand',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'SEARCH',
+          dailyBudget: 500_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 20_000,
+          clicks: 900,
+          reach: 15_000,
+          ctr: 4.5,
+          cpc: 1_666,
+          cpm: 75_000,
+          frequency: 1.3,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+        {
+          id: 'tt_9876543210',
+          adAccountId: 'tt_7123456789',
+          adAccountName: 'TikTok Main',
+          provider: 'tiktok_ads',
+          name: 'TikTok Spark Video',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'WEB_CONVERSIONS',
+          dailyBudget: 400_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 50_000,
+          clicks: 1_200,
+          reach: 40_000,
+          ctr: 2.4,
+          cpc: 1_250,
+          cpm: 30_000,
+          frequency: 1.25,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+        {
+          id: '120249171716680999',
+          adAccountId: 'act_111111111',
+          adAccountName: 'Meta Sales',
+          provider: 'facebook_ads',
+          name: 'FB Website Conversions',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'OUTCOME_SALES',
+          dailyBudget: 600_000,
+          lifetimeBudget: null,
+          pageId: '1001',
+          pageName: 'Page Main',
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 25_000,
+          clicks: 750,
+          reach: 20_000,
+          ctr: 3.0,
+          cpc: 2_000,
+          cpm: 60_000,
+          frequency: 1.25,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+      ],
+    };
+
+    const diag = diagnoseAdsSnapshot(mixedOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    // F1: None of Google, TikTok, or FB OUTCOME_SALES are flagged not_met or given executable cut/pause proposals
+    expect(diag.accountSummary.counts.not_met).toBe(0);
+    expect(diag.accountSummary.evaluationsById['gads_12013132306']?.status).toBe('insufficient_data');
+    expect(diag.accountSummary.evaluationsById['tt_9876543210']?.status).toBe('insufficient_data');
+    expect(diag.accountSummary.evaluationsById['120249171716680999']?.status).toBe('insufficient_data');
+    expect(diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // F6: Google/TikTok campaigns without pageId are NOT listed as unmapped Facebook Pages
+    const trackingFinding = diag.findings.find((f) => f.layer === 'tracking_attribution');
+    expect(trackingFinding?.affectedCampaignIds).toEqual([]);
+    expect(trackingFinding?.observation).not.toContain('chưa gán Page');
+
+    // F8: Narrative matches executableAction on BOTH dailyBudget present (-20%) and dailyBudget null (pause)
+    const baseOverview = buildRealisticOverview();
+    const budgetDiag = diagnoseAdsSnapshot(baseOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    const budgetCard = budgetDiag.draftActions.find((d) => d.executableAction?.action === 'update_daily_budget');
+    expect(budgetCard?.proposedChange).toContain('Giảm ngân sách ngày 20%');
+    expect(budgetCard?.learningPhaseRisk).toBe('low');
+
+    const pauseOverview: AdsOverviewPayload = {
+      ...baseOverview,
+      campaigns: baseOverview.campaigns.map((c) => ({ ...c, dailyBudget: null })),
+    };
+    const pauseDiag = diagnoseAdsSnapshot(pauseOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    const pauseCard = pauseDiag.draftActions.find((d) => d.executableAction?.action === 'pause_campaign');
+    expect(pauseCard?.proposedChange).toContain('Tạm dừng chiến dịch');
+    expect(pauseCard?.proposedChange).not.toContain('15-20%');
+    expect(pauseCard?.learningPhaseRisk).toBe('high');
+
+    // F12: No stale/overpromising copy remains
+    const allCopy = JSON.stringify({ findings: budgetDiag.findings, drafts: budgetDiag.draftActions });
+    expect(allCopy).not.toContain('AI Sales Coach');
+    expect(allCopy).not.toContain('Persona P4');
+    expect(allCopy).not.toContain('chờ Pha 2 nối Pancake POS');
+    expect(allCopy).not.toContain('ad_id/ctwa_clid');
+  });
+
+  it('closes R1 H1, H2, M1, M2, M3, M4: strict messaging classification (OUTCOME_ENGAGEMENT/POST_ENGAGEMENT/null at msgs=0 + incidental msgs on OUTCOME_SALES), immature today/early-month return rate gate in live economics, no double FX sort, and no pause on frequency-only red flag', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z'); // Dec 2 VN -> day 2 of month (< codMaturityDays=6)
+
+    // H1 & M3: OUTCOME_ENGAGEMENT (0 msgs), POST_ENGAGEMENT (0 msgs), null (0 msgs), and OUTCOME_SALES (2 stray msgs)
+    // must NEVER get not_met or any executableAction!
+    const h1Overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000101',
+          objective: 'OUTCOME_ENGAGEMENT',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000102',
+          objective: 'POST_ENGAGEMENT',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000103',
+          objective: null,
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000104',
+          objective: 'OUTCOME_SALES',
+          spend: 2_000_000,
+          messagingConversations: 2, // M3: stray incidental messages must NOT trigger Cost-per-Message red flag
+          costPerMessagingConversation: 1_000_000,
+          frequency: 1.5,
+        },
+      ],
+    };
+    const h1Diag = diagnoseAdsSnapshot(h1Overview, [], cfg, nowMs);
+    expect(h1Diag.accountSummary.counts.not_met).toBe(0);
+    expect(h1Diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // M2: Frequency-only red flag (healthy Cost-per-Message, Freq 3.5 >= 3.0) MUST NOT generate pause/cut executableAction
+    const freqOnlyOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000201',
+          objective: 'MESSAGES',
+          dailyBudget: null,
+          spend: 1_000_000,
+          impressions: 20_000,
+          clicks: 400,
+          ctr: 2.0,
+          messagingConversations: 25,
+          costPerMessagingConversation: 40_000, // well within 50k target!
+          frequency: 3.6, // triggers frequency red flag ONLY
+        },
+      ],
+    };
+    const freqDiag = diagnoseAdsSnapshot(freqOnlyOverview, [], cfg, nowMs);
+    expect(freqDiag.accountSummary.evaluationsById['100000201']?.status).toBe('not_met');
+    expect(freqDiag.accountSummary.evaluationsById['100000201']?.costPerMessageRedFlag).toBe(false);
+    expect(freqDiag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // H2 & M4: Immature `today` Pancake snapshot with 0% returns MUST keep configured returnRatePct (not lift blendedPoas or unlock scale!)
+    const immatureCfg = {
+      ...cfg,
+      economics: {
+        ...cfg.economics,
+        grossMarginPct: 28,
+        salesCommissionPct: 8,
+        taxAndPaymentFeePct: 5,
+        returnRatePct: 35, // high configured return rate makes net margin unprofitable when applied
+        shippingAndCodFeePerOrderVnd: 50_000,
+        returnCostPerOrderVnd: 60_000,
+        codMaturityDays: 6,
+      },
+      pancakeSnapshotsByPreset: {
+        today: {
+          shopId: '6036602',
+          shopName: 'Xưởng Đồng',
+          datePreset: 'today' as const,
+          syncedAt: '2026-12-02T03:00:00.000Z',
+          totalOrdersFetched: 4,
+          truncated: false,
+          confirmedOrders: 4,
+          deliveredOrders: 0, // zero delivered yet on today
+          returningOrReturnedOrders: 0,
+          canceledOrders: 0,
+          grossRevenueVnd: 12_000_000,
+          deliveredRevenueVnd: 0,
+          totalCogsVnd: 8_640_000,
+          cogsCoveredOrders: 4,
+          avgOrderValueVnd: 3_000_000,
+          observedReturnRatePct: 0, // immature ~0% return rate
+          observedGrossMarginPct: 28,
+        },
+      },
+    };
+    const todayOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      platform: 'all',
+      datePreset: 'today',
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      blended: { ...buildRealisticOverview().blended, spend: 1_500_000 },
+    };
+    const todayDiag = diagnoseAdsSnapshot(todayOverview, [], immatureCfg, nowMs);
+    // With configured 35% return rate retained (instead of immature 0%), blendedPoas stays < 1.0x and blocks scale/enable drafts!
+    expect(todayDiag.accountSummary.economics.assumptions.some((a) => a.includes('chưa đủ độ chín COD'))).toBe(true);
+    expect(todayDiag.accountSummary.economics.blendedPoas).not.toBeNull();
+    expect(todayDiag.accountSummary.economics.blendedPoas!).toBeLessThan(1.0);
+    expect(todayDiag.draftActions.some((d) => d.executableAction?.action === 'enable_campaign')).toBe(false);
+    expect(todayDiag.draftActions.some((d) => d.id.startsWith('draft-scale-'))).toBe(false);
+
+    // M4: `this_month` on Dec 2 (2 elapsed days < 6 codMaturityDays) is immature; on Dec 10 (10 >= 6) is mature
+    const earlyMonthEcon = computeAdsUnitEconomics(
+      { ...todayOverview, datePreset: 'this_month' },
+      immatureCfg.economics,
+      { ...immatureCfg.pancakeSnapshotsByPreset.today, datePreset: 'this_month' },
+      Date.parse('2026-12-02T03:05:00.000Z'),
+    );
+    expect(earlyMonthEcon.assumptions.some((a) => a.includes('chưa đủ độ chín COD'))).toBe(true);
+
+    // M1: Multi-currency reporting does NOT double-convert USD `camp.spend` (which is already in reportingCurrency VND)
+    const m1Overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      reportingCurrency: 'VND',
+      fxRates: { USD: 25_000 },
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000301',
+          name: 'Bigger VND Spend Camp',
+          currency: 'VND',
+          objective: 'MESSAGES',
+          spend: 5_000_000,
+          messagingConversations: 20,
+          costPerMessagingConversation: 250_000,
+          ctr: 1.5,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000302',
+          name: 'Smaller USD-Origin Spend Camp',
+          currency: 'USD', // already converted to VND in `spend`!
+          objective: 'MESSAGES',
+          spend: 1_000_000,
+          messagingConversations: 5,
+          costPerMessagingConversation: 200_000,
+          ctr: 1.5,
+          frequency: 1.5,
+        },
+      ],
+    };
+    const m1Diag = diagnoseAdsSnapshot(m1Overview, [], cfg, nowMs);
+    const worstDraft = m1Diag.draftActions.find((d) => d.id.startsWith('draft-throttle-'));
+    expect(worstDraft?.targetCampaignId).toBe('100000301');
+  });
+
+  it('closes R2-H1 & R2-L1: requires >=85% settled COD orders on last_7d before trusting observed return rate and scopes CTR-paradox finding to messaging campaigns', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z');
+    const economicsWithCod7 = {
+      ...cfg.economics,
+      grossMarginPct: 45,
+      returnRatePct: 8,
+      codMaturityDays: 7,
+      avgOrderValueVnd: 1_000_000,
+    };
+    const immatureLast7dSnap = {
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      totalOrdersFetched: 100,
+      truncated: false,
+      confirmedOrders: 100,
+      deliveredOrders: 40,
+      returningOrReturnedOrders: 2,
+      canceledOrders: 0,
+      grossRevenueVnd: 100_000_000,
+      deliveredRevenueVnd: 40_000_000,
+      totalCogsVnd: 55_000_000,
+      cogsCoveredOrders: 100,
+      avgOrderValueVnd: 1_000_000,
+      observedReturnRatePct: 4.8,
+      observedGrossMarginPct: 45,
+    };
+    const last7dOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      platform: 'all',
+      datePreset: 'last_7d',
+      syncedAt: '2026-12-02T03:00:00.000Z',
+    };
+
+    // R2-H1: 42/100 settled (42% < 85%) on last_7d (codMaturityDays=7) MUST NOT trust 4.8% observed return rate
+    expect(isPancakeReturnRateMature(immatureLast7dSnap, 'last_7d', 7, nowMs)).toBe(false);
+    const liveEcon = computeAdsUnitEconomics(last7dOverview, economicsWithCod7, immatureLast7dSnap, nowMs);
+    const baselineEcon = computeAdsUnitEconomics(
+      last7dOverview,
+      economicsWithCod7,
+      { ...immatureLast7dSnap, observedReturnRatePct: null },
+      nowMs,
+    );
+    expect(liveEcon.netContributionMarginPct).toBe(baselineEcon.netContributionMarginPct);
+    expect(liveEcon.breakEvenRoas).toBe(baselineEcon.breakEvenRoas);
+    expect(liveEcon.assumptions.some((a) => a.includes('42% đơn đã chín') && a.includes('tỷ lệ hoàn cấu hình (8%)'))).toBe(true);
+    expect(liveEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 8%'))).toBe(true);
+
+    // Once >=85% of confirmed orders have settled (80 delivered + 5 returning = 85%), observed return rate IS accepted
+    const matureLast7dSnap = {
+      ...immatureLast7dSnap,
+      deliveredOrders: 80,
+      returningOrReturnedOrders: 5,
+      observedReturnRatePct: 5.9,
+    };
+    expect(isPancakeReturnRateMature(matureLast7dSnap, 'last_7d', 7, nowMs)).toBe(true);
+    const matureEcon = computeAdsUnitEconomics(last7dOverview, economicsWithCod7, matureLast7dSnap, nowMs);
+    expect(matureEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 5.9%'))).toBe(true);
+
+    // R2-L1: Non-messaging OUTCOME_SALES campaign with high CTR & 1 stray message must NOT emit CTR-paradox message finding
+    const salesHighCtrOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000401',
+          name: 'Sales High CTR',
+          objective: 'OUTCOME_SALES',
+          spend: 1_500_000,
+          impressions: 20_000,
+          clicks: 840,
+          ctr: 4.2,
+          frequency: 1.4,
+          messagingConversations: 1,
+          costPerMessagingConversation: 1_500_000,
+        },
+      ],
+    };
+    const salesDiag = diagnoseAdsSnapshot(salesHighCtrOverview, [], cfg, nowMs);
+    const creativeFinding = salesDiag.findings.find((f) => f.layer === 'creative_attention');
+    expect(creativeFinding?.title).not.toContain('Giá/Tin nhắn đắt');
+    expect(creativeFinding?.state).toBe('pass');
   });
 });

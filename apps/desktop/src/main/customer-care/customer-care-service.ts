@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type {
   CustomerCareAssistInput,
   CustomerCareAssistResult,
@@ -737,6 +738,7 @@ export class CustomerCareService {
   private readonly crm?: CareCrmGateway;
   private readonly currentWorkspaceId?: () => string | null;
   private readonly authorityReadCacheMs: number;
+  private readonly monotonicNowMs: () => number;
   private readonly pageConnections = new CarePageConnectionCoordinator();
   private cachedAuthority: { authority: CustomerCareAuthority; expiresAt: number; epoch: number } | null = null;
   private readAuthorityInFlight: {
@@ -753,6 +755,7 @@ export class CustomerCareService {
     this.resolveAuthorityHook = options.resolveAuthority;
     this.selectFacts = options.selectFacts;
     this.now = options.now ?? (() => new Date());
+    this.monotonicNowMs = options.now ? () => this.now().getTime() : () => performance.now();
     this.currentIdentityId = options.currentIdentityId;
     this.currentWorkspaceId = options.currentWorkspaceId;
     this.authorityReadCacheMs = Math.max(0, options.authorityReadCacheMs ?? 0);
@@ -1711,7 +1714,7 @@ export class CustomerCareService {
     if (this.authorityReadCacheMs <= 0) return this.resolveAuthority();
     const identityId = this.readIdentityId();
     const workspaceId = this.readWorkspaceId();
-    const nowMs = this.now().getTime();
+    const nowMs = this.monotonicNowMs();
     const cached = this.cachedAuthority;
     if (cached) {
       const workspaceMatches = this.currentWorkspaceId === undefined
@@ -1753,7 +1756,7 @@ export class CustomerCareService {
             if (currentIdentity === resolved.identityId && workspaceMatches) {
               this.cachedAuthority = {
                 authority: resolved,
-                expiresAt: this.now().getTime() + this.authorityReadCacheMs,
+                expiresAt: this.monotonicNowMs() + this.authorityReadCacheMs,
                 epoch,
               };
             }

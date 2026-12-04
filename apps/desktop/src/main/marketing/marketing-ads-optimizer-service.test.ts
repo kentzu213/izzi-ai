@@ -311,6 +311,12 @@ describe('MarketingAdsOptimizerService', () => {
             }),
           };
         }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }) };
+        }
+        if (url.includes('/api/v1/shops/6036603?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036603, currency: 'USD' } }) };
+        }
         return {
           ok: true,
           status: 200,
@@ -479,6 +485,9 @@ describe('MarketingAdsOptimizerService', () => {
               shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' }],
             }),
           };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }) };
         }
         orderFetches += 1;
         await new Promise<void>((resolve) => {
@@ -964,5 +973,365 @@ describe('MarketingAdsOptimizerService', () => {
     expect(secondPrompt).toContain('"videoViewRatePct":28.5');
     expect(secondPrompt).not.toMatch(/drop rules/i);
     expect(secondPrompt).not.toContain('"videoViewRatePct":250');
+  });
+
+  it('re-verifies VND currency on syncPancakePos for an already-connected shop before fetching orders', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(`enc:${v}`, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8').replace(/^enc:/, ''),
+    };
+
+    let detailCurrency: 'VND' | 'USD' = 'VND';
+    let orderFetches = 0;
+    const pancakeClient = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/api/v1/shops?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' }],
+            }),
+          };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, shop: { id: 6036602, currency: detailCurrency } }),
+          };
+        }
+        orderFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            total_pages: 1,
+            data: [{ status: 3, total_price: 5_000_000 }],
+          }),
+        };
+      }),
+    });
+
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-6' })) } as never,
+      chat: vi.fn(),
+      pancakeClient,
+      pancakeCrypto: fakeCrypto,
+    });
+
+    const connRes = await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', datePreset: 'last_7d' });
+    expect(connRes.ok).toBe(true);
+    expect(orderFetches).toBe(1);
+
+    // Shop currency flips to USD later -> syncPancakePos MUST reject before fetching orders
+    detailCurrency = 'USD';
+    const flipSync = await service.syncPancakePos({ datePreset: 'today', applyToEconomics: false });
+    expect(flipSync).toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(orderFetches).toBe(1);
+    const statusAfter = await service.getPancakePosStatus();
+    expect(statusAfter.ok).toBe(true);
+    if (statusAfter.ok) {
+      expect(statusAfter.summary.lastSyncError).toContain('USD');
+    }
+  });
+
+  it('closes F2, F7, F9, F14: preserves Google/TikTok campaigns & connectedProviders, enforces applyToEconomics coverage/maturity gates, aligns viewer/reviewer RBAC, and namespaces ads-lesson', async () => {
+    const store = new Map<string, string>();
+    let role: 'owner' | 'editor' | 'viewer' | 'reviewer' = 'owner';
+    let failSetSetting = false;
+    const capturedTopics: string[] = [];
+
+    const pancakeFetch = vi.fn(async (input: string) => {
+      if (input.includes('/shops?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shops: [{ id: 6036602, name: 'Shop F7', currency: 'VND' }] }),
+        };
+      }
+      if (input.includes('/api/v1/shops/6036602?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }),
+        };
+      }
+      // Return 2 confirmed orders, only 1 with COGS (50% coverage < 80% gate!) and 0 returns (0% return rate on today!)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          total_pages: 1,
+          data: [
+            {
+              id: 'o1',
+              status: 3,
+              status_name: 'delivered',
+              total_price: 2_000_000,
+              items: [{ quantity: 1, variation_info: { last_imported_price: 400_000 } }],
+            },
+            {
+              id: 'o2',
+              status: 2,
+              status_name: 'confirmed',
+              total_price: 2_000_000,
+              items: [{ quantity: 1, variation_info: {} }], // missing COGS -> 50% coverage
+            },
+          ],
+        }),
+      };
+    });
+
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => {
+          if (failSetSetting) throw new Error('disk full');
+          store.set(k, v);
+        },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: {
+        capture: (record) => {
+          capturedTopics.push(record.topicKey ?? '');
+          return { id: 'rec-f14' } as never;
+        },
+      },
+      chat: vi.fn(async () => ({ reply: 'Kết luận nhanh: chiến dịch Google & TikTok đang được phân tích đủ 3 kênh.' })),
+      pancakeClient: new PancakePosClient({ fetchImpl: pancakeFetch, now: () => Date.parse('2026-12-02T03:00:00.000Z') }),
+      pancakeCrypto: fakeCrypto,
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    // F9: viewer & reviewer are blocked from getConfig, getPancakePosStatus, and listSkills (aligned with ADS_READ_ROLES)
+    for (const blockedRole of ['viewer', 'reviewer'] as const) {
+      role = blockedRole;
+      expect(await service.getConfig()).toMatchObject({ ok: false, error: 'forbidden' });
+      expect(await service.getPancakePosStatus()).toMatchObject({ ok: false, error: 'forbidden' });
+      expect(await service.listSkills()).toMatchObject({ ok: false, error: 'forbidden' });
+    }
+    role = 'editor';
+    expect((await service.getConfig()).ok).toBe(true);
+    expect((await service.getPancakePosStatus()).ok).toBe(true);
+
+    // F2: Mixed overview keeps Facebook, Google (`gads_*`), and TikTok (`tt_*`), preserves connectedProviders, and accepts prefixed selectedCampaignIds
+    role = 'owner';
+    const mixedOverview: AdsOverviewPayload = {
+      ...makeOverview(),
+      connectedProviders: ['facebook_ads', 'youtube_ads', 'tiktok_ads'],
+      accounts: [
+        {
+          id: 'gads_1317776474',
+          accountId: '1317776474',
+          provider: 'youtube_ads',
+          name: 'Google Main',
+          currency: 'VND',
+          timezoneName: null,
+          businessName: null,
+          accountStatus: 1,
+          amountSpent: 1_000_000,
+          enabled: true,
+          defaultPageId: null,
+        },
+      ],
+      campaigns: [
+        ...makeOverview().campaigns,
+        {
+          ...makeOverview().campaigns[0],
+          id: 'gads_12013132306',
+          adAccountId: 'gads_1317776474',
+          provider: 'youtube_ads',
+          name: 'Google Search Brand',
+          pageId: null,
+          pageName: null,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+        {
+          ...makeOverview().campaigns[0],
+          id: 'tt_9876543210',
+          adAccountId: 'tt_7123456789',
+          provider: 'tiktok_ads',
+          name: 'TikTok Spark',
+          pageId: null,
+          pageName: null,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+      ],
+    };
+    const multiRes = await service.analyzeWithPrompt({
+      prompt: 'So sánh Google & TikTok Ads đang chọn',
+      selectedCampaignIds: ['gads_12013132306', 'tt_9876543210'],
+      overview: mixedOverview,
+    });
+    expect(multiRes.ok).toBe(true);
+    if (multiRes.ok) {
+      expect(multiRes.selectedCampaignIds).toEqual(['gads_12013132306', 'tt_9876543210']);
+      expect(multiRes.scopeLabel).toContain('2 chiến dịch đã chọn');
+      expect(multiRes.accountSummary.evaluationsById['gads_12013132306']?.status).toBe('insufficient_data');
+      expect(multiRes.accountSummary.evaluationsById['tt_9876543210']?.status).toBe('insufficient_data');
+    }
+
+    // F7: `today` sync with applyToEconomics=true MUST NOT overwrite returnRatePct (immature window)
+    // OR grossMarginPct (50% COGS coverage < 80% gate)
+    const conn = await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', shopId: '6036602', datePreset: 'last_7d' });
+    expect(conn.ok).toBe(true);
+    const beforeCfg = await service.getConfig();
+    expect(beforeCfg.ok).toBe(true);
+    const defaultReturnRate = beforeCfg.ok ? beforeCfg.config.economics.returnRatePct : -1;
+    const defaultMargin = beforeCfg.ok ? beforeCfg.config.economics.grossMarginPct : -1;
+
+    const immatureApply = await service.syncPancakePos({ datePreset: 'today', applyToEconomics: true });
+    expect(immatureApply.ok).toBe(true);
+    if (immatureApply.ok) {
+      expect(immatureApply.config.economics.avgOrderValueVnd).toBe(2_000_000);
+      expect(immatureApply.config.economics.returnRatePct).toBe(defaultReturnRate);
+      expect(immatureApply.config.economics.grossMarginPct).toBe(defaultMargin);
+    }
+
+    // F14: saveLesson always namespaces under ads-lesson: even if topicKey starts with ads-
+    const lessonRes = await service.saveLesson({
+      title: 'Bài học kiểm soát ngân sách',
+      summary: 'Không cắt camp Google chỉ vì 0 tin nhắn Messenger.',
+      topicKey: 'ads-override-attempt',
+    });
+    expect(lessonRes.ok).toBe(true);
+    expect(capturedTopics[0]).toBe('ads-lesson:ads-override-attempt');
+
+    // F14: disconnectPancakePos handles setSetting failure cleanly without uncaught throw
+    failSetSetting = true;
+    expect(await service.disconnectPancakePos()).toMatchObject({ ok: false, error: 'unavailable' });
+  });
+
+  it('closes R2-H1: applyToEconomics leaves persisted returnRatePct unchanged on last_7d when settled COD ratio is <85%', async () => {
+    const store = new Map<string, string>();
+    const orders = [
+      ...Array.from({ length: 40 }, (_, i) => ({
+        id: `d-${i}`,
+        status: 3,
+        status_name: 'delivered',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+      ...Array.from({ length: 2 }, (_, i) => ({
+        id: `r-${i}`,
+        status: 4,
+        status_name: 'returning',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+      ...Array.from({ length: 58 }, (_, i) => ({
+        id: `t-${i}`,
+        status: 2,
+        status_name: 'confirmed',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+    ];
+
+    const pancakeFetch = vi.fn(async (input: string) => {
+      if (input.includes('/shops?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shops: [{ id: 6036602, name: 'Shop R2H1', currency: 'VND' }] }),
+        };
+      }
+      if (input.includes('/api/v1/shops/6036602?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          total_pages: 1,
+          data: orders,
+        }),
+      };
+    });
+
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-r2h1' })) } as never,
+      chat: vi.fn(),
+      pancakeClient: new PancakePosClient({ fetchImpl: pancakeFetch, now: () => Date.parse('2026-12-02T03:00:00.000Z') }),
+      pancakeCrypto: fakeCrypto,
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    // Configure codMaturityDays = 7 and returnRatePct = 8
+    const initCfg = await service.getConfig();
+    expect(initCfg.ok).toBe(true);
+    if (initCfg.ok) {
+      const saved = await service.saveConfig({
+        ...initCfg.config,
+        economics: {
+          ...initCfg.config.economics,
+          codMaturityDays: 7,
+          returnRatePct: 8,
+        },
+      });
+      expect(saved.ok).toBe(true);
+    }
+
+    const conn = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      datePreset: 'last_7d',
+    });
+    expect(conn.ok).toBe(true);
+
+    // Sync last_7d with applyToEconomics=true: 42/100 settled (42% < 85%) -> returnRatePct MUST remain 8 (NOT 4.8!)
+    const syncRes = await service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: true });
+    expect(syncRes.ok).toBe(true);
+    if (syncRes.ok) {
+      expect(syncRes.snapshot.confirmedOrders).toBe(100);
+      expect(syncRes.snapshot.deliveredOrders).toBe(40);
+      expect(syncRes.snapshot.returningOrReturnedOrders).toBe(2);
+      expect(syncRes.snapshot.observedReturnRatePct).toBe(4.8);
+      expect(syncRes.config.economics.returnRatePct).toBe(8);
+    }
   });
 });
