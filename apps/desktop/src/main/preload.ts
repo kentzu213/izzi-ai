@@ -1167,7 +1167,7 @@ const electronAPI = {
     }> => ipcRenderer.invoke('finance:importBankCsv', input),
     listBankTransactions: (limit?: number): Promise<any[]> =>
       ipcRenderer.invoke('finance:listBankTransactions', limit),
-    listReconciliationDrafts: (status?: 'draft' | 'confirmed' | 'rejected'): Promise<any[]> =>
+    listReconciliationDrafts: (status?: 'draft' | 'confirmed' | 'rejected' | 'reversed'): Promise<any[]> =>
       ipcRenderer.invoke('finance:listReconciliationDrafts', status),
     proposeReconciliation: (
       candidates: Array<{ orderRef: string; expectedAmountVnd: number; productSku?: string | null; cogsVnd?: number }>,

@@ -4,10 +4,12 @@
  * Security invariants (fail-closed):
  *  - Every IPC handler verifies `isTrustedMarketingSender(event)` (top-level app origin only).
  *  - ZERO payment / money-transfer / bank-write IPC endpoints exist anywhere in this module.
- *  - `finance:postEntry` ALWAYS binds `approvedBy` from main-process owner identity (never trusts
- *    renderer-supplied `approvedBy`) and rejects `sourceType: 'reversal'` / `reversesEntryId`.
+ *  - `finance:postEntry` enforces main-process native owner confirmation via
+ *    `ledger.postOwnerConfirmedEntry()`, restricts renderer entries strictly to `sourceType: 'manual'`,
+ *    and stamps `approvedBy` strictly from the confirmed main-process owner identity (no economic
+ *    bypass of reversal/reconciliation gates and no forged `approvedBy`!).
  *  - `finance:reverseEntry` & `finance:confirmReconciliation` enforce main-process Electron native
- *    dialog confirmation (`dialog.showMessageBox`) inside `ManagementLedger`.
+ *    dialog confirmation showing EVERY posted parameter (`reversalDate`, `productSku`, `cogsVnd`).
  *  - `finance:importBankCsv` enforces `MAX_BANK_CSV_BYTES` (2 MB) UTF-8 byte cap before parsing.
  *  - Plain-object & prototype-pollution validation guards all structured IPC payloads.
  *
@@ -37,8 +39,9 @@ import type {
 } from './management-ledger';
 
 export const DEFAULT_REFERENCE_FX_RATE_VND_PER_USD = 25_450;
+export const DEFAULT_REFERENCE_FX_DATE = '2026-12-01';
 
-const VALID_DRAFT_STATUSES = new Set(['draft', 'confirmed', 'rejected']);
+const VALID_DRAFT_STATUSES = new Set(['draft', 'confirmed', 'rejected', 'reversed']);
 const VALID_TOPICS = new Set<string>(DEPARTMENT_EVENT_TOPICS);
 
 function assertTrustedFinanceSender(event: IpcMainInvokeEvent): boolean {
@@ -82,14 +85,14 @@ function resolveDateRange(
   return { ok: true, fromDate, toDate };
 }
 
-function resolveFxOrDefault(rawFx: unknown, todayIso: string): { ok: true; fx: FxRateProvenance } | { ok: false; error: string } {
+function resolveFxOrDefault(rawFx: unknown): { ok: true; fx: FxRateProvenance } | { ok: false; error: string } {
   if (rawFx === undefined || rawFx === null) {
     return {
       ok: true,
       fx: {
         fxRateVndPerUsd: DEFAULT_REFERENCE_FX_RATE_VND_PER_USD,
-        fxRateSource: 'owner_default_reference',
-        fxRateDate: todayIso,
+        fxRateSource: 'static_reference_rate_unverified',
+        fxRateDate: DEFAULT_REFERENCE_FX_DATE,
       },
     };
   }
@@ -106,7 +109,7 @@ function resolveFxOrDefault(rawFx: unknown, todayIso: string): { ok: true; fx: F
   return { ok: true, fx };
 }
 
-/** Main-process-owned Electron native confirmation presenter for reversing entries & reconciliation drafts. */
+/** Main-process-owned Electron native confirmation presenter for manual entries, reversals & reconciliation drafts. */
 export function createElectronFinanceConfirmationPresenter(
   getParentWindow: () => BrowserWindow | null,
   getOwnerId: () => string,
@@ -114,13 +117,20 @@ export function createElectronFinanceConfirmationPresenter(
   return async (request: FinanceOwnerConfirmationRequest) => {
     const win = getParentWindow();
     const safeLines = request.detailLines
-      .slice(0, 10)
+      .slice(0, 12)
       .map((line) => sanitizeSingleLineForDialog(line, 200));
     safeLines.push('Lưu ý: Sổ Quản Trị nội bộ — không thực hiện chuyển tiền hay thanh toán ra ngân hàng.');
 
+    const confirmButtonLabel =
+      request.kind === 'reverse_entry'
+        ? 'Xác nhận đảo bút toán'
+        : request.kind === 'post_entry'
+          ? 'Xác nhận ghi bút toán'
+          : 'Xác nhận ghi sổ đối chiếu';
+
     const dialogOpts = {
       type: (request.kind === 'reverse_entry' ? 'warning' : 'question') as 'warning' | 'question',
-      buttons: ['Hủy', request.kind === 'reverse_entry' ? 'Xác nhận đảo bút toán' : 'Xác nhận ghi sổ'],
+      buttons: ['Hủy', confirmButtonLabel],
       defaultId: 0,
       cancelId: 0,
       noLink: true,
@@ -158,7 +168,7 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
       }
       const range = resolveDateRange(rawInput);
       if (!range.ok) return { ok: false, error: range.error };
-      const fxRes = resolveFxOrDefault(isSafePlainRecord(rawInput) ? rawInput.fx : undefined, range.toDate);
+      const fxRes = resolveFxOrDefault(isSafePlainRecord(rawInput) ? rawInput.fx : undefined);
       if (!fxRes.ok) return { ok: false, error: fxRes.error };
 
       try {
@@ -184,14 +194,18 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     return ledger.listJournalEntries(n);
   });
 
-  ipcMain.handle('finance:postEntry', (event, rawInput: unknown) => {
+  ipcMain.handle('finance:postEntry', async (event, rawInput: unknown) => {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
     }
     if (!isSafePlainRecord(rawInput)) {
       return { ok: false, error: 'Dữ liệu bút toán không hợp lệ' };
     }
-    if (rawInput.sourceType === 'reversal' || rawInput.reversesEntryId !== undefined) {
+    // Renderer can ONLY submit manual entries — NEVER forge bank_reconciliation / ai_budget_rollup / crm_deal / reversal!
+    if (rawInput.sourceType !== undefined && rawInput.sourceType !== 'manual') {
+      return { ok: false, error: 'Kênh finance:postEntry chỉ chấp nhận bút toán thủ công (sourceType="manual")' };
+    }
+    if (rawInput.reversesEntryId !== undefined) {
       return { ok: false, error: 'Bút toán đảo bắt buộc dùng kênh finance:reverseEntry có xác nhận' };
     }
     if (!Array.isArray(rawInput.lines) || rawInput.lines.length < 2) {
@@ -207,13 +221,11 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     }
 
     try {
-      // Main process owns identity binding — never trust renderer-supplied `approvedBy`!
-      const entry = ledger.postJournalEntry({
+      // Enforces main-process native OS dialog confirmation (`confirmOwnerAction`) BEFORE posting!
+      const entry = await ledger.postOwnerConfirmedEntry({
         entryDate: rawInput.entryDate as string,
         description: rawInput.description as string,
-        sourceType: (rawInput.sourceType as PostJournalEntryInput['sourceType']) ?? 'manual',
         sourceRef: typeof rawInput.sourceRef === 'string' ? rawInput.sourceRef : null,
-        approvedBy: deps.getOwnerId() || 'desktop-owner',
         sourceMicroUsd:
           rawInput.sourceMicroUsd === undefined || rawInput.sourceMicroUsd === null
             ? null
@@ -271,7 +283,7 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     if (status !== undefined && (typeof status !== 'string' || !VALID_DRAFT_STATUSES.has(status))) {
       return [];
     }
-    return ledger.listReconciliationDrafts(status as 'draft' | 'confirmed' | 'rejected' | undefined);
+    return ledger.listReconciliationDrafts(status as 'draft' | 'confirmed' | 'rejected' | 'reversed' | undefined);
   });
 
   ipcMain.handle('finance:proposeReconciliation', (event, rawCandidates: unknown) => {
@@ -327,10 +339,11 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
 
   ipcMain.handle('finance:listEvents', (event, rawInput?: { limit?: number; topic?: DepartmentEventTopic }) => {
     if (!assertTrustedFinanceSender(event)) return [];
-    const limit = rawInput && typeof rawInput.limit === 'number' && Number.isFinite(rawInput.limit) ? rawInput.limit : 30;
+    const safe = isSafePlainRecord(rawInput) ? rawInput : undefined;
+    const limit = safe && typeof safe.limit === 'number' && Number.isFinite(safe.limit) ? safe.limit : 30;
     const topic =
-      rawInput && typeof rawInput.topic === 'string' && VALID_TOPICS.has(rawInput.topic)
-        ? (rawInput.topic as DepartmentEventTopic)
+      safe && typeof safe.topic === 'string' && VALID_TOPICS.has(safe.topic)
+        ? (safe.topic as DepartmentEventTopic)
         : undefined;
     return eventBus.listRecent(limit, topic);
   });
@@ -343,7 +356,7 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
       }
       const range = resolveDateRange(rawInput);
       if (!range.ok) return { ok: false, error: range.error };
-      const fxRes = resolveFxOrDefault(isSafePlainRecord(rawInput) ? rawInput.fx : undefined, range.toDate);
+      const fxRes = resolveFxOrDefault(isSafePlainRecord(rawInput) ? rawInput.fx : undefined);
       if (!fxRes.ok) return { ok: false, error: fxRes.error };
 
       try {
@@ -359,7 +372,7 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
         const alerts = deps.getActionGateAlertCounts();
         const pendingReconciliationDraftCount = ledger.listReconciliationDrafts('draft').length;
         const recentEvents = eventBus.listRecent(20);
-        const integrity = ledger.verifyLedgerIntegrity();
+        const ledgerIntegrityOk = ledger.getCachedIntegrityOk();
 
         const snapshot: FounderCommandCenterSnapshot = {
           generatedAt: new Date().toISOString(),
@@ -369,7 +382,7 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
           pendingReconciliationDraftCount,
           recentEvents,
           savedWorkflowCount: deps.getSavedWorkflowCount(),
-          ledgerIntegrityOk: integrity.ok,
+          ledgerIntegrityOk,
           complianceNotice: MANAGEMENT_LEDGER_COMPLIANCE_NOTICE,
         };
         return { ok: true, snapshot };

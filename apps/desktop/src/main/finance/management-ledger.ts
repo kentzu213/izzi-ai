@@ -7,18 +7,24 @@
  *    management ledger & read-only bank statement reconciler for a 1-person company CEO.
  *  - **Exact integer arithmetic**: all VND amounts are safe integers (`INTEGER`), USD AI/Ads
  *    spend stored as integer `micro-USD` converted via exact `BigInt` half-up rounding with
- *    mandatory FX provenance (`fxRateVndPerUsd`, `fxRateSource`, `fxRateDate`).
- *  - **Double-entry invariant**: every journal entry has >= 2 lines, each line is strictly
- *    XOR debit/credit (`> 0`), and `SUM(debit_vnd) === SUM(credit_vnd) > 0`.
+ *    mandatory FX provenance bound to the exact converted VND amount.
+ *  - **Double-entry invariant**: every journal entry has >= 2 lines, each line has explicit
+ *    `line_no` ordering and strictly XOR debit/credit (`> 0`), and `SUM(debit_vnd) === SUM(credit_vnd) > 0`.
  *  - **SQLite append-only immutability**: `BEFORE UPDATE` and `BEFORE DELETE` triggers on
- *    `mgmt_journal_entries` & `mgmt_journal_lines` raise `ABORT` on any mutation attempt;
- *    RFC 8785 SHA-256 hash chain links every entry to `prev_digest`; adjustments happen ONLY
- *    via owner-confirmed **reversing entries** (`reverses_entry_id`, unique per entry!).
- *  - **Owner confirmation required inside main process** for both reversing entries and
- *    confirming reconciliation drafts (`confirmOwnerAction`).
- *  - **True Unit Economics / P&L**: joins `mgmt_journal_lines` (Revenue, COGS, Ads, Operating)
- *    + Phase 2's `budget_ledger` AI Ops spend (micro-USD -> VND) + optional read-only Pancake POS
- *    delivered revenue/COGS snapshot (zero customer PII!).
+ *    `mgmt_journal_entries` & `mgmt_journal_lines` raise `ABORT`; RFC 8785 SHA-256 hash chain
+ *    links every entry to `prev_digest`.
+ *  - **Main-process native owner confirmation (`confirmOwnerAction`)** is enforced on:
+ *      (1) ALL renderer manual entries (`postOwnerConfirmedEntry`, strictly `sourceType: 'manual'`),
+ *      (2) ALL reversing entries (`reverseJournalEntry`, showing exact non-backdated `reversalDate`),
+ *      (3) ALL reconciliation confirmations (`confirmReconciliationDraft`, showing exact `cogsVnd`
+ *          and `productSku` BEFORE approval!).
+ *  - **Strict 1-to-1 order reconciliation**: SQLite partial unique index enforces at most ONE
+ *    `'confirmed'` draft per `order_ref`; reversing a reconciliation entry atomically marks the
+ *    draft `'reversed'` and returns the bank transaction to `'unmatched'`.
+ *  - **Atomic Zero-PII event emission**: `finance.payment_matched` is validated & inserted inside
+ *    the SAME SQLite transaction as posting the reconciliation entry (zero split-brain / zero lost events).
+ *  - **Bank statement memo hygiene**: automated best-effort PII redaction (phones, landlines, emails,
+ *    9-19 digit ID/account numbers, VN sender clauses) stored strictly locally in desktop SQLite.
  *
  * @module main/finance/management-ledger
  */
@@ -26,12 +32,14 @@ import { randomUUID } from 'node:crypto';
 import type { AdsPancakePosSnapshot } from '../../shared/marketing-ads-optimizer';
 import {
   LEDGER_ACCOUNT_CODES,
+  containsInlinePii,
   convertMicroUsdToVnd,
   isValidIsoDate,
   parseBankStatementCsv,
   sanitizeBankMemoNoPii,
   validateFxProvenance,
   type BankTransactionRecord,
+  type DepartmentEventEnvelope,
   type FxRateProvenance,
   type JournalEntryRecord,
   type JournalLineRecord,
@@ -44,7 +52,7 @@ import {
 import { sha256CanonicalJson } from '../security/canonical-hash';
 import { ensureBudgetLedgerSchema } from '../work/budget-ledger';
 import type { DepartmentEventBus } from '../work/department-event-bus';
-import type { WorkDb } from '../work/work-sqlite';
+import { tableColumns, type WorkDb } from '../work/work-sqlite';
 
 const ACCOUNT_SET = new Set<string>(LEDGER_ACCOUNT_CODES);
 const VALID_SOURCE_TYPES = new Set<PostJournalEntryInput['sourceType']>([
@@ -58,9 +66,10 @@ const VALID_SOURCE_TYPES = new Set<PostJournalEntryInput['sourceType']>([
 const GENESIS_DIGEST = '0'.repeat(64);
 const SAFE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const MAX_LINES_PER_ENTRY = 20;
+const MAX_SAFE_POS_VND = 1_000_000_000_000_000; // 1e15 VND ceiling for external POS snapshots
 
 export interface FinanceOwnerConfirmationRequest {
-  kind: 'reverse_entry' | 'confirm_reconciliation';
+  kind: 'post_entry' | 'reverse_entry' | 'confirm_reconciliation';
   title: string;
   detailLines: string[];
 }
@@ -70,9 +79,9 @@ export type FinanceOwnerConfirmationPresenter = (
 ) => Promise<{ approved: boolean; reviewerId: string }>;
 
 export interface ManagementLedgerOptions {
-  /** Main-process-owned confirmation callback for reversing entries & posting reconciliation drafts. */
+  /** Main-process-owned confirmation callback for manual entries, reversing entries & reconciliation drafts. */
   confirmOwnerAction: FinanceOwnerConfirmationPresenter;
-  /** Optional Zero-PII cross-department event bus for emitting `finance.payment_matched`. */
+  /** Optional Zero-PII cross-department event bus for atomic `finance.payment_matched` emission. */
   eventBus?: DepartmentEventBus;
   nowMs?: () => number;
 }
@@ -83,6 +92,11 @@ export interface ExpectedOrderMatchCandidate {
   productSku?: string | null;
   cogsVnd?: number;
 }
+
+export type OwnerConfirmedManualEntryInput = Omit<
+  PostJournalEntryInput,
+  'sourceType' | 'reversesEntryId' | 'approvedBy'
+>;
 
 function assertNonNegativeSafeInt(v: unknown, field: string): number {
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
@@ -100,7 +114,7 @@ function addSafeInt(a: number, b: number, label: string): number {
 }
 
 function sanitizeLabel(raw: string, maxLen = 160): string {
-  return sanitizeBankMemoNoPii(raw).slice(0, maxLen);
+  return sanitizeBankMemoNoPii(raw).slice(0, maxLen).trim();
 }
 
 export function ensureManagementLedgerSchema(db: WorkDb): void {
@@ -132,6 +146,7 @@ export function ensureManagementLedgerSchema(db: WorkDb): void {
     CREATE TABLE IF NOT EXISTS mgmt_journal_lines (
       id TEXT PRIMARY KEY,
       entry_id TEXT NOT NULL,
+      line_no INTEGER NOT NULL DEFAULT 0,
       account_code TEXT NOT NULL,
       debit_vnd INTEGER NOT NULL CHECK (debit_vnd >= 0),
       credit_vnd INTEGER NOT NULL CHECK (credit_vnd >= 0),
@@ -144,7 +159,7 @@ export function ensureManagementLedgerSchema(db: WorkDb): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_mgmt_journal_lines_entry
-      ON mgmt_journal_lines(entry_id);
+      ON mgmt_journal_lines(entry_id, line_no ASC);
     CREATE INDEX IF NOT EXISTS idx_mgmt_journal_lines_account
       ON mgmt_journal_lines(account_code);
 
@@ -199,14 +214,29 @@ export function ensureManagementLedgerSchema(db: WorkDb): void {
       actual_amount_vnd INTEGER NOT NULL CHECK (actual_amount_vnd > 0),
       match_method TEXT NOT NULL CHECK (match_method IN ('deterministic_order_code', 'deterministic_exact_amount', 'ai_suggested_draft')),
       confidence REAL NOT NULL,
-      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'confirmed', 'rejected')),
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'confirmed', 'rejected', 'reversed')),
       journal_entry_id TEXT,
       created_at TEXT NOT NULL,
       decided_at TEXT,
-      UNIQUE (bank_tx_id, order_ref),
       FOREIGN KEY (bank_tx_id) REFERENCES mgmt_bank_transactions(id)
     );
+
+    -- Enforce unique active/dismissed (bank_tx_id, order_ref) while allowing clean re-matching after a reversal!
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mgmt_reconciliation_active_pair
+      ON mgmt_reconciliation_drafts(bank_tx_id, order_ref)
+      WHERE status IN ('draft', 'confirmed', 'rejected');
+
+    -- Enforce strict 1-to-1 confirmed reconciliation per order_ref at the SQLite engine level!
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_mgmt_reconciliation_confirmed_order
+      ON mgmt_reconciliation_drafts(order_ref)
+      WHERE status = 'confirmed';
   `);
+
+  // Defensive column migration for pre-existing tables missing `line_no`
+  const lineCols = tableColumns(db, 'mgmt_journal_lines');
+  if (!lineCols.has('line_no')) {
+    db.exec('ALTER TABLE mgmt_journal_lines ADD COLUMN line_no INTEGER NOT NULL DEFAULT 0;');
+  }
 }
 
 interface RawEntryRow {
@@ -232,6 +262,7 @@ interface RawEntryRow {
 interface RawLineRow {
   id: string;
   entry_id: string;
+  line_no: number;
   account_code: LedgerAccountCode;
   debit_vnd: number;
   credit_vnd: number;
@@ -284,6 +315,7 @@ function computeCanonicalEntryDigest(fields: {
   totalCreditVnd: number;
   prevDigest: string;
   lines: Array<{
+    lineNo: number;
     accountCode: string;
     debitVnd: number;
     creditVnd: number;
@@ -296,8 +328,35 @@ function computeCanonicalEntryDigest(fields: {
   return sha256CanonicalJson(fields);
 }
 
+interface NormalizedPreparedEntry {
+  entryDate: string;
+  description: string;
+  sourceType: PostJournalEntryInput['sourceType'];
+  sourceRef: string | null;
+  reversesEntryId: string | null;
+  approvedBy: string;
+  sourceMicroUsd: number | null;
+  fxRateVndPerUsd: number | null;
+  fxRateSource: string | null;
+  fxRateDate: string | null;
+  totalDebitVnd: number;
+  totalCreditVnd: number;
+  lines: Array<{
+    id: string;
+    lineNo: number;
+    accountCode: LedgerAccountCode;
+    debitVnd: number;
+    creditVnd: number;
+    department: string;
+    productSku: string | null;
+    campaignId: string | null;
+    memo: string;
+  }>;
+}
+
 export class ManagementLedger {
   private readonly nowMs: () => number;
+  private cachedIntegrity: { lastSeq: number; lastDigest: string; ok: boolean } | null = null;
 
   constructor(
     private readonly db: WorkDb,
@@ -307,22 +366,10 @@ export class ManagementLedger {
     ensureManagementLedgerSchema(db);
   }
 
-  /**
-   * Append a balanced double-entry journal entry atomically inside `BEGIN IMMEDIATE`.
-   * Enforces exact integer VND (`SUM(debit) === SUM(credit) > 0`), FX provenance if USD source
-   * is recorded, and RFC 8785 SHA-256 chain linking.
-   *
-   * Reversals (`sourceType === 'reversal'` or `reversesEntryId`) are blocked here and MUST
-   * go through `reverseJournalEntry()` so main-process owner confirmation can never be bypassed!
-   */
-  postJournalEntry(input: PostJournalEntryInput): JournalEntryRecord {
-    return this.postJournalEntryInternal(input, { allowReversal: false });
-  }
-
-  private postJournalEntryInternal(
+  private validateAndPrepareEntry(
     input: PostJournalEntryInput,
-    opts: { allowReversal: boolean },
-  ): JournalEntryRecord {
+    opts: { allowReversal: boolean; preserveExactLineTags?: boolean },
+  ): NormalizedPreparedEntry {
     if (!input || typeof input !== 'object') {
       throw new Error('Journal entry input is required');
     }
@@ -384,12 +431,23 @@ export class ManagementLedger {
       totalCreditVnd = addSafeInt(totalCreditVnd, creditVnd, 'totalCreditVnd');
       return {
         id: `jl-${randomUUID()}`,
+        lineNo: idx + 1,
         accountCode: line.accountCode,
         debitVnd,
         creditVnd,
-        department: sanitizeLabel(line.department ?? 'finance', 40) || 'finance',
-        productSku: line.productSku ? sanitizeLabel(line.productSku, 64) : null,
-        campaignId: line.campaignId ? sanitizeLabel(line.campaignId, 64) : null,
+        department: opts.preserveExactLineTags
+          ? (line.department ?? 'finance')
+          : sanitizeLabel(line.department ?? 'finance', 40) || 'finance',
+        productSku: opts.preserveExactLineTags
+          ? (line.productSku ?? null)
+          : line.productSku
+            ? sanitizeLabel(line.productSku, 64)
+            : null,
+        campaignId: opts.preserveExactLineTags
+          ? (line.campaignId ?? null)
+          : line.campaignId
+            ? sanitizeLabel(line.campaignId, 64)
+            : null,
         memo: sanitizeLabel(line.memo ?? '', 160),
       };
     });
@@ -398,125 +456,217 @@ export class ManagementLedger {
       throw new Error(`Bút toán không cân bằng (Tổng Nợ ${totalDebitVnd} ≠ Tổng Có ${totalCreditVnd})`);
     }
 
+    // Bind FX provenance directly to posted VND amount when sourceMicroUsd > 0!
+    if (sourceMicroUsd !== null && sourceMicroUsd > 0 && fxRateVndPerUsd !== null) {
+      const expectedVnd = convertMicroUsdToVnd(sourceMicroUsd, fxRateVndPerUsd);
+      if (totalDebitVnd !== expectedVnd) {
+        throw new Error(
+          `Tổng VND bút toán (${totalDebitVnd}) không khớp quy đổi chính xác từ ${sourceMicroUsd} micro-USD × ${fxRateVndPerUsd} (${expectedVnd} VND)`,
+        );
+      }
+    }
+
+    return {
+      entryDate: input.entryDate,
+      description,
+      sourceType: input.sourceType,
+      sourceRef: input.sourceRef ? sanitizeLabel(input.sourceRef, 96) : null,
+      reversesEntryId: input.reversesEntryId?.trim() || null,
+      approvedBy,
+      sourceMicroUsd,
+      fxRateVndPerUsd,
+      fxRateSource,
+      fxRateDate,
+      totalDebitVnd,
+      totalCreditVnd,
+      lines: normalizedLines,
+    };
+  }
+
+  /**
+   * Append a balanced double-entry journal entry atomically inside `BEGIN IMMEDIATE` (main-process service API).
+   * Reversals are blocked here and MUST go through `reverseJournalEntry()`.
+   * Renderer IPC MUST call `postOwnerConfirmedEntry()` so native owner confirmation cannot be bypassed!
+   */
+  postJournalEntry(input: PostJournalEntryInput): JournalEntryRecord {
+    const prepared = this.validateAndPrepareEntry(input, { allowReversal: false });
+    return this.db.transaction(() => this.insertPreparedEntryInCurrentTx(prepared));
+  }
+
+  /**
+   * Owner-confirmed manual journal entry path used by renderer IPC (`finance:postEntry`).
+   * Forces `sourceType: 'manual'`, shows EVERY line & optional FX provenance in the main-process
+   * native dialog BEFORE appending, and stamps `approvedBy` strictly from the confirmed owner.
+   */
+  async postOwnerConfirmedEntry(input: OwnerConfirmedManualEntryInput): Promise<JournalEntryRecord> {
+    const preChecked = this.validateAndPrepareEntry(
+      {
+        ...input,
+        sourceType: 'manual',
+        reversesEntryId: null,
+        approvedBy: 'pending-owner-confirmation',
+      },
+      { allowReversal: false },
+    );
+
+    const detailLines = [
+      `Ngày bút toán: ${preChecked.entryDate}`,
+      `Diễn giải: ${preChecked.description}`,
+      `Tổng cân bằng Nợ = Có: ${preChecked.totalDebitVnd.toLocaleString('vi-VN')} VND`,
+      ...preChecked.lines.slice(0, 5).map((l) => {
+        const side = l.debitVnd > 0 ? `Nợ ${l.debitVnd.toLocaleString('vi-VN')}` : `Có ${l.creditVnd.toLocaleString('vi-VN')}`;
+        const skuPart = l.productSku ? ` [SKU:${l.productSku}]` : '';
+        return `• ${l.accountCode}: ${side} VND (${l.department})${skuPart}`;
+      }),
+    ];
+    if (preChecked.lines.length > 5) {
+      detailLines.push(`… và ${preChecked.lines.length - 5} dòng bổ sung`);
+    }
+    if (preChecked.sourceMicroUsd !== null && preChecked.fxRateVndPerUsd !== null) {
+      detailLines.push(
+        `Nguồn USD: ${preChecked.sourceMicroUsd} micro-USD @ ${preChecked.fxRateVndPerUsd} VND/USD (${preChecked.fxRateSource}, ${preChecked.fxRateDate})`,
+      );
+    }
+
+    const confirm = await this.options.confirmOwnerAction({
+      kind: 'post_entry',
+      title: `Xác nhận ghi bút toán kép ${preChecked.totalDebitVnd.toLocaleString('vi-VN')} VND?`,
+      detailLines,
+    });
+    if (!confirm || !confirm.approved || !confirm.reviewerId.trim()) {
+      throw new Error('Chủ doanh nghiệp từ chối xác nhận ghi bút toán');
+    }
+
+    const finalPrepared: NormalizedPreparedEntry = {
+      ...preChecked,
+      approvedBy: sanitizeLabel(confirm.reviewerId, 80) || 'desktop-owner',
+    };
+    return this.db.transaction(() => this.insertPreparedEntryInCurrentTx(finalPrepared));
+  }
+
+  private insertPreparedEntryInCurrentTx(prepared: NormalizedPreparedEntry): JournalEntryRecord {
     const entryId = `je-${randomUUID()}`;
-    const sourceRef = input.sourceRef ? sanitizeLabel(input.sourceRef, 96) : null;
-    const reversesEntryId = input.reversesEntryId?.trim() || null;
     const createdAt = new Date(this.nowMs()).toISOString();
 
-    return this.db.transaction(() => {
-      if (reversesEntryId) {
-        const orig = this.db.get<{ id: string }>('SELECT id FROM mgmt_journal_entries WHERE id = ?', reversesEntryId);
-        if (!orig) {
-          throw new Error(`Không tìm thấy bút toán gốc "${reversesEntryId}" để đảo`);
-        }
-        const alreadyReversed = this.db.get<{ id: string }>(
-          'SELECT id FROM mgmt_journal_entries WHERE reverses_entry_id = ?',
-          reversesEntryId,
-        );
-        if (alreadyReversed) {
-          throw new Error(`Bút toán "${reversesEntryId}" đã được đảo trước đó bởi "${alreadyReversed.id}"`);
-        }
+    if (prepared.reversesEntryId) {
+      const orig = this.db.get<{ id: string }>('SELECT id FROM mgmt_journal_entries WHERE id = ?', prepared.reversesEntryId);
+      if (!orig) {
+        throw new Error(`Không tìm thấy bút toán gốc "${prepared.reversesEntryId}" để đảo`);
       }
-
-      const prevRow = this.db.get<{ entry_digest: string }>(
-        'SELECT entry_digest FROM mgmt_journal_entries ORDER BY seq DESC LIMIT 1',
+      const alreadyReversed = this.db.get<{ id: string }>(
+        'SELECT id FROM mgmt_journal_entries WHERE reverses_entry_id = ?',
+        prepared.reversesEntryId,
       );
-      const prevDigest = prevRow?.entry_digest ?? GENESIS_DIGEST;
-
-      const entryDigest = computeCanonicalEntryDigest({
-        id: entryId,
-        entryDate: input.entryDate,
-        description,
-        sourceType: input.sourceType,
-        sourceRef,
-        reversesEntryId,
-        approvedBy,
-        sourceMicroUsd,
-        fxRateVndPerUsd,
-        fxRateSource,
-        fxRateDate,
-        totalDebitVnd,
-        totalCreditVnd,
-        prevDigest,
-        lines: normalizedLines.map((l) => ({
-          accountCode: l.accountCode,
-          debitVnd: l.debitVnd,
-          creditVnd: l.creditVnd,
-          department: l.department,
-          productSku: l.productSku,
-          campaignId: l.campaignId,
-          memo: l.memo,
-        })),
-      });
-
-      this.db.run(
-        `INSERT INTO mgmt_journal_entries (
-          id, entry_date, description, source_type, source_ref, reverses_entry_id,
-          approved_by, source_micro_usd, fx_rate_vnd_per_usd, fx_rate_source, fx_rate_date,
-          total_debit_vnd, total_credit_vnd, prev_digest, entry_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        entryId,
-        input.entryDate,
-        description,
-        input.sourceType,
-        sourceRef,
-        reversesEntryId,
-        approvedBy,
-        sourceMicroUsd,
-        fxRateVndPerUsd,
-        fxRateSource,
-        fxRateDate,
-        totalDebitVnd,
-        totalCreditVnd,
-        prevDigest,
-        entryDigest,
-        createdAt,
-      );
-
-      const savedLines: JournalLineRecord[] = [];
-      for (const l of normalizedLines) {
-        this.db.run(
-          `INSERT INTO mgmt_journal_lines (
-            id, entry_id, account_code, debit_vnd, credit_vnd, department, product_sku, campaign_id, memo
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          l.id,
-          entryId,
-          l.accountCode,
-          l.debitVnd,
-          l.creditVnd,
-          l.department,
-          l.productSku,
-          l.campaignId,
-          l.memo,
-        );
-        savedLines.push({ ...l, entryId });
+      if (alreadyReversed) {
+        throw new Error(`Bút toán "${prepared.reversesEntryId}" đã được đảo trước đó bởi "${alreadyReversed.id}"`);
       }
+    }
 
-      return {
-        id: entryId,
-        entryDate: input.entryDate,
-        description,
-        sourceType: input.sourceType,
-        sourceRef,
-        reversesEntryId,
-        approvedBy,
-        sourceMicroUsd,
-        fxRateVndPerUsd,
-        fxRateSource,
-        fxRateDate,
-        totalDebitVnd,
-        totalCreditVnd,
-        prevDigest,
-        entryDigest,
-        createdAt,
-        lines: savedLines,
-      };
+    const prevRow = this.db.get<{ seq: number; entry_digest: string }>(
+      'SELECT seq, entry_digest FROM mgmt_journal_entries ORDER BY seq DESC LIMIT 1',
+    );
+    const prevDigest = prevRow?.entry_digest ?? GENESIS_DIGEST;
+
+    const entryDigest = computeCanonicalEntryDigest({
+      id: entryId,
+      entryDate: prepared.entryDate,
+      description: prepared.description,
+      sourceType: prepared.sourceType,
+      sourceRef: prepared.sourceRef,
+      reversesEntryId: prepared.reversesEntryId,
+      approvedBy: prepared.approvedBy,
+      sourceMicroUsd: prepared.sourceMicroUsd,
+      fxRateVndPerUsd: prepared.fxRateVndPerUsd,
+      fxRateSource: prepared.fxRateSource,
+      fxRateDate: prepared.fxRateDate,
+      totalDebitVnd: prepared.totalDebitVnd,
+      totalCreditVnd: prepared.totalCreditVnd,
+      prevDigest,
+      lines: prepared.lines.map((l) => ({
+        lineNo: l.lineNo,
+        accountCode: l.accountCode,
+        debitVnd: l.debitVnd,
+        creditVnd: l.creditVnd,
+        department: l.department,
+        productSku: l.productSku,
+        campaignId: l.campaignId,
+        memo: l.memo,
+      })),
     });
+
+    this.db.run(
+      `INSERT INTO mgmt_journal_entries (
+        id, entry_date, description, source_type, source_ref, reverses_entry_id,
+        approved_by, source_micro_usd, fx_rate_vnd_per_usd, fx_rate_source, fx_rate_date,
+        total_debit_vnd, total_credit_vnd, prev_digest, entry_digest, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      entryId,
+      prepared.entryDate,
+      prepared.description,
+      prepared.sourceType,
+      prepared.sourceRef,
+      prepared.reversesEntryId,
+      prepared.approvedBy,
+      prepared.sourceMicroUsd,
+      prepared.fxRateVndPerUsd,
+      prepared.fxRateSource,
+      prepared.fxRateDate,
+      prepared.totalDebitVnd,
+      prepared.totalCreditVnd,
+      prevDigest,
+      entryDigest,
+      createdAt,
+    );
+
+    const savedLines: JournalLineRecord[] = [];
+    for (const l of prepared.lines) {
+      this.db.run(
+        `INSERT INTO mgmt_journal_lines (
+          id, entry_id, line_no, account_code, debit_vnd, credit_vnd, department, product_sku, campaign_id, memo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        l.id,
+        entryId,
+        l.lineNo,
+        l.accountCode,
+        l.debitVnd,
+        l.creditVnd,
+        l.department,
+        l.productSku,
+        l.campaignId,
+        l.memo,
+      );
+      savedLines.push({ ...l, entryId });
+    }
+
+    // Invalidate integrity cache on new write
+    this.cachedIntegrity = null;
+
+    return {
+      id: entryId,
+      entryDate: prepared.entryDate,
+      description: prepared.description,
+      sourceType: prepared.sourceType,
+      sourceRef: prepared.sourceRef,
+      reversesEntryId: prepared.reversesEntryId,
+      approvedBy: prepared.approvedBy,
+      sourceMicroUsd: prepared.sourceMicroUsd,
+      fxRateVndPerUsd: prepared.fxRateVndPerUsd,
+      fxRateSource: prepared.fxRateSource,
+      fxRateDate: prepared.fxRateDate,
+      totalDebitVnd: prepared.totalDebitVnd,
+      totalCreditVnd: prepared.totalCreditVnd,
+      prevDigest,
+      entryDigest,
+      createdAt,
+      lines: savedLines,
+    };
   }
 
   /**
    * Append an owner-approved reversing entry mirroring every debit/credit line of `entryId`.
-   * Enforces main-process native owner confirmation BEFORE appending!
+   * - Validates non-backdated `reversalDate >= orig.entryDate` & displays it in the native dialog!
+   * - If `orig` was posted from a bank reconciliation draft, atomically marks that draft `'reversed'`
+   *   and returns the bank transaction to `'unmatched'` so it can be cleanly re-reconciled!
    */
   async reverseJournalEntry(
     entryId: string,
@@ -541,11 +691,24 @@ export class ManagementLedger {
       throw new Error(`Bút toán "${entryId}" đã được đảo trước đó bởi "${existingRev.id}"`);
     }
 
+    const defaultToday = new Date(this.nowMs()).toISOString().slice(0, 10);
+    let reversalDate = defaultToday;
+    if (input.entryDate !== undefined) {
+      if (typeof input.entryDate !== 'string' || !isValidIsoDate(input.entryDate)) {
+        throw new Error('Ngày bút toán đảo phải đúng định dạng YYYY-MM-DD');
+      }
+      reversalDate = input.entryDate;
+    }
+    if (reversalDate < orig.entryDate) {
+      throw new Error(`Ngày bút toán đảo (${reversalDate}) không được trước ngày bút toán gốc (${orig.entryDate})`);
+    }
+
     const confirm = await this.options.confirmOwnerAction({
       kind: 'reverse_entry',
       title: `Xác nhận đảo bút toán ${orig.id}?`,
       detailLines: [
         `Bút toán gốc: ${orig.id} (${orig.entryDate})`,
+        `Ngày ghi sổ đảo: ${reversalDate}`,
         `Diễn giải gốc: ${orig.description}`,
         `Tổng tiền đảo: ${orig.totalDebitVnd.toLocaleString('vi-VN')} VND`,
         `Lý do đảo: ${cleanReason}`,
@@ -555,12 +718,7 @@ export class ManagementLedger {
       throw new Error('Chủ doanh nghiệp từ chối xác nhận đảo bút toán');
     }
 
-    const reversalDate =
-      input.entryDate && isValidIsoDate(input.entryDate)
-        ? input.entryDate
-        : new Date(this.nowMs()).toISOString().slice(0, 10);
-
-    return this.postJournalEntryInternal(
+    const prepared = this.validateAndPrepareEntry(
       {
         entryDate: reversalDate,
         description: `Đảo bút toán ${orig.id}: ${cleanReason}`,
@@ -578,11 +736,36 @@ export class ManagementLedger {
           memo: `Đảo: ${l.memo || orig.description}`,
         })),
       },
-      { allowReversal: true },
+      { allowReversal: true, preserveExactLineTags: true },
     );
+
+    const decidedAt = new Date(this.nowMs()).toISOString();
+    return this.db.transaction(() => {
+      const revEntry = this.insertPreparedEntryInCurrentTx(prepared);
+      // If reversing a bank reconciliation entry, release the draft & bank tx atomically so it isn't stuck!
+      const linkedDraft = this.db.get<RawDraftRow>(
+        `SELECT * FROM mgmt_reconciliation_drafts WHERE journal_entry_id = ? AND status = 'confirmed'`,
+        orig.id,
+      );
+      if (linkedDraft) {
+        this.db.run(
+          `UPDATE mgmt_reconciliation_drafts SET status = 'reversed', decided_at = ? WHERE id = ? AND status = 'confirmed'`,
+          decidedAt,
+          linkedDraft.id,
+        );
+        this.db.run(
+          `UPDATE mgmt_bank_transactions SET reconciliation_status = 'unmatched' WHERE id = ? AND reconciliation_status = 'reconciled'`,
+          linkedDraft.bank_tx_id,
+        );
+      }
+      return revEntry;
+    });
   }
 
-  /** Import a Vietnamese/English Bank Statement or VietQR CSV idempotently (zero PII persisted). */
+  /**
+   * Import a Vietnamese/English Bank Statement or VietQR CSV idempotently into local desktop SQLite.
+   * Applies automated best-effort PII redaction on memos and row-index-independent transaction keys.
+   */
   importBankStatementCsv(
     rawCsv: string,
     opts: { bankAccount: string; maxRows?: number },
@@ -627,8 +810,9 @@ export class ManagementLedger {
   }
 
   /**
-   * Deterministically match unmatched inflow bank/VietQR transactions against CRM/Pancake order codes
-   * or exact VND amounts — ALWAYS creating `'draft'` records awaiting 1-click owner confirmation!
+   * Deterministically match unmatched inflow bank/VietQR transactions 1-to-1 against CRM/Pancake
+   * order codes or unique exact VND amounts — ALWAYS creating `'draft'` records awaiting owner confirmation!
+   * Rejects any candidate `orderRef` containing inline PII (phone/email/9-19 digit ID).
    */
   proposeReconciliationDrafts(
     candidates: readonly ExpectedOrderMatchCandidate[],
@@ -636,20 +820,42 @@ export class ManagementLedger {
     const unmatched = this.db.all<RawBankTxRow>(
       `SELECT * FROM mgmt_bank_transactions WHERE direction = 'in' AND reconciliation_status = 'unmatched' ORDER BY tx_date DESC LIMIT 500`,
     );
-    const createdAt = new Date(this.nowMs()).toISOString();
-    const created: ReconciliationDraftRecord[] = [];
+    const existingActiveOrders = this.db.all<{ order_ref: string }>(
+      `SELECT DISTINCT order_ref FROM mgmt_reconciliation_drafts WHERE status IN ('draft', 'confirmed')`,
+    );
+    const claimedOrderRefs = new Set(existingActiveOrders.map((r) => r.order_ref.toUpperCase()));
+
+    const unmatchedCountByAmount = new Map<number, number>();
+    for (const tx of unmatched) {
+      unmatchedCountByAmount.set(tx.amount_vnd, (unmatchedCountByAmount.get(tx.amount_vnd) ?? 0) + 1);
+    }
 
     const byCode = new Map<string, ExpectedOrderMatchCandidate>();
     const byExactAmount = new Map<number, ExpectedOrderMatchCandidate[]>();
     for (const c of candidates) {
-      if (!c.orderRef || !SAFE_REF_RE.test(c.orderRef) || !Number.isSafeInteger(c.expectedAmountVnd) || c.expectedAmountVnd <= 0) {
+      const ref = typeof c.orderRef === 'string' ? c.orderRef.trim() : '';
+      if (
+        !ref ||
+        !SAFE_REF_RE.test(ref) ||
+        containsInlinePii(ref) ||
+        !Number.isSafeInteger(c.expectedAmountVnd) ||
+        c.expectedAmountVnd <= 0 ||
+        claimedOrderRefs.has(ref.toUpperCase())
+      ) {
         continue;
       }
-      byCode.set(c.orderRef.toUpperCase(), c);
-      const list = byExactAmount.get(c.expectedAmountVnd) ?? [];
-      list.push(c);
-      byExactAmount.set(c.expectedAmountVnd, list);
+      const upperRef = ref.toUpperCase();
+      if (!byCode.has(upperRef)) {
+        const cleanCandidate: ExpectedOrderMatchCandidate = { ...c, orderRef: ref };
+        byCode.set(upperRef, cleanCandidate);
+        const list = byExactAmount.get(c.expectedAmountVnd) ?? [];
+        list.push(cleanCandidate);
+        byExactAmount.set(c.expectedAmountVnd, list);
+      }
     }
+
+    const createdAt = new Date(this.nowMs()).toISOString();
+    const created: ReconciliationDraftRecord[] = [];
 
     this.db.transaction(() => {
       for (const tx of unmatched) {
@@ -657,13 +863,19 @@ export class ManagementLedger {
         let matchMethod: ReconciliationDraftRecord['matchMethod'] = 'deterministic_order_code';
         let confidence = 0;
 
-        if (tx.extracted_order_code && byCode.has(tx.extracted_order_code.toUpperCase())) {
-          matched = byCode.get(tx.extracted_order_code.toUpperCase())!;
-          matchMethod = 'deterministic_order_code';
-          confidence = matched.expectedAmountVnd === tx.amount_vnd ? 0.99 : 0.85;
-        } else {
-          const sameAmt = byExactAmount.get(tx.amount_vnd);
-          if (sameAmt && sameAmt.length === 1) {
+        if (tx.extracted_order_code) {
+          const codeKey = tx.extracted_order_code.toUpperCase();
+          if (byCode.has(codeKey) && !claimedOrderRefs.has(codeKey)) {
+            matched = byCode.get(codeKey)!;
+            matchMethod = 'deterministic_order_code';
+            confidence = matched.expectedAmountVnd === tx.amount_vnd ? 0.99 : 0.85;
+          }
+        }
+        if (!matched && unmatchedCountByAmount.get(tx.amount_vnd) === 1) {
+          const sameAmt = (byExactAmount.get(tx.amount_vnd) ?? []).filter(
+            (c) => !claimedOrderRefs.has(c.orderRef.toUpperCase()),
+          );
+          if (sameAmt.length === 1) {
             matched = sameAmt[0];
             matchMethod = 'deterministic_exact_amount';
             confidence = 0.78;
@@ -687,6 +899,7 @@ export class ManagementLedger {
           createdAt,
         );
         if (Number(ins.changes ?? 0) === 1) {
+          claimedOrderRefs.add(matched.orderRef.toUpperCase());
           this.db.run(
             `UPDATE mgmt_bank_transactions SET reconciliation_status = 'draft_matched' WHERE id = ? AND reconciliation_status = 'unmatched'`,
             tx.id,
@@ -713,9 +926,11 @@ export class ManagementLedger {
 
   /**
    * 1-click Owner Confirmation for a Reconciliation Draft:
-   *  - Enforces main-process native confirmation BEFORE posting!
-   *  - On approve: atomically posts balanced Debit `cash_bank` / Credit `revenue_sales` (and optional COGS)
-   *    AND updates draft -> `confirmed`, bank tx -> `reconciled`, then emits Zero-PII `finance.payment_matched`!
+   *  - Validates `cogsVnd`, `productSku`, and Zero-PII `orderRef` BEFORE showing the native dialog!
+   *  - Shows EVERY posted parameter (`productSku`, `cogsVnd`, bank tx, amounts) in the native dialog!
+   *  - Enforces 1-to-1 order reconciliation AND atomically posts balanced `cash_bank`/`revenue_sales`
+   *    (+ optional `cogs`/`inventory`), updates draft -> `confirmed`, bank tx -> `reconciled`, AND
+   *    inserts `finance.payment_matched` into `department_events` inside ONE SQLite transaction!
    */
   async confirmReconciliationDraft(
     draftId: string,
@@ -758,6 +973,22 @@ export class ManagementLedger {
       return { draft: updated, entry: null };
     }
 
+    // Validate ALL renderer-supplied parameters BEFORE presenting native confirmation!
+    if (containsInlinePii(preDraft.order_ref)) {
+      throw new Error('Mã đơn đối chiếu chứa dữ liệu PII bị cấm; không thể xác nhận');
+    }
+    const cogsVnd = opts.cogsVnd !== undefined ? assertNonNegativeSafeInt(opts.cogsVnd, 'cogsVnd') : 0;
+    addSafeInt(preDraft.actual_amount_vnd, cogsVnd, 'totalDebitVnd');
+    const cleanSku = opts.productSku ? sanitizeLabel(opts.productSku, 64) : null;
+
+    const alreadyConfirmedOrder = this.db.get<{ id: string }>(
+      `SELECT id FROM mgmt_reconciliation_drafts WHERE order_ref = ? AND status = 'confirmed'`,
+      preDraft.order_ref,
+    );
+    if (alreadyConfirmedOrder) {
+      throw new Error(`Đơn "${preDraft.order_ref}" đã được đối chiếu xác nhận trước đó (${alreadyConfirmedOrder.id})`);
+    }
+
     const confirm = await this.options.confirmOwnerAction({
       kind: 'confirm_reconciliation',
       title: `Xác nhận khớp sao kê đơn ${preDraft.order_ref}?`,
@@ -765,6 +996,7 @@ export class ManagementLedger {
         `Tài khoản: ${tx.bank_account} | Mã GD: ${tx.tx_ref} (${tx.tx_date})`,
         `Đơn đối chiếu: ${preDraft.order_ref}`,
         `Thực nhận: ${preDraft.actual_amount_vnd.toLocaleString('vi-VN')} VND (Kỳ vọng: ${preDraft.expected_amount_vnd.toLocaleString('vi-VN')} VND)`,
+        `Mã SKU: ${cleanSku ?? '(không gán SKU)'} | Giá vốn ghi kèm (COGS): ${cogsVnd.toLocaleString('vi-VN')} VND`,
         `Phương pháp: ${preDraft.match_method} (độ tin cậy ${(preDraft.confidence * 100).toFixed(0)}%)`,
         `Nội dung đã lọc PII: ${tx.sanitized_memo}`,
       ],
@@ -773,9 +1005,7 @@ export class ManagementLedger {
       throw new Error('Chủ doanh nghiệp từ chối xác nhận đối chiếu sao kê');
     }
 
-    const cogsVnd = opts.cogsVnd !== undefined ? assertNonNegativeSafeInt(opts.cogsVnd, 'cogsVnd') : 0;
-
-    const { draft, entry } = this.db.transaction(() => {
+    const { draft, entry, eventEnvelope } = this.db.transaction(() => {
       const fresh = this.db.get<RawDraftRow>('SELECT * FROM mgmt_reconciliation_drafts WHERE id = ?', draftId);
       if (!fresh || fresh.status !== 'draft') {
         throw new Error('Bản nháp đối chiếu không còn ở trạng thái draft');
@@ -784,6 +1014,13 @@ export class ManagementLedger {
       if (!freshTx || freshTx.reconciliation_status === 'reconciled') {
         throw new Error('Giao dịch ngân hàng đã được đối chiếu trước đó');
       }
+      const dupOrder = this.db.get<{ id: string }>(
+        `SELECT id FROM mgmt_reconciliation_drafts WHERE order_ref = ? AND status = 'confirmed'`,
+        fresh.order_ref,
+      );
+      if (dupOrder) {
+        throw new Error(`Đơn "${fresh.order_ref}" đã được đối chiếu xác nhận trước đó (${dupOrder.id})`);
+      }
 
       const lines: PostJournalEntryInput['lines'] = [
         {
@@ -791,7 +1028,7 @@ export class ManagementLedger {
           debitVnd: fresh.actual_amount_vnd,
           creditVnd: 0,
           department: 'finance',
-          productSku: opts.productSku ?? null,
+          productSku: cleanSku,
           memo: `Thu chuyển khoản ${tx.tx_ref}`,
         },
         {
@@ -799,7 +1036,7 @@ export class ManagementLedger {
           debitVnd: 0,
           creditVnd: fresh.actual_amount_vnd,
           department: 'sales',
-          productSku: opts.productSku ?? null,
+          productSku: cleanSku,
           memo: `Doanh thu đơn ${fresh.order_ref}`,
         },
       ];
@@ -810,28 +1047,32 @@ export class ManagementLedger {
             debitVnd: cogsVnd,
             creditVnd: 0,
             department: 'sales',
-            productSku: opts.productSku ?? null,
+            productSku: cleanSku,
             memo: `Giá vốn đơn ${fresh.order_ref}`,
           },
           {
-            accountCode: 'owner_equity',
+            accountCode: 'inventory',
             debitVnd: 0,
             creditVnd: cogsVnd,
             department: 'finance',
-            productSku: opts.productSku ?? null,
-            memo: `Đối ứng giá vốn nội bộ ${fresh.order_ref}`,
+            productSku: cleanSku,
+            memo: `Xuất kho giá vốn đơn ${fresh.order_ref}`,
           },
         );
       }
 
-      const posted = this.postJournalEntry({
-        entryDate: tx.tx_date,
-        description: `Đối chiếu thu tiền đơn ${fresh.order_ref} (${tx.tx_ref})`,
-        sourceType: 'bank_reconciliation',
-        sourceRef: fresh.order_ref,
-        approvedBy: confirm.reviewerId,
-        lines,
-      });
+      const preparedEntry = this.validateAndPrepareEntry(
+        {
+          entryDate: tx.tx_date,
+          description: `Đối chiếu thu tiền đơn ${fresh.order_ref} (${tx.tx_ref})`,
+          sourceType: 'bank_reconciliation',
+          sourceRef: fresh.order_ref,
+          approvedBy: confirm.reviewerId,
+          lines,
+        },
+        { allowReversal: false },
+      );
+      const posted = this.insertPreparedEntryInCurrentTx(preparedEntry);
 
       const upd = this.db.run(
         `UPDATE mgmt_reconciliation_drafts
@@ -852,23 +1093,31 @@ export class ManagementLedger {
         throw new Error('Xung đột cập nhật trạng thái giao dịch ngân hàng');
       }
 
+      // Atomic Zero-PII Event Bus persistence inside the EXACT same SQLite transaction!
+      let preparedEvent: DepartmentEventEnvelope<'finance.payment_matched'> | null = null;
+      if (this.options.eventBus) {
+        preparedEvent = this.options.eventBus.prepareEnvelope('finance.payment_matched', {
+          bankTxId: tx.id,
+          orderRef: fresh.order_ref,
+          matchedAmountVnd: fresh.actual_amount_vnd,
+          entryId: posted.id,
+          department: 'finance',
+        });
+        this.options.eventBus.insertEnvelopeInCurrentTx(preparedEvent);
+      }
+
       return {
         draft: this.mapDraft(
           this.db.get<RawDraftRow>('SELECT * FROM mgmt_reconciliation_drafts WHERE id = ?', draftId)!,
         ),
         entry: posted,
+        eventEnvelope: preparedEvent,
       };
     });
 
-    // Emit Zero-PII cross-department event after commit!
-    if (this.options.eventBus && entry) {
-      this.options.eventBus.publish('finance.payment_matched', {
-        bankTxId: tx.id,
-        orderRef: draft.orderRef,
-        matchedAmountVnd: draft.actualAmountVnd,
-        entryId: entry.id,
-        department: 'finance',
-      });
+    // Notify in-process subscribers AFTER commit (wrapped in per-listener try/catch; never throws!)
+    if (this.options.eventBus && eventEnvelope) {
+      this.options.eventBus.notifyListeners(eventEnvelope);
     }
 
     return { draft, entry };
@@ -877,8 +1126,10 @@ export class ManagementLedger {
   /**
    * True Unit Economics / P&L joining:
    *  - Posted Management Ledger Revenue, COGS, Ads Spend, Operating Expense (exact integer VND)
-   *  - Live Phase 2 `budget_ledger` AI Ops Spend (`micro-USD` converted via exact BigInt FX provenance!)
-   *  - Optional read-only Pancake POS delivered snapshot (`deliveredRevenueVnd`, `totalCogsVnd`, zero PII!)
+   *  - Live Phase 2 `budget_ledger` AI Ops Spend (`micro-USD` converted via exact BigInt FX provenance!),
+   *    automatically suppressed if an explicit `ai_budget_rollup` journal entry already exists for the period
+   *    (eliminates double-counting!).
+   *  - Optional read-only Pancake POS delivered snapshot (`deliveredRevenueVnd`, `totalCogsVnd`, bounds-checked).
    */
   computeTrueUnitEconomics(params: {
     fromDate: string;
@@ -924,6 +1175,24 @@ export class ManagementLedger {
     const ledgerAiOpsVnd = netDebit('expense_ai_ops');
     const operatingExpenseVnd = netDebit('expense_operating');
 
+    // Detect if an `ai_budget_rollup` journal entry (net of reversals) already rolled up budget_ledger for this period!
+    const rollupRow = this.db.get<{ net_rollup: number }>(
+      `SELECT COALESCE(SUM(l.debit_vnd - l.credit_vnd), 0) AS net_rollup
+       FROM mgmt_journal_lines l
+       INNER JOIN mgmt_journal_entries e ON e.id = l.entry_id
+       WHERE e.entry_date >= ? AND e.entry_date <= ?
+         AND l.account_code = 'expense_ai_ops'
+         AND (
+           e.source_type = 'ai_budget_rollup'
+           OR (e.source_type = 'reversal' AND e.reverses_entry_id IN (
+             SELECT id FROM mgmt_journal_entries WHERE source_type = 'ai_budget_rollup'
+           ))
+         )`,
+      params.fromDate,
+      params.toDate,
+    );
+    const hasNetAiBudgetRollup = Number(rollupRow?.net_rollup ?? 0) > 0;
+
     // Join live AI Ops spend directly from Phase 2's `budget_ledger` on the SAME WorkDb!
     const fromIsoTs = `${params.fromDate}T00:00:00.000Z`;
     const toIsoTs = `${params.toDate}T23:59:59.999Z`;
@@ -936,27 +1205,41 @@ export class ManagementLedger {
       toIsoTs,
     );
     let aiOpsSpendMicroUsd = 0;
-    const byDepartmentAiMicroUsd: Record<string, number> = {};
+    const byDepartmentAiMicroUsd: Record<string, number> = Object.create(null);
     for (const row of aiDeptRows) {
       const micro = Math.max(0, Number(row.net_micro ?? 0));
-      if (micro > 0) {
+      const dept = typeof row.department === 'string' ? row.department : '';
+      if (
+        micro > 0 &&
+        Number.isSafeInteger(micro) &&
+        dept &&
+        dept !== '__proto__' &&
+        dept !== 'constructor' &&
+        dept !== 'prototype'
+      ) {
         aiOpsSpendMicroUsd = addSafeInt(aiOpsSpendMicroUsd, micro, 'aiOpsSpendMicroUsd');
-        byDepartmentAiMicroUsd[row.department] = micro;
+        byDepartmentAiMicroUsd[dept] = micro;
       }
     }
     const aiOpsConvertedVnd = convertMicroUsdToVnd(aiOpsSpendMicroUsd, params.fx.fxRateVndPerUsd);
-    const aiOpsSpendVnd = addSafeInt(ledgerAiOpsVnd, aiOpsConvertedVnd, 'aiOpsSpendVnd');
+    // Avoid double-counting: if `ai_budget_rollup` already posted budget_ledger spend into `expense_ai_ops`,
+    // use `ledgerAiOpsVnd` directly instead of adding `aiOpsConvertedVnd` on top!
+    const aiOpsSpendVnd = hasNetAiBudgetRollup
+      ? ledgerAiOpsVnd
+      : addSafeInt(ledgerAiOpsVnd, aiOpsConvertedVnd, 'aiOpsSpendVnd');
 
-    // Optional Pancake POS delivered revenue/COGS fallback when ledger has not yet recorded POS orders.
+    // Optional Pancake POS delivered revenue/COGS fallback with strict safe-integer ceiling checks.
     const rawPosRev = params.pancakePosSnapshot?.deliveredRevenueVnd;
     const rawPosCogs = params.pancakePosSnapshot?.totalCogsVnd;
+    const roundedPosRev = typeof rawPosRev === 'number' && Number.isFinite(rawPosRev) ? Math.round(rawPosRev) : 0;
+    const roundedPosCogs = typeof rawPosCogs === 'number' && Number.isFinite(rawPosCogs) ? Math.round(rawPosCogs) : 0;
     const posRev =
-      typeof rawPosRev === 'number' && Number.isFinite(rawPosRev)
-        ? Math.max(0, Math.round(rawPosRev))
+      Number.isSafeInteger(roundedPosRev) && roundedPosRev > 0 && roundedPosRev <= MAX_SAFE_POS_VND
+        ? roundedPosRev
         : 0;
     const posCogs =
-      typeof rawPosCogs === 'number' && Number.isFinite(rawPosCogs)
-        ? Math.max(0, Math.round(rawPosCogs))
+      Number.isSafeInteger(roundedPosCogs) && roundedPosCogs > 0 && roundedPosCogs <= MAX_SAFE_POS_VND
+        ? roundedPosCogs
         : 0;
     const posSnapshotApplied = Boolean(params.pancakePosSnapshot && ledgerRevenueVnd === 0 && posRev > 0);
     const deliveredRevenueVnd = posSnapshotApplied ? posRev : ledgerRevenueVnd;
@@ -1043,8 +1326,26 @@ export class ManagementLedger {
       accountsReceivableVnd,
       posSnapshotApplied,
       byProduct,
-      byDepartmentAiMicroUsd,
+      byDepartmentAiMicroUsd: { ...byDepartmentAiMicroUsd },
     };
+  }
+
+  /** Fast head-cached integrity status for frequent dashboard snapshots (full scan runs on head change or explicit verify). */
+  getCachedIntegrityOk(): boolean {
+    const head = this.db.get<{ seq: number; entry_digest: string }>(
+      'SELECT seq, entry_digest FROM mgmt_journal_entries ORDER BY seq DESC LIMIT 1',
+    );
+    const lastSeq = head ? Number(head.seq) : 0;
+    const lastDigest = head?.entry_digest ?? GENESIS_DIGEST;
+    if (
+      this.cachedIntegrity &&
+      this.cachedIntegrity.lastSeq === lastSeq &&
+      this.cachedIntegrity.lastDigest === lastDigest
+    ) {
+      return this.cachedIntegrity.ok;
+    }
+    const report = this.verifyLedgerIntegrity();
+    return report.ok;
   }
 
   /** Re-verify EVERY journal entry's debit===credit invariant AND RFC 8785 SHA-256 hash chain! */
@@ -1053,10 +1354,12 @@ export class ManagementLedger {
     const unbalancedEntryIds: string[] = [];
     const brokenChainEntryIds: string[] = [];
     let expectedPrev = GENESIS_DIGEST;
+    let lastSeq = 0;
 
     for (const row of entries) {
+      lastSeq = Number(row.seq);
       const lines = this.db.all<RawLineRow>(
-        'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY rowid ASC',
+        'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY line_no ASC, id ASC',
         row.id,
       );
       let dSum = 0;
@@ -1090,6 +1393,7 @@ export class ManagementLedger {
         totalCreditVnd: Number(row.total_credit_vnd),
         prevDigest: row.prev_digest,
         lines: lines.map((l) => ({
+          lineNo: Number(l.line_no),
           accountCode: l.account_code,
           debitVnd: Number(l.debit_vnd),
           creditVnd: Number(l.credit_vnd),
@@ -1105,8 +1409,11 @@ export class ManagementLedger {
       expectedPrev = row.entry_digest;
     }
 
+    const ok = unbalancedEntryIds.length === 0 && brokenChainEntryIds.length === 0;
+    this.cachedIntegrity = { lastSeq, lastDigest: expectedPrev, ok };
+
     return {
-      ok: unbalancedEntryIds.length === 0 && brokenChainEntryIds.length === 0,
+      ok,
       entryCount: entries.length,
       unbalancedEntryIds,
       brokenChainEntryIds,
@@ -1117,7 +1424,7 @@ export class ManagementLedger {
     const row = this.db.get<RawEntryRow>('SELECT * FROM mgmt_journal_entries WHERE id = ?', entryId);
     if (!row) return null;
     const lines = this.db.all<RawLineRow>(
-      'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY rowid ASC',
+      'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY line_no ASC, id ASC',
       row.id,
     );
     return this.mapEntry(row, lines);
@@ -1131,7 +1438,7 @@ export class ManagementLedger {
     );
     return rows.map((row) => {
       const lines = this.db.all<RawLineRow>(
-        'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY rowid ASC',
+        'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY line_no ASC, id ASC',
         row.id,
       );
       return this.mapEntry(row, lines);
@@ -1192,6 +1499,7 @@ export class ManagementLedger {
       lines: lines.map((l) => ({
         id: l.id,
         entryId: l.entry_id,
+        lineNo: Number(l.line_no),
         accountCode: l.account_code,
         debitVnd: Number(l.debit_vnd),
         creditVnd: Number(l.credit_vnd),

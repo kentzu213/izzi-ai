@@ -3,20 +3,24 @@
  *
  * Security & privacy invariants (fail-closed):
  *  - Every published event MUST belong to the strict `DEPARTMENT_EVENT_TOPICS` enum.
+ *  - Single-read property snapshot eliminates getter TOCTOU between validation & persistence.
  *  - Strict per-topic payload key ALLOWLIST (unknown keys are rejected fail-closed!).
  *  - Recursive PII key denylist (`phone`, `customerName`, `staffNote`, `note`, `email`,
- *    `address`, `cccd`, `fullName`, `messages`, `transcript`, secrets) + prototype-pollution key rejection
- *    + depth > 6 fail-closed!
- *  - String value scanner rejects inline Vietnamese phone numbers, email addresses,
- *    12-digit CCCD IDs, and API secrets (`containsSensitiveMaterial`).
- *  - Persists every clean event in append-only `department_events` table with RFC 8785
- *    `payload_digest` and dispatches to registered in-process department subscribers.
+ *    `address`, `cccd`, `fullName`, `messages`, `transcript`, secrets) + prototype-pollution
+ *    key rejection + depth > 6 fail-closed!
+ *  - String value scanner rejects inline Vietnamese mobile/landline phones (incl. `(+84)` & `/`),
+ *    email addresses, 9-19 digit CMND/CCCD/bank accounts (`containsInlinePii`), and API secrets
+ *    (`containsSensitiveMaterial`).
+ *  - Persists every clean event in append-only `department_events` table (with SQLite
+ *    `BEFORE UPDATE`/`BEFORE DELETE` triggers) and supports atomic insertion inside an active
+ *    caller SQLite transaction (`prepareEnvelope` + `insertEnvelopeInCurrentTx` + `notifyListeners`).
  *
  * @module main/work/department-event-bus
  */
 import { randomUUID } from 'node:crypto';
 import {
   DEPARTMENT_EVENT_TOPICS,
+  containsInlinePii,
   isValidIsoDate,
   type DepartmentEventEnvelope,
   type DepartmentEventPayloadMap,
@@ -83,10 +87,10 @@ const FORBIDDEN_PII_KEYS_NORM = new Set([
   'prototype',
 ]);
 
-const INLINE_VN_PHONE_RE = /(?<![\d.])(?:\+?84[\s.-]?|0)[35789](?:[\s.-]?\d){8}(?!\d)/;
-const INLINE_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const INLINE_VN_CCCD_RE = /(?<!\d)\d{12}(?!\d)/;
 const SAFE_SHORT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
+const INTERNAL_SYSTEM_UUID_RE =
+  /^(?:btx|je|run|evt|wf)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SYSTEM_UUID_KEYS = new Set(['bankTxId', 'entryId', 'runId']);
 const MAX_PAYLOAD_DEPTH = 6;
 
 export class ZeroPiiEventValidationError extends Error {
@@ -96,16 +100,52 @@ export class ZeroPiiEventValidationError extends Error {
   }
 }
 
-function scanZeroPiiDeep(val: unknown, depth: number): string | null {
+/** Single-read recursive clone rejecting accessors/getters, arrays, non-plain prototypes, and depth > MAX_PAYLOAD_DEPTH. */
+function snapshotValueOnce(val: unknown, depth: number): unknown {
+  if (depth > MAX_PAYLOAD_DEPTH) {
+    throw new ZeroPiiEventValidationError('Event payload vượt giới hạn độ sâu lồng nhau');
+  }
+  if (val === null || val === undefined || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    throw new ZeroPiiEventValidationError('Sự kiện liên phòng ban chỉ chấp nhận trường phẳng chuẩn hóa (không chứa mảng tự do)');
+  }
+  if (typeof val !== 'object') {
+    throw new ZeroPiiEventValidationError('Kiểu dữ liệu không hợp lệ trong sự kiện');
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ZeroPiiEventValidationError('Payload sự kiện phải là plain JSON object');
+  }
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of Object.getOwnPropertyNames(val)) {
+    const norm = key.toLowerCase().replace(/[_-]/g, '');
+    if (FORBIDDEN_PII_KEYS_NORM.has(norm) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new ZeroPiiEventValidationError(`Trường PII/nhạy cảm bị chặn tại Event Bus: "${key}"`);
+    }
+    const desc = Object.getOwnPropertyDescriptor(val, key);
+    if (!desc || !('value' in desc)) {
+      throw new ZeroPiiEventValidationError(`Không chấp nhận accessor/getter property "${key}" trong Event Bus`);
+    }
+    out[key] = snapshotValueOnce(desc.value, depth + 1);
+  }
+  return out;
+}
+
+function scanZeroPiiDeep(val: unknown, depth: number, fieldName?: string): string | null {
   if (depth > MAX_PAYLOAD_DEPTH) {
     return 'Event payload vượt giới hạn độ sâu lồng nhau';
   }
   if (val === null || val === undefined) return null;
   if (typeof val === 'string') {
     if (val.length > 240) return 'Chuỗi trong sự kiện liên phòng ban vượt quá 240 ký tự';
-    if (INLINE_VN_PHONE_RE.test(val)) return 'Phát hiện số điện thoại (PII) trong nội dung sự kiện';
-    if (INLINE_EMAIL_RE.test(val)) return 'Phát hiện địa chỉ email (PII) trong nội dung sự kiện';
-    if (INLINE_VN_CCCD_RE.test(val)) return 'Phát hiện mã định danh 12 số (PII) trong nội dung sự kiện';
+    // System-generated CSPRNG UUIDv4 identifiers (`btx-<uuid>`, `je-<uuid>`, `run-<uuid>`)
+    // are opaque internal keys and can randomly contain decimal runs inside their hex groups.
+    if (fieldName && SYSTEM_UUID_KEYS.has(fieldName) && INTERNAL_SYSTEM_UUID_RE.test(val)) {
+      return null;
+    }
+    if (containsInlinePii(val)) return 'Phát hiện PII (SĐT/email/mã định danh hoặc số tài khoản) trong nội dung sự kiện';
     if (containsSensitiveMaterial(val)) return 'Phát hiện bí mật hoặc PII bị cấm trong nội dung sự kiện';
     return null;
   }
@@ -113,16 +153,9 @@ function scanZeroPiiDeep(val: unknown, depth: number): string | null {
     return Number.isFinite(val) ? null : 'Giá trị số không hữu hạn trong sự kiện';
   }
   if (typeof val === 'boolean') return null;
-  if (Array.isArray(val)) {
-    return 'Sự kiện liên phòng ban chỉ chấp nhận trường phẳng chuẩn hóa (không chứa mảng tự do)';
-  }
   if (typeof val === 'object') {
     for (const key of Object.getOwnPropertyNames(val)) {
-      const norm = key.toLowerCase().replace(/[_-]/g, '');
-      if (FORBIDDEN_PII_KEYS_NORM.has(norm) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
-        return `Trường PII/nhạy cảm bị chặn tại Event Bus: "${key}"`;
-      }
-      const err = scanZeroPiiDeep((val as Record<string, unknown>)[key], depth + 1);
+      const err = scanZeroPiiDeep((val as Record<string, unknown>)[key], depth + 1, key);
       if (err) return err;
     }
     return null;
@@ -134,7 +167,7 @@ function isNonNegativeSafeInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 
-/** Validate topic + strict key allowlist + Zero-PII boundary + typed field checks (fail-closed). */
+/** Validate topic + single-read snapshot + strict key allowlist + Zero-PII boundary + typed field checks (fail-closed). */
 export function validateZeroPiiDepartmentEvent<T extends DepartmentEventTopic>(
   topic: T,
   payload: unknown,
@@ -145,27 +178,25 @@ export function validateZeroPiiDepartmentEvent<T extends DepartmentEventTopic>(
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new ZeroPiiEventValidationError('Payload sự kiện phải là đối tượng phẳng');
   }
-  const proto = Object.getPrototypeOf(payload);
-  if (proto !== Object.prototype && proto !== null) {
-    throw new ZeroPiiEventValidationError('Payload sự kiện phải là plain JSON object');
-  }
 
-  // 1. Recursive Zero-PII & secret scan FIRST
-  const piiErr = scanZeroPiiDeep(payload, 0);
+  // 1. Single-read immutable snapshot (rejects getters/accessors, arrays, prototype keys, PII keys, depth > 6)
+  const rec = snapshotValueOnce(payload, 0) as Record<string, unknown>;
+
+  // 2. Deep Zero-PII & secret value scan on the frozen snapshot
+  const piiErr = scanZeroPiiDeep(rec, 0);
   if (piiErr) {
     throw new ZeroPiiEventValidationError(piiErr);
   }
 
-  // 2. Strict per-topic key allowlist (rejects ANY unlisted key!)
-  const rec = payload as Record<string, unknown>;
+  // 3. Strict per-topic key allowlist (rejects ANY unlisted key!)
   const allowed = ALLOWED_KEYS_BY_TOPIC[topic];
-  for (const key of Object.keys(rec)) {
+  for (const key of Object.getOwnPropertyNames(rec)) {
     if (!allowed.has(key)) {
       throw new ZeroPiiEventValidationError(`Trường "${key}" không thuộc schema allowlist của topic "${topic}"`);
     }
   }
 
-  // 3. Per-topic strict field validation
+  // 4. Per-topic strict field validation
   switch (topic) {
     case 'crm.deal_won': {
       if (typeof rec.dealId !== 'string' || !SAFE_SHORT_ID_RE.test(rec.dealId)) {
@@ -292,7 +323,7 @@ export function validateZeroPiiDepartmentEvent<T extends DepartmentEventTopic>(
 
   const sanitized: Record<string, unknown> = {};
   for (const key of allowed) {
-    if (Object.prototype.hasOwnProperty.call(rec, key) && rec[key] !== undefined) {
+    if (rec[key] !== undefined) {
       sanitized[key] = rec[key];
     }
   }
@@ -370,8 +401,8 @@ export class DepartmentEventBus {
     };
   }
 
-  /** Validate Zero-PII contract, persist in append-only WorkDb log, and notify subscribers. */
-  publish<T extends DepartmentEventTopic>(
+  /** Validate Zero-PII payload and build a signed envelope without touching SQLite yet. */
+  prepareEnvelope<T extends DepartmentEventTopic>(
     topic: T,
     payload: DepartmentEventPayloadMap[T],
   ): DepartmentEventEnvelope<T> {
@@ -380,21 +411,7 @@ export class DepartmentEventBus {
     const createdAt = new Date(this.nowMs()).toISOString();
     const payloadDigest = sha256CanonicalJson(cleanPayload);
     const department = String((cleanPayload as { department: string }).department);
-
-    this.db.transaction(() => {
-      this.db.run(
-        `INSERT INTO department_events (id, topic, department, payload_json, payload_digest, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        id,
-        topic,
-        department,
-        JSON.stringify(cleanPayload),
-        payloadDigest,
-        createdAt,
-      );
-    });
-
-    const envelope: DepartmentEventEnvelope<T> = {
+    return {
       id,
       topic,
       department,
@@ -402,14 +419,31 @@ export class DepartmentEventBus {
       payloadDigest,
       createdAt,
     };
+  }
 
-    const topicListeners = this.listeners.get(topic);
+  /** Insert a validated envelope inside the caller's active `WorkDb.transaction()` (atomic outbox!). */
+  insertEnvelopeInCurrentTx<T extends DepartmentEventTopic>(envelope: DepartmentEventEnvelope<T>): void {
+    this.db.run(
+      `INSERT INTO department_events (id, topic, department, payload_json, payload_digest, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      envelope.id,
+      envelope.topic,
+      envelope.department,
+      JSON.stringify(envelope.payload),
+      envelope.payloadDigest,
+      envelope.createdAt,
+    );
+  }
+
+  /** Dispatch to registered in-process subscribers after transaction commit (never throws). */
+  notifyListeners<T extends DepartmentEventTopic>(envelope: DepartmentEventEnvelope<T>): void {
+    const topicListeners = this.listeners.get(envelope.topic);
     if (topicListeners) {
       for (const fn of topicListeners) {
         try {
           fn(envelope);
         } catch {
-          // Subscriber errors never roll back persisted cross-department audit event
+          // Subscriber errors never propagate back to committed producer
         }
       }
     }
@@ -423,6 +457,18 @@ export class DepartmentEventBus {
         }
       }
     }
+  }
+
+  /** Validate Zero-PII contract, persist in append-only WorkDb log, and notify subscribers. */
+  publish<T extends DepartmentEventTopic>(
+    topic: T,
+    payload: DepartmentEventPayloadMap[T],
+  ): DepartmentEventEnvelope<T> {
+    const envelope = this.prepareEnvelope(topic, payload);
+    this.db.transaction(() => {
+      this.insertEnvelopeInCurrentTx(envelope);
+    });
+    this.notifyListeners(envelope);
     return envelope;
   }
 

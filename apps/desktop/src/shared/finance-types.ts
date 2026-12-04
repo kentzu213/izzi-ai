@@ -7,6 +7,10 @@
  *  - ZERO automated tax advice or statutory tax filing.
  *  - All VND amounts are strict safe integers (`INTEGER`); all USD AI/Ads amounts are strict
  *    integer `micro-USD` converted via exact `BigInt` half-up rounding with recorded FX provenance.
+ *  - Bank statement memos undergo best-effort automated PII redaction (phones, landlines, emails,
+ *    9-19 digit ID/account numbers, common Vietnamese sender-name clauses) and stay strictly in
+ *    local desktop SQLite (never synced externally). Cross-department Event Bus payloads enforce
+ *    strict schema-allowlisted Zero-PII validation.
  *
  * @module shared/finance-types
  */
@@ -17,6 +21,7 @@ export const MANAGEMENT_LEDGER_COMPLIANCE_NOTICE =
 export const LEDGER_ACCOUNT_CODES = [
   'cash_bank',
   'accounts_receivable',
+  'inventory',
   'revenue_sales',
   'cogs',
   'expense_ads',
@@ -30,6 +35,7 @@ export type LedgerAccountCode = (typeof LEDGER_ACCOUNT_CODES)[number];
 export const LEDGER_ACCOUNT_LABELS: Readonly<Record<LedgerAccountCode, string>> = Object.freeze({
   cash_bank: 'Tiền mặt & Ngân hàng (VND)',
   accounts_receivable: 'Công nợ phải thu / COD (VND)',
+  inventory: 'Tồn kho hàng hóa (VND)',
   revenue_sales: 'Doanh thu thực thu (VND)',
   cogs: 'Giá vốn hàng bán — COGS (VND)',
   expense_ads: 'Chi phí Quảng cáo (VND)',
@@ -60,6 +66,7 @@ export interface JournalLineInput {
 export interface JournalLineRecord {
   id: string;
   entryId: string;
+  lineNo: number;
   accountCode: LedgerAccountCode;
   debitVnd: number;
   creditVnd: number;
@@ -107,9 +114,9 @@ export interface ParsedBankTransactionRow {
   txRef: string;
   direction: 'in' | 'out';
   amountVnd: number;
-  /** Strictly PII-redacted description memo. */
+  /** Best-effort automated PII-redacted description memo (stored locally in desktop SQLite only). */
   sanitizedMemo: string;
-  /** Extracted VietQR / order code token if present (e.g. `DH-1024`, `ORD-42`, `DEAL-42`). */
+  /** Extracted VietQR / order code token from the sanitized memo if present and PII-free. */
   extractedOrderCode: string | null;
 }
 
@@ -128,7 +135,7 @@ export interface ReconciliationDraftRecord {
   actualAmountVnd: number;
   matchMethod: 'deterministic_order_code' | 'deterministic_exact_amount' | 'ai_suggested_draft';
   confidence: number;
-  status: 'draft' | 'confirmed' | 'rejected';
+  status: 'draft' | 'confirmed' | 'rejected' | 'reversed';
   journalEntryId: string | null;
   createdAt: string;
   decidedAt: string | null;
@@ -250,13 +257,27 @@ export interface FounderCommandCenterSnapshot {
   complianceNotice: string;
 }
 
-// ── Pure Exact Integer Arithmetic & Deterministic CSV / VietQR Parsers ──
+// ── Pure Exact Integer Arithmetic, PII Scrubbing & Deterministic CSV / VietQR Parsers ──
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VIETQR_ORDER_CODE_RE = /\b((?:DH|ORD|DEAL|IZZI|INV)[-_]?[A-Z0-9]{2,16})\b/i;
-const VN_PHONE_RE = /(?<![\d.])(?:\+?84[\s.-]?|0)[35789](?:[\s.-]?\d){8}(?!\d)/g;
+
+// Covers mobile (03/05/07/08/09, +84, (+84) with spaces/dots/dashes/slashes),
+// landlines (02x, 10-11 digits), emails, and 9-19 digit CMND/CCCD/bank account numbers.
+const VN_MOBILE_PHONE_RE = /(?<![\d.])(?:\(\+?84\)|\+?84|0)[\s./-]?[35789](?:[\s./-]?\d){8}(?![A-Za-z0-9])/g;
+const VN_LANDLINE_PHONE_RE = /(?<![\d.])(?:\(\+?84\)|\+?84|0)[\s./-]?2\d(?:[\s./-]?\d){8,9}(?![A-Za-z0-9])/g;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const VN_CCCD_RE = /(?<!\d)\d{12}(?!\d)/g;
+const LONG_NUMERIC_ID_OR_ACCT_RE = /(?<![A-Za-z0-9])\d{9,19}(?![A-Za-z0-9])/g;
+const VN_SENDER_CLAUSE_RE =
+  /\b(?:CT\s+TU|CHUYEN\s+TIEN\s+TU|NGUOI\s+CHUYEN|TU\s+TK)\s+(?:(?!\b(?:thanh\s+toan|don\s+hang|vietqr|dh[-_]?[a-z0-9]|ord[-_]?[a-z0-9]|deal[-_]?[a-z0-9]|inv[-_]?[a-z0-9]|izzi[-_]?[a-z0-9]))[^,;|\r\n]){2,48}/gi;
+const VN_UPPER_FULLNAME_RE =
+  /\b(?:NGUYEN|TRAN|LE|PHAM|HOANG|HUYNH|PHAN|VU|VO|DANG|BUI|DO|HO|NGO|DUONG|LY)\s+[A-Z]{2,}(?:\s+[A-Z]{2,}){1,3}\b/g;
+
+// Non-global equivalents for boolean detection (no sticky lastIndex side effects!)
+const HAS_VN_MOBILE_RE = /(?<![\d.])(?:\(\+?84\)|\+?84|0)[\s./-]?[35789](?:[\s./-]?\d){8}(?![A-Za-z0-9])/;
+const HAS_VN_LANDLINE_RE = /(?<![\d.])(?:\(\+?84\)|\+?84|0)[\s./-]?2\d(?:[\s./-]?\d){8,9}(?![A-Za-z0-9])/;
+const HAS_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const HAS_LONG_NUMERIC_ID_RE = /(?<![A-Za-z0-9])\d{9,19}(?![A-Za-z0-9])/;
 
 export const MAX_BANK_CSV_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_BANK_CSV_ROWS = 5_000;
@@ -311,18 +332,37 @@ export function convertMicroUsdToVnd(microUsd: number, fxRateVndPerUsd: number):
   return Number(vndBig);
 }
 
-/** Redact customer PII (phones, emails, 12-digit CCCD) and control chars from bank statement memos. */
+/** Detect inline Vietnamese phone/landline, email, or 9-19 digit CMND/CCCD/account PII tokens. */
+export function containsInlinePii(value: string): boolean {
+  return (
+    HAS_VN_MOBILE_RE.test(value) ||
+    HAS_VN_LANDLINE_RE.test(value) ||
+    HAS_EMAIL_RE.test(value) ||
+    HAS_LONG_NUMERIC_ID_RE.test(value)
+  );
+}
+
+/**
+ * Best-effort automated PII redaction for Vietnamese bank statement memos & CSV labels:
+ * redacts emails, mobile/landline phones (incl. `(+84)` and `/`-separated), 9-19 digit
+ * CMND/CCCD/bank account numbers, and common Vietnamese sender-name clauses, plus strips
+ * control chars and CSV formula-injection prefixes even after leading whitespace/tabs.
+ */
 export function sanitizeBankMemoNoPii(raw: string): string {
   return raw
     .replace(/[\r\n\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(EMAIL_RE, '[REDACTED_EMAIL]')
-    .replace(VN_PHONE_RE, '[REDACTED_PHONE]')
-    .replace(VN_CCCD_RE, '[REDACTED_ID]')
+    .replace(VN_MOBILE_PHONE_RE, '[REDACTED_PHONE]')
+    .replace(VN_LANDLINE_PHONE_RE, '[REDACTED_PHONE]')
+    .replace(LONG_NUMERIC_ID_OR_ACCT_RE, '[REDACTED_ID]')
+    .replace(VN_SENDER_CLAUSE_RE, '[REDACTED_SENDER]')
+    .replace(VN_UPPER_FULLNAME_RE, '[REDACTED_NAME]')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^[\s=+\-@]+/, '') // Strip CSV formula-injection prefix even after leading tabs/spaces
     .trim()
-    .slice(0, 240);
+    .slice(0, 240)
+    .trim();
 }
 
 /** Parse strict integer VND string (supports plain digits or exact grouped thousand separators like `15.000.000` / `15,000,000`). */
@@ -352,7 +392,7 @@ export function parseStrictVndInteger(raw: string): number | null {
 function normalizeDateToken(raw: string): string | null {
   const s = raw.trim().split(/[ T]/)[0];
   if (isValidIsoDate(s)) return s;
-  // Support DD/MM/YYYY or DD-MM-YYYY (common Vietnamese bank statements)
+  // Support DD/MM/YYYY or DD-MM-YYYY (Vietnamese bank statements)
   const vnMatch = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(s);
   if (vnMatch) {
     const dd = vnMatch[1].padStart(2, '0');
@@ -364,12 +404,25 @@ function normalizeDateToken(raw: string): string | null {
   return null;
 }
 
-function detectCsvDelimiter(headerLine: string): ',' | ';' {
+/** Deterministic 64-bit FNV-1a hex digest for row-index-independent fallback transaction keys. */
+function fnv1a64Hex(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  const bytes = new TextEncoder().encode(input);
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function detectCsvDelimiter(firstLine: string): ',' | ';' {
   let commas = 0;
   let semis = 0;
   let inQuotes = false;
-  for (let i = 0; i < headerLine.length; i += 1) {
-    const ch = headerLine[i];
+  for (let i = 0; i < firstLine.length; i += 1) {
+    const ch = firstLine[i];
     if (ch === '"') {
       inQuotes = !inQuotes;
     } else if (!inQuotes) {
@@ -380,38 +433,57 @@ function detectCsvDelimiter(headerLine: string): ',' | ';' {
   return semis > commas ? ';' : ',';
 }
 
-function splitCsvLine(line: string, delimiter: ',' | ';'): string[] {
-  const fields: string[] = [];
-  let cur = '';
+/** Full RFC 4180 CSV parser supporting quoted multiline fields cleanly. */
+function parseCsvRecords(content: string, delimiter: ',' | ';'): string[][] {
+  const records: string[][] = [];
+  let row: string[] = [];
+  let field = '';
   let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
+
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
     if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
-        cur += '"';
+      if (ch === '"' && content[i + 1] === '"') {
+        field += '"';
         i += 1;
       } else if (ch === '"') {
         inQuotes = false;
       } else {
-        cur += ch;
+        field += ch;
       }
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === delimiter) {
-      fields.push(cur.trim());
-      cur = '';
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && content[i + 1] === '\n') {
+        i += 1;
+      }
+      row.push(field.trim());
+      field = '';
+      if (row.some((c) => c.length > 0)) {
+        records.push(row);
+      }
+      row = [];
     } else {
-      cur += ch;
+      field += ch;
     }
   }
-  fields.push(cur.trim());
-  return fields;
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    if (row.some((c) => c.length > 0)) {
+      records.push(row);
+    }
+  }
+  return records;
 }
 
 /**
- * Deterministic Bank Statement / VietQR CSV parser (PII-redacted, integer VND only).
+ * Deterministic Bank Statement / VietQR CSV parser (automated PII redaction, integer VND only).
  * Supports both Vietnamese and English headers (`date`/`ngay`, `reference`/`ma giao dich`,
- * `description`/`noi dung`/`mo ta`, `amount`/`so tien` or split `credit`/`ghi co` & `debit`/`ghi no`).
+ * `description`/`noi dung`/`mo ta`, `amount`/`so tien` or split `credit`/`ghi co` & `debit`/`ghi no`),
+ * quoted multiline descriptions, and row-index-independent fallback transaction fingerprints.
  */
 export function parseBankStatementCsv(
   rawCsv: string,
@@ -423,16 +495,24 @@ export function parseBankStatementCsv(
   if (new TextEncoder().encode(rawCsv).byteLength > MAX_BANK_CSV_BYTES) {
     return { ok: false, error: `CSV vượt giới hạn ${MAX_BANK_CSV_BYTES} bytes` };
   }
+  const effectiveMaxRows =
+    typeof maxRows === 'number' && Number.isSafeInteger(maxRows) && maxRows > 0
+      ? Math.min(maxRows, MAX_BANK_CSV_ROWS)
+      : MAX_BANK_CSV_ROWS;
+
   const cleaned = rawCsv.replace(/^\uFEFF/, '');
-  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length < 2) {
+  const firstBreak = cleaned.search(/\r?\n/);
+  const headerProbe = firstBreak === -1 ? cleaned : cleaned.slice(0, firstBreak);
+  const delimiter = detectCsvDelimiter(headerProbe);
+  const records = parseCsvRecords(cleaned, delimiter);
+
+  if (records.length < 2) {
     return { ok: false, error: 'CSV cần ít nhất 1 dòng tiêu đề và 1 dòng giao dịch' };
   }
-  if (lines.length - 1 > Math.min(maxRows, MAX_BANK_CSV_ROWS)) {
-    return { ok: false, error: `CSV vượt quá giới hạn ${Math.min(maxRows, MAX_BANK_CSV_ROWS)} dòng` };
+  if (records.length - 1 > effectiveMaxRows) {
+    return { ok: false, error: `CSV vượt quá giới hạn ${effectiveMaxRows} dòng` };
   }
 
-  const delimiter = detectCsvDelimiter(lines[0]);
   const normalizeHeader = (h: string) =>
     h
       .normalize('NFD')
@@ -441,11 +521,12 @@ export function parseBankStatementCsv(
       .toLowerCase()
       .replace(/[^a-z0-9]/g, '');
 
-  const headers = splitCsvLine(lines[0], delimiter).map(normalizeHeader);
+  const headers = records[0].map(normalizeHeader);
   const findCol = (candidates: string[]) => headers.findIndex((h) => candidates.some((c) => h.includes(c)));
 
   const dateCol = findCol(['date', 'ngay', 'time', 'thoigian']);
-  const refCol = findCol(['ref', 'txid', 'magiaodich', 'sogiaodich', 'trace', 'code']);
+  // Deliberately exclude generic 'code' so headers like "Order code" never hijack tx_ref!
+  const refCol = findCol(['ref', 'txid', 'magiaodich', 'sogiaodich', 'trace', 'ftno', 'docno']);
   const descCol = findCol(['desc', 'memo', 'noidung', 'mota', 'diengiai', 'remark']);
   const amountCol = findCol(['amount', 'sotien']);
   const creditCol = findCol(['credit', 'ghico', 'tienvao', 'inflow']);
@@ -457,12 +538,19 @@ export function parseBankStatementCsv(
       error: 'Không nhận diện được cột bắt buộc (Ngày, Nội dung/Mô tả, và Số tiền hoặc Ghi có/Ghi nợ)',
     };
   }
+  if (creditCol !== -1 && debitCol !== -1 && creditCol === debitCol) {
+    return {
+      ok: false,
+      error: 'Cột Ghi có và Ghi nợ bị trùng nhau; không thể xác định chiều dòng tiền',
+    };
+  }
 
   const rows: ParsedBankTransactionRow[] = [];
+  const fallbackOccurrence = new Map<string, number>();
   let skippedRows = 0;
 
-  for (let i = 1; i < lines.length; i += 1) {
-    const cols = splitCsvLine(lines[i], delimiter);
+  for (let i = 1; i < records.length; i += 1) {
+    const cols = records[i];
     const txDate = normalizeDateToken(cols[dateCol] ?? '');
     if (!txDate) {
       skippedRows += 1;
@@ -507,11 +595,33 @@ export function parseBankStatementCsv(
     }
 
     const rawMemo = cols[descCol] ?? '';
-    const codeMatch = VIETQR_ORDER_CODE_RE.exec(rawMemo);
-    const extractedOrderCode = codeMatch ? codeMatch[1].toUpperCase() : null;
+    // Sanitize FIRST so extractedOrderCode can NEVER pull unredacted phone/CCCD tokens!
     const sanitizedMemo = sanitizeBankMemoNoPii(rawMemo);
-    const rawRef = refCol !== -1 && cols[refCol] ? cols[refCol].replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 64) : '';
-    const txRef = rawRef || `ROW-${i}-${txDate}-${direction}-${amountVnd}`;
+    const codeMatch = VIETQR_ORDER_CODE_RE.exec(sanitizedMemo);
+    const candidateCode = codeMatch ? codeMatch[1].toUpperCase() : null;
+    const extractedOrderCode =
+      candidateCode && !containsInlinePii(candidateCode) ? candidateCode : null;
+
+    const rawRefCleaned =
+      refCol !== -1 && cols[refCol]
+        ? cols[refCol]
+            .trim()
+            .replace(/^[\s=+\-@]+/, '')
+            .replace(/[^A-Za-z0-9._:-]/g, '')
+            .slice(0, 64)
+        : '';
+
+    let txRef = rawRefCleaned;
+    if (!txRef) {
+      // Row-index-independent content fingerprint: overlapping statement exports produce
+      // the exact same key regardless of row offset, while distinct same-day/same-amount
+      // transactions with different memos never collide!
+      const contentKey = `${txDate}|${direction}|${amountVnd}|${sanitizedMemo}`;
+      const digest = fnv1a64Hex(contentKey);
+      const occ = (fallbackOccurrence.get(digest) ?? 0) + 1;
+      fallbackOccurrence.set(digest, occ);
+      txRef = `AUTO-${txDate}-${direction}-${amountVnd}-${digest}-${occ}`;
+    }
 
     rows.push({
       txDate,

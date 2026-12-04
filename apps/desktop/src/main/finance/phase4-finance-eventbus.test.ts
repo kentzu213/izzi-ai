@@ -62,32 +62,36 @@ describe('Phase 4 — Finance Shared Exact Arithmetic & CSV / VietQR Parser', ()
     expect(parseStrictVndInteger('abc')).toBeNull();
   });
 
-  it('redacts VN phones (plain/spaced/dotted/+84), emails, 12-digit CCCD, and CSV formula prefixes even after tabs', () => {
+  it('redacts VN mobile/landline phones, (+84) & / formats, emails, 9-19 digit CMND/CCCD/bank accts, VN sender names, and CSV formula prefixes even after tabs', () => {
     const clean = sanitizeBankMemoNoPii(
-      '\t=HYPERLINK("http://evil") Thanh toan DH-1024 khach 0912.345.678 / +84 988-111-222 / test@shop.vn / CCCD 079092001234',
+      '\t=HYPERLINK("http://evil") CT TU NGUYEN VAN AN Thanh toan DH-1024 khach 0912.345.678 / (+84) 988/111/222 / 028 3822 1234 / test@shop.vn / CMND 123456789 / TK 19034567890123',
     );
     expect(clean.startsWith('=')).toBe(false);
+    expect(clean).not.toContain('NGUYEN VAN AN');
     expect(clean).not.toContain('0912.345.678');
-    expect(clean).not.toContain('988-111-222');
+    expect(clean).not.toContain('988/111/222');
+    expect(clean).not.toContain('3822 1234');
     expect(clean).not.toContain('test@shop.vn');
-    expect(clean).not.toContain('079092001234');
+    expect(clean).not.toContain('123456789');
+    expect(clean).not.toContain('19034567890123');
     expect(clean).toContain('[REDACTED_PHONE]');
     expect(clean).toContain('[REDACTED_EMAIL]');
     expect(clean).toContain('[REDACTED_ID]');
     expect(clean).toContain('DH-1024');
   });
 
-  it('parses Vietnamese & English bank statement CSVs with BOM, CRLF, semicolons inside memos, and VietQR order codes', () => {
+  it('parses Vietnamese & English bank statement CSVs with BOM, CRLF, quoted multiline memos, row-index-independent fallback keys, and PII-safe order code extraction', () => {
     const vnCsv = [
       '\uFEFFNgày,Mã giao dịch,Nội dung,Ghi có,Ghi nợ',
-      '04/12/2026,FT001,"VIETQR; Thanh toan don DH-1024; SDT 0912345678",1.500.000,0',
+      '04/12/2026,FT001,"VIETQR; Thanh toan don DH-1024\nSDT 0912345678",1.500.000,0',
       '04/12/2026,FT002,"Chi phi Meta Ads thang 12",0,450.000',
+      '04/12/2026,FT003,"Thanh toan DH0912345678",500.000,0',
     ].join('\r\n');
 
     const res = parseBankStatementCsv(vnCsv);
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.rows).toHaveLength(2);
+      expect(res.rows).toHaveLength(3);
       expect(res.rows[0]).toMatchObject({
         txDate: '2026-12-04',
         txRef: 'FT001',
@@ -103,22 +107,47 @@ describe('Phase 4 — Finance Shared Exact Arithmetic & CSV / VietQR Parser', ()
         amountVnd: 450_000,
         extractedOrderCode: null,
       });
+      // P2-7: Phone-embedded order code MUST NOT be extracted raw!
+      expect(res.rows[2].extractedOrderCode).toBeNull();
+      expect(res.rows[2].sanitizedMemo).not.toContain('0912345678');
+    }
+
+    // P2-1: Overlapping exports WITHOUT reference column shift row index yet keep identical txRef,
+    // while distinct same-day/same-amount memos NEVER collide, and "Order code" does not hijack tx_ref!
+    const exportA = [
+      'Date,Order code,Description,Amount',
+      '2026-12-04,DH-100,"Transfer Alpha",199000',
+      '2026-12-04,DH-100,"Transfer Beta",199000',
+    ].join('\n');
+    const exportB = [
+      'Date,Order code,Description,Amount',
+      '2026-12-04,DH-100,"Transfer Beta",199000',
+      '2026-12-04,DH-101,"Transfer Gamma",199000',
+    ].join('\n');
+    const pa = parseBankStatementCsv(exportA);
+    const pb = parseBankStatementCsv(exportB);
+    expect(pa.ok && pb.ok).toBe(true);
+    if (pa.ok && pb.ok) {
+      expect(pa.rows[0].txRef).not.toBe(pa.rows[1].txRef); // Alpha vs Beta do NOT collide!
+      expect(pa.rows[1].txRef).toBe(pb.rows[0].txRef); // Beta shifted from row 2 -> row 1 keeps EXACT same txRef!
+      expect(pb.rows[0].txRef).not.toBe(pb.rows[1].txRef);
     }
 
     // Semicolon-delimited English CSV with signed amount
     const semiCsv = [
       'Date;Ref;Description;Amount',
-      '2026-12-04;TX-99;Payment ORD-8842 email boss@vn.co;+2500000',
+      '2026-12-04;-TX-99;Payment ORD-8842 email boss@vn.co;+2500000',
     ].join('\n');
     const res2 = parseBankStatementCsv(semiCsv);
     expect(res2.ok).toBe(true);
     if (res2.ok) {
+      expect(res2.rows[0].txRef).toBe('TX-99'); // Leading formula '-' stripped!
       expect(res2.rows[0].extractedOrderCode).toBe('ORD-8842');
       expect(res2.rows[0].amountVnd).toBe(2_500_000);
       expect(res2.rows[0].sanitizedMemo).not.toContain('boss@vn.co');
     }
 
-    // Reject float amounts & oversized CSV
+    // Reject float amounts, oversized CSV, and NaN maxRows bypass
     const floatCsv = 'Date,Description,Amount\n2026-12-04,Bad float,1500000.50';
     expect(parseBankStatementCsv(floatCsv).ok).toBe(false);
     expect(parseBankStatementCsv('a'.repeat(MAX_BANK_CSV_BYTES + 10)).ok).toBe(false);
@@ -288,7 +317,7 @@ describe('Phase 4 — Append-Only Double-Entry ManagementLedger & Reconciliation
     expect(rejected.draft.status).toBe('rejected');
     expect(rejected.entry).toBeNull();
 
-    // Owner approves draft1 with COGS -> atomic balanced entry + reconciled tx + Zero-PII event!
+    // Owner approves draft1 with COGS -> atomic balanced entry (Dr cogs / Cr inventory) + reconciled tx + Zero-PII event!
     allowConfirm = true;
     const confirmed = await ledger.confirmReconciliationDraft(draft1.id, {
       approve: true,
@@ -298,12 +327,149 @@ describe('Phase 4 — Append-Only Double-Entry ManagementLedger & Reconciliation
     expect(confirmed.draft.status).toBe('confirmed');
     expect(confirmed.entry).not.toBeNull();
     expect(confirmed.entry!.totalDebitVnd).toBe(3_300_000);
+    expect(confirmed.entry!.lines.some((l) => l.accountCode === 'inventory' && l.creditVnd === 800_000)).toBe(true);
     expect(receivedEvents).toHaveLength(1);
     expect(eventBus.listRecent(10, 'finance.payment_matched')).toHaveLength(1);
     expect(ledger.verifyLedgerIntegrity().ok).toBe(true);
 
     // Second confirmation on same draft fails closed
     await expect(ledger.confirmReconciliationDraft(draft1.id, { approve: true })).rejects.toThrow(/đã được xử lý/i);
+
+    // P2-6: Reversing the reconciliation entry atomically marks the draft 'reversed' and frees the bank tx -> 'unmatched'!
+    const revEntry = await ledger.reverseJournalEntry(confirmed.entry!.id, {
+      reason: 'Khớp nhầm mã đơn',
+      entryDate: '2026-12-04',
+    });
+    expect(revEntry.sourceType).toBe('reversal');
+    expect(ledger.listReconciliationDrafts('reversed').some((d) => d.id === draft1.id)).toBe(true);
+    expect(ledger.listBankTransactions().find((t) => t.txRef === 'VCB-8801')?.reconciliationStatus).toBe('unmatched');
+  });
+
+  it('closes R1 P1-1, P2-2, P2-3, P2-5 & P3 regressions: owner-confirmed manual entries, 1-to-1 order constraint, dialog transparency, non-backdated reversals, FX amount binding, and zero AI double-counting', async () => {
+    const { db } = makeWorkDb();
+    const capturedDialogs: Array<{ kind: string; title: string; detailLines: string[] }> = [];
+    let allowOwner = false;
+    const now = Date.parse('2026-12-05T10:00:00.000Z');
+    const budgetLedger = new BudgetLedger(db);
+    const ledger = new ManagementLedger(db, {
+      confirmOwnerAction: async (req) => {
+        capturedDialogs.push(req);
+        return { approved: allowOwner, reviewerId: 'founder-nghia' };
+      },
+      nowMs: () => now,
+    });
+
+    // P1-1: Renderer manual entry MUST pass through postOwnerConfirmedEntry -> native dialog!
+    await expect(
+      ledger.postOwnerConfirmedEntry({
+        entryDate: '2026-12-04',
+        description: 'Manual entry requiring owner approval',
+        lines: [
+          { accountCode: 'cash_bank', debitVnd: 500_000, creditVnd: 0 },
+          { accountCode: 'revenue_sales', debitVnd: 0, creditVnd: 500_000 },
+        ],
+      }),
+    ).rejects.toThrow(/từ chối/i);
+    expect(capturedDialogs.at(-1)?.kind).toBe('post_entry');
+
+    allowOwner = true;
+    const manual = await ledger.postOwnerConfirmedEntry({
+      entryDate: '2026-12-04',
+      description: 'Owner confirmed manual entry',
+      lines: [
+        { accountCode: 'cash_bank', debitVnd: 500_000, creditVnd: 0 },
+        { accountCode: 'revenue_sales', debitVnd: 0, creditVnd: 500_000 },
+      ],
+    });
+    expect(manual.sourceType).toBe('manual');
+    expect(manual.approvedBy).toBe('founder-nghia');
+
+    // P2-3: Reversal rejects backdating before orig.entryDate and shows reversalDate in dialog!
+    await expect(
+      ledger.reverseJournalEntry(manual.id, { reason: 'Backdate attempt', entryDate: '2026-12-01' }),
+    ).rejects.toThrow(/không được trước ngày bút toán gốc/i);
+    await ledger.reverseJournalEntry(manual.id, { reason: 'Valid same-day reversal', entryDate: '2026-12-05' });
+    expect(capturedDialogs.at(-1)?.detailLines.some((l) => l.includes('2026-12-05'))).toBe(true);
+
+    // P2-2 + P2-3: 1-to-1 reconciliation blocks N-to-1 same-amount & duplicate order code; dialog displays SKU & COGS!
+    const dupCsv = [
+      'Date,Ref,Description,Amount',
+      '2026-12-04,TX-A,"DH-777 payment 1",199000',
+      '2026-12-04,TX-B,"DH-777 payment 2",199000',
+      '2026-12-04,TX-C,"No code payment 1",250000',
+      '2026-12-04,TX-D,"No code payment 2",250000',
+    ].join('\n');
+    ledger.importBankStatementCsv(dupCsv, { bankAccount: 'VCB-1' });
+    const drafts = ledger.proposeReconciliationDrafts([
+      { orderRef: 'DH-777', expectedAmountVnd: 199_000 },
+      { orderRef: 'ORD-250', expectedAmountVnd: 250_000 },
+      // P2-4/P2-7: PII orderRef rejected at proposal time!
+      { orderRef: 'DH-0912345678', expectedAmountVnd: 199_000 },
+    ]);
+    // Only ONE draft for DH-777 (not 2!), and ZERO drafts for ambiguous 250,000 exact-amount pair!
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0].orderRef).toBe('DH-777');
+
+    await ledger.confirmReconciliationDraft(drafts[0].id, {
+      approve: true,
+      productSku: 'SKU-PRO',
+      cogsVnd: 60_000,
+    });
+    const recDialog = capturedDialogs.at(-1)!;
+    expect(recDialog.kind).toBe('confirm_reconciliation');
+    expect(recDialog.detailLines.some((l) => l.includes('SKU-PRO'))).toBe(true);
+    expect(recDialog.detailLines.some((l) => l.includes('60.000'))).toBe(true);
+
+    // P3 #3: FX provenance must match exact BigInt converted VND when sourceMicroUsd > 0!
+    expect(() =>
+      ledger.postJournalEntry({
+        entryDate: '2026-12-05',
+        description: 'Mismatched FX rollup',
+        sourceType: 'ai_budget_rollup',
+        approvedBy: 'system',
+        sourceMicroUsd: 1_000_000,
+        fx: { fxRateVndPerUsd: 25_450, fxRateSource: 'vcb', fxRateDate: '2026-12-05' },
+        lines: [
+          { accountCode: 'expense_ai_ops', debitVnd: 99_999, creditVnd: 0 },
+          { accountCode: 'cash_bank', debitVnd: 0, creditVnd: 99_999 },
+        ],
+      }),
+    ).toThrow(/không khớp quy đổi/i);
+
+    // P2-5: ai_budget_rollup suppresses adding budget_ledger spend twice!
+    budgetLedger.reserve({
+      runId: 'run-rollup-1',
+      agentId: 'builder',
+      department: 'engineering',
+      provider: 'izzi-managed',
+      model: 'claude-4-sonnet',
+      estimatedMicroUsd: 1_000_000,
+      estimatedInputTokens: 1_000,
+      estimatedOutputTokens: 500,
+      currentRunSteps: 0,
+      elapsedWallMs: 0,
+      currentLoops: 0,
+      policy: { maxRunMicroUsd: 2_000_000, maxDailyMicroUsd: 5_000_000 },
+      nowMs: now,
+    });
+    ledger.postJournalEntry({
+      entryDate: '2026-12-05',
+      description: 'Rollup AI budget 1 USD',
+      sourceType: 'ai_budget_rollup',
+      approvedBy: 'founder',
+      sourceMicroUsd: 1_000_000,
+      fx: { fxRateVndPerUsd: 25_450, fxRateSource: 'vcb', fxRateDate: '2026-12-05' },
+      lines: [
+        { accountCode: 'expense_ai_ops', debitVnd: 25_450, creditVnd: 0 },
+        { accountCode: 'cash_bank', debitVnd: 0, creditVnd: 25_450 },
+      ],
+    });
+    const pnlNoDouble = ledger.computeTrueUnitEconomics({
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      fx: { fxRateVndPerUsd: 25_450, fxRateSource: 'vcb', fxRateDate: '2026-12-05' },
+    });
+    expect(pnlNoDouble.aiOpsSpendVnd).toBe(25_450); // NOT 50_900!
   });
 
   it('computes True Unit Economics / P&L joining ManagementLedger + Phase 2 BudgetLedger AI Ops + read-only Pancake POS', () => {
@@ -463,11 +629,26 @@ describe('Phase 4 — Zero-PII Cross-Department Event Bus Red-Team', () => {
       expect(() => validateZeroPiiDepartmentEvent('crm.deal_won', badPayload)).toThrow(ZeroPiiEventValidationError);
     }
 
-    // 2. Prototype-pollution own key via JSON.parse
+    // 2. Prototype-pollution own key via JSON.parse & getter TOCTOU rejection (P3 #10)
     const protoPayload = JSON.parse(
       '{"dealId":"DEAL-1","grossAmountVnd":500000,"channel":"fb","department":"sales","__proto__":{"admin":true}}',
     );
     expect(() => validateZeroPiiDepartmentEvent('crm.deal_won', protoPayload)).toThrow(ZeroPiiEventValidationError);
+
+    let reads = 0;
+    const getterPayload: Record<string, unknown> = {
+      dealId: 'DEAL-1',
+      grossAmountVnd: 500_000,
+      department: 'sales',
+    };
+    Object.defineProperty(getterPayload, 'channel', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? 'fb' : '0912345678';
+      },
+    });
+    expect(() => validateZeroPiiDepartmentEvent('crm.deal_won', getterPayload)).toThrow(ZeroPiiEventValidationError);
 
     // 3. Invalid optional FX fields on ads.spend_synced
     expect(() =>
