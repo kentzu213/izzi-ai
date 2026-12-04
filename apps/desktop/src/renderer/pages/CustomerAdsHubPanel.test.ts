@@ -27,6 +27,7 @@ import {
 import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
   diagnoseAdsSnapshot,
@@ -45,7 +46,7 @@ describe('CustomerAdsHubPanel', () => {
       }),
     );
 
-    expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
+    expect(html).toContain('Trung tâm Quảng cáo Đa kênh');
     expect(html).toContain('AI đề xuất · Duyệt 1 chạm (+30%)');
     expect(html).toContain('Tất cả kênh');
     expect(html).toContain('Tổng quan &amp; AI');
@@ -1739,5 +1740,154 @@ describe('CustomerAdsHubPanel', () => {
     expect(pendingUndoHtml).toContain('Cấp quyền sửa (Meta)');
     expect(pendingUndoHtml).toContain('Đang hoàn tác');
     expect(pendingUndoHtml).not.toContain('>Hoàn tác</button>');
+  });
+
+  it('Phase 0 Google & YouTube native UX: scopes AdsOptimizerDrawer skills/prompts/diagnostics, hides Meta/SĐT on Google/YouTube command view & performance chart, and locks Google mutations', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const ytCamp = {
+      id: 'gads_131777647401',
+      adAccountId: 'gads_1317776474',
+      adAccountName: 'Google Ads 1317776474',
+      provider: 'youtube_ads' as const,
+      name: 'Video đồ đồng Long',
+      status: 'ACTIVE',
+      effectiveStatus: 'ACTIVE',
+      objective: 'VIDEO',
+      dailyBudget: 300_000,
+      lifetimeBudget: null,
+      pageId: null,
+      pageName: null,
+      spend: 1_100_000,
+      impressions: 19_500,
+      clicks: 245,
+      reach: 0,
+      ctr: 1.26,
+      cpc: 4_490,
+      cpm: 56_410,
+      frequency: 0,
+      messagingConversations: 0,
+      costPerMessagingConversation: null,
+      health: 'good' as const,
+      healthReasons: [],
+    };
+    const googleOverview: AdsOverviewPayload = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d',
+      platform: 'youtube_ads',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      syncedAt: '2026-12-04T09:00:00.000Z',
+      cached: false,
+      connectedProviders: ['youtube_ads'],
+      blended: {
+        spend: 1_100_000,
+        impressions: 19_500,
+        clicks: 245,
+        reach: 0,
+        ctr: 1.26,
+        cpc: 4_490,
+        cpm: 56_410,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [],
+      pages: [],
+      campaigns: [ytCamp],
+      daily: [
+        { date: '2026-12-03', spend: 500_000, impressions: 9_500, clicks: 120, messagingConversations: 0, crmPhoneLeads: 0 },
+        { date: '2026-12-04', spend: 600_000, impressions: 10_000, clicks: 125, messagingConversations: 0, crmPhoneLeads: 0 },
+      ],
+    };
+    const allSkills = [
+      { id: 'meta-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: '111111111111', description: 'Meta', mode: 'read_only' as const },
+      { id: 'vn-messenger-pancake', version: '1.1.0', layer: 'attribution' as const, license: 'MIT' as const, sha256Short: '222222222222', description: 'Pancake', mode: 'read_only' as const },
+      { id: 'ads-unit-economics', version: '1.0.0', layer: 'economics' as const, license: 'MIT' as const, sha256Short: '333333333333', description: 'Econ', mode: 'read_only' as const },
+      { id: 'ads-optimize-creative', version: '1.0.0', layer: 'optimize' as const, license: 'MIT' as const, sha256Short: '444444444444', description: 'Creative', mode: 'read_only' as const },
+      { id: 'google-youtube-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: '555555555555', description: 'Google/YT', mode: 'read_only' as const },
+      { id: 'tiktok-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: '666666666666', description: 'TikTok', mode: 'read_only' as const },
+    ];
+
+    // 1. Drawer for "Video đồ đồng Long" shows ONLY YouTube skills, YouTube prompts, YouTube diagnostics, and Phase 0 read-only lock
+    const drawerHtml = renderToStaticMarkup(
+      createElement(AdsOptimizerDrawer, {
+        open: true,
+        platform: 'youtube_ads',
+        googleSubView: 'youtube_video',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: { facebook_ads: true, youtube_ads: false, tiktok_ads: false },
+        overview: googleOverview,
+        selectedCampaignIds: ['gads_131777647401'],
+        config: cfg,
+        skills: allSkills,
+        analyzing: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        onClose: () => undefined,
+        onRunPrompt: async () => undefined,
+        onSaveLesson: async () => undefined,
+        onOpenKpiConfig: () => undefined,
+      }),
+    );
+    expect(drawerHtml).toContain('Agent Tối ưu YouTube Ads');
+    expect(drawerHtml).toContain('Chỉ đọc · Khóa ghi an toàn (Pha 0)');
+    expect(drawerHtml).toContain('google-youtube-ads-audit v1.0.0');
+    expect(drawerHtml).not.toContain('meta-ads-audit');
+    expect(drawerHtml).not.toContain('vn-messenger-pancake');
+    expect(drawerHtml).not.toContain('tiktok-ads-audit');
+    expect(drawerHtml).not.toContain('Tin nhắn thu SĐT (VN)');
+    expect(drawerHtml).not.toContain('Meta Ads Manager');
+    expect(drawerHtml).not.toContain('Page đối soát');
+    expect(drawerHtml).toContain('Hook 5 giây đầu');
+
+    // 2. Command view on YouTube Ads hides SĐT/Tin columns, hides quick-mutate buttons when locked, and uses performance chart
+    const ytCmdHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: googleOverview,
+        config: cfg,
+        platform: 'youtube_ads',
+        googleSubView: 'youtube_video',
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: { facebook_ads: true, youtube_ads: false, tiktok_ads: false },
+        skills: allSkills,
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onQuickCampaignAction: () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(ytCmdHtml).toContain('Click / Hiển thị');
+    expect(ytCmdHtml).toContain('CPC · CTR');
+    expect(ytCmdHtml).toContain('YouTube Video');
+    expect(ytCmdHtml).toContain('3 skill SHA-256');
+    expect(ytCmdHtml).not.toContain('Tin / Click');
+    expect(ytCmdHtml).not.toContain('Tỷ lệ ra SĐT');
+    expect(ytCmdHtml).not.toContain('SĐT CRM');
+    expect(ytCmdHtml).not.toContain('Tạm dừng Video đồ đồng Long');
+    expect(ytCmdHtml).not.toContain('Sửa ngân sách Video đồ đồng Long');
   });
 });

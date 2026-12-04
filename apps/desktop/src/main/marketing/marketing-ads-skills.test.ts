@@ -155,6 +155,16 @@ describe('Ads Optimizer SHA-256 pinned skills', () => {
     expect(allGenericCpc.map((s) => s.id)).not.toContain('google-youtube-ads-audit');
     expect(allGenericCpc.map((s) => s.id)).not.toContain('tiktok-ads-audit');
 
+    // H3 regression: vn-messenger-pancake MUST NEVER leak into Google/YouTube or TikTok even when tracking_attribution triggers
+    const googleTracking = selectAdsOptimizerSkills(skills, 'Kiểm tra đo lường chuyển đổi và tối ưu chiến dịch', ['tracking_attribution', 'auction_targeting'], 3, 'youtube_ads');
+    expect(googleTracking[0]?.id).toBe('google-youtube-ads-audit');
+    expect(googleTracking.map((s) => s.id)).not.toContain('vn-messenger-pancake');
+    expect(googleTracking.map((s) => s.id)).not.toContain('meta-ads-audit');
+
+    const tiktokTracking = selectAdsOptimizerSkills(skills, 'Kiểm tra đo lường lead và phân phối', ['tracking_attribution', 'creative_attention'], 3, 'tiktok_ads');
+    expect(tiktokTracking[0]?.id).toBe('tiktok-ads-audit');
+    expect(tiktokTracking.map((s) => s.id)).not.toContain('vn-messenger-pancake');
+
     const ref = buildAdsSkillsReferenceBlock(econPicked, 4_000);
     expect(ref).toContain('SKILL: ads-unit-economics');
     expect(ref.length).toBeLessThanOrEqual(4_200);

@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isValidAdsCampaignId,
   maxAllowedAdsDailyBudget,
+  normalizeLegacyAdsProvider,
   quantizeAdsBudgetAmount,
+  resolveGoogleChannelType,
   type AdsOverviewPayload,
 } from './marketing-ads-types';
 import {
@@ -12,7 +15,9 @@ import {
   diagnoseAdsSnapshot,
   evaluateAccountKpiSummary,
   evaluateCampaignKpi,
+  filterAdsSkillSummariesForChannel,
   formatNextAdsScheduleRun,
+  getAdsOneClickPromptsForChannel,
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
   resolveEffectiveCostPerPhoneCap,
@@ -739,5 +744,167 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(maxAllowedAdsDailyBudget(100_003, 'VND')).toBeLessThanOrEqual(100_003 * 1.3);
     expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBe(13.03);
     expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBeLessThanOrEqual(10.03 * 1.3 + 1e-9);
+  });
+
+  it('closes H1/H2/H4/R2/R3/R6: isolates Google/YouTube & TikTok from Meta Messenger false-red, false-green, executable mutations, and Page copy', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const googleVideoCamp = {
+      id: 'gads_9012345',
+      adAccountId: 'gads_1317776474',
+      adAccountName: 'Google Ads 1317776474',
+      provider: 'youtube_ads' as const,
+      name: 'Video đồ đồng Long',
+      status: 'ACTIVE',
+      effectiveStatus: 'ACTIVE',
+      objective: 'VIDEO',
+      dailyBudget: 500_000,
+      lifetimeBudget: null,
+      pageId: null,
+      pageName: null,
+      spend: 1_500_000,
+      impressions: 24_000,
+      clicks: 310,
+      reach: 0,
+      ctr: 1.29,
+      cpc: 4_839,
+      cpm: 62_500,
+      frequency: 0,
+      messagingConversations: 0,
+      costPerMessagingConversation: null,
+      health: 'good' as const,
+      healthReasons: [],
+    };
+    const googleSearchCamp = {
+      ...googleVideoCamp,
+      id: 'gads_9012346',
+      name: 'QC NT Tiến Dũng',
+      objective: 'SEARCH',
+      spend: 1_200_000,
+      impressions: 8_000,
+      clicks: 420,
+      ctr: 5.25,
+      cpc: 2_857,
+    };
+    const tiktokCamp = {
+      ...googleVideoCamp,
+      id: 'tt_7712345',
+      adAccountId: 'tt_888999',
+      adAccountName: 'TikTok Shop 1',
+      provider: 'tiktok_ads' as const,
+      name: 'TikTok Hook 3s Test',
+      objective: 'TRAFFIC',
+      spend: 900_000,
+      impressions: 15_000,
+      clicks: 240,
+      ctr: 1.6,
+      cpc: 3_750,
+    };
+
+    // R3: provider normalization + channelType derivation + campaign ID validation
+    expect(normalizeLegacyAdsProvider('google_ads')).toBe('youtube_ads');
+    expect(normalizeLegacyAdsProvider('youtube_ads')).toBe('youtube_ads');
+    expect(normalizeLegacyAdsProvider('unknown_provider')).toBeNull();
+    expect(resolveGoogleChannelType(googleVideoCamp)).toBe('VIDEO');
+    expect(resolveGoogleChannelType(googleSearchCamp)).toBe('SEARCH');
+    expect(isValidAdsCampaignId('gads_9012345', 'youtube_ads')).toBe(true);
+    expect(isValidAdsCampaignId('tt_7712345', 'tiktok_ads')).toBe(true);
+    expect(isValidAdsCampaignId('gads_9012345', 'facebook_ads')).toBe(false);
+
+    const googleOverview: AdsOverviewPayload = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d',
+      platform: 'youtube_ads',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      syncedAt: '2026-12-04T09:00:00.000Z',
+      cached: false,
+      connectedProviders: ['youtube_ads'],
+      blended: {
+        spend: 2_700_000,
+        impressions: 32_000,
+        clicks: 730,
+        reach: 0,
+        ctr: 2.28,
+        cpc: 3_699,
+        cpm: 84_375,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [],
+      pages: [],
+      campaigns: [googleVideoCamp, googleSearchCamp],
+      daily: [],
+    };
+
+    // H1 + R2: spending Google/YouTube & TikTok campaigns with 0 messages NEVER become false-red or emit executableAction
+    expect(evaluateCampaignKpi(googleVideoCamp, undefined, cfg).status).toBe('insufficient_data');
+    expect(evaluateCampaignKpi(googleSearchCamp, undefined, cfg).status).toBe('insufficient_data');
+    expect(evaluateCampaignKpi(tiktokCamp, undefined, cfg).status).toBe('insufficient_data');
+
+    // H2: account-level Phone CIR summary NEVER stamps false-green 'met' when 0 messages & 0 CRM leads
+    expect(computePhoneCirSummary(googleOverview, cfg).overallStatus).toBe('insufficient_data');
+
+    // Pure YouTube Video single-campaign diagnosis (like clicking AI on "Video đồ đồng Long")
+    const ytDiag = diagnoseAdsSnapshot(googleOverview, ['gads_9012345'], cfg);
+    expect(ytDiag.draftActions.every((d) => d.executableAction === null)).toBe(true);
+    const ytText = JSON.stringify({ findings: ytDiag.findings, drafts: ytDiag.draftActions });
+    expect(ytText).not.toContain('Meta Ads Manager');
+    expect(ytText).not.toContain('Page đối soát');
+    expect(ytText).not.toContain('Giá/Tin');
+    expect(ytDiag.findings.find((f) => f.layer === 'creative_attention')?.state).toBe('unknown');
+
+    // R6: mixed 3-channel 'all' overview keeps Meta rules strictly on facebook_ads; never flags Google/TikTok as unmapped Pages or Giá/Tin 0 đ
+    const baseMeta = buildRealisticOverview();
+    const mixedOverview: AdsOverviewPayload = {
+      ...baseMeta,
+      platform: 'all',
+      connectedProviders: ['facebook_ads', 'youtube_ads', 'tiktok_ads'],
+      campaigns: [...baseMeta.campaigns, googleVideoCamp, googleSearchCamp, tiktokCamp],
+    };
+    const mixedDiag = diagnoseAdsSnapshot(mixedOverview, [], cfg);
+    const nonMetaProposals = mixedDiag.draftActions.filter(
+      (d) => d.executableAction && d.executableAction.provider !== 'facebook_ads',
+    );
+    expect(nonMetaProposals).toHaveLength(0);
+    const layer0 = mixedDiag.findings.find((f) => f.layer === 'tracking_attribution');
+    expect(layer0?.affectedCampaignIds).not.toContain('gads_9012345');
+    expect(layer0?.affectedCampaignIds).not.toContain('tt_7712345');
+
+    // H4: LLM prompt for Google/YouTube sends channel-native metrics without Meta Messenger/Page leakage
+    const llmPrompt = buildAdsOptimizerLlmPrompt({
+      userPrompt: 'Phân tích video YouTube này',
+      scopeLabel: ytDiag.scopeLabel,
+      overview: googleOverview,
+      selectedCampaigns: [googleVideoCamp],
+      accountSummary: ytDiag.accountSummary,
+      findings: ytDiag.findings,
+      draftActions: ytDiag.draftActions,
+      skillsReferenceBlock: '### SKILL: google-youtube-ads-audit',
+    });
+    expect(llmPrompt.userMessage).toContain('"channelType":"VIDEO"');
+    expect(llmPrompt.userMessage).not.toContain('"pageMapped"');
+    expect(llmPrompt.userMessage).not.toContain('Tỷ lệ ra SĐT=');
+
+    // Channel-scoped skills & prompts helpers
+    const mockSkills = [
+      { id: 'meta-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: 'aaa', description: 'Meta', mode: 'read_only' as const },
+      { id: 'vn-messenger-pancake', version: '1.1.0', layer: 'attribution' as const, license: 'MIT' as const, sha256Short: 'bbb', description: 'Pancake', mode: 'read_only' as const },
+      { id: 'google-youtube-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: 'ccc', description: 'Google', mode: 'read_only' as const },
+      { id: 'ads-optimize-creative', version: '1.0.0', layer: 'optimize' as const, license: 'MIT' as const, sha256Short: 'ddd', description: 'Creative', mode: 'read_only' as const },
+      { id: 'tiktok-ads-audit', version: '1.0.0', layer: 'audit' as const, license: 'MIT' as const, sha256Short: 'eee', description: 'TikTok', mode: 'read_only' as const },
+    ];
+    expect(filterAdsSkillSummariesForChannel(mockSkills, 'youtube_ads').map((s) => s.id)).toEqual([
+      'google-youtube-ads-audit',
+      'ads-optimize-creative',
+    ]);
+    expect(getAdsOneClickPromptsForChannel('youtube_ads', 'youtube_video').some((p) => p.label.includes('Skip Hook'))).toBe(true);
+    expect(getAdsOneClickPromptsForChannel('youtube_ads', 'search_pmax').some((p) => p.label.includes('Negative Keywords'))).toBe(true);
   });
 });

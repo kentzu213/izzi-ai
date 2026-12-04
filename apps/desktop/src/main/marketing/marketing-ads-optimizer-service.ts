@@ -22,13 +22,18 @@ import type {
 } from '../../shared/customer-care-types';
 import {
   ADS_DATE_PRESETS,
-  ADS_PROVIDERS,
+  GOOGLE_ADS_CHANNEL_TYPES,
+  isValidAdsCampaignId,
+  normalizeLegacyAdsProvider,
+  type AdsDailyPoint,
   type AdsDatePreset,
   type AdsHealthStatus,
   type AdsOverviewPayload,
   type AdsPageBreakdown,
   type AdsProvider,
+  type GoogleAdsChannelType,
   type UnifiedAdCampaign,
+  type UnifiedChannelRollup,
 } from '../../shared/marketing-ads-types';
 import {
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
@@ -71,7 +76,8 @@ import {
 const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor', 'reviewer', 'viewer']);
 const ANALYZE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const CONFIG_MANAGE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager']);
-const CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
+const VALID_GOOGLE_CHANNEL_TYPES: ReadonlySet<string> = new Set(GOOGLE_ADS_CHANNEL_TYPES);
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const CALL_TIMEOUT_MS = 45_000;
 const QUOTA_RE = /\b402\b|insufficient|quota/i;
 
@@ -176,19 +182,26 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
   const campaigns: UnifiedAdCampaign[] = [];
   for (const item of raw.campaigns) {
     if (!isPlainRecord(item)) continue;
-    const id = clampStr(item.id, 40);
-    if (!CAMPAIGN_ID_PATTERN.test(id)) continue;
-    const provider: AdsProvider = typeof item.provider === 'string' && (ADS_PROVIDERS as readonly string[]).includes(item.provider)
-      ? (item.provider as AdsProvider)
-      : 'facebook_ads';
+    // Fail-closed provider normalization (closes R6: never coerce unknown providers into facebook_ads).
+    const provider = normalizeLegacyAdsProvider(item.provider);
+    if (!provider) continue;
+    const id = clampStr(item.id, 64);
+    // Multi-provider campaign ID validation (closes H5: preserves Meta numeric, Google gads_*, TikTok tt_*).
+    if (!isValidAdsCampaignId(id, provider)) continue;
     const health: AdsHealthStatus = typeof item.health === 'string' && VALID_HEALTH.has(item.health as AdsHealthStatus)
       ? (item.health as AdsHealthStatus)
       : 'good';
+    const rawChannelType = typeof item.channelType === 'string' ? item.channelType.trim().toUpperCase() : '';
+    const channelType: GoogleAdsChannelType | null | undefined =
+      rawChannelType && VALID_GOOGLE_CHANNEL_TYPES.has(rawChannelType)
+        ? (rawChannelType as GoogleAdsChannelType)
+        : undefined;
     campaigns.push({
       id,
       adAccountId: clampStr(item.adAccountId, 64),
       adAccountName: clampStr(item.adAccountName, 120),
       provider,
+      ...(channelType !== undefined ? { channelType } : {}),
       name: clampStr(item.name, 160),
       status: clampStr(item.status, 32),
       effectiveStatus: clampStr(item.effectiveStatus, 32),
@@ -213,12 +226,79 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     });
   }
 
+  const normalizedPlatform = raw.platform === 'all'
+    ? 'all'
+    : (normalizeLegacyAdsProvider(raw.platform) ?? 'all');
+
+  const connectedProviders: AdsProvider[] = [];
+  if (Array.isArray(raw.connectedProviders)) {
+    for (const rawProv of raw.connectedProviders.slice(0, 8)) {
+      const normalized = normalizeLegacyAdsProvider(rawProv);
+      if (normalized && !connectedProviders.includes(normalized)) {
+        connectedProviders.push(normalized);
+      }
+    }
+  }
+  if (connectedProviders.length === 0) {
+    for (const camp of campaigns) {
+      if (!connectedProviders.includes(camp.provider)) connectedProviders.push(camp.provider);
+    }
+    if (connectedProviders.length === 0 && normalizedPlatform !== 'all') {
+      connectedProviders.push(normalizedPlatform);
+    }
+  }
+
+  const channels: UnifiedChannelRollup[] = [];
+  if (Array.isArray(raw.channels)) {
+    for (const item of raw.channels.slice(0, 10)) {
+      if (!isPlainRecord(item)) continue;
+      const prov = normalizeLegacyAdsProvider(item.provider);
+      if (!prov) continue;
+      const st = item.status === 'connected' || item.status === 'ready_to_connect' || item.status === 'error'
+        ? item.status
+        : 'ready_to_connect';
+      channels.push({
+        provider: prov,
+        label: clampStr(item.label, 80) || prov,
+        status: st,
+        adAccountsCount: finiteNonNeg(item.adAccountsCount),
+        activeCampaignsCount: finiteNonNeg(item.activeCampaignsCount),
+        spend: finiteNonNeg(item.spend),
+        impressions: finiteNonNeg(item.impressions),
+        clicks: finiteNonNeg(item.clicks),
+        reach: finiteNonNeg(item.reach),
+        ctr: finiteNonNeg(item.ctr),
+        cpc: finiteNonNeg(item.cpc),
+        cpm: finiteNonNeg(item.cpm),
+        messagingConversations: finiteNonNeg(item.messagingConversations),
+        costPerMessagingConversation: finiteNullableNonNeg(item.costPerMessagingConversation),
+        crmPhoneLeads: finiteNullableNonNeg(item.crmPhoneLeads),
+        costPerPhoneLead: finiteNullableNonNeg(item.costPerPhoneLead),
+      });
+    }
+  }
+
+  const daily: AdsDailyPoint[] = [];
+  if (Array.isArray(raw.daily)) {
+    for (const item of raw.daily.slice(0, 100)) {
+      if (!isPlainRecord(item)) continue;
+      const date = clampStr(item.date, 16);
+      if (!DATE_KEY_PATTERN.test(date)) continue;
+      daily.push({
+        date,
+        spend: finiteNonNeg(item.spend),
+        impressions: finiteNonNeg(item.impressions),
+        clicks: finiteNonNeg(item.clicks),
+        messagingConversations: finiteNonNeg(item.messagingConversations),
+        crmPhoneLeads: finiteNonNeg(item.crmPhoneLeads),
+      });
+    }
+  }
+
   return {
     workspaceId: expectedWorkspaceId,
     datePreset: raw.datePreset as AdsDatePreset,
-    platform: raw.platform === 'all' || (typeof raw.platform === 'string' && (ADS_PROVIDERS as readonly string[]).includes(raw.platform))
-      ? (raw.platform as AdsProvider | 'all')
-      : 'all',
+    platform: normalizedPlatform,
     accountId: typeof raw.accountId === 'string' ? raw.accountId.slice(0, 64) : null,
     pageId: typeof raw.pageId === 'string' ? raw.pageId.slice(0, 64) : null,
     reportingCurrency,
@@ -226,7 +306,7 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     hasMixedCurrencies: Boolean(raw.hasMixedCurrencies),
     syncedAt: typeof raw.syncedAt === 'string' ? raw.syncedAt.slice(0, 64) : '',
     cached: Boolean(raw.cached),
-    connectedProviders: ['facebook_ads'],
+    connectedProviders,
     blended: {
       spend: finiteNonNeg(b.spend),
       impressions: finiteNonNeg(b.impressions),
@@ -247,11 +327,11 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       crmDeposits: finiteNonNeg(b.crmDeposits),
       costPerDeposit: finiteNullableNonNeg(b.costPerDeposit),
     },
-    channels: [],
+    channels,
     accounts: [],
     pages,
     campaigns,
-    daily: [],
+    daily,
   };
 }
 
@@ -766,7 +846,7 @@ export class MarketingAdsOptimizerService {
     }
     const selectedCampaignIds: string[] = [];
     for (const id of rawSelected) {
-      if (typeof id !== 'string' || !CAMPAIGN_ID_PATTERN.test(id)) {
+      if (typeof id !== 'string' || !isValidAdsCampaignId(id)) {
         return { ok: false, error: 'invalid_input', message: 'Mã chiến dịch không hợp lệ.' };
       }
       if (!selectedCampaignIds.includes(id)) selectedCampaignIds.push(id);
@@ -789,6 +869,16 @@ export class MarketingAdsOptimizerService {
       pancakeSnapshotsByPreset: storedConfig.pancakeSnapshotsByPreset ?? {},
     };
 
+    const selectedSet = new Set(selectedCampaignIds);
+    const selectedCampaigns = selectedSet.size > 0
+      ? overview.campaigns.filter((c) => selectedSet.has(c.id))
+      : overview.campaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0 || c.clicks > 0 || c.impressions > 0);
+    const selectedProviders = new Set(selectedCampaigns.map((c) => c.provider));
+    const effectiveSkillPlatform: AdsProvider | 'all' =
+      overview.platform !== 'all'
+        ? overview.platform
+        : (selectedProviders.size === 1 ? [...selectedProviders][0] : 'all');
+
     const safePrompt = redactSensitiveText(rawPrompt).text;
     const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config);
     const triggeredLayers = deterministic.findings
@@ -799,14 +889,9 @@ export class MarketingAdsOptimizerService {
       safePrompt,
       triggeredLayers,
       3,
-      overview.platform,
+      effectiveSkillPlatform,
     );
     const skillsRef = buildAdsSkillsReferenceBlock(selectedSkills);
-
-    const selectedSet = new Set(selectedCampaignIds);
-    const selectedCampaigns = selectedSet.size > 0
-      ? overview.campaigns.filter((c) => selectedSet.has(c.id))
-      : overview.campaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0);
 
     const llmPrompt = buildAdsOptimizerLlmPrompt({
       userPrompt: safePrompt,

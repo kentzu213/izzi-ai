@@ -737,4 +737,98 @@ describe('MarketingAdsOptimizerService', () => {
       expect(forgedAnalysis.skillsUsed.map((s) => s.id)).toContain('google-youtube-ads-audit');
     }
   });
+
+  it('closes H5 & R6: accepts gads_* and tt_* campaign IDs, drops unknown providers fail-closed, and scopes skills without vn-messenger-pancake leakage', async () => {
+    const settingsStore = makeMemorySettings();
+    const chat = vi.fn(async () => ({ reply: 'Phân tích YouTube Video chuẩn.' }));
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-g1' })) } as never,
+      chat,
+    });
+
+    const googleOverview: AdsOverviewPayload = {
+      ...makeOverview(),
+      platform: 'youtube_ads',
+      connectedProviders: ['youtube_ads'],
+      pages: [],
+      campaigns: [
+        {
+          id: 'gads_555001',
+          adAccountId: 'gads_1317776474',
+          adAccountName: 'Google Ads 1317776474',
+          provider: 'youtube_ads',
+          name: 'Video đồ đồng Long',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'VIDEO',
+          dailyBudget: 400_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          spend: 1_200_000,
+          impressions: 18_000,
+          clicks: 220,
+          reach: 0,
+          ctr: 1.22,
+          cpc: 5_454,
+          cpm: 66_667,
+          frequency: 0,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+        // Malformed / unknown provider entry must be dropped fail-closed (never coerced to facebook_ads)
+        {
+          id: '999888777',
+          adAccountId: 'act_bad',
+          adAccountName: 'Bad',
+          provider: 'rogue_provider' as never,
+          name: 'Rogue Camp',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: null,
+          dailyBudget: null,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          spend: 9_000_000,
+          impressions: 10_000,
+          clicks: 10,
+          reach: 0,
+          ctr: 0.1,
+          cpc: 0,
+          cpm: 0,
+          frequency: 0,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+      ],
+    };
+
+    const res = await service.analyzeWithPrompt({
+      prompt: 'Phân tích chiến dịch Video YouTube này và gợi ý tối ưu Hook 5s',
+      selectedCampaignIds: ['gads_555001'],
+      overview: googleOverview,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.scopeLabel).toBe('Chiến dịch: Video đồ đồng Long');
+      expect(res.selectedCampaignIds).toEqual(['gads_555001']);
+      expect(res.skillsUsed.map((s) => s.id)).toContain('google-youtube-ads-audit');
+      expect(res.skillsUsed.map((s) => s.id)).not.toContain('vn-messenger-pancake');
+      expect(res.skillsUsed.map((s) => s.id)).not.toContain('meta-ads-audit');
+      expect(res.draftActions.every((d) => d.executableAction === null)).toBe(true);
+    }
+    expect(chat).toHaveBeenCalledTimes(1);
+    const sentPrompt = String((chat.mock.calls[0]?.[0] as { message?: string })?.message ?? '');
+    expect(sentPrompt).toContain('Video đồ đồng Long');
+    expect(sentPrompt).not.toContain('Rogue Camp');
+  });
 });

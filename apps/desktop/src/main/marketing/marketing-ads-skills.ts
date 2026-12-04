@@ -438,15 +438,26 @@ const CHANNEL_AUDIT_SKILL_BY_PROVIDER: Readonly<Record<AdsProvider, string>> = {
   tiktok_ads: 'tiktok-ads-audit',
 };
 
-const CHANNEL_SPECIFIC_AUDIT_SKILLS = new Set<string>(Object.values(CHANNEL_AUDIT_SKILL_BY_PROVIDER));
+/**
+ * Channel-scoped skills that belong strictly to one ad platform and must NEVER leak
+ * into another platform's prompt via generic diagnostic layers (closes H3: keeps
+ * `vn-messenger-pancake` out of Google/YouTube and TikTok analysis unless explicitly named).
+ */
+const CHANNEL_SCOPED_SKILL_OWNERS: Readonly<Record<string, AdsProvider>> = {
+  'meta-ads-audit': 'facebook_ads',
+  'vn-messenger-pancake': 'facebook_ads',
+  'google-youtube-ads-audit': 'youtube_ads',
+  'tiktok-ads-audit': 'tiktok_ads',
+};
 
 /**
- * Explicit channel-identity tokens required to cross-route another channel's audit skill.
+ * Explicit channel-identity tokens required to cross-route another channel's scoped skill.
  * Shared generic metrics (e.g. "cpc", "ctr", "cpm", "lead form", "video ngắn") must NEVER
- * leak Google or TikTok audit skills into a Facebook Ads prompt (or vice versa).
+ * leak Meta/Pancake, Google, or TikTok skills across unrelated channels.
  */
 const CHANNEL_IDENTITY_TERMS: Readonly<Record<string, readonly string[]>> = {
   'meta-ads-audit': ['meta ads', 'meta', 'facebook ads', 'facebook', 'fb ads'],
+  'vn-messenger-pancake': ['pancake', 'messenger', 'fanpage', 'ctwa', 'tin nhắn facebook'],
   'google-youtube-ads-audit': ['google ads', 'google', 'youtube ads', 'youtube', 'pmax', 'performance max', 'search terms', 'quality score'],
   'tiktok-ads-audit': ['tiktok ads', 'tiktok', 'tiktok shop', 'spark ads'],
 };
@@ -491,12 +502,16 @@ export function selectAdsOptimizerSkills(
     for (const term of skill.matchTerms) {
       if (lowerPrompt.includes(term)) promptMatches += 1;
     }
-    const isChannelAudit = CHANNEL_SPECIFIC_AUDIT_SKILLS.has(skill.id);
-    const isActiveChannelAudit = skill.id === preferredChannelAuditId;
-    const explicitlyNamed = isChannelAudit && hasExplicitChannelMention(skill.id, lowerPrompt);
+    const skillOwner = CHANNEL_SCOPED_SKILL_OWNERS[skill.id];
+    const isChannelScoped = skillOwner !== undefined;
+    const isPrimaryChannelAudit = skill.id === preferredChannelAuditId;
+    const belongsToActiveChannel = platform === 'all'
+      ? skillOwner === 'facebook_ads'
+      : skillOwner === platform;
+    const explicitlyNamed = isChannelScoped && hasExplicitChannelMention(skill.id, lowerPrompt);
 
-    // Block cross-channel audit leakage on shared generic terms ("cpc", "ctr", "lead form", etc.)
-    if (isChannelAudit && !isActiveChannelAudit && !explicitlyNamed) {
+    // Block cross-channel skill leakage (audit skills + vn-messenger-pancake) on generic terms
+    if (isChannelScoped && !belongsToActiveChannel && !explicitlyNamed) {
       return { skill, score: 0 };
     }
 
@@ -504,11 +519,11 @@ export function selectAdsOptimizerSkills(
     if (explicitlyNamed) {
       score += 4;
     }
-    // Apply layer bonus only to cross-channel skills or the active channel's audit skill.
-    if (triggeredSkillLayers.has(skill.layer) && (!isChannelAudit || isActiveChannelAudit)) {
+    // Apply layer bonus only to cross-channel skills or skills owned by the active channel.
+    if (triggeredSkillLayers.has(skill.layer) && (!isChannelScoped || belongsToActiveChannel)) {
       score += 2;
     }
-    if (platform !== 'all' && isActiveChannelAudit) {
+    if (platform !== 'all' && isPrimaryChannelAudit) {
       score += 4;
     } else if (platform === 'all' && skill.id === 'meta-ads-audit') {
       score += 0.5;

@@ -1,21 +1,27 @@
 import { useMemo, useState } from 'react';
 import {
   ADS_KPI_STATUS_META,
-  ADS_ONE_CLICK_PROMPTS,
+  diagnoseAdsSnapshot,
+  filterAdsSkillSummariesForChannel,
+  getAdsChannelProfileMeta,
+  getAdsOneClickPromptsForChannel,
   type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
   type AdsWatchSchedulerSnapshot,
   type AdsWorkspaceOptimizerConfig,
-  diagnoseAdsSnapshot,
 } from '../../shared/marketing-ads-optimizer';
 import {
   ADS_DATE_PRESET_LABELS,
+  GOOGLE_ADS_CHANNEL_TYPE_LABELS,
+  isYouTubeVideoCampaign,
+  resolveGoogleChannelType,
   type AdsCampaignActionAuditEntry,
   type AdsCampaignMutationAction,
   type AdsOverviewPayload,
   type AdsProvider,
+  type GoogleAdsSubView,
   type UnifiedAdCampaign,
   type UnifiedChannelRollup,
 } from '../../shared/marketing-ads-types';
@@ -34,6 +40,7 @@ export interface AdsAiCommandViewProps {
   config: AdsWorkspaceOptimizerConfig;
   watchSnapshot?: AdsWatchSchedulerSnapshot | null;
   platform: AdsProvider | 'all';
+  googleSubView?: GoogleAdsSubView;
   vndMultiplier: number | null;
   reportingCurrency: string;
   canAnalyze: boolean;
@@ -92,7 +99,7 @@ function describeChannelPrimarySignal(
   formatMetricCost: (amount: number | null, currency: string) => string,
 ): string {
   if (ch.status !== 'connected') {
-    if (ch.provider === 'youtube_ads') return 'Clicks · CPC · View YouTube';
+    if (ch.provider === 'youtube_ads') return 'Clicks · CPC · Search / YouTube';
     if (ch.provider === 'tiktok_ads') return 'Hook 3s · CPM · Lead Form';
     return 'Chưa kết nối';
   }
@@ -156,6 +163,7 @@ export function AdsAiCommandView({
   config,
   watchSnapshot = null,
   platform,
+  googleSubView = 'all',
   vndMultiplier,
   reportingCurrency,
   canAnalyze,
@@ -258,7 +266,7 @@ export function AdsAiCommandView({
         <SparkIcon className="v2-ads__future-icon" />
         <div>
           <h3>Chưa có dữ liệu quảng cáo để hiển thị</h3>
-          <p>Kết nối Facebook Ads hoặc chọn lại khoảng thời gian để xem dữ liệu hợp nhất đa kênh và đề xuất tối ưu AI.</p>
+          <p>Kết nối tài khoản quảng cáo (Facebook, Google/YouTube hoặc TikTok) hoặc chọn lại khoảng thời gian để xem dữ liệu và đề xuất tối ưu AI.</p>
         </div>
       </section>
     );
@@ -336,6 +344,75 @@ export function AdsAiCommandView({
     (other) => other.provider !== 'facebook_ads' && other.status === 'connected' && (other.crmPhoneLeads ?? 0) > 0,
   );
   const spendingCampaignsTotal = overview.campaigns.filter(isSpendingCampaign).length;
+  const channelSkills = filterAdsSkillSummariesForChannel(skills, platform);
+  const channelPrompts = getAdsOneClickPromptsForChannel(platform, googleSubView);
+  const channelProfile = getAdsChannelProfileMeta(platform, config, googleSubView);
+  const isNonMetaPlatform = platform === 'youtube_ads' || platform === 'tiktok_ads';
+  const googleVideoCount = platform === 'youtube_ads'
+    ? overview.campaigns.filter(isYouTubeVideoCampaign).length
+    : 0;
+  const googleSearchPmaxCount = platform === 'youtube_ads'
+    ? overview.campaigns.length - googleVideoCount
+    : 0;
+  const activeChannelHeading =
+    platform === 'youtube_ads'
+      ? (googleSubView === 'youtube_video'
+          ? 'YouTube Ads (Video)'
+          : googleSubView === 'search_pmax'
+            ? 'Google Search & PMax'
+            : CHANNEL_DISPLAY_LABEL.youtube_ads)
+      : platform === 'all'
+        ? 'Tất cả kênh'
+        : CHANNEL_DISPLAY_LABEL[platform];
+
+  const renderNonMetaGoalsPanel = () => (
+    <div className="v2-ads__goal-list">
+      <div className="v2-ads__goal-row">
+        <div className="v2-ads__goal-meta">
+          <span>Trạng thái đo lường</span>
+          <strong>
+            {platform === 'youtube_ads'
+              ? 'Chỉ đọc · Chờ Conversion & Video v26'
+              : 'Chỉ đọc · Chờ chuyển đổi TikTok'}
+          </strong>
+        </div>
+        <span className="v2-ads__goal-note">
+          {platform === 'youtube_ads'
+            ? 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên Google & YouTube. Pha 1 sẽ bổ sung Conversion thực, Search Terms, Quality Score và TrueView Views.'
+            : 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên TikTok. Theo dõi CTR, CPC, CPM và đối chiếu Blended MER toàn shop.'}
+        </span>
+      </div>
+
+      {platform === 'youtube_ads' && (
+        <div className="v2-ads__goal-row">
+          <div className="v2-ads__goal-meta">
+            <span>Phân loại chiến dịch Google Ads</span>
+            <strong>
+              {googleSearchPmaxCount} Search/PMax · {googleVideoCount} YouTube Video
+            </strong>
+          </div>
+          <span className="v2-ads__goal-note">
+            Tách mục tiêu Nhận diện (YouTube Video) khỏi mục tiêu Chuyển đổi (Search/PMax) trước khi đánh giá hiệu quả.
+          </span>
+        </div>
+      )}
+
+      <div className="v2-ads__goal-row">
+        <div className="v2-ads__goal-meta">
+          <span>Phân phối &amp; chi phí đầu vào</span>
+          <strong>
+            CPM {formatMetricCost(overview.blended.cpm > 0 ? overview.blended.cpm : null, reportingCurrency)}
+            <small> · CTR {overview.blended.ctr.toFixed(2)}%</small>
+          </strong>
+        </div>
+        <span className="v2-ads__goal-note">
+          {canMutateByProvider.youtube_ads !== true && platform === 'youtube_ads'
+            ? 'Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn ở Pha 0 để tránh cắt nhầm khi chưa có Conversion thực.'
+            : `Mốc chi phí MKT tham chiếu: ${targetCirPct}% doanh thu toàn shop.`}
+        </span>
+      </div>
+    </div>
+  );
 
   const renderGoalsProgressRows = () => (
     <div className="v2-ads__goal-list">
@@ -601,7 +678,7 @@ export function AdsAiCommandView({
             </article>
           </section>
 
-          {renderLiveAiPanel('AI đang đọc toàn bộ dữ liệu đa kênh, đối soát SĐT & 6 skill SHA-256 để lập bản nháp tối ưu...')}
+          {renderLiveAiPanel(`AI đang đọc toàn bộ dữ liệu đa kênh, đối soát SĐT & ${channelSkills.length} skill SHA-256 để lập bản nháp tối ưu...`)}
 
           {/* Tier 2: 2-Column Data Visualization Grid (62% Daily Trend Chart | 38% Channel Budget Share + 15% Goals) */}
           <div className="v2-ads__data-2col">
@@ -889,7 +966,9 @@ export function AdsAiCommandView({
                                   aria-label={`AI tối ưu kênh ${CHANNEL_DISPLAY_LABEL[ch.provider]}`}
                                   onClick={() => {
                                     void handleSubmitPrompt(
-                                      `Phân tích chuyên sâu kênh ${CHANNEL_DISPLAY_LABEL[ch.provider]} kỳ ${dateLabel}, chỉ rõ chiến dịch cần cắt giảm, chiến dịch nên scale +15% và nút thắt chuyển đổi SĐT.`,
+                                      ch.provider === 'facebook_ads'
+                                        ? `Phân tích chuyên sâu kênh ${CHANNEL_DISPLAY_LABEL[ch.provider]} kỳ ${dateLabel}, chỉ rõ chiến dịch cần cắt giảm, chiến dịch nên scale +15% và nút thắt chuyển đổi SĐT.`
+                                        : `Phân tích chuyên sâu kênh ${CHANNEL_DISPLAY_LABEL[ch.provider]} kỳ ${dateLabel}, đánh giá CTR/CPC, đo lường chuyển đổi thực và 3 bước tối ưu bản nháp an toàn.`,
                                     );
                                   }}
                                 >
@@ -925,7 +1004,7 @@ export function AdsAiCommandView({
                 <span className="v2-ads__kpi-label">
                   {platform === 'facebook_ads'
                     ? 'Tỷ lệ ra SĐT (Chỉ số chính Facebook Ads)'
-                    : `Hiệu suất phân phối (${CHANNEL_DISPLAY_LABEL[platform]})`}
+                    : `Hiệu suất phân phối (${activeChannelHeading})`}
                 </span>
                 <span className={`v2-ads__pill ${overallMeta.tone !== 'neutral' ? `v2-ads__pill--${overallMeta.tone}` : ''}`}>
                   {overallMeta.label}
@@ -1037,7 +1116,9 @@ export function AdsAiCommandView({
             <section className="v2-ads__panel v2-ads__ai-goals-card" aria-label="Tiến độ mục tiêu KPI">
               <div className="v2-ads__ai-card-head">
                 <span className="v2-ads__kpi-label">
-                  Mục tiêu KPI (Mốc MKT {targetCirPct}%)
+                  {isNonMetaPlatform
+                    ? `Hồ sơ & Đo lường (${activeChannelHeading})`
+                    : `Mục tiêu KPI (Mốc MKT ${targetCirPct}%)`}
                 </span>
                 <button
                   type="button"
@@ -1048,16 +1129,19 @@ export function AdsAiCommandView({
                   Chỉnh sửa
                 </button>
               </div>
-              {renderGoalsProgressRows()}
+              {isNonMetaPlatform ? renderNonMetaGoalsPanel() : renderGoalsProgressRows()}
             </section>
           </div>
 
-          {renderLiveAiPanel(`AI đang phân tích dữ liệu ${CHANNEL_DISPLAY_LABEL[platform]}, đối soát & đề xuất bản nháp tối ưu...`)}
+          {renderLiveAiPanel(`AI đang phân tích dữ liệu ${activeChannelHeading} & đề xuất bản nháp tối ưu...`)}
 
           <AdsDailyTrendChart
             daily={overview.daily}
             currency={reportingCurrency}
-            title={`Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
+            mode={isNonMetaPlatform ? 'performance' : 'messenger'}
+            title={isNonMetaPlatform
+              ? `Xu hướng ${activeChannelHeading} theo ngày (${dateLabel})`
+              : `Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
             showClicksToggle={platform !== 'facebook_ads'}
             hasUnattributedLeads={summary.unattributedLeads > 0}
             canAnalyze={canAnalyze}
@@ -1067,9 +1151,13 @@ export function AdsAiCommandView({
             formatCompactCurrency={formatCompactCurrency}
             onAiAnalyzeTrend={(focusDate) => {
               void handleSubmitPrompt(
-                focusDate
-                  ? `Phân tích biến động chi tiêu, tin nhắn và SĐT ${CHANNEL_DISPLAY_LABEL[platform]} quanh ngày ${focusDate} và đề xuất tối ưu chiến dịch bản nháp.`
-                  : `Phân tích xu hướng chi tiêu, tin nhắn và hiệu suất ${CHANNEL_DISPLAY_LABEL[platform]} theo ngày trong kỳ hiện tại.`,
+                isNonMetaPlatform
+                  ? (focusDate
+                      ? `Phân tích biến động chi tiêu, clicks và CTR của ${activeChannelHeading} quanh ngày ${focusDate} và đề xuất tối ưu bản nháp.`
+                      : `Phân tích xu hướng chi tiêu, clicks và hiệu suất ${activeChannelHeading} theo ngày trong kỳ hiện tại.`)
+                  : (focusDate
+                      ? `Phân tích biến động chi tiêu, tin nhắn và SĐT ${CHANNEL_DISPLAY_LABEL[platform]} quanh ngày ${focusDate} và đề xuất tối ưu chiến dịch bản nháp.`
+                      : `Phân tích xu hướng chi tiêu, tin nhắn và hiệu suất ${CHANNEL_DISPLAY_LABEL[platform]} theo ngày trong kỳ hiện tại.`),
               );
             }}
           />
@@ -1086,7 +1174,7 @@ export function AdsAiCommandView({
               <h3 className="v2-ads__panel-title">
                 {platform === 'all'
                   ? `Top chiến dịch đa kênh (${topCampaigns.length}/${overview.campaigns.length})`
-                  : `Top chiến dịch ${CHANNEL_DISPLAY_LABEL[platform]} (${topCampaigns.length}/${overview.campaigns.length})`}
+                  : `Top chiến dịch ${activeChannelHeading} (${topCampaigns.length}/${overview.campaigns.length})`}
               </h3>
               <p className="v2-ads__panel-hint">
                 Ưu tiên xếp camp vượt KPI lên đầu, kế tiếp theo mức chi tiêu. Bấm Tối ưu AI để AI chẩn đoán và soạn bản nháp xử lý trực tiếp từng chiến dịch.
@@ -1121,8 +1209,8 @@ export function AdsAiCommandView({
                 <tr>
                   <th>Chiến dịch</th>
                   <th className="is-num">Chi tiêu</th>
-                  <th className="is-num">Tin / Click</th>
-                  <th className="is-num">Giá/Tin · CTR · TS</th>
+                  <th className="is-num">{isNonMetaPlatform ? 'Click / Hiển thị' : 'Tin / Click'}</th>
+                  <th className="is-num">{isNonMetaPlatform ? 'CPC · CTR' : 'Giá/Tin · CTR · TS'}</th>
                   <th>Trạng thái KPI</th>
                   <th className="is-num">Can thiệp AI</th>
                 </tr>
@@ -1131,12 +1219,20 @@ export function AdsAiCommandView({
                 {topCampaigns.map((camp) => {
                   const evalItem = summary.evaluationsById[camp.id];
                   const kpiMeta = evalItem ? ADS_KPI_STATUS_META[evalItem.status] : ADS_KPI_STATUS_META.insufficient_data;
+                  const googleTypeTag = camp.provider === 'youtube_ads'
+                    ? GOOGLE_ADS_CHANNEL_TYPE_LABELS[resolveGoogleChannelType(camp)]
+                    : null;
+                  const allowQuickMutate = Boolean(
+                    canManage
+                    && onQuickCampaignAction
+                    && !(camp.provider === 'youtube_ads' && canMutateByProvider.youtube_ads !== true),
+                  );
                   return (
                     <tr key={camp.id}>
                       <td>
                         <strong className="v2-ads__cell-main">{camp.name}</strong>
                         <span className="v2-ads__cell-sub">
-                          {CHANNEL_SHORT_LABEL[camp.provider]} · {camp.adAccountName}
+                          {googleTypeTag ?? CHANNEL_SHORT_LABEL[camp.provider]} · {camp.adAccountName}
                           {camp.provider === 'facebook_ads'
                             ? (camp.pageName ? ` · ${camp.pageName}` : ' · Chưa gắn Page')
                             : ''}
@@ -1176,7 +1272,7 @@ export function AdsAiCommandView({
                       </td>
                       <td className="is-num">
                         <div className="v2-ads__row-actions">
-                          {canManage && onQuickCampaignAction && (() => {
+                          {allowQuickMutate && (() => {
                             const upper = camp.status.trim().toUpperCase();
                             const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
                             const isPaused = upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED';
@@ -1237,9 +1333,11 @@ export function AdsAiCommandView({
               Trung tâm Can thiệp AI ({activeCards.length} đề xuất cần xử lý)
             </h3>
             <p className="v2-ads__panel-hint">
-              {canManage
-                ? `AI chẩn đoán theo ${skills.length} skill SHA-256 và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
-                : `AI chẩn đoán theo ${skills.length} skill SHA-256 ở chế độ chỉ xem. Chỉ Chủ workspace hoặc Quản trị mới có quyền áp dụng thay đổi lên chiến dịch.`}
+              {platform === 'youtube_ads' && canMutateByProvider.youtube_ads !== true
+                ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 dành riêng cho Google & YouTube ở chế độ chỉ đọc an toàn (Pha 0, chưa bật chỉnh trực tiếp chiến dịch).`
+                : canManage
+                  ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
+                  : `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 ở chế độ chỉ xem. Chỉ Chủ workspace hoặc Quản trị mới có quyền áp dụng thay đổi lên chiến dịch.`}
             </p>
           </div>
           <div className="v2-ads__header-actions">
@@ -1250,7 +1348,7 @@ export function AdsAiCommandView({
               onClick={() => setShowSkillsPopover((v) => !v)}
             >
               <CostIcon className="v2-ads__chip-icon" />
-              {skills.length} skill SHA-256
+              {channelSkills.length} skill SHA-256
             </button>
             <button
               type="button"
@@ -1263,9 +1361,9 @@ export function AdsAiCommandView({
           </div>
         </div>
 
-        {showSkillsPopover && skills.length > 0 && (
+        {showSkillsPopover && channelSkills.length > 0 && (
           <div className="v2-ads__skills-bar v2-ads__skills-bar--compact">
-            {skills.map((s) => (
+            {channelSkills.map((s) => (
               <span key={s.id} className="v2-ads__skill-chip" title={s.description}>
                 <strong>{s.id}</strong>
                 <small>v{s.version} · {s.sha256Short}</small>
@@ -1286,7 +1384,7 @@ export function AdsAiCommandView({
               type="text"
               className="v2-ads__inline-prompt-input"
               aria-label="Ra lệnh AI tối ưu quảng cáo bằng 1 câu"
-              placeholder="Ra lệnh cho AI: cắt lỗ camp Đỏ, scale camp tốt +15%, so sánh Page, hoặc viết 3 hook mới..."
+              placeholder={channelProfile.inputPlaceholder}
               disabled={!canAnalyze || analyzingAi}
               value={promptInput}
               onChange={(e) => setPromptInput(e.currentTarget.value)}
@@ -1302,7 +1400,7 @@ export function AdsAiCommandView({
           </form>
 
           <div className="v2-ads__prompt-chips">
-            {ADS_ONE_CLICK_PROMPTS.map((item) => (
+            {channelPrompts.map((item) => (
               <button
                 key={item.id}
                 type="button"

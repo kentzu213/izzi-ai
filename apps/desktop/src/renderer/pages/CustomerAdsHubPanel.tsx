@@ -3,7 +3,10 @@ import type { CustomerRole } from '../../shared/customer-marketing-types';
 import {
   ADS_DATE_PRESETS,
   ADS_DATE_PRESET_LABELS,
+  GOOGLE_ADS_CHANNEL_TYPE_LABELS,
+  isYouTubeVideoCampaign,
   quantizeAdsBudgetAmount,
+  resolveGoogleChannelType,
   type AdsCampaignActionAuditEntry,
   type AdsCampaignMutationAction,
   type AdsDatePreset,
@@ -12,6 +15,7 @@ import {
   type AdsPageBreakdown,
   type AdsProvider,
   type AdsStatusPayload,
+  type GoogleAdsSubView,
   type MarketingAdsExecuteActionInput,
   type UnifiedAdAccount,
   type UnifiedAdCampaign,
@@ -582,6 +586,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
   // Phase 3: Guarded human-approved campaign mutations + audit history.
+  const [googleSubView, setGoogleSubView] = useState<GoogleAdsSubView>('all');
   const [actionAudits, setActionAudits] = useState<AdsCampaignActionAuditEntry[]>([]);
   const [execDraft, setExecDraft] = useState<AdsCampaignExecuteDraft | null>(null);
   const [execSubmitting, setExecSubmitting] = useState<boolean>(false);
@@ -611,6 +616,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setAccountId('all');
     setPageId('all');
     setPlatform('all');
+    setGoogleSubView('all');
     setError(null);
     setNotice(null);
     setConnectingProvider(null);
@@ -997,6 +1003,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const resetAllFilters = useCallback(() => {
     invalidateInlineAnalysis();
     setPlatform('all');
+    setGoogleSubView('all');
     setDatePreset('last_7d');
     setAccountId('all');
     setPageId('all');
@@ -1227,9 +1234,46 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setDrawerOpen(false);
   }, []);
 
+  // Scoped overview for Google Search/PMax vs YouTube Video sub-view split (ADR 2026-12-04).
+  const googleSubCounts = useMemo(() => {
+    if (platform !== 'youtube_ads' || !overview) {
+      return { total: 0, searchPmax: 0, video: 0 };
+    }
+    const video = overview.campaigns.filter(isYouTubeVideoCampaign).length;
+    return { total: overview.campaigns.length, searchPmax: overview.campaigns.length - video, video };
+  }, [overview, platform]);
+
+  const effectiveOverview = useMemo<AdsOverviewPayload | null>(() => {
+    if (!overview) return null;
+    if (platform !== 'youtube_ads' || googleSubView === 'all') return overview;
+    const scopedCampaigns = overview.campaigns.filter((camp) => (
+      googleSubView === 'youtube_video' ? isYouTubeVideoCampaign(camp) : !isYouTubeVideoCampaign(camp)
+    ));
+    const spend = scopedCampaigns.reduce((s, c) => s + c.spend, 0);
+    const impressions = scopedCampaigns.reduce((s, c) => s + c.impressions, 0);
+    const clicks = scopedCampaigns.reduce((s, c) => s + c.clicks, 0);
+    const ctr = impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0;
+    const cpc = clicks > 0 ? Number((spend / clicks).toFixed(2)) : 0;
+    const cpm = impressions > 0 ? Number(((spend / impressions) * 1000).toFixed(2)) : 0;
+    return {
+      ...overview,
+      campaigns: scopedCampaigns,
+      blended: {
+        ...overview.blended,
+        spend,
+        impressions,
+        clicks,
+        ctr,
+        cpc,
+        cpm,
+      },
+    };
+  }, [googleSubView, overview, platform]);
+
   const runOptimizerPrompt = useCallback(async (prompt: string, campaignIdsOverride?: string[]): Promise<boolean> => {
     const adsApi = getAdsApi();
-    if (!adsApi?.analyzeWithPrompt || !overview || !canAnalyze) return false;
+    const activeOverview = effectiveOverview ?? overview;
+    if (!adsApi?.analyzeWithPrompt || !activeOverview || !canAnalyze) return false;
     const reqSeq = ++analysisSeqRef.current;
     const targetIds = campaignIdsOverride !== undefined ? campaignIdsOverride : drawerCampaignIds;
     setAnalyzingAi(true);
@@ -1238,7 +1282,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       const res = await adsApi.analyzeWithPrompt({
         prompt,
         selectedCampaignIds: targetIds,
-        overview,
+        overview: activeOverview,
         config: optimizerConfig,
       });
       if (reqSeq !== analysisSeqRef.current) return false;
@@ -1258,7 +1302,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         setAnalyzingAi(false);
       }
     }
-  }, [canAnalyze, drawerCampaignIds, optimizerConfig, overview]);
+  }, [canAnalyze, drawerCampaignIds, effectiveOverview, optimizerConfig, overview]);
 
   const saveOptimizerLesson = useCallback(async (card: AdsDraftActionCard) => {
     const adsApi = getAdsApi();
@@ -1287,12 +1331,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const canMutateByProvider = useMemo<Record<AdsProvider, boolean>>(() => {
     const fb = status?.providers.facebook_ads;
-    const gg = status?.providers.youtube_ads;
     const tt = status?.providers.tiktok_ads;
     // Fail-closed: only trust explicit backend canMutate === true (plus ads_management scope for Meta).
+    // Phase 0 Security Gate (ADR 2026-12-04): Google Ads mutations remain locked (false) until Phase 1
+    // v26 conversion/video telemetry and exclusion undo invariants are verified.
     return {
       facebook_ads: Boolean(fb?.connected && fb.status === 'connected' && fb.canMutate === true && fb.scopes.includes('ads_management')),
-      youtube_ads: Boolean(gg?.connected && gg.status === 'connected' && gg.canMutate === true),
+      youtube_ads: false,
       tiktok_ads: Boolean(tt?.connected && tt.status === 'connected' && tt.canMutate === true),
     };
   }, [status]);
@@ -1311,6 +1356,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openProposalExecuteModal = useCallback((proposal: AdsCampaignMutationProposal) => {
     if (!canManage) return;
+    if (proposal.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) {
+      setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
+      return;
+    }
     // Re-resolve campaign strictly from live overview by (provider, adAccountId, campaignId)
     // so Before->After display values and expected guards never trust unverified proposal fields.
     const liveCamp = overview?.campaigns.find(
@@ -1368,6 +1417,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openQuickCampaignExecuteModal = useCallback((camp: UnifiedAdCampaign, action: AdsCampaignMutationAction) => {
     if (!canManage) return;
+    if (camp.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) {
+      setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
+      return;
+    }
     const configuredStatus = resolveConfiguredCampaignStatus(camp.status);
     if (action !== 'update_daily_budget') {
       if (!configuredStatus) {
@@ -1543,16 +1596,16 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   }, []);
 
   const accountKpiSummary = useMemo(
-    () => (overview ? evaluateAccountKpiSummary(overview, optimizerConfig) : null),
-    [optimizerConfig, overview],
+    () => (effectiveOverview ? evaluateAccountKpiSummary(effectiveOverview, optimizerConfig) : null),
+    [effectiveOverview, optimizerConfig],
   );
   const aiRecommendationCount = useMemo(
-    () => (overview ? diagnoseAdsSnapshot(overview, [], optimizerConfig).draftActions.length : 0),
-    [optimizerConfig, overview],
+    () => (effectiveOverview ? diagnoseAdsSnapshot(effectiveOverview, [], optimizerConfig).draftActions.length : 0),
+    [effectiveOverview, optimizerConfig],
   );
 
   // Campaign filtering, segmentation & sorting.
-  const allCampaigns = useMemo(() => overview?.campaigns ?? [], [overview?.campaigns]);
+  const allCampaigns = useMemo(() => effectiveOverview?.campaigns ?? [], [effectiveOverview?.campaigns]);
   const spendingCampaignsCount = useMemo(
     () => allCampaigns.filter(isSpendingCampaign).length,
     [allCampaigns],
@@ -1591,12 +1644,16 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           bVal = b.spend;
           break;
         case 'messaging':
-          aVal = a.messagingConversations;
-          bVal = b.messagingConversations;
+          aVal = a.provider === 'facebook_ads' ? a.messagingConversations : a.clicks;
+          bVal = b.provider === 'facebook_ads' ? b.messagingConversations : b.clicks;
           break;
         case 'costPerMsg':
-          aVal = a.costPerMessagingConversation ?? (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER);
-          bVal = b.costPerMessagingConversation ?? (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER);
+          aVal = a.provider === 'facebook_ads'
+            ? (a.costPerMessagingConversation ?? (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER))
+            : (a.cpc > 0 ? a.cpc : (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER));
+          bVal = b.provider === 'facebook_ads'
+            ? (b.costPerMessagingConversation ?? (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER))
+            : (b.cpc > 0 ? b.cpc : (sortDir === 'desc' ? -1 : Number.MAX_SAFE_INTEGER));
           break;
         case 'ctr':
           aVal = a.ctr;
@@ -1625,10 +1682,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     const clicks = filteredCampaigns.reduce((s, c) => s + c.clicks, 0);
     const messaging = filteredCampaigns.reduce((s, c) => s + c.messagingConversations, 0);
     const costPerMsg = messaging > 0 ? spend / messaging : null;
+    const avgCpc = clicks > 0 ? spend / clicks : null;
     const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
     const freqList = filteredCampaigns.filter((c) => c.frequency > 0);
     const avgFreq = freqList.length > 0 ? freqList.reduce((s, c) => s + c.frequency, 0) / freqList.length : 0;
-    return { spend, messaging, costPerMsg, ctr, avgFreq };
+    return { spend, impressions, clicks, avgCpc, messaging, costPerMsg, ctr, avgFreq };
   }, [filteredCampaigns]);
 
   const toggleSort = useCallback((key: CampaignSortKey) => {
@@ -1656,6 +1714,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const hasNonDefaultFilters =
     platform !== 'all'
+    || googleSubView !== 'all'
     || datePreset !== 'last_7d'
     || accountId !== 'all'
     || pageId !== 'all'
@@ -1674,11 +1733,25 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const targetCirPct = Math.max(1, Math.min(80, optimizerConfig.economics.targetMarketingCostPct || 15));
   const showPageColumn = platform === 'all' || platform === 'facebook_ads';
+  const isNonMetaPlatform = platform === 'youtube_ads' || platform === 'tiktok_ads';
+  const hubHeadingTitle =
+    platform === 'facebook_ads'
+      ? 'Facebook Ads & Đối soát SĐT CRM'
+      : platform === 'youtube_ads'
+        ? (googleSubView === 'youtube_video'
+            ? 'YouTube Ads · Hiệu suất Video & Vị trí'
+            : googleSubView === 'search_pmax'
+              ? 'Google Search & PMax · Từ khóa & Chuyển đổi'
+              : 'Google & YouTube Ads · Search, PMax & Video')
+        : platform === 'tiktok_ads'
+          ? 'TikTok Ads · Video ngắn & Chuyển đổi'
+          : 'Trung tâm Quảng cáo Đa kênh';
 
   const selectPlatform = useCallback((next: AdsProvider | 'all') => {
     if (next !== platform) {
       invalidateInlineAnalysis();
       setAccountId('all');
+      setGoogleSubView('all');
       if (next !== 'facebook_ads' && next !== 'all' && healthFilter === 'unmapped') {
         setHealthFilter('all');
       }
@@ -1707,15 +1780,21 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       <header className="v2-ads__command-bar">
         <div className="v2-ads__command-left">
           <div className="v2-ads__title-row">
-            <h2 id="v2-ads-title" className="v2-ads__title">Quảng cáo Ads &amp; Đối soát SĐT CRM</h2>
+            <h2 id="v2-ads-title" className="v2-ads__title">{hubHeadingTitle}</h2>
             <span
               className="v2-ads__meta-chip"
-              title={canManage
-                ? 'AI đề xuất tối ưu, chỉ áp dụng thật sau khi bạn bấm xác nhận (+30% tối đa/24h, không bao giờ xóa chiến dịch)'
-                : 'Vai trò hiện tại chỉ được xem số liệu quảng cáo'}
+              title={platform === 'youtube_ads' && !canMutateByProvider.youtube_ads
+                ? 'Google & YouTube Ads đang chạy chế độ Chỉ đọc an toàn (Pha 0) để chống cắt nhầm khi chưa có dữ liệu Conversion & Video v26'
+                : canManage
+                  ? 'AI đề xuất tối ưu, chỉ áp dụng thật sau khi bạn bấm xác nhận (+30% tối đa/24h, không bao giờ xóa chiến dịch)'
+                  : 'Vai trò hiện tại chỉ được xem số liệu quảng cáo'}
             >
               <StatusIcon className="v2-ads__chip-icon" />
-              {canManage ? 'AI đề xuất · Duyệt 1 chạm (+30%)' : 'Chỉ xem'}
+              {platform === 'youtube_ads' && !canMutateByProvider.youtube_ads
+                ? 'Google Ads · Chỉ đọc (Pha 0)'
+                : canManage
+                  ? 'AI đề xuất · Duyệt 1 chạm (+30%)'
+                  : 'Chỉ xem'}
             </span>
             {fxBadge && (
               <span className="v2-ads__meta-chip v2-ads__meta-chip--info" title="Tỷ giá quy đổi tài khoản ngoại tệ sang VND">
@@ -1960,6 +2039,25 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             </select>
           </label>
 
+          {platform === 'youtube_ads' && isGoogleConnected && (
+            <label htmlFor="v2-ads-google-subview">
+              <span>Loại Google</span>
+              <select
+                id="v2-ads-google-subview"
+                value={googleSubView}
+                onChange={(e) => {
+                  invalidateInlineAnalysis();
+                  setGoogleSubView(e.currentTarget.value as GoogleAdsSubView);
+                  setCampaignPage(1);
+                }}
+              >
+                <option value="all">Tất cả Google ({googleSubCounts.total})</option>
+                <option value="search_pmax">Google Search &amp; PMax ({googleSubCounts.searchPmax})</option>
+                <option value="youtube_video">YouTube Video ({googleSubCounts.video})</option>
+              </select>
+            </label>
+          )}
+
           {platform === 'facebook_ads' && (
             <label htmlFor="v2-ads-page">
               <span>Page</span>
@@ -2116,10 +2214,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       ) : activeSubView === 'ai_home' ? (
         <div id="v2-ads-subpanel-ai_home" role="tabpanel" aria-labelledby="v2-ads-subtab-ai_home">
         <AdsAiCommandView
-          overview={overview}
+          overview={effectiveOverview}
           config={optimizerConfig}
           watchSnapshot={watchSnapshot}
           platform={platform}
+          googleSubView={googleSubView}
           vndMultiplier={vndFx.multiplier}
           reportingCurrency={reportingCurrency}
           canAnalyze={canAnalyze}
@@ -2359,7 +2458,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           aria-sort={sortKey === 'messaging' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
                         >
                           <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('messaging')}>
-                            Tin · Tỷ lệ SĐT {sortKey === 'messaging' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                            {isNonMetaPlatform ? 'Click · Hiển thị' : 'Tin · Tỷ lệ SĐT'} {sortKey === 'messaging' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
                         <th
@@ -2367,7 +2466,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           aria-sort={sortKey === 'costPerMsg' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
                         >
                           <button type="button" className="v2-ads__sort-btn" onClick={() => toggleSort('costPerMsg')}>
-                            Giá/Tin · Giá/SĐT {sortKey === 'costPerMsg' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
+                            {isNonMetaPlatform ? 'CPC · CTR' : 'Giá/Tin · Giá/SĐT'} {sortKey === 'costPerMsg' ? (sortDir === 'desc' ? '↓' : '↑') : ''}
                           </button>
                         </th>
                         {showTechColumns && (
@@ -2424,6 +2523,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                               <div className="v2-ads__camp-name">
                                 <strong title={camp.name}>{camp.name}</strong>
                                 <small>
+                                  {camp.provider === 'youtube_ads'
+                                    ? `${GOOGLE_ADS_CHANNEL_TYPE_LABELS[resolveGoogleChannelType(camp)]} · `
+                                    : ''}
                                   {camp.adAccountName} ({campOriginCurrency})
                                 </small>
                               </div>
@@ -2517,7 +2619,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             </td>
                             <td>
                               <div className="v2-ads__row-actions">
-                                {canManage && (() => {
+                                {canManage && !(camp.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) && (() => {
                                   const upper = camp.status.trim().toUpperCase();
                                   const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
                                   const isPaused = upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED';
@@ -2572,10 +2674,18 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                           <strong>{formatAdsCurrency(campaignTotals.spend, reportingCurrency)}</strong>
                         </td>
                         <td className="is-num v2-ads__col-decision">
-                          <strong>{campaignTotals.messaging.toLocaleString('vi-VN')} tin</strong>
+                          <strong>
+                            {isNonMetaPlatform
+                              ? `${campaignTotals.clicks.toLocaleString('vi-VN')} click`
+                              : `${campaignTotals.messaging.toLocaleString('vi-VN')} tin`}
+                          </strong>
                         </td>
                         <td className="is-num v2-ads__col-decision">
-                          <strong>{formatAdsMetricCost(campaignTotals.costPerMsg, reportingCurrency)}</strong>
+                          <strong>
+                            {isNonMetaPlatform
+                              ? formatAdsMetricCost(campaignTotals.avgCpc, reportingCurrency)
+                              : formatAdsMetricCost(campaignTotals.costPerMsg, reportingCurrency)}
+                          </strong>
                         </td>
                         {showTechColumns && (
                           <>
@@ -2627,8 +2737,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           {/* Page Reconciliation (with clamped MKT Required Revenue) + Daily Trend Chart below table */}
           <div className={`v2-ads__analytics-row${showPageColumn ? '' : ' v2-ads__analytics-row--single'}`}>
             <AdsDailyTrendChart
-              daily={overview?.daily ?? []}
+              daily={effectiveOverview?.daily ?? []}
               currency={reportingCurrency}
+              mode={isNonMetaPlatform ? 'performance' : 'messenger'}
               showClicksToggle={platform !== 'facebook_ads'}
               hasUnattributedLeads={(accountKpiSummary?.unattributedLeads ?? 0) > 0}
               canAnalyze={canAnalyze}
@@ -2639,9 +2750,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               onAiAnalyzeTrend={(focusDate) => {
                 openOptimizerFor([]);
                 void runOptimizerPrompt(
-                  focusDate
-                    ? `Phân tích biến động chi tiêu, tin nhắn và SĐT CRM theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
-                    : 'Phân tích xu hướng chi tiêu và SĐT CRM theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.',
+                  isNonMetaPlatform
+                    ? (focusDate
+                        ? `Phân tích biến động chi tiêu, clicks và CTR theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
+                        : 'Phân tích xu hướng chi tiêu, clicks và CTR theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.')
+                    : (focusDate
+                        ? `Phân tích biến động chi tiêu, tin nhắn và SĐT CRM theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
+                        : 'Phân tích xu hướng chi tiêu và SĐT CRM theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.'),
                   [],
                 );
               }}
@@ -3071,10 +3186,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       <AdsOptimizerDrawer
         open={drawerOpen}
         suppressEscape={kpiModalOpen || execDraft !== null}
+        platform={platform}
+        googleSubView={googleSubView}
         canAnalyze={canAnalyze}
         canManage={canManage}
         canMutateByProvider={canMutateByProvider}
-        overview={overview}
+        overview={effectiveOverview}
         selectedCampaignIds={drawerCampaignIds}
         config={optimizerConfig}
         skills={optimizerSkills}

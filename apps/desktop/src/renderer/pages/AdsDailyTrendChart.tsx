@@ -6,6 +6,8 @@ export interface AdsDailyTrendChartProps {
   daily: AdsOverviewPayload['daily'];
   currency: string;
   title?: string;
+  /** 'messenger' for Facebook/Omnichannel CRM flow; 'performance' for Google/YouTube/TikTok (Spend + Clicks + Impressions, no SĐT/Tin nhắn). */
+  mode?: 'messenger' | 'performance';
   showClicksToggle?: boolean;
   /** True when workspace has unattributed CRM leads so daily crmPhoneLeads reflects total CRM (not Ads-only). */
   hasUnattributedLeads?: boolean;
@@ -28,7 +30,8 @@ export function resolveChartFocusDate(
 export function AdsDailyTrendChart({
   daily,
   currency,
-  title = 'Xu hướng Chi tiêu & SĐT CRM theo ngày',
+  title,
+  mode = 'messenger',
   showClicksToggle = false,
   hasUnattributedLeads = false,
   canAnalyze = false,
@@ -38,17 +41,27 @@ export function AdsDailyTrendChart({
   formatCompactCurrency,
   onAiAnalyzeTrend,
 }: AdsDailyTrendChartProps) {
+  const isPerformanceMode = mode === 'performance';
+  const effectiveTitle = title ?? (
+    isPerformanceMode
+      ? 'Xu hướng Chi tiêu & Clicks theo ngày'
+      : 'Xu hướng Chi tiêu & SĐT CRM theo ngày'
+  );
   const [showSpend, setShowSpend] = useState(true);
   const [showLeads, setShowLeads] = useState(true);
   const [showMessages, setShowMessages] = useState(false);
-  const [showClicks, setShowClicks] = useState(false);
+  const [showClicks, setShowClicks] = useState(isPerformanceMode);
+  const [showImpressions, setShowImpressions] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [pinnedDate, setPinnedDate] = useState<string | null>(null);
   const [rovingIndex, setRovingIndex] = useState<number | null>(null);
   const dayRefs = useRef<Array<SVGGElement | null>>([]);
 
-  const effectiveShowClicks = showClicksToggle && showClicks;
-  const hasRightAxisSeries = showLeads || showMessages || effectiveShowClicks;
+  const effectiveShowLeads = !isPerformanceMode && showLeads;
+  const effectiveShowMessages = !isPerformanceMode && showMessages;
+  const effectiveShowClicks = isPerformanceMode ? showClicks : (showClicksToggle && showClicks);
+  const effectiveShowImpressions = isPerformanceMode && showImpressions;
+  const hasRightAxisSeries = effectiveShowLeads || effectiveShowMessages || effectiveShowClicks || effectiveShowImpressions;
   const leadSeriesLabel = hasUnattributedLeads ? 'Tổng SĐT CRM' : 'SĐT CRM';
 
   const activePinnedDate = useMemo(
@@ -79,9 +92,10 @@ export function AdsDailyTrendChart({
     1,
     ...daily.map((d) =>
       Math.max(
-        showLeads ? d.crmPhoneLeads : 0,
-        showMessages ? d.messagingConversations : 0,
+        effectiveShowLeads ? d.crmPhoneLeads : 0,
+        effectiveShowMessages ? d.messagingConversations : 0,
         effectiveShowClicks ? d.clicks : 0,
+        effectiveShowImpressions ? d.impressions : 0,
       ),
     ),
   );
@@ -97,12 +111,16 @@ export function AdsDailyTrendChart({
   const groupW = daily.length > 0 ? plotW / daily.length : plotW;
   const gridSteps = [0, 0.25, 0.5, 0.75, 1];
   const visibleCostPerLead =
-    !hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
+    !isPerformanceMode && !hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
       ? visiblePoint.spend / visiblePoint.crmPhoneLeads
       : null;
   const visibleCostPerMsg =
-    hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.messagingConversations > 0
+    !isPerformanceMode && hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.messagingConversations > 0
       ? visiblePoint.spend / visiblePoint.messagingConversations
+      : null;
+  const visibleCpc =
+    isPerformanceMode && visiblePoint && visiblePoint.spend > 0 && visiblePoint.clicks > 0
+      ? visiblePoint.spend / visiblePoint.clicks
       : null;
 
   const focusDayAt = (idx: number) => {
@@ -117,22 +135,34 @@ export function AdsDailyTrendChart({
   };
 
   return (
-    <section className="v2-ads__panel v2-ads__chart-panel" aria-label={title}>
+    <section className="v2-ads__panel v2-ads__chart-panel" aria-label={effectiveTitle}>
       <div className="v2-ads__panel-head">
         <div>
-          <h3 className="v2-ads__panel-title">{title}</h3>
+          <h3 className="v2-ads__panel-title">{effectiveTitle}</h3>
           {visiblePoint && (
             <p className="v2-ads__chart-readout">
               <strong>{visiblePoint.date.slice(5)}</strong>
               <span>Chi tiêu: {formatCurrency(visiblePoint.spend, currency)}</span>
-              <span>{leadSeriesLabel}: {visiblePoint.crmPhoneLeads}</span>
-              <span>Tin nhắn: {visiblePoint.messagingConversations}</span>
-              {showClicksToggle && <span>Clicks: {visiblePoint.clicks.toLocaleString('vi-VN')}</span>}
-              {visibleCostPerLead !== null && (
-                <span>Giá/SĐT: {formatMetricCost(visibleCostPerLead, currency)}</span>
-              )}
-              {visibleCostPerMsg !== null && (
-                <span>Giá/Tin: {formatMetricCost(visibleCostPerMsg, currency)}</span>
+              {isPerformanceMode ? (
+                <>
+                  <span>Clicks: {visiblePoint.clicks.toLocaleString('vi-VN')}</span>
+                  <span>Hiển thị: {visiblePoint.impressions.toLocaleString('vi-VN')}</span>
+                  {visibleCpc !== null && (
+                    <span>CPC: {formatMetricCost(visibleCpc, currency)}</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>{leadSeriesLabel}: {visiblePoint.crmPhoneLeads}</span>
+                  <span>Tin nhắn: {visiblePoint.messagingConversations}</span>
+                  {showClicksToggle && <span>Clicks: {visiblePoint.clicks.toLocaleString('vi-VN')}</span>}
+                  {visibleCostPerLead !== null && (
+                    <span>Giá/SĐT: {formatMetricCost(visibleCostPerLead, currency)}</span>
+                  )}
+                  {visibleCostPerMsg !== null && (
+                    <span>Giá/Tin: {formatMetricCost(visibleCostPerMsg, currency)}</span>
+                  )}
+                </>
               )}
               {activePinnedDate && (
                 <button
@@ -157,34 +187,59 @@ export function AdsDailyTrendChart({
               <i className="v2-ads__swatch v2-ads__swatch--spend" />
               Chi tiêu
             </button>
-            <button
-              type="button"
-              className={`v2-ads__series-pill${showLeads ? ' is-active' : ''}`}
-              aria-pressed={showLeads}
-              onClick={() => setShowLeads((v) => !v)}
-            >
-              <i className="v2-ads__swatch v2-ads__swatch--leads" />
-              {leadSeriesLabel}
-            </button>
-            <button
-              type="button"
-              className={`v2-ads__series-pill${showMessages ? ' is-active' : ''}`}
-              aria-pressed={showMessages}
-              onClick={() => setShowMessages((v) => !v)}
-            >
-              <i className="v2-ads__swatch v2-ads__swatch--msgs" />
-              Tin nhắn
-            </button>
-            {showClicksToggle && (
-              <button
-                type="button"
-                className={`v2-ads__series-pill${showClicks ? ' is-active' : ''}`}
-                aria-pressed={showClicks}
-                onClick={() => setShowClicks((v) => !v)}
-              >
-                <i className="v2-ads__swatch v2-ads__swatch--clicks" />
-                Clicks
-              </button>
+            {isPerformanceMode ? (
+              <>
+                <button
+                  type="button"
+                  className={`v2-ads__series-pill${showClicks ? ' is-active' : ''}`}
+                  aria-pressed={showClicks}
+                  onClick={() => setShowClicks((v) => !v)}
+                >
+                  <i className="v2-ads__swatch v2-ads__swatch--clicks" />
+                  Clicks
+                </button>
+                <button
+                  type="button"
+                  className={`v2-ads__series-pill${showImpressions ? ' is-active' : ''}`}
+                  aria-pressed={showImpressions}
+                  onClick={() => setShowImpressions((v) => !v)}
+                >
+                  <i className="v2-ads__swatch v2-ads__swatch--msgs" />
+                  Hiển thị
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`v2-ads__series-pill${showLeads ? ' is-active' : ''}`}
+                  aria-pressed={showLeads}
+                  onClick={() => setShowLeads((v) => !v)}
+                >
+                  <i className="v2-ads__swatch v2-ads__swatch--leads" />
+                  {leadSeriesLabel}
+                </button>
+                <button
+                  type="button"
+                  className={`v2-ads__series-pill${showMessages ? ' is-active' : ''}`}
+                  aria-pressed={showMessages}
+                  onClick={() => setShowMessages((v) => !v)}
+                >
+                  <i className="v2-ads__swatch v2-ads__swatch--msgs" />
+                  Tin nhắn
+                </button>
+                {showClicksToggle && (
+                  <button
+                    type="button"
+                    className={`v2-ads__series-pill${showClicks ? ' is-active' : ''}`}
+                    aria-pressed={showClicks}
+                    onClick={() => setShowClicks((v) => !v)}
+                  >
+                    <i className="v2-ads__swatch v2-ads__swatch--clicks" />
+                    Clicks
+                  </button>
+                )}
+              </>
             )}
           </div>
           {onAiAnalyzeTrend && canAnalyze && daily.length > 0 && (
@@ -209,7 +264,9 @@ export function AdsDailyTrendChart({
             className="v2-ads__chart-svg"
             viewBox={`0 0 ${chartWidth} ${chartHeight}`}
             role="group"
-            aria-label="Biểu đồ cột đôi Chi tiêu Ads và SĐT CRM theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim."
+            aria-label={isPerformanceMode
+              ? 'Biểu đồ cột đôi Chi tiêu Ads và Clicks theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'
+              : 'Biểu đồ cột đôi Chi tiêu Ads và SĐT CRM theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'}
           >
             {gridSteps.map((ratio) => {
               const y = padTop + plotH * (1 - ratio);
@@ -248,9 +305,10 @@ export function AdsDailyTrendChart({
               const isSelected = activeIndex === idx || (activeIndex === null && isPinned);
               const barCount =
                 (showSpend ? 1 : 0)
-                + (showLeads ? 1 : 0)
-                + (showMessages ? 1 : 0)
-                + (effectiveShowClicks ? 1 : 0);
+                + (effectiveShowLeads ? 1 : 0)
+                + (effectiveShowMessages ? 1 : 0)
+                + (effectiveShowClicks ? 1 : 0)
+                + (effectiveShowImpressions ? 1 : 0);
               const barW = Math.min(18, Math.max(5, Math.floor((groupW * 0.66) / Math.max(1, barCount))));
               const gap = 3;
               const totalBarsW = barCount * barW + Math.max(0, barCount - 1) * gap;
@@ -260,21 +318,27 @@ export function AdsDailyTrendChart({
               const spendX = cursorX;
               if (showSpend) cursorX += barW + gap;
 
-              const msgH = showMessages ? Math.max(pt.messagingConversations > 0 ? 3 : 0, (pt.messagingConversations / maxRight) * plotH) : 0;
+              const msgH = effectiveShowMessages ? Math.max(pt.messagingConversations > 0 ? 3 : 0, (pt.messagingConversations / maxRight) * plotH) : 0;
               const msgX = cursorX;
-              if (showMessages) cursorX += barW + gap;
+              if (effectiveShowMessages) cursorX += barW + gap;
+
+              const impH = effectiveShowImpressions ? Math.max(pt.impressions > 0 ? 3 : 0, (pt.impressions / maxRight) * plotH) : 0;
+              const impX = cursorX;
+              if (effectiveShowImpressions) cursorX += barW + gap;
 
               const clickH = effectiveShowClicks ? Math.max(pt.clicks > 0 ? 3 : 0, (pt.clicks / maxRight) * plotH) : 0;
               const clickX = cursorX;
               if (effectiveShowClicks) cursorX += barW + gap;
 
-              const leadH = showLeads ? Math.max(pt.crmPhoneLeads > 0 ? 3 : 0, (pt.crmPhoneLeads / maxRight) * plotH) : 0;
+              const leadH = effectiveShowLeads ? Math.max(pt.crmPhoneLeads > 0 ? 3 : 0, (pt.crmPhoneLeads / maxRight) * plotH) : 0;
               const leadX = cursorX;
 
               const baseY = padTop + plotH;
               const stepSkip = daily.length > 14 ? Math.ceil(daily.length / 10) : 1;
               const showTick = idx % stepSkip === 0 || idx === daily.length - 1;
-              const dayAriaLabel = `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, ${leadSeriesLabel} ${pt.crmPhoneLeads}, Tin nhắn ${pt.messagingConversations}${effectiveShowClicks ? `, Clicks ${pt.clicks}` : ''}${isPinned ? ' (đang ghim)' : ''}`;
+              const dayAriaLabel = isPerformanceMode
+                ? `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, Clicks ${pt.clicks}, Hiển thị ${pt.impressions}${isPinned ? ' (đang ghim)' : ''}`
+                : `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, ${leadSeriesLabel} ${pt.crmPhoneLeads}, Tin nhắn ${pt.messagingConversations}${effectiveShowClicks ? `, Clicks ${pt.clicks}` : ''}${isPinned ? ' (đang ghim)' : ''}`;
 
               return (
                 <g
@@ -333,12 +397,22 @@ export function AdsDailyTrendChart({
                       className="v2-ads__bar-spend-svg"
                     />
                   )}
-                  {showMessages && (
+                  {effectiveShowMessages && (
                     <rect
                       x={msgX}
                       y={baseY - msgH}
                       width={barW}
                       height={msgH}
+                      rx={3}
+                      className="v2-ads__bar-msgs-svg"
+                    />
+                  )}
+                  {effectiveShowImpressions && (
+                    <rect
+                      x={impX}
+                      y={baseY - impH}
+                      width={barW}
+                      height={impH}
                       rx={3}
                       className="v2-ads__bar-msgs-svg"
                     />
@@ -353,7 +427,7 @@ export function AdsDailyTrendChart({
                       className="v2-ads__bar-clicks-svg"
                     />
                   )}
-                  {showLeads && (
+                  {effectiveShowLeads && (
                     <rect
                       x={leadX}
                       y={baseY - leadH}

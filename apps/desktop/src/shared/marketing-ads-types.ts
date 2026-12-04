@@ -11,6 +11,22 @@ export const GOOGLE_AD_ACCOUNT_ID_PATTERN = /^gads_[0-9]{7,20}$/;
 export const TIKTOK_AD_ACCOUNT_ID_PATTERN = /^tt_[0-9]{5,30}$/;
 export const AD_ACCOUNT_ID_PATTERN = /^(?:act_[0-9]{5,30}|gads_[0-9]{7,20}|tt_[0-9]{5,30})$/;
 
+export const META_CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
+export const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
+export const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
+
+export function isValidAdsCampaignId(id: string, provider?: AdsProvider): boolean {
+  if (typeof id !== 'string' || id.length === 0 || id.length > 64) return false;
+  if (provider === 'facebook_ads') return META_CAMPAIGN_ID_PATTERN.test(id);
+  if (provider === 'youtube_ads') return GOOGLE_CAMPAIGN_ID_PATTERN.test(id);
+  if (provider === 'tiktok_ads') return TIKTOK_CAMPAIGN_ID_PATTERN.test(id);
+  return (
+    META_CAMPAIGN_ID_PATTERN.test(id)
+    || GOOGLE_CAMPAIGN_ID_PATTERN.test(id)
+    || TIKTOK_CAMPAIGN_ID_PATTERN.test(id)
+  );
+}
+
 export const ADS_DATE_PRESETS = [
   'today',
   'yesterday',
@@ -47,6 +63,64 @@ export const ADS_PROVIDER_LABELS: Record<AdsProvider, string> = {
   tiktok_ads: 'TikTok Ads',
 };
 
+/**
+ * Normalizes wire/audit provider strings including the canonical `google_ads` alias
+ * (ADR 2026-12-04: maps both `google_ads` and legacy `youtube_ads` cleanly onto the
+ * shared Google Ads provider key while preserving backwards-compatible history reads).
+ */
+export function normalizeLegacyAdsProvider(raw: unknown): AdsProvider | null {
+  if (typeof raw !== 'string') return null;
+  const key = raw.trim().toLowerCase();
+  if (key === 'facebook_ads') return 'facebook_ads';
+  if (key === 'youtube_ads' || key === 'google_ads') return 'youtube_ads';
+  if (key === 'tiktok_ads') return 'tiktok_ads';
+  return null;
+}
+
+export const GOOGLE_ADS_CHANNEL_TYPES = [
+  'SEARCH',
+  'PERFORMANCE_MAX',
+  'VIDEO',
+  'SHOPPING',
+  'DEMAND_GEN',
+  'DISPLAY',
+  'UNKNOWN',
+] as const;
+
+export type GoogleAdsChannelType = (typeof GOOGLE_ADS_CHANNEL_TYPES)[number];
+
+export type GoogleAdsSubView = 'all' | 'search_pmax' | 'youtube_video';
+
+export const GOOGLE_ADS_CHANNEL_TYPE_LABELS: Readonly<Record<GoogleAdsChannelType, string>> = {
+  SEARCH: 'Google Search',
+  PERFORMANCE_MAX: 'Performance Max',
+  VIDEO: 'YouTube Video',
+  SHOPPING: 'Google Shopping',
+  DEMAND_GEN: 'Demand Gen',
+  DISPLAY: 'Google Display',
+  UNKNOWN: 'Google Ads',
+};
+
+export function resolveGoogleChannelType(
+  campaign: Pick<UnifiedAdCampaign, 'provider' | 'channelType' | 'objective'>,
+): GoogleAdsChannelType {
+  if (campaign.provider !== 'youtube_ads') return 'UNKNOWN';
+  const raw = (campaign.channelType ?? campaign.objective ?? '').trim().toUpperCase();
+  if (raw === 'SEARCH') return 'SEARCH';
+  if (raw === 'PERFORMANCE_MAX' || raw === 'MULTI_CHANNEL') return 'PERFORMANCE_MAX';
+  if (raw === 'VIDEO' || raw === 'YOUTUBE') return 'VIDEO';
+  if (raw === 'SHOPPING' || raw === 'LOCAL' || raw === 'SMART') return 'SHOPPING';
+  if (raw === 'DEMAND_GEN' || raw === 'DISCOVERY') return 'DEMAND_GEN';
+  if (raw === 'DISPLAY') return 'DISPLAY';
+  return 'UNKNOWN';
+}
+
+export function isYouTubeVideoCampaign(
+  campaign: Pick<UnifiedAdCampaign, 'provider' | 'channelType' | 'objective'>,
+): boolean {
+  return campaign.provider === 'youtube_ads' && resolveGoogleChannelType(campaign) === 'VIDEO';
+}
+
 export const ADS_HEALTH_STATUSES = [
   'good',
   'high_frequency',
@@ -61,6 +135,7 @@ export interface UnifiedAdAccount {
   id: string;
   accountId: string;
   provider: AdsProvider;
+  channelType?: GoogleAdsChannelType | null;
   name: string;
   accountStatus: number;
   currency: string;
@@ -76,6 +151,7 @@ export interface UnifiedAdCampaign {
   adAccountId: string;
   adAccountName: string;
   provider: AdsProvider;
+  channelType?: GoogleAdsChannelType | null;
   name: string;
   status: string;
   effectiveStatus: string;

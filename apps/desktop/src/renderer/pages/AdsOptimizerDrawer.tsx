@@ -1,21 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ADS_ONE_CLICK_PROMPTS,
-  ADS_PRESET_LABELS,
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
   diagnoseAdsSnapshot,
+  filterAdsSkillSummariesForChannel,
+  getAdsChannelProfileMeta,
+  getAdsOneClickPromptsForChannel,
   type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
-import type { AdsOverviewPayload, AdsProvider } from '../../shared/marketing-ads-types';
+import {
+  isYouTubeVideoCampaign,
+  type AdsOverviewPayload,
+  type AdsProvider,
+  type GoogleAdsSubView,
+} from '../../shared/marketing-ads-types';
 import { CloseIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
 
 export interface AdsOptimizerDrawerProps {
   open: boolean;
   suppressEscape?: boolean;
+  platform?: AdsProvider | 'all';
+  googleSubView?: GoogleAdsSubView;
   canAnalyze: boolean;
   canManage?: boolean;
   canMutateByProvider?: Partial<Record<AdsProvider, boolean>>;
@@ -65,6 +73,8 @@ function learningRiskLabel(risk: AdsDraftActionCard['learningPhaseRisk']): strin
 export function AdsOptimizerDrawer({
   open,
   suppressEscape = false,
+  platform,
+  googleSubView = 'all',
   canAnalyze,
   canManage = false,
   canMutateByProvider = {},
@@ -115,9 +125,30 @@ export function AdsOptimizerDrawer({
   const activeFindings = analysisResult?.findings ?? instantDiagnosis?.findings ?? [];
   const activeDrafts = analysisResult?.draftActions ?? instantDiagnosis?.draftActions ?? [];
   const activeScopeLabel = analysisResult?.scopeLabel ?? instantDiagnosis?.scopeLabel ?? 'Chưa có dữ liệu chiến dịch';
-  const activeSkills = (analysisResult?.skillsUsed && analysisResult.skillsUsed.length > 0)
-    ? analysisResult.skillsUsed
-    : skills;
+
+  // Derive active channel & Google sub-view from selected campaigns first, falling back to tab prop/overview.
+  const selectedCampaigns = overview && selectedCampaignIds.length > 0
+    ? overview.campaigns.filter((c) => selectedCampaignIds.includes(c.id))
+    : [];
+  const selectedProviders = new Set(selectedCampaigns.map((c) => c.provider));
+  const effectivePlatform: AdsProvider | 'all' =
+    selectedProviders.size === 1
+      ? [...selectedProviders][0]
+      : (platform ?? overview?.platform ?? 'all');
+  const effectiveGoogleSubView: GoogleAdsSubView =
+    effectivePlatform === 'youtube_ads'
+      ? (selectedCampaigns.length > 0
+          ? (selectedCampaigns.every(isYouTubeVideoCampaign) ? 'youtube_video' : 'search_pmax')
+          : googleSubView)
+      : 'all';
+
+  const hasRunAi = Boolean(analysisResult?.skillsUsed && analysisResult.skillsUsed.length > 0);
+  const activeSkills = hasRunAi
+    ? analysisResult!.skillsUsed
+    : filterAdsSkillSummariesForChannel(skills, effectivePlatform);
+  const channelProfile = getAdsChannelProfileMeta(effectivePlatform, config, effectiveGoogleSubView);
+  const channelPrompts = getAdsOneClickPromptsForChannel(effectivePlatform, effectiveGoogleSubView);
+  const isGoogleWriteLocked = effectivePlatform === 'youtube_ads' && canMutateByProvider.youtube_ads !== true;
   const schedules = analysisResult?.scheduleTemplates ?? [...ADS_SCHEDULE_TEMPLATE_PREVIEWS];
 
   const handlePromptSubmit = async (raw: string) => {
@@ -142,10 +173,14 @@ export function AdsOptimizerDrawer({
           <div className="v2-ads__drawer-title-wrap">
             <div className="v2-ads__title-row">
               <h3 id="v2-ads-drawer-title">
-                <SparkIcon className="v2-ads__btn-icon" /> Agent Tối ưu Quảng cáo Đa kênh
+                <SparkIcon className="v2-ads__btn-icon" /> {channelProfile.drawerTitle}
               </h3>
               <span className="v2-ads__meta-chip">
-                {canManage ? 'AI đề xuất · Duyệt 1 chạm (+30%)' : 'Chỉ xem'}
+                {isGoogleWriteLocked
+                  ? 'Chỉ đọc · Khóa ghi an toàn (Pha 0)'
+                  : canManage
+                    ? 'AI đề xuất · Duyệt 1 chạm (+30%)'
+                    : 'Chỉ xem'}
               </span>
             </div>
             <p className="v2-ads__subtitle">{activeScopeLabel}</p>
@@ -163,10 +198,12 @@ export function AdsOptimizerDrawer({
         </header>
 
         <div className="v2-ads__drawer-body">
-          {/* Verified SHA-256 Skills Strip */}
+          {/* Verified SHA-256 Skills Strip (strictly scoped to active channel) */}
           <section className="v2-ads__drawer-section" aria-label="Skill tối ưu đã xác thực">
             <div className="v2-ads__drawer-section-head">
-              <span className="v2-ads__kpi-label">Skill đã nạp (SHA-256 verified)</span>
+              <span className="v2-ads__kpi-label">
+                {hasRunAi ? 'Skill đã nạp cho phân tích này (SHA-256 verified)' : 'Skill sẵn sàng cho kênh (SHA-256 verified)'}
+              </span>
               <button type="button" className="v2-ads__link-btn" onClick={onOpenKpiConfig}>
                 Chỉnh KPI &amp; Giá vốn
               </button>
@@ -194,7 +231,7 @@ export function AdsOptimizerDrawer({
               <div className="v2-ads__drawer-section-head">
                 <strong>Độ phủ dữ liệu đối soát: {activeSummary.dataCoveragePct}%</strong>
                 <span className="v2-ads__sync-meta">
-                  Mẫu: {ADS_PRESET_LABELS[config.presetId].label}
+                  Hồ sơ: {channelProfile.label}
                 </span>
               </div>
               <div className="v2-ads__coverage-bar" aria-hidden="true">
@@ -216,7 +253,7 @@ export function AdsOptimizerDrawer({
           <section className="v2-ads__drawer-section" aria-label="1-Prompt tối ưu chiến dịch">
             <span className="v2-ads__kpi-label">1-Prompt Tối ưu tức thì (tự động nạp số liệu &amp; KPI)</span>
             <div className="v2-ads__prompt-chips">
-              {ADS_ONE_CLICK_PROMPTS.map((chip) => (
+              {channelPrompts.map((chip) => (
                 <button
                   key={chip.id}
                   type="button"
@@ -241,7 +278,7 @@ export function AdsOptimizerDrawer({
                 maxLength={1000}
                 disabled={!canAnalyze || analyzing || !overview}
                 placeholder={canAnalyze
-                  ? 'Nhập 1 yêu cầu ngắn (VD: Tại sao camp này CTR cao nhưng giá tin đắt? Nên sửa gì trước?)...'
+                  ? channelProfile.inputPlaceholder
                   : 'Vai trò Chỉ xem không chạy phân tích AI.'}
                 value={promptText}
                 onChange={(e) => setPromptText(e.currentTarget.value)}
