@@ -980,4 +980,178 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(allCopy).not.toContain('chờ Pha 2 nối Pancake POS');
     expect(allCopy).not.toContain('ad_id/ctwa_clid');
   });
+
+  it('closes R1 H1, H2, M1, M2, M3, M4: strict messaging classification (OUTCOME_ENGAGEMENT/POST_ENGAGEMENT/null at msgs=0 + incidental msgs on OUTCOME_SALES), immature today/early-month return rate gate in live economics, no double FX sort, and no pause on frequency-only red flag', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z'); // Dec 2 VN -> day 2 of month (< codMaturityDays=6)
+
+    // H1 & M3: OUTCOME_ENGAGEMENT (0 msgs), POST_ENGAGEMENT (0 msgs), null (0 msgs), and OUTCOME_SALES (2 stray msgs)
+    // must NEVER get not_met or any executableAction!
+    const h1Overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000101',
+          objective: 'OUTCOME_ENGAGEMENT',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000102',
+          objective: 'POST_ENGAGEMENT',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000103',
+          objective: null,
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000104',
+          objective: 'OUTCOME_SALES',
+          spend: 2_000_000,
+          messagingConversations: 2, // M3: stray incidental messages must NOT trigger Cost-per-Message red flag
+          costPerMessagingConversation: 1_000_000,
+          frequency: 1.5,
+        },
+      ],
+    };
+    const h1Diag = diagnoseAdsSnapshot(h1Overview, [], cfg, nowMs);
+    expect(h1Diag.accountSummary.counts.not_met).toBe(0);
+    expect(h1Diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // M2: Frequency-only red flag (healthy Cost-per-Message, Freq 3.5 >= 3.0) MUST NOT generate pause/cut executableAction
+    const freqOnlyOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000201',
+          objective: 'MESSAGES',
+          dailyBudget: null,
+          spend: 1_000_000,
+          impressions: 20_000,
+          clicks: 400,
+          ctr: 2.0,
+          messagingConversations: 25,
+          costPerMessagingConversation: 40_000, // well within 50k target!
+          frequency: 3.6, // triggers frequency red flag ONLY
+        },
+      ],
+    };
+    const freqDiag = diagnoseAdsSnapshot(freqOnlyOverview, [], cfg, nowMs);
+    expect(freqDiag.accountSummary.evaluationsById['100000201']?.status).toBe('not_met');
+    expect(freqDiag.accountSummary.evaluationsById['100000201']?.costPerMessageRedFlag).toBe(false);
+    expect(freqDiag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // H2 & M4: Immature `today` Pancake snapshot with 0% returns MUST keep configured returnRatePct (not lift blendedPoas or unlock scale!)
+    const immatureCfg = {
+      ...cfg,
+      economics: {
+        ...cfg.economics,
+        grossMarginPct: 28,
+        salesCommissionPct: 8,
+        taxAndPaymentFeePct: 5,
+        returnRatePct: 35, // high configured return rate makes net margin unprofitable when applied
+        shippingAndCodFeePerOrderVnd: 50_000,
+        returnCostPerOrderVnd: 60_000,
+        codMaturityDays: 6,
+      },
+      pancakeSnapshotsByPreset: {
+        today: {
+          shopId: '6036602',
+          shopName: 'Xưởng Đồng',
+          datePreset: 'today' as const,
+          syncedAt: '2026-12-02T03:00:00.000Z',
+          totalOrdersFetched: 4,
+          truncated: false,
+          confirmedOrders: 4,
+          deliveredOrders: 0, // zero delivered yet on today
+          returningOrReturnedOrders: 0,
+          canceledOrders: 0,
+          grossRevenueVnd: 12_000_000,
+          deliveredRevenueVnd: 0,
+          totalCogsVnd: 8_640_000,
+          cogsCoveredOrders: 4,
+          avgOrderValueVnd: 3_000_000,
+          observedReturnRatePct: 0, // immature ~0% return rate
+          observedGrossMarginPct: 28,
+        },
+      },
+    };
+    const todayOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      platform: 'all',
+      datePreset: 'today',
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      blended: { ...buildRealisticOverview().blended, spend: 1_500_000 },
+    };
+    const todayDiag = diagnoseAdsSnapshot(todayOverview, [], immatureCfg, nowMs);
+    // With configured 35% return rate retained (instead of immature 0%), blendedPoas stays < 1.0x and blocks scale/enable drafts!
+    expect(todayDiag.accountSummary.economics.assumptions.some((a) => a.includes('chưa đủ độ chín COD'))).toBe(true);
+    expect(todayDiag.accountSummary.economics.blendedPoas).not.toBeNull();
+    expect(todayDiag.accountSummary.economics.blendedPoas!).toBeLessThan(1.0);
+    expect(todayDiag.draftActions.some((d) => d.executableAction?.action === 'enable_campaign')).toBe(false);
+    expect(todayDiag.draftActions.some((d) => d.id.startsWith('draft-scale-'))).toBe(false);
+
+    // M4: `this_month` on Dec 2 (2 elapsed days < 6 codMaturityDays) is immature; on Dec 10 (10 >= 6) is mature
+    const earlyMonthEcon = computeAdsUnitEconomics(
+      { ...todayOverview, datePreset: 'this_month' },
+      immatureCfg.economics,
+      { ...immatureCfg.pancakeSnapshotsByPreset.today, datePreset: 'this_month' },
+      Date.parse('2026-12-02T03:05:00.000Z'),
+    );
+    expect(earlyMonthEcon.assumptions.some((a) => a.includes('chưa đủ độ chín COD'))).toBe(true);
+
+    // M1: Multi-currency reporting does NOT double-convert USD `camp.spend` (which is already in reportingCurrency VND)
+    const m1Overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      reportingCurrency: 'VND',
+      fxRates: { USD: 25_000 },
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000301',
+          name: 'Bigger VND Spend Camp',
+          currency: 'VND',
+          objective: 'MESSAGES',
+          spend: 5_000_000,
+          messagingConversations: 20,
+          costPerMessagingConversation: 250_000,
+          ctr: 1.5,
+          frequency: 1.5,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000302',
+          name: 'Smaller USD-Origin Spend Camp',
+          currency: 'USD', // already converted to VND in `spend`!
+          objective: 'MESSAGES',
+          spend: 1_000_000,
+          messagingConversations: 5,
+          costPerMessagingConversation: 200_000,
+          ctr: 1.5,
+          frequency: 1.5,
+        },
+      ],
+    };
+    const m1Diag = diagnoseAdsSnapshot(m1Overview, [], cfg, nowMs);
+    const worstDraft = m1Diag.draftActions.find((d) => d.id.startsWith('draft-throttle-'));
+    expect(worstDraft?.targetCampaignId).toBe('100000301');
+  });
 });

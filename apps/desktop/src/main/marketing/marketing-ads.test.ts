@@ -972,6 +972,36 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     });
     expect(spyExec).not.toHaveBeenCalled();
 
+    // M5: Single-flight lock blocks stacked concurrent native confirmation dialogs (`declined/busy`)
+    // and passes server-verified campaignName, currency, and exact budgetDeltaPct into confirmMutation
+    let releaseConfirm!: (ok: boolean) => void;
+    let receivedReq: unknown = null;
+    const singleFlightService = new MarketingAdsService({
+      client: spyClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+      confirmMutation: async (req) => {
+        receivedReq = req;
+        return new Promise<boolean>((resolve) => { releaseConfirm = resolve; });
+      },
+    });
+    const firstCall = singleFlightService.executeCampaignAction(validInput);
+    await Promise.resolve();
+    await Promise.resolve();
+    const stackedCall = await singleFlightService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-stacked-0123456789abc',
+    });
+    expect(stackedCall).toEqual({ ok: false, error: 'declined', reason: 'busy' });
+    expect(receivedReq).toMatchObject({
+      campaignId: '12345678',
+      budgetDeltaPct: 15,
+    });
+    releaseConfirm(false);
+    expect(await firstCall).toEqual({ ok: false, error: 'declined', reason: 'owner_cancelled' });
+    expect(spyExec).not.toHaveBeenCalled();
+
     // M: Client rejects mismatched audit response (campaignId/idempotencyKey mismatch -> invalid-response)
     const mismatchedClient = new MarketingAdsClient(
       { getAccessToken: async () => TOKEN },

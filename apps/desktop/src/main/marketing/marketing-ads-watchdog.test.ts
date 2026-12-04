@@ -238,9 +238,13 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
     expect(snap1.ok && snap1.snapshot.recentRuns[0]?.status).toBe('ok');
     expect(snap1.ok && snap1.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
 
-    // Slot 2 (15:00): Real Facebook red alert appears -> fires 1 OS notification
+    // Slot 2 (15:00): Manual runNow FIRST must NOT suppress the scheduled 15:00 OS notification (L2)!
     currentOverview = buildAlertingOverview();
     nowMs = new Date(2026, 11, 2, 15, 5, 0).getTime();
+    expect((await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' })).ok).toBe(true);
+    expect(notifyDesktop).toHaveBeenCalledTimes(0);
+
+    // Scheduled tick at 15:05 STILL fires the OS notification because manual runNow did not overwrite lastAlertSignature
     expect(await service.tick()).toBe(1);
     expect(notifyDesktop).toHaveBeenCalledTimes(1);
 
@@ -248,5 +252,14 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
     nowMs = new Date(2026, 11, 2, 21, 5, 0).getTime();
     expect(await service.tick()).toBe(1);
     expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 4 (next day 10:00): A DIFFERENT campaign goes red (same count=1, different ID!) -> fires OS notification (L2)
+    currentOverview = {
+      ...buildAlertingOverview(),
+      campaigns: [{ ...buildAlertingOverview().campaigns[0], id: '10000099' }],
+    };
+    nowMs = new Date(2026, 11, 3, 10, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(2);
   });
 });

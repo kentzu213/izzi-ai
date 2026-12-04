@@ -1379,17 +1379,28 @@ function setupIPC() {
       const detailLines = [
         `Kênh: ${providerLabel}`,
         `Tài khoản QC: ${sanitizeLine(req.accountId, 64)}`,
+        ...(req.campaignName ? [`Chiến dịch: ${sanitizeLine(req.campaignName, 140)}`] : []),
         `Mã chiến dịch: ${sanitizeLine(req.campaignId, 64)}`,
         `Hành động: ${actionLabel}`,
       ];
       if (req.action === 'update_daily_budget') {
-        detailLines.push(`Ngân sách hiện tại: ${req.expectedCurrentDailyBudget ?? 'N/A'} -> Mức mới: ${req.nextDailyBudget ?? 'N/A'}`);
+        const curLabel = req.currency ? ` ${sanitizeLine(req.currency, 8)}` : '';
+        const deltaLabel = req.budgetDeltaPct !== null
+          ? ` (${req.budgetDeltaPct >= 0 ? '+' : ''}${req.budgetDeltaPct}%)`
+          : '';
+        detailLines.push(
+          `Ngân sách ngày: ${req.expectedCurrentDailyBudget ?? 'N/A'}${curLabel} -> ${req.nextDailyBudget ?? 'N/A'}${curLabel}${deltaLabel}`,
+        );
       } else if (req.expectedCurrentStatus) {
         const nextStatus = req.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE';
         detailLines.push(`Trạng thái: ${req.expectedCurrentStatus} -> ${nextStatus}`);
       }
       detailLines.push(`Lý do: ${sanitizeLine(req.reason, 200)}`);
-      detailLines.push('Bảo vệ: Cấm xóa chiến dịch; giới hạn tăng tối đa +30% trong 24h; hỗ trợ Hoàn tác trong 24h.');
+      detailLines.push(
+        req.revertsAuditId
+          ? 'Bảo vệ Hoàn tác: máy chủ sẽ đối chiếu chính xác giá trị gốc trong biên lai kiểm toán (hiệu lực 24h, dùng 1 lần).'
+          : 'Bảo vệ: Cấm xóa chiến dịch; giới hạn tăng tối đa +30% trong 24h; hỗ trợ Hoàn tác trong 24h.',
+      );
       const dialogOpts = {
         type: 'warning' as const,
         buttons: ['Hủy', 'Xác nhận áp dụng thật'],

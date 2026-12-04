@@ -322,6 +322,9 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
       if (reason === 'owner_cancelled') {
         return 'Bạn đã hủy xác nhận thao tác trên hộp thoại hệ thống.';
       }
+      if (reason === 'busy') {
+        return 'Đang có hộp thoại xác nhận thao tác khác chờ phản hồi. Vui lòng hoàn tất trước khi gửi yêu cầu mới.';
+      }
       if (reason === 'confirmation_unavailable') {
         return 'Hộp thoại xác nhận chủ tài khoản ở tiến trình chính chưa sẵn sàng nên thao tác bị chặn để bảo vệ ngân sách.';
       }

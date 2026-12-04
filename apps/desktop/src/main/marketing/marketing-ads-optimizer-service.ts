@@ -789,7 +789,7 @@ export class MarketingAdsOptimizerService {
     const validObservedMargin = isPancakeObservedMarginCovered(snapshot)
       ? snapshot.observedGrossMarginPct
       : null;
-    const windowIsMature = isPancakeWindowMature(datePreset, current.economics.codMaturityDays);
+    const windowIsMature = isPancakeWindowMature(datePreset, current.economics.codMaturityDays, this.now());
     const nextEconomics = applyToEconomics
       ? {
         ...current.economics,

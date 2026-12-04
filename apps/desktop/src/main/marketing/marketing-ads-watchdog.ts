@@ -387,14 +387,19 @@ export class AdsWatchdogService {
           const summary = diag.accountSummary;
           const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
           const spendVnd = fx.multiplier !== null ? Math.round((overview.blended.spend || 0) * fx.multiplier) : 0;
+          const redCampaignIds = Object.values(summary.evaluationsById)
+            .filter((ev) => ev.status === 'not_met')
+            .map((ev) => ev.campaignId)
+            .sort();
           const redCount = summary.counts.not_met;
           // F6: Exclude passive data-gap (`tracking`) drafts from triggering OS alert fatigue.
           const actionableCriticalDrafts = diag.draftActions.filter(
             (a) => a.category !== 'tracking' && (a.priority === 'critical' || a.priority === 'high'),
           );
           const hasAlert = redCount > 0 || actionableCriticalDrafts.length > 0;
+          // L2: Track exact red campaign IDs + actionable draft IDs so different failing campaigns don't collide on `r=<count>`.
           nextAlertSignature = hasAlert
-            ? `r=${redCount}:${actionableCriticalDrafts.map((a) => a.id).sort().join(',')}`.slice(0, 256)
+            ? `r=${redCampaignIds.join(',')}|d=${actionableCriticalDrafts.map((a) => a.id).sort().join(',')}`.slice(0, 256)
             : null;
 
           const alerts: string[] = [];
@@ -506,13 +511,17 @@ export class AdsWatchdogService {
     const prevAlertSignature = prevRule?.lastAlertSignature ?? null;
     const alertStateChanged =
       run.status === 'alert' && nextAlertSignature !== undefined && nextAlertSignature !== prevAlertSignature;
+    // L2: Only update persisted `lastAlertSignature` on scheduled runs so manual `runNow`
+    // never suppresses the next scheduled OS desktop notification.
     const updatedRules = latest.rules.map((r) => (
       r.id === rule.id
         ? {
           ...r,
           lastRunAt: ranAt,
           lastSlotKey: slotKey ?? r.lastSlotKey,
-          lastAlertSignature: nextAlertSignature !== undefined ? nextAlertSignature : (r.lastAlertSignature ?? null),
+          lastAlertSignature: trigger === 'scheduled' && nextAlertSignature !== undefined
+            ? nextAlertSignature
+            : (r.lastAlertSignature ?? null),
         }
         : r
     ));

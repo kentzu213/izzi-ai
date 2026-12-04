@@ -264,6 +264,8 @@ export interface AdsCampaignKpiEvaluation {
   label: string;
   tone: 'good' | 'warn' | 'danger' | 'neutral';
   sampleSufficient: boolean;
+  /** True ONLY when Cost-per-Message exceeded >125% target or an explicit MESSAGES campaign spent >= sample with 0 messages (M2). */
+  costPerMessageRedFlag?: boolean;
   reasons: string[];
   costPerMessageVnd: number | null;
   pagePhoneCaptureRatePct: number | null;
@@ -886,23 +888,39 @@ export const DATE_PRESET_MIN_DAYS: Readonly<Record<AdsDatePreset, number>> = {
 };
 
 /**
- * Shared F7 gate: Pancake POS observed gross margin is eligible to override configured margin
- * ONLY when >=80% of confirmed orders carry SKU COGS and observed margin is within [5%, 95%].
+ * Shared F7/H2 gate: Pancake POS observed gross margin is eligible ONLY when >=80% of confirmed
+ * orders carry SKU COGS and observed margin falls inside `[minPct, maxPct]`.
+ * Live economics passes `PANCAKE_OBSERVED_MARGIN_MIN_PCT` (-100) so real losses are not hidden;
+ * persisted config (`applyToEconomics`) defaults to `[5, 95]` matching `validateAdsOptimizerConfig`.
  */
 export function isPancakeObservedMarginCovered(
   snapshot: Pick<AdsPancakePosSnapshot, 'confirmedOrders' | 'cogsCoveredOrders' | 'observedGrossMarginPct'> | null | undefined,
+  minPct = 5,
+  maxPct = PANCAKE_OBSERVED_MARGIN_MAX_PCT,
 ): boolean {
   if (!snapshot) return false;
   if (snapshot.confirmedOrders <= 0 || snapshot.observedGrossMarginPct === null) return false;
   if ((snapshot.cogsCoveredOrders / snapshot.confirmedOrders) < 0.8) return false;
-  return snapshot.observedGrossMarginPct >= 5 && snapshot.observedGrossMarginPct <= 95;
+  return snapshot.observedGrossMarginPct >= minPct && snapshot.observedGrossMarginPct <= maxPct;
 }
 
 /**
- * Shared F7 gate: a reporting window is COD-mature enough to update target return rate
- * ONLY when its span covers at least `codMaturityDays`.
+ * Shared F7/H2/M4 gate: a reporting window is COD-mature enough to use observed return rate
+ * ONLY when its actual elapsed span covers at least `codMaturityDays`.
+ * For `this_month`, computes actual VN (UTC+7) day-of-month elapsed rather than hardcoding 7 days.
  */
-export function isPancakeWindowMature(datePreset: AdsDatePreset, codMaturityDays: number): boolean {
+export function isPancakeWindowMature(
+  datePreset: AdsDatePreset,
+  codMaturityDays: number,
+  referenceNowMs?: number,
+): boolean {
+  if (datePreset === 'this_month') {
+    const nowMs = typeof referenceNowMs === 'number' && Number.isFinite(referenceNowMs)
+      ? referenceNowMs
+      : Date.now();
+    const elapsedDaysInMonth = new Date(nowMs + VN_TZ_OFFSET_MS).getUTCDate();
+    return elapsedDaysInMonth >= codMaturityDays;
+  }
   return DATE_PRESET_MIN_DAYS[datePreset] >= codMaturityDays;
 }
 
@@ -993,10 +1011,11 @@ export function computeAdsUnitEconomics(
     && (usablePancake?.confirmedOrders ?? 0) > 0
     && usablePancake?.observedGrossMarginPct !== null
     && (usablePancake!.cogsCoveredOrders / usablePancake!.confirmedOrders) >= 0.8;
-  const observedMarginInBounds =
-    hasCoveredObservedMargin
-    && usablePancake!.observedGrossMarginPct! >= PANCAKE_OBSERVED_MARGIN_MIN_PCT
-    && usablePancake!.observedGrossMarginPct! <= PANCAKE_OBSERVED_MARGIN_MAX_PCT;
+  const observedMarginInBounds = isPancakeObservedMarginCovered(
+    usablePancake,
+    PANCAKE_OBSERVED_MARGIN_MIN_PCT,
+    PANCAKE_OBSERVED_MARGIN_MAX_PCT,
+  );
   const effectiveGrossMarginPct = observedMarginInBounds
     ? usablePancake!.observedGrossMarginPct!
     : economics.grossMarginPct;
@@ -1010,10 +1029,18 @@ export function computeAdsUnitEconomics(
     );
   }
   const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
+  // H2/M4: Gate observed Pancake return rate on COD window maturity so immature windows like `today` (~0% returns)
+  // NEVER inflate live break-even ROAS / blended POAS or unblock scale/enable drafts.
+  const windowMeetsCodMaturity = isPancakeWindowMature(overview.datePreset, economics.codMaturityDays, nowMs);
   const effectiveReturnRateForMargin =
-    usablePancake && usablePancake.observedReturnRatePct !== null
+    usablePancake && usablePancake.observedReturnRatePct !== null && windowMeetsCodMaturity
       ? usablePancake.observedReturnRatePct
       : economics.returnRatePct;
+  if (usablePancake && usablePancake.observedReturnRatePct !== null && !windowMeetsCodMaturity) {
+    assumptions.push(
+      `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" chưa đủ độ chín COD (${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`,
+    );
+  }
   const aov =
     usablePancake
     && usablePancake.avgOrderValueVnd !== null
@@ -1099,7 +1126,6 @@ export function computeAdsUnitEconomics(
     const maturedOrders = usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders;
     const inTransitOrders = Math.max(0, confirmedOrdersUsed - maturedOrders);
     const maturedRatio = confirmedOrdersUsed > 0 ? maturedOrders / confirmedOrdersUsed : 0;
-    const windowMeetsCodMaturity = DATE_PRESET_MIN_DAYS[overview.datePreset] >= economics.codMaturityDays;
 
     if (usablePancake.deliveredOrders > 0 && usablePancake.deliveredRevenueVnd > 0) {
       deliveredOrdersUsed = usablePancake.deliveredOrders;
@@ -1465,25 +1491,40 @@ export const NON_MESSAGING_FACEBOOK_OBJECTIVES: ReadonlySet<string> = new Set([
   'STORE_VISITS',
   'OUTCOME_LEADS',
   'LEAD_GENERATION',
+  'POST_ENGAGEMENT',
+  'PAGE_LIKES',
+  'EVENT_RESPONSES',
+  'OFFER_CLAIMS',
+  'LOCAL_AWARENESS',
+]);
+
+export const EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES: ReadonlySet<string> = new Set([
+  'MESSAGES',
 ]);
 
 /**
- * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1).
- * Google/YouTube Ads, TikTok Ads, and non-messaging Facebook objectives (when reporting 0 messages)
- * MUST NOT be penalized as `not_met` for `messagingConversations === 0`.
+ * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3).
+ * - Google/YouTube & TikTok: NEVER messaging-optimized.
+ * - Explicit non-messaging Facebook objectives: NEVER messaging-optimized (even if incidental messages occurred - M3).
+ * - Explicit `MESSAGES` objective: ALWAYS messaging-optimized.
+ * - Ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`, unknown): ONLY messaging-optimized
+ *   when actual `messagingConversations > 0`; at 0 messages, fail-closed to `false` (`insufficient_data`)
+ *   so non-messaging engagement/unknown campaigns NEVER receive false `not_met` cuts (H1).
  */
 export function isMessagingOptimizedCampaign(
   campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'>,
 ): boolean {
   if (campaign.provider !== 'facebook_ads') return false;
-  if (campaign.messagingConversations > 0) return true;
   const normalizedObj = typeof campaign.objective === 'string'
     ? campaign.objective.trim().toUpperCase()
     : '';
   if (normalizedObj && NON_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
     return false;
   }
-  return true;
+  if (normalizedObj && EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
+    return true;
+  }
+  return campaign.messagingConversations > 0;
 }
 
 export function evaluateCampaignKpi(
@@ -1578,14 +1619,17 @@ export function evaluateCampaignKpi(
   let redFlags = 0;
   let greenFlags = 0;
   let primaryCostMet = false;
+  let costPerMessageRedFlag = false;
 
   // 1. Cost per Message check
   if (spendVnd >= kpi.minSpendSampleVnd && campaign.messagingConversations === 0) {
     redFlags += 2;
+    costPerMessageRedFlag = true;
     reasons.push(`Đã chi ${fmtVnd(spendVnd)} nhưng chưa phát sinh tin nhắn nào.`);
   } else if (costPerMsg !== null) {
     if (costPerMsg > kpi.targetCostPerMessageVnd * 1.25) {
       redFlags += 1;
+      costPerMessageRedFlag = true;
       reasons.push(`Giá/Tin (${fmtVnd(costPerMsg)}) vượt >25% mục tiêu (${fmtVnd(kpi.targetCostPerMessageVnd)}).`);
     } else if (costPerMsg <= kpi.targetCostPerMessageVnd * 0.85) {
       greenFlags += 1;
@@ -1648,6 +1692,7 @@ export function evaluateCampaignKpi(
     label: ADS_KPI_STATUS_META[status].label,
     tone: ADS_KPI_STATUS_META[status].tone,
     sampleSufficient: true,
+    costPerMessageRedFlag,
     reasons,
     costPerMessageVnd: costPerMsg,
     pagePhoneCaptureRatePct: pageCaptureRate,
@@ -1936,11 +1981,14 @@ export function diagnoseAdsSnapshot(
   const poasIsUnprofitable =
     (accountSummary.economics.poas !== null && accountSummary.economics.poas < 1.0)
     || (accountSummary.economics.blendedPoas !== null && accountSummary.economics.blendedPoas < 1.0);
+  // M2: Only allow executable budget-cut / pause proposals for campaigns with an actual
+  // Cost-per-Message red flag — NEVER escalate to pause/cut solely on frequency or page-level soft signals.
   const activeNotMetCamps = targetCampaigns.filter(
     (c) =>
       c.effectiveStatus.toUpperCase() === 'ACTIVE'
       && isMessagingOptimizedCampaign(c)
       && accountSummary.evaluationsById[c.id]?.status === 'not_met'
+      && accountSummary.evaluationsById[c.id]?.costPerMessageRedFlag === true
       && !highCtrHighCostCamps.some((h) => h.id === c.id),
   );
   const pausedPool = selectedSet.size > 0 ? targetCampaigns : overview.campaigns;
@@ -1975,14 +2023,10 @@ export function diagnoseAdsSnapshot(
       .trim()
       .toUpperCase()
   );
-  const resolveCampaignSpendVnd = (camp: UnifiedAdCampaign): number => {
-    const campFx = resolveVndMultiplier(resolveCampaignCurrency(camp), overview.fxRates);
-    const mult = campFx.multiplier ?? vndMult ?? 1;
-    return camp.spend * mult;
-  };
 
   if (activeNotMetCamps.length > 0 && vndMult !== null) {
-    const worst = [...activeNotMetCamps].sort((a, b) => resolveCampaignSpendVnd(b) - resolveCampaignSpendVnd(a))[0];
+    // M1: `camp.spend` is already normalized into `overview.reportingCurrency`; multiply once by `vndMult` (never double-convert).
+    const worst = [...activeNotMetCamps].sort((a, b) => (b.spend * vndMult) - (a.spend * vndMult))[0];
     const worstSpendVnd = worst.spend * vndMult;
     const worstCostVnd = (worst.costPerMessagingConversation ?? 0) * vndMult;
     const worstCurrency = resolveCampaignCurrency(worst);

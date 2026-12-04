@@ -53,11 +53,17 @@ export interface MarketingAdsMutationConfirmRequest {
   provider: AdsProvider;
   accountId: string;
   campaignId: string;
+  /** Server-verified campaign name from the latest main-process overview cache (null if unseen). */
+  campaignName: string | null;
+  /** Server-verified account/campaign currency from the latest main-process overview cache (null if unseen). */
+  currency: string | null;
   action: AdsCampaignMutationAction;
   reason: string;
   expectedCurrentStatus?: 'ACTIVE' | 'PAUSED';
   expectedCurrentDailyBudget?: number;
   nextDailyBudget?: number;
+  /** Exact percentage change for budget updates (rounded to 1 decimal, null when not applicable). */
+  budgetDeltaPct: number | null;
   revertsAuditId: string | null;
 }
 
@@ -343,6 +349,9 @@ function parseAuditListLimit(raw: unknown): number | null {
 }
 
 export class MarketingAdsService {
+  private readonly campaignMetaCache = new Map<string, { name: string; currency: string | null }>();
+  private confirmInFlight = false;
+
   constructor(private readonly options: MarketingAdsServiceOptions) {}
 
   private async gate(
@@ -605,6 +614,19 @@ export class MarketingAdsService {
       () => this.options.client.getOverview(g.authority.workspaceId, parsed),
     );
     if (!res.ok) return res;
+    // Cache server-verified campaign name & currency in main process for native confirmation dialogs (M5).
+    const accList = Array.isArray(res.value.accounts) ? res.value.accounts : [];
+    const campList = Array.isArray(res.value.campaigns) ? res.value.campaigns : [];
+    const accCurrency = new Map(accList.map((a) => [a.id, a.currency]));
+    for (const c of campList) {
+      const key = `${g.authority.workspaceId}:${c.provider}:${c.adAccountId}:${c.id}`;
+      const currency = (c.currency ?? accCurrency.get(c.adAccountId) ?? null)?.trim().toUpperCase() || null;
+      this.campaignMetaCache.set(key, { name: c.name, currency });
+      if (this.campaignMetaCache.size > 1_000) {
+        const oldest = this.campaignMetaCache.keys().next().value as string | undefined;
+        if (oldest) this.campaignMetaCache.delete(oldest);
+      }
+    }
     return { ok: true, overview: res.value };
   }
 
@@ -618,26 +640,44 @@ export class MarketingAdsService {
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
-    // F5: Main-process-owned owner confirmation (fail-closed if presenter is not wired).
+    // F5/M5: Main-process-owned owner confirmation with single-flight lock (fail-closed if omitted or busy).
     if (!this.options.confirmMutation) {
       return { ok: false, error: 'declined', reason: 'confirmation_unavailable' };
     }
+    if (this.confirmInFlight) {
+      return { ok: false, error: 'declined', reason: 'busy' };
+    }
+    const metaKey = `${g.authority.workspaceId}:${parsed.provider}:${parsed.accountId}:${parsed.campaignId}`;
+    const cachedMeta = this.campaignMetaCache.get(metaKey) ?? null;
+    const budgetDeltaPct =
+      parsed.action === 'update_daily_budget'
+      && typeof parsed.expectedCurrentDailyBudget === 'number'
+      && parsed.expectedCurrentDailyBudget > 0
+      && typeof parsed.nextDailyBudget === 'number'
+        ? Number((((parsed.nextDailyBudget - parsed.expectedCurrentDailyBudget) / parsed.expectedCurrentDailyBudget) * 100).toFixed(1))
+        : null;
     let ownerApproved = false;
+    this.confirmInFlight = true;
     try {
       ownerApproved = (await this.options.confirmMutation({
         workspaceId: g.authority.workspaceId,
         provider: parsed.provider,
         accountId: parsed.accountId,
         campaignId: parsed.campaignId,
+        campaignName: cachedMeta?.name ?? null,
+        currency: cachedMeta?.currency ?? null,
         action: parsed.action,
         reason: parsed.reason,
         expectedCurrentStatus: parsed.expectedCurrentStatus,
         expectedCurrentDailyBudget: parsed.expectedCurrentDailyBudget,
         nextDailyBudget: parsed.nextDailyBudget,
+        budgetDeltaPct,
         revertsAuditId: parsed.revertsAuditId ?? null,
       })) === true;
     } catch {
       ownerApproved = false;
+    } finally {
+      this.confirmInFlight = false;
     }
     if (!ownerApproved) {
       return { ok: false, error: 'declined', reason: 'owner_cancelled' };
