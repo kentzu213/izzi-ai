@@ -1139,7 +1139,8 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(ytZeroL1?.observation).toContain('9.600 lượt xem');
     expect(ytZeroL1?.title).not.toContain('Search/Shopping');
 
-    // R2 M1: Search IS present (20%) with missing budgetLost/rankLost MUST remain honest 'unknown' (NEVER false-pass!)
+    // R2 M1: Search IS present (20%) with missing budgetLost/rankLost (both null OR only 1 split missing) MUST remain honest 'unknown';
+    // only when BOTH budgetLost and rankLost are present & healthy does it pass.
     const searchPartialIs = {
       ...searchRankLostCamp,
       id: 'gads_search_partial_is',
@@ -1151,5 +1152,23 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     const partialIsL2 = partialIsDiag.findings.find((f) => f.layer === 'auction_targeting');
     expect(partialIsL2?.state).toBe('unknown');
     expect(partialIsL2?.title).toContain('chưa đủ tách biệt');
+
+    const oneSplitMissingDiag = diagnoseAdsSnapshot(mkOverview([{
+      ...searchPartialIs,
+      id: 'gads_search_one_split',
+      searchImpressionShare: 45.0,
+      searchBudgetLostImpressionShare: 10.0,
+      searchRankLostImpressionShare: null,
+    }]), [], cfg);
+    expect(oneSplitMissingDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('unknown');
+
+    const healthySplitsDiag = diagnoseAdsSnapshot(mkOverview([{
+      ...searchPartialIs,
+      id: 'gads_search_healthy_is',
+      searchImpressionShare: 78.0,
+      searchBudgetLostImpressionShare: 10.0,
+      searchRankLostImpressionShare: 12.0,
+    }]), [], cfg);
+    expect(healthySplitsDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('pass');
   });
 });

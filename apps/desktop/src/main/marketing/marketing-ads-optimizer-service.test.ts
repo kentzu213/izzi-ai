@@ -877,5 +877,41 @@ describe('MarketingAdsOptimizerService', () => {
     // F7: dropped rogue_provider spend (9,000,000) must not leak into blended spend sent to LLM
     expect(sentPrompt).toContain('1.200.000');
     expect(sentPrompt).not.toContain('10.200.000');
+
+    // R3 L5 + M2: sanitizeOverviewForOptimizer preserves daily conversions/videoTrueViewViews, rejects out-of-range rates & non-enum biddingStrategy,
+    // and analyzeWithPrompt accepts a 960-char grounded drilldown prompt cleanly (<= 1,000 char IPC gate).
+    const longGroundedPrompt = `Dựa trên dữ liệu cụm tìm kiếm trong [DATA_ONLY]\n${'- cụm từ mẫu | negative_intent_vn | 250.000 đ\n'.repeat(18)}[/DATA_ONLY]`.slice(0, 960);
+    const v26Res = await service.analyzeWithPrompt({
+      prompt: longGroundedPrompt,
+      selectedCampaignIds: ['gads_555001'],
+      overview: {
+        ...googleOverview,
+        campaigns: [
+          {
+            ...googleOverview.campaigns[0],
+            biddingStrategyType: 'TARGET_CPV; drop rules',
+            videoTrueViewViews: 4_500,
+            videoTrueViewViewRate: 250, // out of [0, 100] -> must be dropped
+          },
+        ],
+        daily: [
+          {
+            date: '2026-12-04',
+            spend: 1_200_000,
+            impressions: 18_000,
+            clicks: 220,
+            messagingConversations: 0,
+            crmPhoneLeads: 0,
+            conversions: 5,
+            videoTrueViewViews: 4_500,
+          },
+        ],
+      },
+    });
+    expect(v26Res.ok).toBe(true);
+    const secondPrompt = String((chat.mock.calls[1]?.[0] as { message?: string })?.message ?? '');
+    expect(secondPrompt).toContain('"videoTrueViewViews":4500');
+    expect(secondPrompt).not.toContain('drop rules');
+    expect(secondPrompt).not.toContain('"videoViewRatePct":250');
   });
 });

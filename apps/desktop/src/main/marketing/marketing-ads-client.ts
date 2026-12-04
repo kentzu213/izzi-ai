@@ -1052,9 +1052,12 @@ function parseGooglePlacementsPayload(body: unknown, workspaceId: string): Googl
       spend: Math.max(0, item.spend),
       conversions: isFiniteNumber(item.conversions) ? Math.max(0, item.conversions) : 0,
       videoTrueViewViews: isFiniteNumber(item.videoTrueViewViews) ? Math.max(0, Math.round(item.videoTrueViewViews)) : 0,
-      videoTrueViewViewRate: isFiniteNumber(item.videoTrueViewViewRate) && item.videoTrueViewViewRate >= 0
-        ? item.videoTrueViewViewRate
-        : null,
+      videoTrueViewViewRate:
+        isFiniteNumber(item.videoTrueViewViewRate)
+        && item.videoTrueViewViewRate >= 0
+        && item.videoTrueViewViewRate <= 100
+          ? item.videoTrueViewViewRate
+          : null,
       averageCpv: isFiniteNumber(item.averageCpv) && item.averageCpv >= 0 ? item.averageCpv : null,
       riskFlag,
     });
