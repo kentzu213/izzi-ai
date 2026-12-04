@@ -842,4 +842,142 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(over95Econ.assumptions.some((a) => a.includes(`Biên gộp ${cfg.economics.grossMarginPct}%`))).toBe(true);
     expect(over95Econ.assumptions.some((a) => a.includes('-100% đến 95%'))).toBe(true);
   });
+
+  it('closes F1, F6, F8, F12: never flags Google/TikTok/FB non-messaging campaigns as not_met on msgs=0, skips pageId requirement for non-FB, and aligns pause narrative with executableAction', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const mixedOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      connectedProviders: ['facebook_ads', 'youtube_ads', 'tiktok_ads'],
+      pages: [],
+      blended: {
+        ...buildRealisticOverview().blended,
+        spend: 4_500_000,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+      campaigns: [
+        {
+          id: 'gads_12013132306',
+          adAccountId: 'gads_1317776474',
+          adAccountName: 'Google Ads Main',
+          provider: 'youtube_ads',
+          name: 'Google Search Brand',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'SEARCH',
+          dailyBudget: 500_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 20_000,
+          clicks: 900,
+          reach: 15_000,
+          ctr: 4.5,
+          cpc: 1_666,
+          cpm: 75_000,
+          frequency: 1.3,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+        {
+          id: 'tt_9876543210',
+          adAccountId: 'tt_7123456789',
+          adAccountName: 'TikTok Main',
+          provider: 'tiktok_ads',
+          name: 'TikTok Spark Video',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'WEB_CONVERSIONS',
+          dailyBudget: 400_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 50_000,
+          clicks: 1_200,
+          reach: 40_000,
+          ctr: 2.4,
+          cpc: 1_250,
+          cpm: 30_000,
+          frequency: 1.25,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+        {
+          id: '120249171716680999',
+          adAccountId: 'act_111111111',
+          adAccountName: 'Meta Sales',
+          provider: 'facebook_ads',
+          name: 'FB Website Conversions',
+          status: 'ACTIVE',
+          effectiveStatus: 'ACTIVE',
+          objective: 'OUTCOME_SALES',
+          dailyBudget: 600_000,
+          lifetimeBudget: null,
+          pageId: '1001',
+          pageName: 'Page Main',
+          currency: 'VND',
+          spend: 1_500_000,
+          impressions: 25_000,
+          clicks: 750,
+          reach: 20_000,
+          ctr: 3.0,
+          cpc: 2_000,
+          cpm: 60_000,
+          frequency: 1.25,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+      ],
+    };
+
+    const diag = diagnoseAdsSnapshot(mixedOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    // F1: None of Google, TikTok, or FB OUTCOME_SALES are flagged not_met or given executable cut/pause proposals
+    expect(diag.accountSummary.counts.not_met).toBe(0);
+    expect(diag.accountSummary.evaluationsById['gads_12013132306']?.status).toBe('insufficient_data');
+    expect(diag.accountSummary.evaluationsById['tt_9876543210']?.status).toBe('insufficient_data');
+    expect(diag.accountSummary.evaluationsById['120249171716680999']?.status).toBe('insufficient_data');
+    expect(diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+
+    // F6: Google/TikTok campaigns without pageId are NOT listed as unmapped Facebook Pages
+    const trackingFinding = diag.findings.find((f) => f.layer === 'tracking_attribution');
+    expect(trackingFinding?.affectedCampaignIds).toEqual([]);
+    expect(trackingFinding?.observation).not.toContain('chưa gán Page');
+
+    // F8: Narrative matches executableAction on BOTH dailyBudget present (-20%) and dailyBudget null (pause)
+    const baseOverview = buildRealisticOverview();
+    const budgetDiag = diagnoseAdsSnapshot(baseOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    const budgetCard = budgetDiag.draftActions.find((d) => d.executableAction?.action === 'update_daily_budget');
+    expect(budgetCard?.proposedChange).toContain('Giảm ngân sách ngày 20%');
+    expect(budgetCard?.learningPhaseRisk).toBe('low');
+
+    const pauseOverview: AdsOverviewPayload = {
+      ...baseOverview,
+      campaigns: baseOverview.campaigns.map((c) => ({ ...c, dailyBudget: null })),
+    };
+    const pauseDiag = diagnoseAdsSnapshot(pauseOverview, [], cfg, Date.parse('2026-12-02T03:05:00.000Z'));
+    const pauseCard = pauseDiag.draftActions.find((d) => d.executableAction?.action === 'pause_campaign');
+    expect(pauseCard?.proposedChange).toContain('Tạm dừng chiến dịch');
+    expect(pauseCard?.proposedChange).not.toContain('15-20%');
+    expect(pauseCard?.learningPhaseRisk).toBe('high');
+
+    // F12: No stale/overpromising copy remains
+    const allCopy = JSON.stringify({ findings: budgetDiag.findings, drafts: budgetDiag.draftActions });
+    expect(allCopy).not.toContain('AI Sales Coach');
+    expect(allCopy).not.toContain('Persona P4');
+    expect(allCopy).not.toContain('chờ Pha 2 nối Pancake POS');
+    expect(allCopy).not.toContain('ad_id/ctwa_clid');
+  });
 });

@@ -14,7 +14,9 @@ import {
   ADS_MAX_BUDGET_INCREASE_RATIO,
   ADS_PROVIDERS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
+  isValidAdsCampaignIdForProvider,
   META_AD_ACCOUNT_ID_PATTERN,
+  META_CAMPAIGN_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
   type AdsCampaignMutationAction,
   type AdsDatePreset,
@@ -36,14 +38,28 @@ import {
 } from '../../shared/marketing-ads-types';
 import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN, UUID_PATTERN } from './native-marketing-client';
 import { CARE_FACEBOOK_PAGE_ID_PATTERN } from '../customer-care/care-facebook-client';
+import {
+  readCustomerMarketingKillSwitch,
+  type CustomerMarketingKillSwitchOptions,
+} from '../customer-marketing/customer-marketing-loop-guardrails';
 import type { MarketingAdsClient, MarketingAdsClientFailure, MarketingAdsClientResult } from './marketing-ads-client';
 
 const ADS_READ_ROLES: readonly CustomerCareRole[] = ['owner', 'manager', 'editor'];
 const ADS_MANAGE_ROLES: readonly CustomerCareRole[] = ['owner', 'manager'];
-const CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
-const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
-const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
 const UNSAFE_REASON_CHARS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g;
+
+export interface MarketingAdsMutationConfirmRequest {
+  workspaceId: string;
+  provider: AdsProvider;
+  accountId: string;
+  campaignId: string;
+  action: AdsCampaignMutationAction;
+  reason: string;
+  expectedCurrentStatus?: 'ACTIVE' | 'PAUSED';
+  expectedCurrentDailyBudget?: number;
+  nextDailyBudget?: number;
+  revertsAuditId: string | null;
+}
 
 export interface MarketingAdsBeginConnectResult {
   ok: true;
@@ -76,6 +92,14 @@ export interface MarketingAdsServiceOptions {
     >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
   currentIdentityId: () => string | null;
+  /** Operator Kill Switch options (`IZZI_MARKETING_KILL_SWITCH` + flag file in userDataDir). */
+  killSwitchOptions?: CustomerMarketingKillSwitchOptions;
+  /**
+   * Main-process-owned owner confirmation callback (e.g., native `dialog.showMessageBox`).
+   * Fail-closed: if omitted, `executeCampaignAction` declines with `confirmation_unavailable`
+   * so a compromised renderer can never execute spend mutations using only `confirm: true` (F5).
+   */
+  confirmMutation?: (request: MarketingAdsMutationConfirmRequest) => Promise<boolean>;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -164,7 +188,7 @@ function parseSaveMetaAccountsInput(raw: unknown): MarketingAdsSaveMetaAccountsI
     if (entries.length > 500) return null;
     const map: Record<string, string | null> = {};
     for (const [campaignId, pageId] of entries) {
-      if (!CAMPAIGN_ID_PATTERN.test(campaignId)) return null;
+      if (!META_CAMPAIGN_ID_PATTERN.test(campaignId)) return null;
       if (pageId !== null && (typeof pageId !== 'string' || !CARE_FACEBOOK_PAGE_ID_PATTERN.test(pageId))) {
         return null;
       }
@@ -230,13 +254,7 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
   if (!accountOk) return null;
 
   if (typeof raw.campaignId !== 'string') return null;
-  const campaignOk =
-    provider === 'facebook_ads'
-      ? CAMPAIGN_ID_PATTERN.test(raw.campaignId)
-      : provider === 'youtube_ads'
-        ? GOOGLE_CAMPAIGN_ID_PATTERN.test(raw.campaignId)
-        : TIKTOK_CAMPAIGN_ID_PATTERN.test(raw.campaignId);
-  if (!campaignOk) return null;
+  if (!isValidAdsCampaignIdForProvider(provider, raw.campaignId)) return null;
 
   if (
     typeof raw.action !== 'string'
@@ -591,11 +609,51 @@ export class MarketingAdsService {
   }
 
   async executeCampaignAction(input: unknown): Promise<MarketingAdsExecuteActionResult> {
+    // Operator Kill Switch runs BEFORE preflight, confirmation, or network I/O (fail-closed, zero source disclosure).
+    if (readCustomerMarketingKillSwitch(this.options.killSwitchOptions).engaged) {
+      return { ok: false, error: 'kill_switch_engaged' };
+    }
     const parsed = parseExecuteActionInput(input);
     if (!parsed) return { ok: false, error: 'invalid_input' };
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
+    // F5: Main-process-owned owner confirmation (fail-closed if presenter is not wired).
+    if (!this.options.confirmMutation) {
+      return { ok: false, error: 'declined', reason: 'confirmation_unavailable' };
+    }
+    let ownerApproved = false;
+    try {
+      ownerApproved = (await this.options.confirmMutation({
+        workspaceId: g.authority.workspaceId,
+        provider: parsed.provider,
+        accountId: parsed.accountId,
+        campaignId: parsed.campaignId,
+        action: parsed.action,
+        reason: parsed.reason,
+        expectedCurrentStatus: parsed.expectedCurrentStatus,
+        expectedCurrentDailyBudget: parsed.expectedCurrentDailyBudget,
+        nextDailyBudget: parsed.nextDailyBudget,
+        revertsAuditId: parsed.revertsAuditId ?? null,
+      })) === true;
+    } catch {
+      ownerApproved = false;
+    }
+    if (!ownerApproved) {
+      return { ok: false, error: 'declined', reason: 'owner_cancelled' };
+    }
+    // Re-check Kill Switch & live authority/identity AFTER confirmation dialog before dispatching to backend.
+    if (readCustomerMarketingKillSwitch(this.options.killSwitchOptions).engaged) {
+      return { ok: false, error: 'kill_switch_engaged' };
+    }
+    const postConfirmGate = await this.gate(ADS_MANAGE_ROLES);
+    if (
+      !postConfirmGate.ok
+      || postConfirmGate.authority.workspaceId !== g.authority.workspaceId
+      || postConfirmGate.authority.identityId !== g.authority.identityId
+    ) {
+      return { ok: false, error: 'access_changed' };
+    }
     const exec = this.options.client.executeCampaignAction.bind(this.options.client);
     // Do NOT wrap in runCall: once a real-money campaign mutation succeeds on the backend,
     // a transient post-call resolveAuthority() outage must never convert the real audit

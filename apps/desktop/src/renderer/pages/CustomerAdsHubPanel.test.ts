@@ -1537,6 +1537,18 @@ describe('CustomerAdsHubPanel', () => {
     expect(capDisp.shouldRotateKey).toBe(true);
     expect(capDisp.shouldCloseModal).toBe(false);
 
+    // F5 + Kill Switch UI disposition: fail-closed, closes modal, never discloses file vs env source
+    const killDisp = classifyExecuteFailure({ error: 'kill_switch_engaged' }, 'facebook_ads');
+    expect(killDisp.ambiguous).toBe(false);
+    expect(killDisp.shouldRotateKey).toBe(true);
+    expect(killDisp.shouldCloseModal).toBe(true);
+    expect(killDisp.message).toContain('Kill Switch');
+    expect(killDisp.message).not.toMatch(/IZZI_MARKETING_KILL_SWITCH|marketing-kill-switch|APPDATA/);
+    const cancelDisp = classifyExecuteFailure({ error: 'declined', reason: 'owner_cancelled' }, 'youtube_ads');
+    expect(cancelDisp.ambiguous).toBe(false);
+    expect(cancelDisp.shouldRotateKey).toBe(true);
+    expect(cancelDisp.message).toContain('hủy xác nhận');
+
     // H2: Success disposition branches on audit.status and surfaces replayed
     const baseAudit = audits[0];
     const okSucc = classifyExecuteSuccess({ replayed: true, audit: baseAudit }, 'facebook_ads', false);

@@ -21,13 +21,17 @@ import type {
   CustomerCareRole,
 } from '../../shared/customer-care-types';
 import {
+  AD_ACCOUNT_ID_PATTERN,
   ADS_DATE_PRESETS,
   ADS_PROVIDERS,
+  isValidAdsCampaignIdForProvider,
+  UNIFIED_CAMPAIGN_ID_PATTERN,
   type AdsDatePreset,
   type AdsHealthStatus,
   type AdsOverviewPayload,
   type AdsPageBreakdown,
   type AdsProvider,
+  type UnifiedAdAccount,
   type UnifiedAdCampaign,
 } from '../../shared/marketing-ads-types';
 import {
@@ -36,6 +40,8 @@ import {
   type AdsPancakePosSnapshot,
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
+  isPancakeObservedMarginCovered,
+  isPancakeWindowMature,
   validateAdsOptimizerConfig,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerConfigResult,
@@ -68,10 +74,11 @@ import {
   type AdsOptimizerKnowledgeSkill,
 } from './marketing-ads-skills';
 
-const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor', 'reviewer', 'viewer']);
+// F9: Align read authority with `ADS_READ_ROLES` (`owner`/`manager`/`editor`) so
+// viewer/reviewer roles cannot read whole-shop Pancake revenue/COGS/margin while blocked from Ads overview.
+const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const ANALYZE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const CONFIG_MANAGE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager']);
-const CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
 const CALL_TIMEOUT_MS = 45_000;
 const QUOTA_RE = /\b402\b|insufficient|quota/i;
 
@@ -125,7 +132,7 @@ function clampStr(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
 
-function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string): AdsOverviewPayload | null {
+export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string): AdsOverviewPayload | null {
   if (!isPlainRecord(raw)) return null;
   if (raw.workspaceId !== expectedWorkspaceId) return null;
   if (typeof raw.datePreset !== 'string' || !(ADS_DATE_PRESETS as readonly string[]).includes(raw.datePreset)) {
@@ -173,14 +180,47 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     });
   }
 
+  const accounts: UnifiedAdAccount[] = [];
+  if (Array.isArray(raw.accounts)) {
+    for (const item of raw.accounts.slice(0, 200)) {
+      if (!isPlainRecord(item)) continue;
+      const id = clampStr(item.id, 64);
+      if (!AD_ACCOUNT_ID_PATTERN.test(id)) continue;
+      const provider: AdsProvider = typeof item.provider === 'string' && (ADS_PROVIDERS as readonly string[]).includes(item.provider)
+        ? (item.provider as AdsProvider)
+        : (id.startsWith('gads_') ? 'youtube_ads' : (id.startsWith('tt_') ? 'tiktok_ads' : 'facebook_ads'));
+      const currency = typeof item.currency === 'string' && /^[A-Z]{3}$/.test(item.currency.trim().toUpperCase())
+        ? item.currency.trim().toUpperCase()
+        : reportingCurrency;
+      accounts.push({
+        id,
+        accountId: clampStr(item.accountId, 64) || id.replace(/^(?:act_|gads_|tt_)/, ''),
+        provider,
+        name: clampStr(item.name, 120) || id,
+        currency,
+        timezoneName: typeof item.timezoneName === 'string' ? item.timezoneName.trim().slice(0, 64) : null,
+        businessName: typeof item.businessName === 'string' && item.businessName.trim()
+          ? item.businessName.trim().slice(0, 120)
+          : null,
+        accountStatus: typeof item.accountStatus === 'number' && Number.isFinite(item.accountStatus) ? item.accountStatus : 1,
+        amountSpent: finiteNonNeg(item.amountSpent),
+        enabled: Boolean(item.enabled),
+        defaultPageId: typeof item.defaultPageId === 'string' && item.defaultPageId.trim()
+          ? item.defaultPageId.trim().slice(0, 64)
+          : null,
+      });
+    }
+  }
+
   const campaigns: UnifiedAdCampaign[] = [];
   for (const item of raw.campaigns) {
     if (!isPlainRecord(item)) continue;
     const id = clampStr(item.id, 40);
-    if (!CAMPAIGN_ID_PATTERN.test(id)) continue;
     const provider: AdsProvider = typeof item.provider === 'string' && (ADS_PROVIDERS as readonly string[]).includes(item.provider)
       ? (item.provider as AdsProvider)
-      : 'facebook_ads';
+      : (id.startsWith('gads_') ? 'youtube_ads' : (id.startsWith('tt_') ? 'tiktok_ads' : 'facebook_ads'));
+    // F2: Validate campaign IDs using the shared provider-specific regexes so Google (`gads_*`) and TikTok (`tt_*`) are preserved.
+    if (!isValidAdsCampaignIdForProvider(provider, id)) continue;
     const health: AdsHealthStatus = typeof item.health === 'string' && VALID_HEALTH.has(item.health as AdsHealthStatus)
       ? (item.health as AdsHealthStatus)
       : 'good';
@@ -197,7 +237,9 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       lifetimeBudget: finiteNullableNonNeg(item.lifetimeBudget),
       pageId: typeof item.pageId === 'string' && item.pageId.trim() ? item.pageId.trim().slice(0, 64) : null,
       pageName: typeof item.pageName === 'string' && item.pageName.trim() ? item.pageName.trim().slice(0, 120) : null,
-      currency: typeof item.currency === 'string' ? item.currency.trim().toUpperCase().slice(0, 6) : undefined,
+      currency: typeof item.currency === 'string' && /^[A-Z]{3}$/.test(item.currency.trim().toUpperCase())
+        ? item.currency.trim().toUpperCase()
+        : undefined,
       spend: finiteNonNeg(item.spend),
       impressions: finiteNonNeg(item.impressions),
       clicks: finiteNonNeg(item.clicks),
@@ -213,6 +255,24 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     });
   }
 
+  // F2: Preserve sanitized `connectedProviders` instead of hardcoding `['facebook_ads']`.
+  const connectedProviders: AdsProvider[] = [];
+  if (Array.isArray(raw.connectedProviders)) {
+    for (const p of raw.connectedProviders) {
+      if (typeof p === 'string' && (ADS_PROVIDERS as readonly string[]).includes(p) && !connectedProviders.includes(p as AdsProvider)) {
+        connectedProviders.push(p as AdsProvider);
+      }
+    }
+  }
+  if (connectedProviders.length === 0) {
+    for (const c of campaigns) {
+      if (!connectedProviders.includes(c.provider)) connectedProviders.push(c.provider);
+    }
+    for (const a of accounts) {
+      if (!connectedProviders.includes(a.provider)) connectedProviders.push(a.provider);
+    }
+  }
+
   return {
     workspaceId: expectedWorkspaceId,
     datePreset: raw.datePreset as AdsDatePreset,
@@ -226,7 +286,7 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     hasMixedCurrencies: Boolean(raw.hasMixedCurrencies),
     syncedAt: typeof raw.syncedAt === 'string' ? raw.syncedAt.slice(0, 64) : '',
     cached: Boolean(raw.cached),
-    connectedProviders: ['facebook_ads'],
+    connectedProviders,
     blended: {
       spend: finiteNonNeg(b.spend),
       impressions: finiteNonNeg(b.impressions),
@@ -248,7 +308,7 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       costPerDeposit: finiteNullableNonNeg(b.costPerDeposit),
     },
     channels: [],
-    accounts: [],
+    accounts,
     pages,
     campaigns,
     daily: [],
@@ -585,7 +645,11 @@ export class MarketingAdsOptimizerService {
       pancakeSnapshotsByPreset: {},
       updatedAt: new Date(this.now()).toISOString(),
     };
-    this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
+    try {
+      this.options.settingsStore.setSetting(configStorageKey(g.authority.workspaceId), JSON.stringify(updated));
+    } catch {
+      return { ok: false, error: 'unavailable', message: 'Đã xóa khóa Pancake POS nhưng không lưu được cấu hình workspace. Vui lòng thử lại.' };
+    }
     return {
       ok: true,
       summary: this.pancakeStore.getSummary(g.authority.workspaceId),
@@ -719,19 +783,20 @@ export class MarketingAdsOptimizerService {
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     const current = this.readWorkspaceConfig(workspaceId);
-    const validObservedMargin =
-      snapshot.observedGrossMarginPct !== null
-      && snapshot.observedGrossMarginPct >= 5
-      && snapshot.observedGrossMarginPct <= 95
-        ? snapshot.observedGrossMarginPct
-        : null;
+    // F7: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
+    // and enforce COD maturity window (`DATE_PRESET_MIN_DAYS >= codMaturityDays`) before
+    // persisting returnRatePct so immature windows like `today` (~0% returns) never inflate POAS.
+    const validObservedMargin = isPancakeObservedMarginCovered(snapshot)
+      ? snapshot.observedGrossMarginPct
+      : null;
+    const windowIsMature = isPancakeWindowMature(datePreset, current.economics.codMaturityDays);
     const nextEconomics = applyToEconomics
       ? {
         ...current.economics,
         avgOrderValueVnd: snapshot.avgOrderValueVnd && snapshot.avgOrderValueVnd > 0
           ? Math.min(500_000_000, snapshot.avgOrderValueVnd)
           : current.economics.avgOrderValueVnd,
-        returnRatePct: snapshot.observedReturnRatePct !== null
+        returnRatePct: windowIsMature && snapshot.observedReturnRatePct !== null
           ? Math.min(80, Math.max(0, snapshot.observedReturnRatePct))
           : current.economics.returnRatePct,
         grossMarginPct: validObservedMargin !== null
@@ -799,7 +864,7 @@ export class MarketingAdsOptimizerService {
     }
     const selectedCampaignIds: string[] = [];
     for (const id of rawSelected) {
-      if (typeof id !== 'string' || !CAMPAIGN_ID_PATTERN.test(id)) {
+      if (typeof id !== 'string' || !UNIFIED_CAMPAIGN_ID_PATTERN.test(id)) {
         return { ok: false, error: 'invalid_input', message: 'Mã chiến dịch không hợp lệ.' };
       }
       if (!selectedCampaignIds.includes(id)) selectedCampaignIds.push(id);
@@ -823,7 +888,7 @@ export class MarketingAdsOptimizerService {
     };
 
     const safePrompt = redactSensitiveText(rawPrompt).text;
-    const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config);
+    const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config, this.now());
     const triggeredLayers = deterministic.findings
       .filter((f) => f.state === 'fail' || f.state === 'unknown')
       .map((f) => f.layer);
@@ -971,7 +1036,7 @@ export class MarketingAdsOptimizerService {
       .replace(/[^a-z0-9:-]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 80);
-    const topicKey = slug.startsWith('ads-') ? slug : `ads-lesson:${slug || 'general'}`;
+    const topicKey = `ads-lesson:${slug || 'general'}`;
 
     try {
       const record = this.options.knowledgeStore.capture({

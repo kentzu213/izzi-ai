@@ -40,11 +40,13 @@ import {
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
+import { sanitizeOverviewForOptimizer } from './marketing-ads-optimizer-service';
 
 export const ADS_WATCHDOG_TICK_MS = 60_000;
 const MAX_RECENT_RUNS = 12;
 
-const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor', 'reviewer', 'viewer']);
+// F9: Align read authority with `ADS_READ_ROLES` (`owner`/`manager`/`editor`).
+const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const RUN_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
 const MANAGE_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager']);
 
@@ -295,6 +297,7 @@ export class AdsWatchdogService {
     }
 
     let run: AdsWatchRunRecord;
+    let nextAlertSignature: string | null | undefined = undefined;
     try {
       const overviewRes = await this.options.getOverview({
         datePreset,
@@ -358,15 +361,41 @@ export class AdsWatchdogService {
             errorMessage: 'Dữ liệu quảng cáo trả về không khớp workspace hiện tại.',
           };
         } else {
-          const overview = overviewRes.overview;
+          // F11: Use the same overview sanitizer as `MarketingAdsOptimizerService` for exact red-count parity.
+          const overview = sanitizeOverviewForOptimizer(overviewRes.overview, authority.workspaceId);
+          if (!overview) {
+            run = {
+              id: randomUUID(),
+              scheduleId: rule.id,
+              scheduleName,
+              trigger,
+              ranAt,
+              datePreset,
+              status: 'error',
+              redCampaignsCount: 0,
+              draftActionsCount: 0,
+              spendVnd: 0,
+              phoneLeads: 0,
+              costPerPhoneVnd: null,
+              headline: 'Dữ liệu quảng cáo trả về không hợp lệ.',
+              topAlerts: [],
+              errorMessage: 'Không chuẩn hóa được dữ liệu báo cáo quảng cáo cho workspace hiện tại.',
+            };
+          } else {
           const config = cfgRes.config;
-          const diag = diagnoseAdsSnapshot(overview, [], config);
+          const diag = diagnoseAdsSnapshot(overview, [], config, this.now());
           const summary = diag.accountSummary;
           const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
           const spendVnd = fx.multiplier !== null ? Math.round((overview.blended.spend || 0) * fx.multiplier) : 0;
           const redCount = summary.counts.not_met;
-          const criticalDrafts = diag.draftActions.filter((a) => a.priority === 'critical' || a.priority === 'high');
-          const hasAlert = redCount > 0 || criticalDrafts.length > 0;
+          // F6: Exclude passive data-gap (`tracking`) drafts from triggering OS alert fatigue.
+          const actionableCriticalDrafts = diag.draftActions.filter(
+            (a) => a.category !== 'tracking' && (a.priority === 'critical' || a.priority === 'high'),
+          );
+          const hasAlert = redCount > 0 || actionableCriticalDrafts.length > 0;
+          nextAlertSignature = hasAlert
+            ? `r=${redCount}:${actionableCriticalDrafts.map((a) => a.id).sort().join(',')}`.slice(0, 256)
+            : null;
 
           const alerts: string[] = [];
           for (const card of diag.draftActions.slice(0, 3)) {
@@ -431,6 +460,7 @@ export class AdsWatchdogService {
             topAlerts: alerts.slice(0, 4),
             errorMessage: null,
           };
+          }
         }
       }
     } catch {
@@ -472,12 +502,17 @@ export class AdsWatchdogService {
     }
 
     const latest = this.readSnapshot(authority.workspaceId);
+    const prevRule = latest.rules.find((r) => r.id === rule.id);
+    const prevAlertSignature = prevRule?.lastAlertSignature ?? null;
+    const alertStateChanged =
+      run.status === 'alert' && nextAlertSignature !== undefined && nextAlertSignature !== prevAlertSignature;
     const updatedRules = latest.rules.map((r) => (
       r.id === rule.id
         ? {
           ...r,
           lastRunAt: ranAt,
           lastSlotKey: slotKey ?? r.lastSlotKey,
+          lastAlertSignature: nextAlertSignature !== undefined ? nextAlertSignature : (r.lastAlertSignature ?? null),
         }
         : r
     ));
@@ -497,7 +532,8 @@ export class AdsWatchdogService {
       // Closed renderer window must never crash main.
     }
 
-    if (trigger === 'scheduled' && run.status === 'alert' && this.options.notifyDesktop) {
+    // F6: Emit OS desktop notification only on scheduled alerts whose actionable alert state changed.
+    if (trigger === 'scheduled' && run.status === 'alert' && alertStateChanged && this.options.notifyDesktop) {
       try {
         this.options.notifyDesktop(
           `Izzi Ads Watchdog: ${run.redCampaignsCount > 0 ? `${run.redCampaignsCount} camp vượt ngưỡng` : 'Có đề xuất mới'}`,

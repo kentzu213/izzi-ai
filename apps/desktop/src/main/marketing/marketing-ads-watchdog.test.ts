@@ -116,9 +116,10 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
       now: () => nowMs,
     });
 
-    // Viewer cannot enable schedules
+    // Viewer cannot enable schedules or read snapshots (F9)
     const denied = await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true });
     expect(denied.ok).toBe(false);
+    expect(await service.getSnapshot()).toMatchObject({ ok: false, error: 'forbidden' });
 
     // Owner enables Pacing & Stop-Loss (10:00, 15:00, 21:00)
     role = 'owner';
@@ -184,5 +185,68 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
 
     service.start();
     service.stop();
+  });
+
+  it('closes F6 & F11: suppresses steady-state alert fatigue, excludes passive data-gap drafts from hasAlert, and ignores Google/TikTok msgs=0', async () => {
+    const store = new Map<string, string>();
+    let nowMs = new Date(2026, 11, 2, 10, 5, 0).getTime(); // 10:00 slot
+    let currentOverview: AdsOverviewPayload = {
+      ...buildAlertingOverview(),
+      connectedProviders: ['youtube_ads', 'tiktok_ads'],
+      pages: [],
+      blended: {
+        ...buildAlertingOverview().blended,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+      campaigns: [
+        {
+          ...buildAlertingOverview().campaigns[0],
+          id: 'gads_12013132306',
+          adAccountId: 'gads_1317776474',
+          provider: 'youtube_ads',
+          pageId: null,
+          pageName: null,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+      ],
+    };
+
+    const notifyDesktop = vi.fn();
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: currentOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop,
+      now: () => nowMs,
+    });
+    await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false });
+
+    // Slot 1 (10:00): Google campaign with 0 messages + missing sales data-gap -> status ok, 0 OS popups!
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(0);
+    const snap1 = await service.getSnapshot();
+    expect(snap1.ok && snap1.snapshot.recentRuns[0]?.status).toBe('ok');
+    expect(snap1.ok && snap1.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
+
+    // Slot 2 (15:00): Real Facebook red alert appears -> fires 1 OS notification
+    currentOverview = buildAlertingOverview();
+    nowMs = new Date(2026, 11, 2, 15, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 3 (21:00): Identical steady alert state -> NO duplicate OS notification (deduplicated!)
+    nowMs = new Date(2026, 11, 2, 21, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
   });
 });
