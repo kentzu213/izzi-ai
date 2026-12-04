@@ -1,34 +1,37 @@
 /**
  * UnifiedActionGate — 2-Phase Main-Process Signed Action Gate on `WorkDb` (Phase 3a).
  *
- * Security & correctness invariants (fail-closed, implementing Roadmap v2 + Claude Opus 5.5 R2 P2 #1-#4):
+ * Security threat model & invariants (fail-closed):
+ *  - Threat model: untrusted imported workflow JSON or a compromised renderer process,
+ *    with an honest owner clicking main-process native OS confirmation dialogs.
+ *    Local SQLite tampering by an attacker WITHOUT main-process memory/safeStorage access
+ *    cannot forge a grant HMAC, and monotonic `action_gate_consumed_log` blocks naive
+ *    status-flip replay (`committed -> issued`). Full OS-root compromise with safeStorage
+ *    decryption access is outside desktop-app boundary.
  *  1. **Main-Process Keyed HMAC (`crypto.createHmac('sha256', mainSecret)`)**:
- *     Approval grants are signed inside main process using a secret that NEVER leaves main,
- *     binding RFC 8785 canonical `{ grantId, workflowId, runId, stepId, action, connector,
- *     idempotencyKey, graphDigest, payloadDigest, limits, expiresAt, policyRevision }`.
- *  2. **Main-Process-Owned Native Confirmation**:
- *     Renderer IPC clicks CANNOT mint a grant alone; `issueSignedGrant()` requires an explicit
- *     main-process confirmation callback (`confirmWithOwner`) displaying freshly recomputed
- *     `graphDigest` + `payloadDigest` + connector/spend summary.
- *  3. **Operator Kill Switch FIRST**:
- *     Inherits `readCustomerMarketingKillSwitch()` from `customer-marketing-loop-guardrails.ts`
- *     and refuses BOTH issuance and execution immediately when engaged or unreadable.
- *  4. **Consume-Once 2-Phase Reserve → Execute → Commit / Fail / `in_doubt`**:
- *     - Phase 1 (`reserveGrant`): atomic `BEGIN IMMEDIATE` checks kill switch, timing-safe HMAC,
- *       expiry, live `graphDigest` + `payloadDigest`, cumulative 24h window budget (VND/items/recipients
- *       anchored to originating reserve timestamp), flips `issued -> reserved` (replay fails closed!),
- *       and appends window hold.
- *     - Phase 2 (`executeWithGate`): runs ONLY connectors explicitly enabled in `enabledConnectors`
- *       (starting with 1 proven safe sandbox connector e.g. `social_draft_sandbox` / `crm_draft`).
- *     - **Non-Idempotent `in_doubt` State (Claude R2 P2 #1)**: if an external connector without
- *       provider-side idempotency (`supportsIdempotencyKey === false`) crashes/times out/errors
- *       with uncertain external effect, the grant transitions to `in_doubt` and REFUSES automatic
- *       retry (`in_doubt_requires_manual_reconciliation`) until reconciled by the owner!
- *     - **RFC 8785 Receipt Digest (Claude R2 P2 #4)**: every committed receipt is canonicalized
- *       and hashed via `sha256CanonicalJson`.
- *  5. **Scheduler Slot Claim Lock (Claude R2 P2 #3)**:
- *     `claimScheduleSlot(sessionId, scheduledSlot)` enforces atomic once-per-slot claim in `WorkDb`
- *     so `catchUpMissed: true` or app restarts can NEVER duplicate a scheduled publish!
+ *     Signs RFC 8785 canonical grant fields including `destinationOrigin`, `sensitivity`,
+ *     effective `supportsIdempotencyKey`, and payload-verified `limits`. Persisted via
+ *     Electron `safeStorage` in production (ephemeral CSPRNG fallback only in tests).
+ *  2. **Explicit `(connector, action)` Allowlist & Sensitive Egress Guard (P1-1, P1-7)**:
+ *     Sandbox connectors (`social_draft_sandbox`, `crm_draft`, `ads_draft`, `ledger_draft`)
+ *     can NEVER invoke `webhook_post`. `supportsIdempotencyKey` comes strictly from the
+ *     main-process capability registry (`webhook_post` is ALWAYS forced `false`).
+ *     External egress of `crm_pii` / `finance_confidential` is denied unless the destination
+ *     host is explicitly on `allowedSensitiveEgressHosts`.
+ *  3. **Main-Process Native Confirmation on BOTH Issuance AND `in_doubt` Reconciliation (P1-1, P2 #3)**:
+ *     Confirmation summary includes `destinationOrigin` + sanitized `payloadPreview`, and
+ *     `reconcileInDoubt` enforces main-process native confirmation inside the gate itself
+ *     using verified grant facts and a single-line sanitized reconciliation marker.
+ *  4. **Payload-Bound Spend/Items/Recipients + Per-Run & 24h Rolling Windows on ALL 3 Axes (P1-6)**:
+ *     Extracts monetary/item/recipient counts directly from the signed payload (never relying
+ *     solely on author-declared estimates) and enforces cumulative caps per run AND per 24h
+ *     across spend, items, and recipients.
+ *  5. **Consume-Once 2-Phase Reserve -> Execute -> Finalize (`changes === 1` + split try) (P2 #1)**:
+ *     Asserts `changes === 1` on finalize, splits executor errors from commit DB errors, and
+ *     moves non-idempotent uncertain failures strictly to `in_doubt` (never auto-retried).
+ *  6. **Race-Free Atomic Scheduler Slot Claim Lock (`INSERT OR IGNORE`) (P2 #8)**:
+ *     `claimScheduleSlot(sessionId, scheduledSlot, runId)` uses atomic `INSERT OR IGNORE`
+ *     so cross-process races return `{ claimed: false, existingRunId }` cleanly.
  *
  * @module main/work/unified-action-gate
  */
@@ -40,12 +43,19 @@ import {
   type CustomerMarketingKillSwitchOptions,
 } from '../customer-marketing/customer-marketing-loop-guardrails';
 import { canonicalizeJson } from '../../shared/canonical-json';
+import {
+  DEFAULT_CONNECTOR_CAPABILITIES,
+  type ConnectorCapabilitySpec,
+  type WorkflowSensitivity,
+} from '../../shared/workflow-types';
 import { sha256CanonicalJson } from '../security/canonical-hash';
-import type { WorkDb } from './work-sqlite';
+import { tableColumns, type WorkDb } from './work-sqlite';
 
-export const UNIFIED_ACTION_GATE_POLICY_REVISION = 'uag-v1' as const;
+export const UNIFIED_ACTION_GATE_POLICY_REVISION = 'uag-v2' as const;
 export const DEFAULT_GRANT_TTL_MS = 15 * 60_000;
 export const MAX_GRANT_TTL_MS = 60 * 60_000;
+export const DEFAULT_MAX_ITEMS_PER_DAY = 50;
+export const DEFAULT_MAX_RECIPIENTS_PER_DAY = 100;
 
 export type UnifiedActionGateGrantStatus =
   | 'issued'
@@ -62,6 +72,11 @@ export interface UnifiedActionGateLimits {
   maxRecipients: number;
 }
 
+export interface UnifiedActionGatePolicy extends CustomerMarketingGuardrailPolicy {
+  maxItemsPerDay: number;
+  maxRecipientsPerDay: number;
+}
+
 export interface IssueActionGrantRequest {
   workflowId: string;
   runId: string;
@@ -73,7 +88,12 @@ export interface IssueActionGrantRequest {
   graphDigest: string;
   /** Exact action payload whose RFC 8785 digest will be signed into the grant. */
   payload: Record<string, unknown>;
-  supportsIdempotencyKey: boolean;
+  /** Ignored for registered connectors & webhook_post — capability registry is authoritative (P1-7). */
+  supportsIdempotencyKey?: boolean;
+  /** Destination HTTPS origin for external network actions (e.g. `https://hooks.example.com`), or null for local sandboxes. */
+  destinationOrigin?: string | null;
+  /** Effective sticky data sensitivity class for egress checks. */
+  sensitivity?: WorkflowSensitivity;
   limits: UnifiedActionGateLimits;
   ttlMs?: number;
   nowMs?: number;
@@ -85,19 +105,43 @@ export interface MainProcessConfirmationSummary {
   stepId: string;
   connector: string;
   action: string;
+  destinationOrigin: string | null;
+  sensitivity: WorkflowSensitivity;
+  payloadPreview: string;
   graphDigest: string;
   payloadDigest: string;
   limits: UnifiedActionGateLimits;
   supportsIdempotencyKey: boolean;
 }
 
+export interface MainProcessReconcileSummary {
+  grantId: string;
+  workflowId: string;
+  connector: string;
+  action: string;
+  destinationOrigin: string | null;
+  maxSpendVnd: number;
+  maxItems: number;
+  maxRecipients: number;
+  lastError: string | null;
+  outcome: 'confirmed_applied' | 'confirmed_not_applied';
+  reconciliationMarker: string;
+}
+
 /**
- * Main-process-owned native confirmation presenter (e.g. Electron `dialog.showMessageBox`
- * or isolated main-owned confirmation window). Renderer gestures alone NEVER grant authority.
+ * Main-process-owned native confirmation presenter (e.g. Electron `dialog.showMessageBox`).
+ * Renderer gestures alone NEVER grant authority.
  */
 export type MainProcessConfirmationPresenter = (
   summary: MainProcessConfirmationSummary,
 ) => Promise<{ approved: boolean; reviewerId: string; note?: string }>;
+
+/**
+ * Main-process-owned native confirmation presenter for `in_doubt` manual reconciliation (P2 #3).
+ */
+export type MainProcessReconcilePresenter = (
+  summary: MainProcessReconcileSummary,
+) => Promise<boolean>;
 
 export interface ActionGateGrantRecord {
   grantId: string;
@@ -106,6 +150,8 @@ export interface ActionGateGrantRecord {
   stepId: string;
   connector: string;
   action: string;
+  destinationOrigin: string | null;
+  sensitivity: WorkflowSensitivity;
   idempotencyKey: string;
   graphDigest: string;
   payloadDigest: string;
@@ -127,10 +173,15 @@ export interface ActionGateGrantRecord {
   completedAt: string | null;
 }
 
+/** Renderer-safe DTO omitting main-process `hmacSignature` (P2 #10). */
+export type PublicActionGateGrantRecord = Omit<ActionGateGrantRecord, 'hmacSignature'>;
+
 export type UnifiedActionGateDenialCode =
   | 'kill_switch_engaged'
   | 'owner_denied_confirmation'
   | 'connector_disabled'
+  | 'connector_action_not_allowed'
+  | 'sensitive_egress_blocked'
   | 'invalid_request'
   | 'grant_not_found'
   | 'grant_hmac_invalid'
@@ -139,9 +190,12 @@ export type UnifiedActionGateDenialCode =
   | 'in_doubt_requires_manual_reconciliation'
   | 'graph_digest_mismatch'
   | 'payload_digest_mismatch'
+  | 'destination_origin_mismatch'
   | 'limit_exceeded'
+  | 'run_budget_exceeded'
   | 'window_budget_exceeded'
-  | 'idempotency_conflict';
+  | 'idempotency_conflict'
+  | 'finalize_conflict';
 
 export interface ExecuteActionGateInput {
   grantId: string;
@@ -150,6 +204,8 @@ export interface ExecuteActionGateInput {
   stepId: string;
   connector: string;
   action: string;
+  destinationOrigin?: string | null;
+  sensitivity?: WorkflowSensitivity;
   liveGraphDigest: string;
   livePayload: Record<string, unknown>;
   spendVnd: number;
@@ -186,26 +242,50 @@ export type ExecuteActionGateResult =
   | {
       ok: false;
       status: 'denied' | 'failed' | 'in_doubt';
-      code: UnifiedActionGateDenialCode | 'connector_execution_failed' | 'connector_outcome_in_doubt';
+      code:
+        | UnifiedActionGateDenialCode
+        | 'connector_execution_failed'
+        | 'connector_outcome_in_doubt'
+        | 'commit_record_failed';
       reason: string;
       grantId?: string;
     };
 
 export interface UnifiedActionGateOptions {
-  /** Main-process 32+ byte HMAC key (never exposed to renderer). Defaults to fresh ephemeral CSPRNG key. */
+  /** Main-process 32+ byte HMAC key (never exposed to renderer). Prefer Electron safeStorage persisted key. */
   hmacSecret?: Buffer;
   /** Main-process-owned confirmation callback (mandatory to issue any signed grant). */
   confirmWithOwner: MainProcessConfirmationPresenter;
-  /** Explicit allowlist of proved connectors permitted to execute (default: `['social_draft_sandbox']`). */
+  /** Main-process-owned confirmation callback for `in_doubt` reconciliation (mandatory inside `reconcileInDoubt`). */
+  confirmReconcileWithOwner?: MainProcessReconcilePresenter;
+  /**
+   * Explicit allowlist of enabled `(connector, action)` pairs formatted as `"<connector>:<action>"`.
+   * Defaults to the 4 built-in safe draft sandbox pairs (P1-1, P2 #11).
+   */
+  enabledConnectorActions?: Iterable<string>;
+  /**
+   * Convenience allowlist of enabled connector IDs; each ID is expanded strictly via
+   * `connectorCapabilities[id].allowedActions` (NEVER grants arbitrary actions to a sandbox connector!).
+   */
   enabledConnectors?: Iterable<string>;
-  /** Rolling 24h cumulative guardrail limits (defaults to conservative marketing guardrail policy). */
-  policy?: Partial<CustomerMarketingGuardrailPolicy>;
+  /** Optional additional main-process connector capability definitions (merged onto DEFAULT_CONNECTOR_CAPABILITIES). */
+  connectorCapabilities?: Readonly<Record<string, ConnectorCapabilitySpec>>;
+  /** Explicit owner allowlist of destination hostnames permitted to receive `crm_pii` / `finance_confidential` egress (P1-1). */
+  allowedSensitiveEgressHosts?: Iterable<string>;
+  /** Rolling 24h & per-run guardrail limits. */
+  policy?: Partial<UnifiedActionGatePolicy>;
   /** Kill-switch env/file probe options (inherits `IZZI_MARKETING_KILL_SWITCH`). */
   killSwitchOptions?: CustomerMarketingKillSwitchOptions;
 }
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const VALID_SENSITIVITIES = new Set<WorkflowSensitivity>(['general', 'internal', 'crm_pii', 'finance_confidential']);
+const SENSITIVE_EGRESS_CLASSES = new Set<WorkflowSensitivity>(['crm_pii', 'finance_confidential']);
+
+const SPEND_PAYLOAD_KEYS = new Set(['spendVnd', 'amountVnd', 'amount', 'budgetVnd', 'totalVnd', 'costVnd']);
+const ITEM_PAYLOAD_KEYS = new Set(['items', 'itemCount', 'drafts', 'posts']);
+const RECIPIENT_PAYLOAD_KEYS = new Set(['recipients', 'recipientCount', 'emails', 'to', 'targets']);
 
 function assertNonNegativeSafeInt(v: unknown, field: string): number {
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
@@ -218,6 +298,104 @@ function isNonNegativeSafeInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 
+/** Sanitize untrusted strings for safe single-line display in native OS dialogs (P2 #3). */
+export function sanitizeSingleLineForDialog(raw: string, maxLen = 200): string {
+  return raw
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function buildSanitizedPayloadPreview(payload: Record<string, unknown>): string {
+  try {
+    return sanitizeSingleLineForDialog(canonicalizeJson(payload), 240);
+  } catch {
+    return '(không thể xem trước payload)';
+  }
+}
+
+function normalizeDestinationOrigin(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') throw new RangeError('destinationOrigin must be a string or null');
+  const parsed = new URL(raw);
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new RangeError('destinationOrigin must be a clean https: origin');
+  }
+  return parsed.origin.toLowerCase();
+}
+
+/**
+ * Extract spend, item count, and recipient count directly from a signed payload (P1-6).
+ * Fails closed on negative/NaN/Infinity/spoofed numeric-string values!
+ */
+export function extractPayloadMetrics(
+  payload: unknown,
+): { ok: true; spendVnd: number; items: number; recipients: number } | { ok: false; reason: string } {
+  let spendVnd = 0;
+  let items = 0;
+  let recipients = 0;
+
+  const parseStrictNumeric = (val: unknown, key: string): number | null => {
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val) || val < 0) return null;
+      const ceil = Math.ceil(val);
+      return Number.isSafeInteger(ceil) ? ceil : null;
+    }
+    if (typeof val === 'string' && /^\s*-?\d+(?:[.,_]\d+)?\s*$/.test(val)) {
+      // Fail closed on string-encoded monetary/count spoofing (e.g. `{ amount: "50000000" }`).
+      return null;
+    }
+    return key ? 0 : 0;
+  };
+
+  const walk = (val: unknown, depth: number): string | null => {
+    if (depth > 6) return null;
+    if (val === null || val === undefined || typeof val !== 'object') return null;
+    if (Array.isArray(val)) {
+      for (const item of val.slice(0, 100)) {
+        const err = walk(item, depth + 1);
+        if (err) return err;
+      }
+      return null;
+    }
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (SPEND_PAYLOAD_KEYS.has(k)) {
+        const n = parseStrictNumeric(v, k);
+        if (n === null) return `Giá trị chi tiêu không hợp lệ trong payload tại "${k}"`;
+        spendVnd = Math.max(spendVnd, n);
+      } else if (ITEM_PAYLOAD_KEYS.has(k)) {
+        if (Array.isArray(v)) {
+          items = Math.max(items, v.length);
+        } else {
+          const n = parseStrictNumeric(v, k);
+          if (n === null) return `Giá trị số mục không hợp lệ trong payload tại "${k}"`;
+          items = Math.max(items, n);
+        }
+      } else if (RECIPIENT_PAYLOAD_KEYS.has(k)) {
+        if (Array.isArray(v)) {
+          recipients = Math.max(recipients, v.length);
+        } else if (typeof v === 'string' && v.trim()) {
+          recipients = Math.max(recipients, v.split(/[,;]/).filter((s) => s.trim().length > 0).length);
+        } else {
+          const n = parseStrictNumeric(v, k);
+          if (n === null) return `Giá trị số người nhận không hợp lệ trong payload tại "${k}"`;
+          recipients = Math.max(recipients, n);
+        }
+      }
+      if (v && typeof v === 'object') {
+        const err = walk(v, depth + 1);
+        if (err) return err;
+      }
+    }
+    return null;
+  };
+
+  const err = walk(payload, 0);
+  if (err) return { ok: false, reason: err };
+  return { ok: true, spendVnd, items, recipients };
+}
+
 export function ensureUnifiedActionGateSchema(db: WorkDb): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS action_gate_grants (
@@ -227,10 +405,12 @@ export function ensureUnifiedActionGateSchema(db: WorkDb): void {
       step_id TEXT NOT NULL,
       connector TEXT NOT NULL,
       action TEXT NOT NULL,
+      destination_origin TEXT,
+      sensitivity TEXT NOT NULL DEFAULT 'general',
       idempotency_key TEXT NOT NULL UNIQUE,
       graph_digest TEXT NOT NULL,
       payload_digest TEXT NOT NULL,
-      supports_idempotency_key INTEGER NOT NULL DEFAULT 1,
+      supports_idempotency_key INTEGER NOT NULL DEFAULT 0,
       max_spend_vnd INTEGER NOT NULL,
       max_items INTEGER NOT NULL,
       max_recipients INTEGER NOT NULL,
@@ -251,9 +431,13 @@ export function ensureUnifiedActionGateSchema(db: WorkDb): void {
     CREATE INDEX IF NOT EXISTS idx_action_gate_grants_workflow
       ON action_gate_grants(workflow_id, status, created_at DESC);
 
+    CREATE INDEX IF NOT EXISTS idx_action_gate_grants_run
+      ON action_gate_grants(run_id, status);
+
     CREATE TABLE IF NOT EXISTS action_gate_window_ledger (
       id TEXT PRIMARY KEY,
       grant_id TEXT NOT NULL,
+      run_id TEXT NOT NULL DEFAULT '',
       entry_kind TEXT NOT NULL CHECK (entry_kind IN ('reserve', 'refund')),
       spend_vnd INTEGER NOT NULL,
       items INTEGER NOT NULL,
@@ -266,6 +450,15 @@ export function ensureUnifiedActionGateSchema(db: WorkDb): void {
     CREATE INDEX IF NOT EXISTS idx_action_gate_window_created
       ON action_gate_window_ledger(created_at DESC);
 
+    CREATE INDEX IF NOT EXISTS idx_action_gate_window_run
+      ON action_gate_window_ledger(run_id);
+
+    CREATE TABLE IF NOT EXISTS action_gate_consumed_log (
+      grant_id TEXT PRIMARY KEY,
+      transition_hmac TEXT NOT NULL,
+      recorded_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS scheduler_slot_claims (
       session_id TEXT NOT NULL,
       scheduled_slot TEXT NOT NULL,
@@ -273,7 +466,26 @@ export function ensureUnifiedActionGateSchema(db: WorkDb): void {
       claimed_at TEXT NOT NULL,
       PRIMARY KEY (session_id, scheduled_slot)
     );
+
+    CREATE TABLE IF NOT EXISTS scheduler_active_locks (
+      session_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      acquired_at TEXT NOT NULL
+    );
   `);
+
+  // Non-destructive column upgrades for existing WorkDb files created under uag-v1.
+  const grantCols = tableColumns(db, 'action_gate_grants');
+  if (!grantCols.has('destination_origin')) {
+    db.exec('ALTER TABLE action_gate_grants ADD COLUMN destination_origin TEXT');
+  }
+  if (!grantCols.has('sensitivity')) {
+    db.exec("ALTER TABLE action_gate_grants ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'general'");
+  }
+  const ledgerCols = tableColumns(db, 'action_gate_window_ledger');
+  if (!ledgerCols.has('run_id')) {
+    db.exec("ALTER TABLE action_gate_window_ledger ADD COLUMN run_id TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 interface RawGrantRow {
@@ -283,6 +495,8 @@ interface RawGrantRow {
   step_id: string;
   connector: string;
   action: string;
+  destination_origin: string | null;
+  sensitivity: WorkflowSensitivity;
   idempotency_key: string;
   graph_digest: string;
   payload_digest: string;
@@ -312,6 +526,8 @@ function mapGrant(row: RawGrantRow): ActionGateGrantRecord {
     stepId: row.step_id,
     connector: row.connector,
     action: row.action,
+    destinationOrigin: row.destination_origin ?? null,
+    sensitivity: VALID_SENSITIVITIES.has(row.sensitivity) ? row.sensitivity : 'general',
     idempotencyKey: row.idempotency_key,
     graphDigest: row.graph_digest,
     payloadDigest: row.payload_digest,
@@ -334,10 +550,25 @@ function mapGrant(row: RawGrantRow): ActionGateGrantRecord {
   };
 }
 
+export function toPublicGrantRecord(grant: ActionGateGrantRecord): PublicActionGateGrantRecord {
+  const { hmacSignature: _redacted, ...rest } = grant;
+  void _redacted;
+  return rest;
+}
+
+const DEFAULT_SAFE_CONNECTOR_ACTIONS = [
+  'social_draft_sandbox:social_draft_sandbox',
+  'crm_draft:crm_draft',
+  'ads_draft:ads_draft',
+  'ledger_draft:ledger_draft',
+] as const;
+
 export class UnifiedActionGate {
   private readonly hmacSecret: Buffer;
-  private readonly enabledConnectors: ReadonlySet<string>;
-  private readonly policy: CustomerMarketingGuardrailPolicy;
+  private readonly capabilities: Readonly<Record<string, ConnectorCapabilitySpec>>;
+  private readonly enabledPairs: ReadonlySet<string>;
+  private readonly allowedSensitiveEgressHosts: ReadonlySet<string>;
+  private readonly policy: UnifiedActionGatePolicy;
   private readonly killSwitchOptions: CustomerMarketingKillSwitchOptions;
 
   constructor(
@@ -353,9 +584,39 @@ export class UnifiedActionGate {
     } else {
       this.hmacSecret = randomBytes(32);
     }
-    this.enabledConnectors = new Set<string>(
-      options.enabledConnectors ?? ['social_draft_sandbox'],
+
+    this.capabilities = Object.freeze({
+      ...DEFAULT_CONNECTOR_CAPABILITIES,
+      ...(options.connectorCapabilities ?? {}),
+    });
+
+    const pairSet = new Set<string>();
+    if (options.enabledConnectorActions) {
+      for (const pair of options.enabledConnectorActions) {
+        pairSet.add(pair);
+      }
+    }
+    if (options.enabledConnectors) {
+      for (const conn of options.enabledConnectors) {
+        const spec = this.capabilities[conn];
+        if (spec) {
+          for (const act of spec.allowedActions) {
+            pairSet.add(`${conn}:${act}`);
+          }
+        }
+      }
+    }
+    if (!options.enabledConnectorActions && !options.enabledConnectors) {
+      for (const pair of DEFAULT_SAFE_CONNECTOR_ACTIONS) {
+        pairSet.add(pair);
+      }
+    }
+    this.enabledPairs = pairSet;
+
+    this.allowedSensitiveEgressHosts = new Set<string>(
+      [...(options.allowedSensitiveEgressHosts ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean),
     );
+
     this.policy = {
       maxSpendVndPerRun: assertNonNegativeSafeInt(
         options.policy?.maxSpendVndPerRun ?? CUSTOMER_MARKETING_GUARDRAIL_DEFAULT_POLICY.maxSpendVndPerRun,
@@ -373,8 +634,80 @@ export class UnifiedActionGate {
         options.policy?.maxItemsPerRun ?? CUSTOMER_MARKETING_GUARDRAIL_DEFAULT_POLICY.maxItemsPerRun,
         'maxItemsPerRun',
       ),
+      maxItemsPerDay: assertNonNegativeSafeInt(
+        options.policy?.maxItemsPerDay ?? DEFAULT_MAX_ITEMS_PER_DAY,
+        'maxItemsPerDay',
+      ),
+      maxRecipientsPerDay: assertNonNegativeSafeInt(
+        options.policy?.maxRecipientsPerDay ?? DEFAULT_MAX_RECIPIENTS_PER_DAY,
+        'maxRecipientsPerDay',
+      ),
     };
     this.killSwitchOptions = options.killSwitchOptions ?? {};
+  }
+
+  /** Resolve authoritative main-process capability for `(connector, action)` (P1-1, P1-7). */
+  private resolveAuthorizedCapability(
+    connector: string,
+    action: string,
+  ): { ok: true; spec: ConnectorCapabilitySpec; supportsIdempotencyKey: boolean } | { ok: false; code: UnifiedActionGateDenialCode; reason: string } {
+    const spec = this.capabilities[connector];
+    if (!spec) {
+      return {
+        ok: false,
+        code: 'connector_disabled',
+        reason: `Connector "${connector}" không có trong danh mục năng lực main process`,
+      };
+    }
+    if (!spec.allowedActions.includes(action as ConnectorCapabilitySpec['allowedActions'][number])) {
+      return {
+        ok: false,
+        code: 'connector_action_not_allowed',
+        reason: `Connector "${connector}" không được phép thực thi hành động "${action}"`,
+      };
+    }
+    if (!this.enabledPairs.has(`${connector}:${action}`)) {
+      return {
+        ok: false,
+        code: 'connector_disabled',
+        reason: `Cặp hành động "${connector}:${action}" chưa được kích hoạt trong allowlist`,
+      };
+    }
+    // P1-7: webhook_post is ALWAYS forced non-idempotent regardless of author config.
+    const supportsIdempotencyKey = action === 'webhook_post' ? false : spec.supportsIdempotencyKey;
+    return { ok: true, spec, supportsIdempotencyKey };
+  }
+
+  private checkSensitiveEgress(
+    spec: ConnectorCapabilitySpec,
+    destinationOrigin: string | null,
+    sensitivity: WorkflowSensitivity,
+  ): { ok: true } | { ok: false; code: UnifiedActionGateDenialCode; reason: string } {
+    if (!spec.isExternalNetwork && destinationOrigin !== null) {
+      return {
+        ok: false,
+        code: 'connector_action_not_allowed',
+        reason: `Connector nội bộ "${spec.connector}" cấm truyền destinationOrigin ra mạng ngoài`,
+      };
+    }
+    if (spec.isExternalNetwork && !destinationOrigin) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        reason: `Connector mạng ngoài "${spec.connector}" bắt buộc khai báo destinationOrigin HTTPS`,
+      };
+    }
+    if (spec.isExternalNetwork && destinationOrigin && SENSITIVE_EGRESS_CLASSES.has(sensitivity)) {
+      const host = new URL(destinationOrigin).hostname.toLowerCase();
+      if (!this.allowedSensitiveEgressHosts.has(host)) {
+        return {
+          ok: false,
+          code: 'sensitive_egress_blocked',
+          reason: `Chặn gửi dữ liệu nhạy cảm (${sensitivity}) ra host "${host}" chưa thuộc danh sách allowlist của chủ sở hữu`,
+        };
+      }
+    }
+    return { ok: true };
   }
 
   private computeGrantHmac(fields: {
@@ -384,6 +717,8 @@ export class UnifiedActionGate {
     stepId: string;
     connector: string;
     action: string;
+    destinationOrigin: string | null;
+    sensitivity: WorkflowSensitivity;
     idempotencyKey: string;
     graphDigest: string;
     payloadDigest: string;
@@ -399,6 +734,12 @@ export class UnifiedActionGate {
     return createHmac('sha256', this.hmacSecret).update(canonical, 'utf8').digest('hex');
   }
 
+  private computeConsumedHmac(grantId: string, recordedAt: string): string {
+    return createHmac('sha256', this.hmacSecret)
+      .update(`consumed:${grantId}:${recordedAt}`, 'utf8')
+      .digest('hex');
+  }
+
   private verifyGrantHmac(grant: ActionGateGrantRecord): boolean {
     if (!SHA256_HEX_RE.test(grant.hmacSignature)) return false;
     const expected = this.computeGrantHmac({
@@ -408,6 +749,8 @@ export class UnifiedActionGate {
       stepId: grant.stepId,
       connector: grant.connector,
       action: grant.action,
+      destinationOrigin: grant.destinationOrigin,
+      sensitivity: grant.sensitivity,
       idempotencyKey: grant.idempotencyKey,
       graphDigest: grant.graphDigest,
       payloadDigest: grant.payloadDigest,
@@ -436,6 +779,7 @@ export class UnifiedActionGate {
       return { ok: false, code: 'kill_switch_engaged', reason: `Operator kill switch engaged (${ks.source})` };
     }
 
+    const sensitivity: WorkflowSensitivity = request.sensitivity ?? 'general';
     if (
       !SAFE_ID_RE.test(request.workflowId) ||
       !SAFE_ID_RE.test(request.runId) ||
@@ -444,6 +788,7 @@ export class UnifiedActionGate {
       !SAFE_ID_RE.test(request.action) ||
       !SAFE_ID_RE.test(request.idempotencyKey) ||
       !SHA256_HEX_RE.test(request.graphDigest) ||
+      !VALID_SENSITIVITIES.has(sensitivity) ||
       !isNonNegativeSafeInt(request.limits?.maxSpendVnd) ||
       !isNonNegativeSafeInt(request.limits?.maxItems) ||
       !isNonNegativeSafeInt(request.limits?.maxRecipients)
@@ -451,12 +796,22 @@ export class UnifiedActionGate {
       return { ok: false, code: 'invalid_request', reason: 'Tham số cấp quyền ActionGate không hợp lệ' };
     }
 
-    if (!this.enabledConnectors.has(request.connector)) {
-      return {
-        ok: false,
-        code: 'connector_disabled',
-        reason: `Connector "${request.connector}" chưa được kích hoạt trong danh sách cho phép`,
-      };
+    const capRes = this.resolveAuthorizedCapability(request.connector, request.action);
+    if (!capRes.ok) return capRes;
+
+    let destinationOrigin: string | null;
+    try {
+      destinationOrigin = normalizeDestinationOrigin(request.destinationOrigin);
+    } catch (err) {
+      return { ok: false, code: 'invalid_request', reason: err instanceof Error ? err.message : 'destinationOrigin không hợp lệ' };
+    }
+
+    const egressCheck = this.checkSensitiveEgress(capRes.spec, destinationOrigin, sensitivity);
+    if (!egressCheck.ok) return egressCheck;
+
+    const extracted = extractPayloadMetrics(request.payload);
+    if (!extracted.ok) {
+      return { ok: false, code: 'invalid_request', reason: extracted.reason };
     }
 
     let payloadDigest: string;
@@ -466,27 +821,47 @@ export class UnifiedActionGate {
       return { ok: false, code: 'invalid_request', reason: 'Payload không thể chuẩn hóa RFC 8785' };
     }
 
-    // Clamp requested grant limits against policy caps.
+    // Clamp requested grant limits against policy caps AND verify signed payload does not exceed them (P1-6)!
     const clampedLimits: UnifiedActionGateLimits = {
-      maxSpendVnd: Math.min(request.limits.maxSpendVnd, this.policy.maxSpendVndPerRun),
-      maxItems: Math.min(request.limits.maxItems, this.policy.maxItemsPerRun),
-      maxRecipients: Math.min(request.limits.maxRecipients, this.policy.maxRecipientsPerRun),
+      maxSpendVnd: Math.min(Math.max(request.limits.maxSpendVnd, extracted.spendVnd), this.policy.maxSpendVndPerRun),
+      maxItems: Math.min(Math.max(request.limits.maxItems, extracted.items), this.policy.maxItemsPerRun),
+      maxRecipients: Math.min(Math.max(request.limits.maxRecipients, extracted.recipients), this.policy.maxRecipientsPerRun),
     };
+    if (
+      extracted.spendVnd > clampedLimits.maxSpendVnd ||
+      extracted.items > clampedLimits.maxItems ||
+      extracted.recipients > clampedLimits.maxRecipients
+    ) {
+      return {
+        ok: false,
+        code: 'limit_exceeded',
+        reason: `Payload thực tế (${extracted.spendVnd} VND / ${extracted.items} mục / ${extracted.recipients} người nhận) vượt trần chính sách`,
+      };
+    }
 
-    // Main-process native confirmation (cannot be bypassed by renderer gesture!).
+    // Main-process native confirmation displaying destinationOrigin + payloadPreview + effective limits!
     const confirmation = await this.options.confirmWithOwner({
       workflowId: request.workflowId,
       runId: request.runId,
       stepId: request.stepId,
       connector: request.connector,
       action: request.action,
+      destinationOrigin,
+      sensitivity,
+      payloadPreview: buildSanitizedPayloadPreview(request.payload),
       graphDigest: request.graphDigest,
       payloadDigest,
       limits: clampedLimits,
-      supportsIdempotencyKey: request.supportsIdempotencyKey,
+      supportsIdempotencyKey: capRes.supportsIdempotencyKey,
     });
     if (!confirmation || confirmation.approved !== true || !confirmation.reviewerId?.trim()) {
       return { ok: false, code: 'owner_denied_confirmation', reason: 'Chủ doanh nghiệp từ chối xác nhận hành động' };
+    }
+
+    // Re-check kill switch after blocking on interactive native dialog.
+    const ksAfter = readCustomerMarketingKillSwitch(this.killSwitchOptions);
+    if (ksAfter.engaged) {
+      return { ok: false, code: 'kill_switch_engaged', reason: `Operator kill switch engaged (${ksAfter.source})` };
     }
 
     const nowMs = request.nowMs ?? Date.now();
@@ -497,8 +872,8 @@ export class UnifiedActionGate {
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const grantId = `uag-${randomUUID()}`;
-    const reviewerId = confirmation.reviewerId.trim().slice(0, 80);
-    const reviewerNote = (confirmation.note ?? '').trim().slice(0, 300);
+    const reviewerId = sanitizeSingleLineForDialog(confirmation.reviewerId, 80);
+    const reviewerNote = sanitizeSingleLineForDialog(confirmation.note ?? '', 300);
 
     const hmacSignature = this.computeGrantHmac({
       grantId,
@@ -507,10 +882,12 @@ export class UnifiedActionGate {
       stepId: request.stepId,
       connector: request.connector,
       action: request.action,
+      destinationOrigin,
+      sensitivity,
       idempotencyKey: request.idempotencyKey,
       graphDigest: request.graphDigest,
       payloadDigest,
-      supportsIdempotencyKey: request.supportsIdempotencyKey,
+      supportsIdempotencyKey: capRes.supportsIdempotencyKey,
       maxSpendVnd: clampedLimits.maxSpendVnd,
       maxItems: clampedLimits.maxItems,
       maxRecipients: clampedLimits.maxRecipients,
@@ -530,21 +907,23 @@ export class UnifiedActionGate {
         }
         this.db.run(
           `INSERT INTO action_gate_grants (
-            grant_id, workflow_id, run_id, step_id, connector, action, idempotency_key,
-            graph_digest, payload_digest, supports_idempotency_key,
+            grant_id, workflow_id, run_id, step_id, connector, action, destination_origin, sensitivity,
+            idempotency_key, graph_digest, payload_digest, supports_idempotency_key,
             max_spend_vnd, max_items, max_recipients, policy_revision, hmac_signature,
             status, reviewer_id, reviewer_note, created_at, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?, ?)`,
           grantId,
           request.workflowId,
           request.runId,
           request.stepId,
           request.connector,
           request.action,
+          destinationOrigin,
+          sensitivity,
           request.idempotencyKey,
           request.graphDigest,
           payloadDigest,
-          request.supportsIdempotencyKey ? 1 : 0,
+          capRes.supportsIdempotencyKey ? 1 : 0,
           clampedLimits.maxSpendVnd,
           clampedLimits.maxItems,
           clampedLimits.maxRecipients,
@@ -584,14 +963,14 @@ export class UnifiedActionGate {
     });
   }
 
-  /** Revoke a single unconsumed (`issued`) grant atomically (e.g. rollback on partial approval denial or cancel). */
+  /** Revoke a single unconsumed (`issued`) grant atomically. */
   revokeGrant(grantId: string, reason = 'revoked_by_owner'): boolean {
     return this.db.transaction(() => {
       const res = this.db.run(
         `UPDATE action_gate_grants
          SET status = 'revoked', last_error = ?
          WHERE grant_id = ? AND status = 'issued'`,
-        reason.slice(0, 200),
+        sanitizeSingleLineForDialog(reason, 200),
         grantId,
       );
       return Number(res.changes ?? 0) > 0;
@@ -616,15 +995,9 @@ export class UnifiedActionGate {
       };
     }
 
-    if (
-      !this.enabledConnectors.has(input.connector)
-    ) {
-      return {
-        ok: false,
-        status: 'denied',
-        code: 'connector_disabled',
-        reason: `Connector "${input.connector}" bị vô hiệu hóa`,
-      };
+    const capRes = this.resolveAuthorizedCapability(input.connector, input.action);
+    if (!capRes.ok) {
+      return { ok: false, status: 'denied', code: capRes.code, reason: capRes.reason, grantId: input.grantId };
     }
 
     if (
@@ -640,6 +1013,26 @@ export class UnifiedActionGate {
         reason: 'Tham số thực thi không hợp lệ (số nguyên không âm bắt buộc)',
       };
     }
+
+    let liveDestinationOrigin: string | null;
+    try {
+      liveDestinationOrigin = normalizeDestinationOrigin(input.destinationOrigin);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'denied',
+        code: 'invalid_request',
+        reason: err instanceof Error ? err.message : 'destinationOrigin không hợp lệ',
+      };
+    }
+
+    const extracted = extractPayloadMetrics(input.livePayload);
+    if (!extracted.ok) {
+      return { ok: false, status: 'denied', code: 'invalid_request', reason: extracted.reason, grantId: input.grantId };
+    }
+    const effectiveSpendVnd = Math.max(input.spendVnd, extracted.spendVnd);
+    const effectiveItems = Math.max(input.items, extracted.items);
+    const effectiveRecipients = Math.max(input.recipients, extracted.recipients);
 
     let livePayloadDigest: string;
     try {
@@ -664,6 +1057,12 @@ export class UnifiedActionGate {
       if (!this.verifyGrantHmac(grant)) {
         return { ok: false, code: 'grant_hmac_invalid', reason: 'Chữ ký HMAC main-process của grant không hợp lệ' };
       }
+
+      // Monotonic consumed-log defense against status-flip SQLite tampering (P2 #2).
+      const alreadyLogged = this.db.get<{ grant_id: string }>(
+        'SELECT grant_id FROM action_gate_consumed_log WHERE grant_id = ?',
+        grant.grantId,
+      );
       if (grant.status === 'in_doubt') {
         return {
           ok: false,
@@ -671,7 +1070,7 @@ export class UnifiedActionGate {
           reason: 'Hành động đang ở trạng thái in_doubt — cấm tự động chạy lại, yêu cầu chủ đối chiếu thủ công',
         };
       }
-      if (grant.status !== 'issued') {
+      if (grant.status !== 'issued' || alreadyLogged) {
         return {
           ok: false,
           code: 'grant_already_consumed',
@@ -694,6 +1093,21 @@ export class UnifiedActionGate {
       ) {
         return { ok: false, code: 'invalid_request', reason: 'Ngữ cảnh thực thi không khớp grant đã ký' };
       }
+      if (grant.destinationOrigin !== liveDestinationOrigin) {
+        return {
+          ok: false,
+          code: 'destination_origin_mismatch',
+          reason: 'Origin đích thực thi không khớp origin đã duyệt trong grant',
+        };
+      }
+
+      const effectiveSensitivity: WorkflowSensitivity =
+        input.sensitivity && VALID_SENSITIVITIES.has(input.sensitivity)
+          ? input.sensitivity
+          : grant.sensitivity;
+      const egressCheck = this.checkSensitiveEgress(capRes.spec, liveDestinationOrigin, effectiveSensitivity);
+      if (!egressCheck.ok) return egressCheck;
+
       if (grant.graphDigest !== input.liveGraphDigest) {
         return {
           ok: false,
@@ -709,17 +1123,44 @@ export class UnifiedActionGate {
         };
       }
       if (
-        input.spendVnd > grant.maxSpendVnd ||
-        input.items > grant.maxItems ||
-        input.recipients > grant.maxRecipients
+        effectiveSpendVnd > grant.maxSpendVnd ||
+        effectiveItems > grant.maxItems ||
+        effectiveRecipients > grant.maxRecipients
       ) {
-        return { ok: false, code: 'limit_exceeded', reason: 'Vượt hạn mức của grant phê duyệt' };
+        return { ok: false, code: 'limit_exceeded', reason: 'Vượt hạn mức của grant phê duyệt (tính theo payload thực tế)' };
       }
 
-      // Check cumulative 24h rolling window budget anchored to reserve timestamps (blocks split-request bypass!).
+      // Per-run cumulative caps across ALL grants in this run_id (P1-6).
+      const runRow = this.db.get<{ spend: number | null; items: number | null; recipients: number | null }>(
+        `SELECT COALESCE(SUM(spend_vnd), 0) AS spend,
+                COALESCE(SUM(items), 0) AS items,
+                COALESCE(SUM(recipients), 0) AS recipients
+         FROM action_gate_window_ledger
+         WHERE run_id = ?`,
+        input.runId,
+      );
+      const runSpend = Number(runRow?.spend ?? 0);
+      const runItems = Number(runRow?.items ?? 0);
+      const runRecipients = Number(runRow?.recipients ?? 0);
+      if (
+        !Number.isSafeInteger(runSpend + effectiveSpendVnd) ||
+        runSpend + effectiveSpendVnd > this.policy.maxSpendVndPerRun ||
+        runItems + effectiveItems > this.policy.maxItemsPerRun ||
+        runRecipients + effectiveRecipients > this.policy.maxRecipientsPerRun
+      ) {
+        return {
+          ok: false,
+          code: 'run_budget_exceeded',
+          reason: `Vượt trần tích lũy trên một lượt chạy (spend=${runSpend + effectiveSpendVnd}/${this.policy.maxSpendVndPerRun}, items=${runItems + effectiveItems}/${this.policy.maxItemsPerRun}, recipients=${runRecipients + effectiveRecipients}/${this.policy.maxRecipientsPerRun})`,
+        };
+      }
+
+      // Cumulative 24h rolling window across ALL 3 axes anchored to reserve timestamps (P1-6).
       const daySince = new Date(nowMs - 24 * 60 * 60 * 1_000).toISOString();
-      const winRow = this.db.get<{ spend: number | null }>(
-        `SELECT COALESCE(SUM(l.spend_vnd), 0) AS spend
+      const winRow = this.db.get<{ spend: number | null; items: number | null; recipients: number | null }>(
+        `SELECT COALESCE(SUM(l.spend_vnd), 0) AS spend,
+                COALESCE(SUM(l.items), 0) AS items,
+                COALESCE(SUM(l.recipients), 0) AS recipients
          FROM action_gate_window_ledger l
          WHERE EXISTS (
            SELECT 1 FROM action_gate_window_ledger r
@@ -728,27 +1169,44 @@ export class UnifiedActionGate {
         daySince,
       );
       const usedSpendVnd = Number(winRow?.spend ?? 0);
-      if (!Number.isSafeInteger(usedSpendVnd + input.spendVnd) || usedSpendVnd + input.spendVnd > this.policy.maxSpendVndPerDay) {
+      const usedItems = Number(winRow?.items ?? 0);
+      const usedRecipients = Number(winRow?.recipients ?? 0);
+      if (
+        !Number.isSafeInteger(usedSpendVnd + effectiveSpendVnd) ||
+        usedSpendVnd + effectiveSpendVnd > this.policy.maxSpendVndPerDay ||
+        usedItems + effectiveItems > this.policy.maxItemsPerDay ||
+        usedRecipients + effectiveRecipients > this.policy.maxRecipientsPerDay
+      ) {
         return {
           ok: false,
           code: 'window_budget_exceeded',
-          reason: `Vượt trần chi tiêu tích lũy 24h (${usedSpendVnd + input.spendVnd} > ${this.policy.maxSpendVndPerDay} VND)`,
+          reason: `Vượt trần tích lũy 24h (spend=${usedSpendVnd + effectiveSpendVnd}/${this.policy.maxSpendVndPerDay} VND, items=${usedItems + effectiveItems}/${this.policy.maxItemsPerDay}, recipients=${usedRecipients + effectiveRecipients}/${this.policy.maxRecipientsPerDay})`,
         };
       }
 
-      this.db.run(
+      const upd = this.db.run(
         `UPDATE action_gate_grants SET status = 'reserved', reserved_at = ? WHERE grant_id = ? AND status = 'issued'`,
         timestamp,
         grant.grantId,
       );
+      if (Number(upd.changes ?? 0) !== 1) {
+        return { ok: false, code: 'grant_already_consumed', reason: 'Grant đã bị tiêu thụ đồng thời' };
+      }
       this.db.run(
-        `INSERT INTO action_gate_window_ledger (id, grant_id, entry_kind, spend_vnd, items, recipients, created_at)
-         VALUES (?, ?, 'reserve', ?, ?, ?, ?)`,
+        `INSERT INTO action_gate_consumed_log (grant_id, transition_hmac, recorded_at) VALUES (?, ?, ?)`,
+        grant.grantId,
+        this.computeConsumedHmac(grant.grantId, timestamp),
+        timestamp,
+      );
+      this.db.run(
+        `INSERT INTO action_gate_window_ledger (id, grant_id, run_id, entry_kind, spend_vnd, items, recipients, created_at)
+         VALUES (?, ?, ?, 'reserve', ?, ?, ?, ?)`,
         `agl-${randomUUID()}`,
         grant.grantId,
-        input.spendVnd,
-        input.items,
-        input.recipients,
+        input.runId,
+        effectiveSpendVnd,
+        effectiveItems,
+        effectiveRecipients,
         timestamp,
       );
 
@@ -768,13 +1226,82 @@ export class UnifiedActionGate {
 
     const reservedGrant = reserveOutcome.grant;
 
-    // 3. Phase 2 — Invoke connector outside write lock and finalize atomically.
+    // 3. Phase 2A — Invoke connector outside write lock (strictly isolated try/catch — P2 #1).
+    let execRes: ConnectorExecutionOutcome;
     try {
-      const execRes = await executor({
+      execRes = await executor({
         grant: reservedGrant,
         payload: input.livePayload,
         idempotencyKey: reservedGrant.idempotencyKey,
       });
+    } catch (err) {
+      const errObj = err as Partial<ConnectorExecutionError>;
+      const errMsg = sanitizeSingleLineForDialog(err instanceof Error ? err.message : String(err), 400);
+      const finishedAt = new Date().toISOString();
+
+      // Non-idempotent connector crash/timeout -> `in_doubt` (NEVER auto-retry!).
+      const externalEffectPossiblyOccurred = errObj?.externalEffectUncertain !== false;
+      if (!reservedGrant.supportsIdempotencyKey && externalEffectPossiblyOccurred) {
+        const moved = this.db.transaction(() => {
+          const upd = this.db.run(
+            `UPDATE action_gate_grants
+             SET status = 'in_doubt', last_error = ?, completed_at = ?
+             WHERE grant_id = ? AND status = 'reserved'`,
+            errMsg,
+            finishedAt,
+            reservedGrant.grantId,
+          );
+          return Number(upd.changes ?? 0);
+        });
+        return {
+          ok: false,
+          status: 'in_doubt',
+          code: moved === 1 ? 'connector_outcome_in_doubt' : 'finalize_conflict',
+          reason:
+            moved === 1
+              ? `Connector không hỗ trợ idempotency key gặp lỗi giữa pha thực thi (${errMsg}); chuyển sang in_doubt chờ chủ đối chiếu.`
+              : `Xung đột trạng thái khi ghi nhận in_doubt cho grant ${reservedGrant.grantId} (có thể đã bị sweep).`,
+          grantId: reservedGrant.grantId,
+        };
+      }
+
+      // Idempotent connector or confirmed pre-dispatch failure -> mark `failed` & refund window hold ONLY if pre-dispatch.
+      const moved = this.db.transaction(() => {
+        const upd = this.db.run(
+          `UPDATE action_gate_grants
+           SET status = 'failed', last_error = ?, completed_at = ?
+           WHERE grant_id = ? AND status = 'reserved'`,
+          errMsg,
+          finishedAt,
+          reservedGrant.grantId,
+        );
+        if (Number(upd.changes ?? 0) === 1 && errObj?.externalEffectUncertain === false) {
+          this.db.run(
+            `INSERT OR IGNORE INTO action_gate_window_ledger (id, grant_id, run_id, entry_kind, spend_vnd, items, recipients, created_at)
+             VALUES (?, ?, ?, 'refund', ?, ?, ?, ?)`,
+            `agl-${randomUUID()}`,
+            reservedGrant.grantId,
+            input.runId,
+            -effectiveSpendVnd,
+            -effectiveItems,
+            -effectiveRecipients,
+            finishedAt,
+          );
+        }
+        return Number(upd.changes ?? 0);
+      });
+
+      return {
+        ok: false,
+        status: moved === 1 ? 'failed' : 'in_doubt',
+        code: moved === 1 ? 'connector_execution_failed' : 'finalize_conflict',
+        reason: moved === 1 ? errMsg : `Xung đột trạng thái khi chốt thất bại cho grant ${reservedGrant.grantId}`,
+        grantId: reservedGrant.grantId,
+      };
+    }
+
+    // 4. Phase 2B — Separate commit finalization try/catch asserting `changes === 1` (P2 #1).
+    try {
       const completedAt = new Date().toISOString();
       const receiptDigest = sha256CanonicalJson({
         grantId: reservedGrant.grantId,
@@ -783,6 +1310,7 @@ export class UnifiedActionGate {
         stepId: reservedGrant.stepId,
         connector: reservedGrant.connector,
         action: reservedGrant.action,
+        destinationOrigin: reservedGrant.destinationOrigin,
         idempotencyKey: reservedGrant.idempotencyKey,
         graphDigest: reservedGrant.graphDigest,
         payloadDigest: reservedGrant.payloadDigest,
@@ -790,8 +1318,8 @@ export class UnifiedActionGate {
         completedAt,
       });
 
-      this.db.transaction(() => {
-        this.db.run(
+      const changes = this.db.transaction(() => {
+        const upd = this.db.run(
           `UPDATE action_gate_grants
            SET status = 'committed', receipt_digest = ?, completed_at = ?, last_error = NULL
            WHERE grant_id = ? AND status = 'reserved'`,
@@ -799,7 +1327,18 @@ export class UnifiedActionGate {
           completedAt,
           reservedGrant.grantId,
         );
+        return Number(upd.changes ?? 0);
       });
+
+      if (changes !== 1) {
+        return {
+          ok: false,
+          status: 'in_doubt',
+          code: 'finalize_conflict',
+          reason: `Connector đã thực thi (${execRes.externalRef}) nhưng trạng thái DB của grant ${reservedGrant.grantId} đã bị thay đổi trước khi commit (changes=${changes})`,
+          grantId: reservedGrant.grantId,
+        };
+      }
 
       return {
         ok: true,
@@ -808,83 +1347,67 @@ export class UnifiedActionGate {
         externalRef: execRes.externalRef,
         receiptDigest,
       };
-    } catch (err) {
-      const errObj = err as Partial<ConnectorExecutionError>;
-      const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
-      const finishedAt = new Date().toISOString();
-
-      // Claude R2 P2 #1: non-idempotent connector crash/timeout -> `in_doubt` (NEVER auto-retry!).
-      const externalEffectPossiblyOccurred = errObj?.externalEffectUncertain !== false;
-      if (!reservedGrant.supportsIdempotencyKey && externalEffectPossiblyOccurred) {
-        this.db.transaction(() => {
-          this.db.run(
-            `UPDATE action_gate_grants
-             SET status = 'in_doubt', last_error = ?, completed_at = ?
-             WHERE grant_id = ? AND status = 'reserved'`,
-            errMsg,
-            finishedAt,
-            reservedGrant.grantId,
-          );
-        });
-        return {
-          ok: false,
-          status: 'in_doubt',
-          code: 'connector_outcome_in_doubt',
-          reason: `Connector không hỗ trợ idempotency key gặp lỗi giữa pha thực thi (${errMsg}); chuyển sang in_doubt chờ chủ đối chiếu.`,
-          grantId: reservedGrant.grantId,
-        };
-      }
-
-      // Idempotent connector or confirmed pre-dispatch failure -> mark `failed` & refund window hold if pre-dispatch.
-      this.db.transaction(() => {
-        this.db.run(
-          `UPDATE action_gate_grants
-           SET status = 'failed', last_error = ?, completed_at = ?
-           WHERE grant_id = ? AND status = 'reserved'`,
-          errMsg,
-          finishedAt,
-          reservedGrant.grantId,
-        );
-        if (errObj?.externalEffectUncertain === false) {
-          this.db.run(
-            `INSERT OR IGNORE INTO action_gate_window_ledger (id, grant_id, entry_kind, spend_vnd, items, recipients, created_at)
-             VALUES (?, ?, 'refund', ?, ?, ?, ?)`,
-            `agl-${randomUUID()}`,
-            reservedGrant.grantId,
-            -input.spendVnd,
-            -input.items,
-            -input.recipients,
-            finishedAt,
-          );
-        }
-      });
-
+    } catch (commitErr) {
+      const msg = sanitizeSingleLineForDialog(
+        commitErr instanceof Error ? commitErr.message : String(commitErr),
+        300,
+      );
       return {
         ok: false,
-        status: 'failed',
-        code: 'connector_execution_failed',
-        reason: errMsg,
+        status: 'in_doubt',
+        code: 'commit_record_failed',
+        reason: `Connector đã hoàn tất (${execRes.externalRef}) nhưng lưu biên nhận thất bại: ${msg}`,
         grantId: reservedGrant.grantId,
       };
     }
   }
 
   /**
-   * Manually reconcile an `in_doubt` grant after checking actual remote state or owner confirmation.
+   * Manually reconcile an `in_doubt` grant.
+   * Enforces main-process native confirmation INSIDE the gate (P2 #3) using real grant facts
+   * and a sanitized single-line reconciliation marker AFTER confirming grant is `in_doubt`!
    */
-  reconcileInDoubt(
+  async reconcileInDoubt(
     grantId: string,
     input: {
       outcome: 'confirmed_applied' | 'confirmed_not_applied';
       reconciliationMarker: string;
-      ownerConfirmed: true;
       nowMs?: number;
     },
-  ): ActionGateGrantRecord {
-    if (!input.ownerConfirmed || !input.reconciliationMarker?.trim()) {
-      throw new Error('Owner confirmation and reconciliation marker are required');
+  ): Promise<ActionGateGrantRecord> {
+    if (!this.options.confirmReconcileWithOwner) {
+      throw new Error('Main-process reconciliation presenter is required to reconcile in_doubt grants');
     }
-    const marker = input.reconciliationMarker.trim().slice(0, 200);
+    const cleanMarker = sanitizeSingleLineForDialog(input.reconciliationMarker ?? '', 200);
+    if (!cleanMarker) {
+      throw new Error('Reconciliation marker is required');
+    }
+
+    // Verify existence & `in_doubt` status BEFORE showing any native OS dialog!
+    const preRow = this.db.get<RawGrantRow>('SELECT * FROM action_gate_grants WHERE grant_id = ?', grantId);
+    if (!preRow) throw new Error(`Grant "${grantId}" not found`);
+    const preGrant = mapGrant(preRow);
+    if (preGrant.status !== 'in_doubt') {
+      throw new Error(`Grant "${grantId}" is not in_doubt (current: ${preGrant.status})`);
+    }
+
+    const confirmed = await this.options.confirmReconcileWithOwner({
+      grantId: preGrant.grantId,
+      workflowId: preGrant.workflowId,
+      connector: preGrant.connector,
+      action: preGrant.action,
+      destinationOrigin: preGrant.destinationOrigin,
+      maxSpendVnd: preGrant.maxSpendVnd,
+      maxItems: preGrant.maxItems,
+      maxRecipients: preGrant.maxRecipients,
+      lastError: preGrant.lastError,
+      outcome: input.outcome,
+      reconciliationMarker: cleanMarker,
+    });
+    if (!confirmed) {
+      throw new Error('Chủ doanh nghiệp từ chối xác nhận đối chiếu in_doubt');
+    }
+
     const timestamp = new Date(input.nowMs ?? Date.now()).toISOString();
 
     return this.db.transaction(() => {
@@ -892,7 +1415,7 @@ export class UnifiedActionGate {
       if (!row) throw new Error(`Grant "${grantId}" not found`);
       const grant = mapGrant(row);
       if (grant.status !== 'in_doubt') {
-        throw new Error(`Grant "${grantId}" is not in_doubt (current: ${grant.status})`);
+        throw new Error(`Grant "${grantId}" is no longer in_doubt (current: ${grant.status})`);
       }
 
       if (input.outcome === 'confirmed_applied') {
@@ -902,38 +1425,44 @@ export class UnifiedActionGate {
           graphDigest: grant.graphDigest,
           payloadDigest: grant.payloadDigest,
           reconciledApplied: true,
-          reconciliationMarker: marker,
+          reconciliationMarker: cleanMarker,
           reconciledAt: timestamp,
         });
-        this.db.run(
+        const upd = this.db.run(
           `UPDATE action_gate_grants
            SET status = 'committed', receipt_digest = ?, reconciliation_marker = ?, completed_at = ?
-           WHERE grant_id = ?`,
+           WHERE grant_id = ? AND status = 'in_doubt'`,
           receiptDigest,
-          marker,
+          cleanMarker,
           timestamp,
           grantId,
         );
+        if (Number(upd.changes ?? 0) !== 1) {
+          throw new Error(`Concurrent state change while reconciling grant "${grantId}"`);
+        }
       } else {
-        // Confirmed NOT applied remotely -> mark failed and refund cumulative window ledger hold.
-        const hold = this.db.get<{ spend_vnd: number; items: number; recipients: number }>(
-          `SELECT spend_vnd, items, recipients FROM action_gate_window_ledger WHERE grant_id = ? AND entry_kind = 'reserve'`,
+        const hold = this.db.get<{ spend_vnd: number; items: number; recipients: number; run_id: string }>(
+          `SELECT spend_vnd, items, recipients, run_id FROM action_gate_window_ledger WHERE grant_id = ? AND entry_kind = 'reserve'`,
           grantId,
         );
-        this.db.run(
+        const upd = this.db.run(
           `UPDATE action_gate_grants
            SET status = 'failed', reconciliation_marker = ?, completed_at = ?
-           WHERE grant_id = ?`,
-          marker,
+           WHERE grant_id = ? AND status = 'in_doubt'`,
+          cleanMarker,
           timestamp,
           grantId,
         );
+        if (Number(upd.changes ?? 0) !== 1) {
+          throw new Error(`Concurrent state change while reconciling grant "${grantId}"`);
+        }
         if (hold) {
           this.db.run(
-            `INSERT OR IGNORE INTO action_gate_window_ledger (id, grant_id, entry_kind, spend_vnd, items, recipients, created_at)
-             VALUES (?, ?, 'refund', ?, ?, ?, ?)`,
+            `INSERT OR IGNORE INTO action_gate_window_ledger (id, grant_id, run_id, entry_kind, spend_vnd, items, recipients, created_at)
+             VALUES (?, ?, ?, 'refund', ?, ?, ?, ?)`,
             `agl-${randomUUID()}`,
             grantId,
+            hold.run_id || grant.runId,
             -Number(hold.spend_vnd),
             -Number(hold.items),
             -Number(hold.recipients),
@@ -948,8 +1477,8 @@ export class UnifiedActionGate {
   }
 
   /**
-   * Atomic once-per-slot scheduler claim lock `(sessionId, scheduledSlot)` in `WorkDb` (Claude R2 P2 #3).
-   * Prevents duplicate execution across `catchUpMissed: true` or app restarts!
+   * Race-free atomic once-per-slot scheduler claim lock `(sessionId, scheduledSlot)` (P2 #8).
+   * Uses `INSERT OR IGNORE` + `changes === 1` so concurrent processes never throw a PK violation.
    */
   claimScheduleSlot(
     sessionId: string,
@@ -963,29 +1492,76 @@ export class UnifiedActionGate {
     const cleanSlot = scheduledSlot.trim().slice(0, 64);
     const timestamp = new Date(nowMs).toISOString();
     return this.db.transaction(() => {
-      const existing = this.db.get<{ run_id: string }>(
-        'SELECT run_id FROM scheduler_slot_claims WHERE session_id = ? AND scheduled_slot = ?',
-        sessionId,
-        cleanSlot,
-      );
-      if (existing) {
-        return { claimed: false, existingRunId: existing.run_id };
-      }
-      this.db.run(
-        `INSERT INTO scheduler_slot_claims (session_id, scheduled_slot, run_id, claimed_at)
+      const ins = this.db.run(
+        `INSERT OR IGNORE INTO scheduler_slot_claims (session_id, scheduled_slot, run_id, claimed_at)
          VALUES (?, ?, ?, ?)`,
         sessionId,
         cleanSlot,
         runId,
         timestamp,
       );
-      return { claimed: true };
+      if (Number(ins.changes ?? 0) === 1) {
+        return { claimed: true };
+      }
+      const existing = this.db.get<{ run_id: string }>(
+        'SELECT run_id FROM scheduler_slot_claims WHERE session_id = ? AND scheduled_slot = ?',
+        sessionId,
+        cleanSlot,
+      );
+      return { claimed: false, existingRunId: existing?.run_id };
     });
   }
 
   /**
-   * Crash-recovery sweep (Claude R2 P2 #1): if the app crashed between `reserve` and
-   * recording `receipt`, transition stale `reserved` grants on non-idempotent connectors
+   * Atomic cross-process active-run overlap lock per sessionId in WorkDb (P2 #8).
+   * Prevents concurrent manual + scheduled runs from racing past `hasRunningScheduledSessionRun`.
+   */
+  acquireActiveSessionLock(
+    sessionId: string,
+    runId: string,
+    staleAfterMs = 2 * 60 * 60_000,
+    nowMs = Date.now(),
+  ): { acquired: boolean; existingRunId?: string } {
+    if (!SAFE_ID_RE.test(sessionId) || !SAFE_ID_RE.test(runId)) {
+      throw new RangeError('Invalid session lock arguments');
+    }
+    const cutoffIso = new Date(nowMs - Math.max(60_000, staleAfterMs)).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    return this.db.transaction(() => {
+      this.db.run(
+        'DELETE FROM scheduler_active_locks WHERE session_id = ? AND acquired_at <= ?',
+        sessionId,
+        cutoffIso,
+      );
+      const ins = this.db.run(
+        'INSERT OR IGNORE INTO scheduler_active_locks (session_id, run_id, acquired_at) VALUES (?, ?, ?)',
+        sessionId,
+        runId,
+        nowIso,
+      );
+      if (Number(ins.changes ?? 0) === 1) {
+        return { acquired: true };
+      }
+      const existing = this.db.get<{ run_id: string }>(
+        'SELECT run_id FROM scheduler_active_locks WHERE session_id = ?',
+        sessionId,
+      );
+      return { acquired: false, existingRunId: existing?.run_id };
+    });
+  }
+
+  releaseActiveSessionLock(sessionId: string, runId: string): void {
+    this.db.transaction(() => {
+      this.db.run(
+        'DELETE FROM scheduler_active_locks WHERE session_id = ? AND run_id = ?',
+        sessionId,
+        runId,
+      );
+    });
+  }
+
+  /**
+   * Crash-recovery sweep: transitions stale `reserved` grants on non-idempotent connectors
    * to `in_doubt` (NEVER back to `issued`!) and idempotent stale grants to `failed`.
    */
   recoverInterruptedReservedGrants(staleAfterMs = 2 * 60_000, nowMs = Date.now()): {
@@ -1003,23 +1579,23 @@ export class UnifiedActionGate {
       let movedToFailed = 0;
       for (const row of staleRows) {
         if (row.supports_idempotency_key === 0) {
-          this.db.run(
+          const upd = this.db.run(
             `UPDATE action_gate_grants
              SET status = 'in_doubt', last_error = 'process_crashed_during_reserve', completed_at = ?
              WHERE grant_id = ? AND status = 'reserved'`,
             timestamp,
             row.grant_id,
           );
-          movedToInDoubt += 1;
+          if (Number(upd.changes ?? 0) === 1) movedToInDoubt += 1;
         } else {
-          this.db.run(
+          const upd = this.db.run(
             `UPDATE action_gate_grants
              SET status = 'failed', last_error = 'process_crashed_idempotent_reserve', completed_at = ?
              WHERE grant_id = ? AND status = 'reserved'`,
             timestamp,
             row.grant_id,
           );
-          movedToFailed += 1;
+          if (Number(upd.changes ?? 0) === 1) movedToFailed += 1;
         }
       }
       return { movedToInDoubt, movedToFailed };
@@ -1039,5 +1615,10 @@ export class UnifiedActionGate {
         )
       : this.db.all<RawGrantRow>('SELECT * FROM action_gate_grants ORDER BY created_at DESC LIMIT 100');
     return rows.map(mapGrant);
+  }
+
+  /** Renderer-safe grant listing with `hmacSignature` stripped (P2 #10). */
+  listPublicGrants(workflowId?: string): PublicActionGateGrantRecord[] {
+    return this.listGrants(workflowId).map(toPublicGrantRecord);
   }
 }

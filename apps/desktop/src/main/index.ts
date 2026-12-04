@@ -9,6 +9,7 @@ import { app, autoUpdater as nativeAutoUpdater, BrowserWindow, ipcMain, shell, d
 import * as path from 'path';
 import * as fs from 'fs';
 import * as net from 'node:net';
+import { randomBytes } from 'node:crypto';
 import { execFile } from 'child_process';
 
 /**
@@ -678,12 +679,41 @@ function setupIPC() {
   const workDb = dbManager.getWorkDb();
   const workKernel = new WorkKernel(workDb);
   const budgetLedger = new BudgetLedger(workDb);
+  // P2 #2: Persist 32-byte main-process HMAC key in Electron safeStorage when available
+  // so unconsumed grants survive restarts without weakening main-process isolation.
+  const persistedActionGateHmacKey = (() => {
+    const KEY_SETTING = 'unified_action_gate_hmac_key_v1';
+    try {
+      if (!safeStorage.isEncryptionAvailable()) return undefined;
+      const storedB64 = dbManager.getSetting(KEY_SETTING);
+      if (storedB64) {
+        const decryptedHex = safeStorage.decryptString(Buffer.from(storedB64, 'base64'));
+        const buf = Buffer.from(decryptedHex, 'hex');
+        if (buf.length >= 32) return buf;
+      }
+      const fresh = randomBytes(32);
+      const encrypted = safeStorage.encryptString(fresh.toString('hex')).toString('base64');
+      dbManager.setSetting(KEY_SETTING, encrypted);
+      return fresh;
+    } catch {
+      return undefined;
+    }
+  })();
   const unifiedActionGate = new UnifiedActionGate(workDb, {
+    hmacSecret: persistedActionGateHmacKey,
     confirmWithOwner: createElectronNativeConfirmationPresenter(
       () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
       () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
     ),
-    enabledConnectors: ['social_draft_sandbox', 'crm_draft', 'ads_draft', 'ledger_draft'],
+    confirmReconcileWithOwner: createElectronReconcileConfirmer(
+      () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    ),
+    enabledConnectorActions: [
+      'social_draft_sandbox:social_draft_sandbox',
+      'crm_draft:crm_draft',
+      'ads_draft:ads_draft',
+      'ledger_draft:ledger_draft',
+    ],
   });
   try {
     const recovered = unifiedActionGate.recoverInterruptedReservedGrants();
@@ -983,11 +1013,7 @@ function setupIPC() {
       };
     },
   });
-  registerWorkflowIpc(
-    workflowEngine,
-    unifiedActionGate,
-    createElectronReconcileConfirmer(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null)),
-  );
+  registerWorkflowIpc(workflowEngine, unifiedActionGate);
 
   const ensureCurrentVoiceStudioExtension = createCustomerVoiceStudioExtensionEnsurer({
     bundledOcxPath: path.join(

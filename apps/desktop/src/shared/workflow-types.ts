@@ -227,7 +227,7 @@ const HIGH_IMPACT_CONNECTOR_ACTIONS = new Set<WorkflowConnectorActionKind>([
 
 const VALID_NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const VALID_WF_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
-const VALID_JSON_PATH_RE = /^\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d{1,3}\]){1,12}$/;
+const VALID_JSON_PATH_RE = /^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\d{1,3}\]){1,12}$/;
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
 const VALID_SENSITIVITIES = new Set<WorkflowSensitivity>(['general', 'internal', 'crm_pii', 'finance_confidential']);
 const VALID_TIERS = new Set<WorkflowTaskTier>(['T0', 'T1', 'T2', 'T3']);
@@ -245,6 +245,99 @@ const VALID_CONNECTOR_ACTIONS = new Set<WorkflowConnectorActionKind>([
 ]);
 const VALID_BRANCHES = new Set<WorkflowEdgeBranch>(['default', 'true', 'false', 'approved', 'rejected']);
 
+/**
+ * Main-process authoritative connector capability descriptor (P1-1, P1-7).
+ * Workflow authors CANNOT self-declare `supportsIdempotencyKey: true` for webhooks
+ * or abuse a sandbox connector to perform arbitrary outbound `webhook_post` egress!
+ */
+export interface ConnectorCapabilitySpec {
+  readonly connector: string;
+  readonly allowedActions: readonly WorkflowConnectorActionKind[];
+  readonly supportsIdempotencyKey: boolean;
+  readonly allowEndpointUrl: boolean;
+  readonly isExternalNetwork: boolean;
+}
+
+export const DEDICATED_WEBHOOK_CONNECTOR_ID = 'webhook_outbound' as const;
+
+export const DEFAULT_CONNECTOR_CAPABILITIES: Readonly<Record<string, ConnectorCapabilitySpec>> =
+  Object.freeze({
+    social_draft_sandbox: Object.freeze({
+      connector: 'social_draft_sandbox',
+      allowedActions: Object.freeze(['social_draft_sandbox'] as const),
+      supportsIdempotencyKey: true,
+      allowEndpointUrl: false,
+      isExternalNetwork: false,
+    }),
+    crm_draft: Object.freeze({
+      connector: 'crm_draft',
+      allowedActions: Object.freeze(['crm_draft'] as const),
+      supportsIdempotencyKey: true,
+      allowEndpointUrl: false,
+      isExternalNetwork: false,
+    }),
+    ads_draft: Object.freeze({
+      connector: 'ads_draft',
+      allowedActions: Object.freeze(['ads_draft'] as const),
+      supportsIdempotencyKey: true,
+      allowEndpointUrl: false,
+      isExternalNetwork: false,
+    }),
+    ledger_draft: Object.freeze({
+      connector: 'ledger_draft',
+      allowedActions: Object.freeze(['ledger_draft'] as const),
+      supportsIdempotencyKey: true,
+      allowEndpointUrl: false,
+      isExternalNetwork: false,
+    }),
+    [DEDICATED_WEBHOOK_CONNECTOR_ID]: Object.freeze({
+      connector: DEDICATED_WEBHOOK_CONNECTOR_ID,
+      allowedActions: Object.freeze(['webhook_post'] as const),
+      // P1-7: webhooks are ALWAYS forced non-idempotent so uncertain failures enter `in_doubt`!
+      supportsIdempotencyKey: false,
+      allowEndpointUrl: true,
+      isExternalNetwork: true,
+    }),
+  });
+
+const ALLOWED_CONFIG_KEYS: Readonly<Record<WorkflowNodeKind, ReadonlySet<string>>> = Object.freeze({
+  trigger: new Set(['mode', 'eventTopic', 'scheduleCron', 'webhookPath']),
+  mygraph_recall: new Set(['queryTemplate', 'limit', 'sensitivity']),
+  agent_step: new Set([
+    'roleId',
+    'tier',
+    'promptTemplate',
+    'sensitivity',
+    'hostToolsEnabled',
+    'estimatedInputTokens',
+    'estimatedOutputTokens',
+  ]),
+  socrates_gate: new Set(['tier', 'sensitivity', 'maxSendBackRounds', 'downstreamRequiresHumanApproval']),
+  condition_router: new Set(['jsonPath', 'operator', 'expectedValue']),
+  human_approval: new Set([
+    'title',
+    'instructions',
+    'requireNativeConfirmation',
+    'maxSpendVnd',
+    'maxItems',
+    'maxRecipients',
+  ]),
+  connector_action: new Set([
+    'connector',
+    'action',
+    'endpointUrl',
+    'supportsIdempotencyKey',
+    'captureToMyGraph',
+    'estimatedSpendVnd',
+    'estimatedItems',
+    'estimatedRecipients',
+  ]),
+});
+
+const MAX_DECLARED_COUNT = 10_000;
+const MAX_DECLARED_SPEND_VND = 100_000_000_000;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 export function isPortConnectionCompatible(
   sourceKind: WorkflowNodeKind,
   targetKind: WorkflowNodeKind,
@@ -261,7 +354,7 @@ export function resolveSafeJsonPath(data: unknown, jsonPath: string): { found: b
   if (typeof jsonPath !== 'string' || !VALID_JSON_PATH_RE.test(jsonPath)) {
     return { found: false, value: undefined };
   }
-  const tokenRe = /\.([A-Za-z_][A-Za-z0-9_]*)|\[(\d{1,3})\]/g;
+  const tokenRe = /\.([A-Za-z_][A-Za-z0-9_-]*)|\[(\d{1,3})\]/g;
   let cur: unknown = data;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(jsonPath)) !== null) {
@@ -324,7 +417,9 @@ export function evaluateSafeCondition(
 }
 
 function hasForbiddenKeysDeep(val: unknown, depth = 0): boolean {
-  if (depth > 16 || val === null || typeof val !== 'object') return false;
+  // P2 #7: fail CLOSED past depth 16 instead of returning false!
+  if (depth > 16) return true;
+  if (val === null || typeof val !== 'object') return false;
   if (Array.isArray(val)) return val.some((item) => hasForbiddenKeysDeep(item, depth + 1));
   for (const key of Object.keys(val as Record<string, unknown>)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') return true;
@@ -359,6 +454,12 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
   }
   if (typeof wf.name !== 'string' || !wf.name.trim() || wf.name.trim().length > 120) {
     errors.push('Workflow name must be 1..120 characters');
+  }
+  if (typeof wf.department !== 'string' || !wf.department.trim() || wf.department.trim().length > 64) {
+    errors.push('Workflow department must be 1..64 characters');
+  }
+  if (wf.description !== undefined && (typeof wf.description !== 'string' || wf.description.length > 500)) {
+    errors.push('Workflow description must be a string <= 500 characters');
   }
   if (typeof wf.version !== 'number' || !Number.isSafeInteger(wf.version) || wf.version < 1) {
     errors.push('Workflow version must be a positive safe integer');
@@ -414,6 +515,13 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
       errors.push(`Node "${node.id}" config must be an object`);
       continue;
     }
+    // P2 #7: reject unknown config properties fail-closed per node kind.
+    const allowedKeys = ALLOWED_CONFIG_KEYS[node.kind];
+    for (const k of Object.keys(node.config as unknown as Record<string, unknown>)) {
+      if (!allowedKeys.has(k)) {
+        errors.push(`Node "${node.id}" (${node.kind}) contains unknown config key "${k}"`);
+      }
+    }
 
     switch (node.kind) {
       case 'trigger': {
@@ -439,7 +547,8 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
       }
       case 'agent_step': {
         const c = node.config as Partial<AgentStepNodeConfig>;
-        if (typeof c.roleId !== 'string' || !getAgentRoleContract(c.roleId)) {
+        const roleContract = typeof c.roleId === 'string' ? getAgentRoleContract(c.roleId) : null;
+        if (!roleContract) {
           errors.push(`AgentStep node "${node.id}" references unknown canonical roleId "${String(c.roleId)}"`);
         }
         if (!c.tier || !VALID_TIERS.has(c.tier)) {
@@ -453,6 +562,28 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         }
         if (typeof c.hostToolsEnabled !== 'boolean') {
           errors.push(`AgentStep node "${node.id}" must explicitly set boolean hostToolsEnabled (default false)`);
+        } else if (
+          c.hostToolsEnabled &&
+          roleContract &&
+          (roleContract.maxPermissionMode === 'chat' ||
+            (!roleContract.allowedHostTools.includes('write_file') &&
+              !roleContract.allowedHostTools.includes('run_command')))
+        ) {
+          errors.push(
+            `AgentStep node "${node.id}" enables hostToolsEnabled on read-only/chat-only role "${roleContract.id}"`,
+          );
+        }
+        if (
+          c.estimatedInputTokens !== undefined &&
+          (!Number.isSafeInteger(c.estimatedInputTokens) || c.estimatedInputTokens < 1 || c.estimatedInputTokens > 200_000)
+        ) {
+          errors.push(`AgentStep node "${node.id}" estimatedInputTokens must be 1..200000`);
+        }
+        if (
+          c.estimatedOutputTokens !== undefined &&
+          (!Number.isSafeInteger(c.estimatedOutputTokens) || c.estimatedOutputTokens < 1 || c.estimatedOutputTokens > 32_000)
+        ) {
+          errors.push(`AgentStep node "${node.id}" estimatedOutputTokens must be 1..32000`);
         }
         break;
       }
@@ -494,8 +625,26 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         if (typeof c.title !== 'string' || !c.title.trim() || c.title.length > 140) {
           errors.push(`HumanApproval node "${node.id}" title must be 1..140 chars`);
         }
-        if (c.maxSpendVnd !== undefined && (!Number.isSafeInteger(c.maxSpendVnd) || c.maxSpendVnd < 0)) {
+        if (c.instructions !== undefined && (typeof c.instructions !== 'string' || c.instructions.length > 600)) {
+          errors.push(`HumanApproval node "${node.id}" instructions must be <= 600 chars`);
+        }
+        if (
+          c.maxSpendVnd !== undefined &&
+          (!Number.isSafeInteger(c.maxSpendVnd) || c.maxSpendVnd < 0 || c.maxSpendVnd > MAX_DECLARED_SPEND_VND)
+        ) {
           errors.push(`HumanApproval node "${node.id}" maxSpendVnd must be non-negative safe integer`);
+        }
+        if (
+          c.maxItems !== undefined &&
+          (!Number.isSafeInteger(c.maxItems) || c.maxItems < 0 || c.maxItems > MAX_DECLARED_COUNT)
+        ) {
+          errors.push(`HumanApproval node "${node.id}" maxItems must be 0..${MAX_DECLARED_COUNT}`);
+        }
+        if (
+          c.maxRecipients !== undefined &&
+          (!Number.isSafeInteger(c.maxRecipients) || c.maxRecipients < 0 || c.maxRecipients > MAX_DECLARED_COUNT)
+        ) {
+          errors.push(`HumanApproval node "${node.id}" maxRecipients must be 0..${MAX_DECLARED_COUNT}`);
         }
         break;
       }
@@ -510,8 +659,56 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         if (typeof c.supportsIdempotencyKey !== 'boolean') {
           errors.push(`ConnectorAction node "${node.id}" must declare boolean supportsIdempotencyKey`);
         }
-        if (c.estimatedSpendVnd !== undefined && (!Number.isSafeInteger(c.estimatedSpendVnd) || c.estimatedSpendVnd < 0)) {
+        // P1-1 & P1-7: strict (connector, action) pairing + endpointUrl validation at save time!
+        if (c.action === 'webhook_post') {
+          if (c.connector !== DEDICATED_WEBHOOK_CONNECTOR_ID) {
+            errors.push(
+              `ConnectorAction node "${node.id}" action "webhook_post" requires dedicated connector "${DEDICATED_WEBHOOK_CONNECTOR_ID}"`,
+            );
+          }
+          if (c.supportsIdempotencyKey !== false) {
+            errors.push(`ConnectorAction node "${node.id}" action "webhook_post" must set supportsIdempotencyKey=false`);
+          }
+          if (typeof c.endpointUrl !== 'string' || !c.endpointUrl.trim() || CONTROL_CHAR_RE.test(c.endpointUrl)) {
+            errors.push(`ConnectorAction node "${node.id}" action "webhook_post" requires valid HTTPS endpointUrl`);
+          } else {
+            try {
+              const u = new URL(c.endpointUrl.trim());
+              if (u.protocol !== 'https:' || u.username || u.password) {
+                errors.push(`ConnectorAction node "${node.id}" endpointUrl must be https: without credentials`);
+              }
+            } catch {
+              errors.push(`ConnectorAction node "${node.id}" endpointUrl is not a valid URL`);
+            }
+          }
+        } else {
+          if (c.endpointUrl !== undefined && String(c.endpointUrl).trim() !== '') {
+            errors.push(`ConnectorAction node "${node.id}" non-webhook action "${String(c.action)}" MUST NOT set endpointUrl`);
+          }
+          const knownSpec = typeof c.connector === 'string' ? DEFAULT_CONNECTOR_CAPABILITIES[c.connector] : undefined;
+          if (knownSpec && c.action && !knownSpec.allowedActions.includes(c.action)) {
+            errors.push(
+              `ConnectorAction node "${node.id}" connector "${c.connector}" does not permit action "${c.action}"`,
+            );
+          }
+        }
+        if (
+          c.estimatedSpendVnd !== undefined &&
+          (!Number.isSafeInteger(c.estimatedSpendVnd) || c.estimatedSpendVnd < 0 || c.estimatedSpendVnd > MAX_DECLARED_SPEND_VND)
+        ) {
           errors.push(`ConnectorAction node "${node.id}" estimatedSpendVnd must be non-negative safe integer`);
+        }
+        if (
+          c.estimatedItems !== undefined &&
+          (!Number.isSafeInteger(c.estimatedItems) || c.estimatedItems < 0 || c.estimatedItems > MAX_DECLARED_COUNT)
+        ) {
+          errors.push(`ConnectorAction node "${node.id}" estimatedItems must be 0..${MAX_DECLARED_COUNT}`);
+        }
+        if (
+          c.estimatedRecipients !== undefined &&
+          (!Number.isSafeInteger(c.estimatedRecipients) || c.estimatedRecipients < 0 || c.estimatedRecipients > MAX_DECLARED_COUNT)
+        ) {
+          errors.push(`ConnectorAction node "${node.id}" estimatedRecipients must be 0..${MAX_DECLARED_COUNT}`);
         }
         break;
       }

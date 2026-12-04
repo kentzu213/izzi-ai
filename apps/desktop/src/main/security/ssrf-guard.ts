@@ -108,6 +108,7 @@ export function isBlockedIpv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol)
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay anycast, RFC 7526)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (Benchmarking)
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
@@ -158,12 +159,10 @@ export function isBlockedIpv6(ip: string): boolean {
   const allZeroPrefix6 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
   // ::/128 (unspecified) and ::1/128 (loopback)
   if (allZeroPrefix6 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
-  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> fail closed ALWAYS (or check embedded IPv4, always block non-public & map)
-  if (allZeroPrefix6 && g[5] === 0xffff) {
-    const ipv4 = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
-    // Roadmap explicitly blocks IPv4-mapped IPv6 outright to eliminate dual-stack bypasses.
-    return true || isBlockedIpv4(ipv4);
-  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> block outright to eliminate dual-stack bypasses
+  if (allZeroPrefix6 && g[5] === 0xffff) return true;
+  // ::ffff:0:0:0/96 (SIIT IPv4-translated IPv6, RFC 2765) -> block outright
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return true;
   // ::/96 deprecated IPv4-compatible IPv6
   if (allZeroPrefix6 && g[5] === 0) return true;
   // 64:ff9b::/96 (NAT64) & 64:ff9b:1::/48
@@ -324,22 +323,26 @@ export async function validateAndPinOutboundUrl(
   };
 }
 
+export type PinnedTransportFn = (req: {
+  url: URL;
+  pinnedIp: string;
+  pinnedFamily: 4 | 6;
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}) => Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }>;
+
 export interface PinnedHttpsRequestOptions extends SsrfValidationOptions {
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: string;
+  /** Total wall-clock deadline across all hops in ms (default 15_000, max 30_000). */
   timeoutMs?: number;
   maxRedirects?: number;
   /** Optional injectable low-level transport for deterministic unit/red-team tests. */
-  transport?: (req: {
-    url: URL;
-    pinnedIp: string;
-    pinnedFamily: 4 | 6;
-    method: 'GET' | 'POST';
-    headers: Record<string, string>;
-    body?: string;
-    timeoutMs: number;
-  }) => Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }>;
+  transport?: PinnedTransportFn;
 }
 
 export interface PinnedHttpsResponse {
@@ -351,27 +354,32 @@ export interface PinnedHttpsResponse {
 }
 
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+/** Strict safe-header allowlist retained on cross-origin GET redirects (never forwards auth/cookies/custom secrets). */
+const CROSS_ORIGIN_SAFE_REDIRECT_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'content-type',
+  'user-agent',
+]);
 
-function defaultPinnedTransport(req: {
-  url: URL;
-  pinnedIp: string;
-  pinnedFamily: 4 | 6;
-  method: 'GET' | 'POST';
-  headers: Record<string, string>;
-  body?: string;
-  timeoutMs: number;
-}): Promise<{ statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+const defaultPinnedTransport: PinnedTransportFn = (req) => {
   return new Promise((resolve, reject) => {
+    const bareHostname = req.url.hostname.replace(/^\[|\]$/g, '');
+    const isIpLiteral = net.isIP(bareHostname) !== 0;
     const request = https.request(
       {
         protocol: req.url.protocol,
-        hostname: req.url.hostname,
+        hostname: bareHostname,
         port: req.url.port ? Number.parseInt(req.url.port, 10) : 443,
         path: `${req.url.pathname}${req.url.search}`,
         method: req.method,
         headers: req.headers,
-        servername: req.url.hostname, // Preserve TLS SNI for certificate verification
+        // Disable global keep-alive pool so every connection honors the custom pinned `lookup` (P2 #9).
+        agent: false,
+        // RFC 6066: only pass TLS SNI servername for DNS names, never IP literals (P2 #9).
+        ...(isIpLiteral ? {} : { servername: bareHostname }),
         timeout: req.timeoutMs,
+        signal: req.signal,
         // Pin the exact pre-verified IP so Node NEVER performs a second DNS lookup (defeats DNS rebinding!).
         lookup: ((_host: string, opts: unknown, cb: (...args: unknown[]) => void) => {
           const allRequested =
@@ -414,12 +422,12 @@ function defaultPinnedTransport(req: {
     }
     request.end();
   });
-}
+};
 
 /**
- * Perform an outbound HTTPS request using DNS-pinning and full per-redirect re-validation.
- * Every redirect hop is resolved & verified from scratch (blocks redirect-to-localhost /
- * redirect-to-metadata / redirect-to-codex-lb and DNS-rebinding attacks!).
+ * Perform an outbound HTTPS request using DNS-pinning, total wall-clock AbortController deadline,
+ * zero-redirect enforcement on POST (P1-2: prevents forwarding approved POST bodies to unapproved origins
+ * or duplicating non-idempotent POSTs via 307/308), and strict header allowlist on cross-origin GET redirects.
  */
 export async function executeSsrfGuardedHttpsRequest(
   initialUrl: string,
@@ -428,12 +436,26 @@ export async function executeSsrfGuardedHttpsRequest(
   | { ok: true; response: PinnedHttpsResponse }
   | { ok: false; code: string; reason: string; requestSent: boolean }
 > {
-  const maxRedirects = Math.min(options.maxRedirects ?? MAX_SSRF_REDIRECT_HOPS, MAX_SSRF_REDIRECT_HOPS);
-  const timeoutMs = Math.min(options.timeoutMs ?? 15_000, 30_000);
+  const initialMethod: 'GET' | 'POST' = options.method ?? 'POST';
+  // P1-2: POST requests NEVER follow redirects (zero-redirect fail-closed prevents 307/308 body exfiltration & duplicate side effects).
+  const maxRedirects =
+    initialMethod === 'POST'
+      ? 0
+      : Math.min(options.maxRedirects ?? MAX_SSRF_REDIRECT_HOPS, MAX_SSRF_REDIRECT_HOPS);
+  const totalDeadlineMs = Math.min(Math.max(1_000, options.timeoutMs ?? 15_000), 30_000);
+  const deadlineEpochMs = Date.now() + totalDeadlineMs;
   const transport = options.transport ?? defaultPinnedTransport;
 
+  const controller = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    controller.abort(new Error(`SSRF guarded request exceeded total deadline (${totalDeadlineMs}ms)`));
+  }, totalDeadlineMs);
+  if (typeof deadlineTimer.unref === 'function') {
+    deadlineTimer.unref();
+  }
+
   let currentUrl = initialUrl;
-  let method: 'GET' | 'POST' = options.method ?? 'POST';
+  const method: 'GET' | 'POST' = initialMethod;
   let body = options.body;
   let activeHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(options.headers ?? {})) {
@@ -442,78 +464,95 @@ export async function executeSsrfGuardedHttpsRequest(
   }
   let anyRequestSent = false;
 
-  for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const check = await validateAndPinOutboundUrl(currentUrl, options);
-    if (!check.ok) {
-      return { ok: false, code: check.code, reason: check.reason, requestSent: anyRequestSent };
-    }
-
-    anyRequestSent = true;
-    const res = await transport({
-      url: check.url,
-      pinnedIp: check.pinnedIp,
-      pinnedFamily: check.pinnedFamily,
-      method,
-      headers: {
-        ...activeHeaders,
-        Host: check.url.host,
-      },
-      body,
-      timeoutMs,
-    });
-
-    if (REDIRECT_STATUS_CODES.has(res.statusCode)) {
-      if (hop >= maxRedirects) {
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const remainingMs = deadlineEpochMs - Date.now();
+      if (remainingMs <= 0 || controller.signal.aborted) {
         return {
           ok: false,
-          code: 'too_many_redirects',
-          reason: `Vượt quá giới hạn ${maxRedirects} lần chuyển hướng`,
-          requestSent: true,
+          code: 'timeout',
+          reason: `Vượt quá giới hạn thời gian tổng ${totalDeadlineMs}ms`,
+          requestSent: anyRequestSent,
         };
       }
-      const rawLoc = res.headers['location'] ?? res.headers['Location'];
-      const location = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
-      if (!location || typeof location !== 'string') {
-        return { ok: false, code: 'invalid_url', reason: 'Redirect thiếu header Location', requestSent: true };
+
+      const check = await validateAndPinOutboundUrl(currentUrl, options);
+      if (!check.ok) {
+        return { ok: false, code: check.code, reason: check.reason, requestSent: anyRequestSent };
       }
-      let nextParsed: URL;
-      try {
-        nextParsed = new URL(location, check.url);
-      } catch {
-        return { ok: false, code: 'invalid_url', reason: 'Redirect Location không hợp lệ', requestSent: true };
-      }
-      // Strip auth/cookie headers on cross-origin redirects so secrets never leak.
-      if (nextParsed.origin !== check.url.origin) {
-        const stripped: Record<string, string> = {};
-        for (const [k, v] of Object.entries(activeHeaders)) {
-          const kl = k.toLowerCase();
-          if (kl === 'authorization' || kl === 'cookie' || kl === 'x-api-key' || kl === 'proxy-authorization') {
-            continue;
-          }
-          stripped[k] = v;
+
+      anyRequestSent = true;
+      const res = await transport({
+        url: check.url,
+        pinnedIp: check.pinnedIp,
+        pinnedFamily: check.pinnedFamily,
+        method,
+        headers: {
+          ...activeHeaders,
+          Host: check.url.host,
+        },
+        body,
+        timeoutMs: remainingMs,
+        signal: controller.signal,
+      });
+
+      if (REDIRECT_STATUS_CODES.has(res.statusCode)) {
+        if (method === 'POST') {
+          return {
+            ok: false,
+            code: 'redirect_blocked_on_post',
+            reason: `Chặn chuyển hướng HTTP ${res.statusCode} cho yêu cầu POST để chống rò rỉ dữ liệu & chạy trùng`,
+            requestSent: true,
+          };
         }
-        activeHeaders = stripped;
-      }
-      currentUrl = nextParsed.toString();
-      // Strip body on 301/302/303 redirects per RFC 9110.
-      if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303) {
-        method = 'GET';
+        if (hop >= maxRedirects) {
+          return {
+            ok: false,
+            code: 'too_many_redirects',
+            reason: `Vượt quá giới hạn ${maxRedirects} lần chuyển hướng`,
+            requestSent: true,
+          };
+        }
+        const rawLoc = res.headers['location'] ?? res.headers['Location'];
+        const location = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
+        if (!location || typeof location !== 'string') {
+          return { ok: false, code: 'invalid_url', reason: 'Redirect thiếu header Location', requestSent: true };
+        }
+        let nextParsed: URL;
+        try {
+          nextParsed = new URL(location, check.url);
+        } catch {
+          return { ok: false, code: 'invalid_url', reason: 'Redirect Location không hợp lệ', requestSent: true };
+        }
+        // Strict safe-header ALLOWLIST on cross-origin GET redirects (never forwards auth/cookies/custom secrets).
+        if (nextParsed.origin !== check.url.origin) {
+          const allowed: Record<string, string> = {};
+          for (const [k, v] of Object.entries(activeHeaders)) {
+            if (CROSS_ORIGIN_SAFE_REDIRECT_HEADERS.has(k.toLowerCase())) {
+              allowed[k] = v;
+            }
+          }
+          activeHeaders = allowed;
+        }
+        currentUrl = nextParsed.toString();
         body = undefined;
+        continue;
       }
-      continue;
+
+      return {
+        ok: true,
+        response: {
+          statusCode: res.statusCode,
+          finalUrl: check.url.toString(),
+          pinnedIp: check.pinnedIp,
+          hops: hop,
+          body: res.body,
+        },
+      };
     }
 
-    return {
-      ok: true,
-      response: {
-        statusCode: res.statusCode,
-        finalUrl: check.url.toString(),
-        pinnedIp: check.pinnedIp,
-        hops: hop,
-        body: res.body,
-      },
-    };
+    return { ok: false, code: 'too_many_redirects', reason: 'Vượt quá giới hạn chuyển hướng', requestSent: anyRequestSent };
+  } finally {
+    clearTimeout(deadlineTimer);
   }
-
-  return { ok: false, code: 'too_many_redirects', reason: 'Vượt quá giới hạn chuyển hướng', requestSent: anyRequestSent };
 }

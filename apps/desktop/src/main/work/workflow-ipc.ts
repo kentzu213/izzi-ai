@@ -1,30 +1,41 @@
 /**
  * Workflow Studio & UnifiedActionGate IPC Registration (Phase 3a + 3b).
  *
- * Security invariants:
- *  - Every renderer payload is validated strictly inside main process (`validateWorkflowDefinition`,
- *    `parseAndValidateWorkflowJson`).
- *  - `workflow:approve` invokes `WorkflowEngine.resolveHumanApproval()`, which triggers the
- *    MAIN-PROCESS-OWNED native confirmation dialog (`dialog.showMessageBox`) displaying freshly
- *    recomputed `graphDigest` + `payloadDigest` + connector/spend limits BEFORE signing an HMAC grant.
- *  - HMAC signing key NEVER leaves main process.
+ * Security invariants (fail-closed):
+ *  - Every IPC handler verifies `isTrustedMarketingSender(event)` (`event.senderFrame` must
+ *    be the trusted top-level app origin, rejecting iframes/untrusted pages — P2 #10).
+ *  - `workflow:save` enforces `WORKFLOW_MAX_JSON_BYTES` (128 KB) before schema validation (P2 #7).
+ *  - `workflow:run` marks renderer IPC trigger payloads tainted by default (`triggerTainted: true` — P2 #6).
+ *  - `workflow:listGrants` strips `hmacSignature` via `listPublicGrants()` (P2 #10).
+ *  - Native confirmation dialogs show `destinationOrigin`, `sensitivity`, `payloadPreview`,
+ *    and verified grant facts (P1-1, P2 #3); HMAC secret NEVER leaves main process.
  *
  * @module main/work/workflow-ipc
  */
-import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
 import {
+  WORKFLOW_MAX_JSON_BYTES,
   parseAndValidateWorkflowJson,
   serializeWorkflowJson,
   type WorkflowDefinition,
 } from '../../shared/workflow-types';
-import type {
-  MainProcessConfirmationPresenter,
-  MainProcessConfirmationSummary,
-  UnifiedActionGate,
+import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
+import {
+  sanitizeSingleLineForDialog,
+  toPublicGrantRecord,
+  type MainProcessConfirmationPresenter,
+  type MainProcessConfirmationSummary,
+  type MainProcessReconcilePresenter,
+  type MainProcessReconcileSummary,
+  type UnifiedActionGate,
 } from './unified-action-gate';
 import type { WorkflowEngine } from './workflow-engine';
 
-/** Create a main-process-owned Electron native confirmation dialog presenter (Claude R2 P2 #2). */
+function assertTrustedWorkflowSender(event: IpcMainInvokeEvent): boolean {
+  return isTrustedMarketingSender(event);
+}
+
+/** Create a main-process-owned Electron native confirmation dialog presenter (P1-1). */
 export function createElectronNativeConfirmationPresenter(
   getParentWindow: () => BrowserWindow | null,
   getOwnerId: () => string,
@@ -32,12 +43,15 @@ export function createElectronNativeConfirmationPresenter(
   return async (summary: MainProcessConfirmationSummary) => {
     const win = getParentWindow();
     const detailLines = [
-      `Workflow: ${summary.workflowId}`,
-      `Connector: ${summary.connector} (${summary.action})`,
+      `Workflow: ${sanitizeSingleLineForDialog(summary.workflowId, 96)}`,
+      `Connector: ${sanitizeSingleLineForDialog(summary.connector, 64)} (${sanitizeSingleLineForDialog(summary.action, 64)})`,
+      `Đích mạng (Origin): ${summary.destinationOrigin ?? '(Sandbox cục bộ — không gửi mạng ngoài)'}`,
+      `Độ nhạy dữ liệu: ${summary.sensitivity}`,
       `Hạn mức tối đa: ${summary.limits.maxSpendVnd.toLocaleString('vi-VN')} VND | ${summary.limits.maxItems} mục | ${summary.limits.maxRecipients} người nhận`,
       `Hỗ trợ Idempotency Key: ${summary.supportsIdempotencyKey ? 'Có' : 'KHÔNG (lỗi giữa chừng sẽ vào in_doubt)'}`,
       `Graph SHA-256: ${summary.graphDigest.slice(0, 16)}…`,
       `Payload SHA-256: ${summary.payloadDigest.slice(0, 16)}…`,
+      `Xem trước Payload: ${sanitizeSingleLineForDialog(summary.payloadPreview, 200)}`,
     ];
     const dialogOpts = {
       type: 'question' as const,
@@ -46,7 +60,7 @@ export function createElectronNativeConfirmationPresenter(
       cancelId: 0,
       noLink: true,
       title: 'Izzi UnifiedActionGate — Xác nhận hành động',
-      message: `Phê duyệt bước "${summary.stepId}" (${summary.connector})?`,
+      message: `Phê duyệt bước "${sanitizeSingleLineForDialog(summary.stepId, 64)}" (${sanitizeSingleLineForDialog(summary.connector, 64)})?`,
       detail: detailLines.join('\n'),
     };
     const res = win
@@ -60,18 +74,24 @@ export function createElectronNativeConfirmationPresenter(
   };
 }
 
-export type MainProcessReconcileConfirmer = (input: {
-  grantId: string;
-  outcome: 'confirmed_applied' | 'confirmed_not_applied';
-  reconciliationMarker: string;
-}) => Promise<boolean>;
-
-/** Create a main-process-owned Electron native dialog confirmer for `in_doubt` reconciliation. */
+/** Create a main-process-owned Electron native dialog confirmer for `in_doubt` reconciliation (P2 #3). */
 export function createElectronReconcileConfirmer(
   getParentWindow: () => BrowserWindow | null,
-): MainProcessReconcileConfirmer {
-  return async ({ grantId, outcome, reconciliationMarker }) => {
+): MainProcessReconcilePresenter {
+  return async (summary: MainProcessReconcileSummary) => {
     const win = getParentWindow();
+    const cleanMarker = sanitizeSingleLineForDialog(summary.reconciliationMarker, 200);
+    const detailLines = [
+      `Grant: ${sanitizeSingleLineForDialog(summary.grantId, 80)}`,
+      `Workflow: ${sanitizeSingleLineForDialog(summary.workflowId, 96)}`,
+      `Connector: ${sanitizeSingleLineForDialog(summary.connector, 64)} (${sanitizeSingleLineForDialog(summary.action, 64)})`,
+      `Đích mạng: ${summary.destinationOrigin ?? '(Sandbox cục bộ)'}`,
+      `Hạn mức grant: ${summary.maxSpendVnd.toLocaleString('vi-VN')} VND | ${summary.maxItems} mục | ${summary.maxRecipients} người nhận`,
+      `Lỗi gần nhất: ${sanitizeSingleLineForDialog(summary.lastError ?? '(không có)', 160)}`,
+      `Kết luận: ${summary.outcome === 'confirmed_applied' ? 'Đã áp dụng ngoài hệ thống (committed)' : 'Chưa áp dụng ngoài hệ thống (hoàn hạn mức 24h)'}`,
+      `Mã đối chiếu: ${cleanMarker}`,
+      'Thao tác này chỉ thực hiện sau khi chủ doanh nghiệp đã kiểm tra trực tiếp hệ thống đích.',
+    ];
     const dialogOpts = {
       type: 'warning' as const,
       buttons: ['Hủy', 'Xác nhận đối chiếu'],
@@ -79,12 +99,8 @@ export function createElectronReconcileConfirmer(
       cancelId: 0,
       noLink: true,
       title: 'Izzi UnifiedActionGate — Đối chiếu trạng thái in_doubt',
-      message: `Xác nhận đối chiếu thủ công grant "${grantId}"?`,
-      detail: [
-        `Kết luận: ${outcome === 'confirmed_applied' ? 'Đã áp dụng ngoài hệ thống (committed)' : 'Chưa áp dụng ngoài hệ thống (hoàn hạn mức 24h)'}`,
-        `Mã đối chiếu: ${reconciliationMarker}`,
-        'Thao tác này chỉ thực hiện sau khi chủ doanh nghiệp đã kiểm tra trực tiếp hệ thống đích.',
-      ].join('\n'),
+      message: `Xác nhận đối chiếu thủ công grant "${sanitizeSingleLineForDialog(summary.grantId, 64)}"?`,
+      detail: detailLines.join('\n'),
     };
     const res = win
       ? await dialog.showMessageBox(win, dialogOpts)
@@ -96,27 +112,47 @@ export function createElectronReconcileConfirmer(
 export function registerWorkflowIpc(
   engine: WorkflowEngine,
   actionGate: UnifiedActionGate,
-  confirmReconcile?: MainProcessReconcileConfirmer,
 ): void {
-  ipcMain.handle('workflow:listTemplates', () => {
+  ipcMain.handle('workflow:listTemplates', (event) => {
+    if (!assertTrustedWorkflowSender(event)) return [];
     return engine.listTemplates();
   });
 
-  ipcMain.handle('workflow:listSaved', () => {
+  ipcMain.handle('workflow:listSaved', (event) => {
+    if (!assertTrustedWorkflowSender(event)) return [];
     return engine.listSavedWorkflows();
   });
 
-  ipcMain.handle('workflow:save', (_event, rawDef: unknown) => {
+  ipcMain.handle('workflow:save', (event, rawDef: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) {
+      return { ok: false, errors: ['Workflow IPC sender không hợp lệ'] };
+    }
+    // P2 #7: enforce byte-size ceiling before validating raw IPC object!
+    let serializedBytes = 0;
+    try {
+      serializedBytes = Buffer.byteLength(JSON.stringify(rawDef ?? null), 'utf8');
+    } catch {
+      return { ok: false, errors: ['Định nghĩa workflow không thể serialize JSON'] };
+    }
+    if (serializedBytes > WORKFLOW_MAX_JSON_BYTES) {
+      return { ok: false, errors: [`Định nghĩa workflow vượt giới hạn ${WORKFLOW_MAX_JSON_BYTES} bytes`] };
+    }
     return engine.saveWorkflow(rawDef as WorkflowDefinition);
   });
 
-  ipcMain.handle('workflow:importJson', (_event, rawJson: unknown) => {
+  ipcMain.handle('workflow:importJson', (event, rawJson: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) {
+      return { ok: false, errors: ['Workflow IPC sender không hợp lệ'] };
+    }
     const parsed = parseAndValidateWorkflowJson(typeof rawJson === 'string' ? rawJson : '');
     if (!parsed.ok) return { ok: false, errors: parsed.errors };
     return engine.saveWorkflow(parsed.workflow);
   });
 
-  ipcMain.handle('workflow:exportJson', (_event, workflowId: unknown) => {
+  ipcMain.handle('workflow:exportJson', (event, workflowId: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) {
+      return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+    }
     if (typeof workflowId !== 'string' || !workflowId.trim()) {
       return { ok: false, error: 'Thiếu workflowId' };
     }
@@ -132,20 +168,25 @@ export function registerWorkflowIpc(
   ipcMain.handle(
     'workflow:run',
     async (
-      _event,
-      input: { workflowId?: string; triggerPayload?: Record<string, unknown>; triggerTainted?: boolean },
+      event,
+      input: { workflowId?: string; triggerPayload?: Record<string, unknown>; businessKey?: string },
     ) => {
+      if (!assertTrustedWorkflowSender(event)) {
+        return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+      }
       if (!input || typeof input.workflowId !== 'string' || !input.workflowId.trim()) {
         return { ok: false, error: 'Thiếu workflowId' };
       }
       try {
+        // P2 #6: Renderer IPC runs ALWAYS start tainted=true (untrusted renderer/external input!).
         const result = await engine.runWorkflow({
           workflowId: input.workflowId.trim(),
+          businessKey: typeof input.businessKey === 'string' ? input.businessKey.trim().slice(0, 80) : undefined,
           triggerPayload:
             input.triggerPayload && typeof input.triggerPayload === 'object' && !Array.isArray(input.triggerPayload)
               ? input.triggerPayload
               : {},
-          triggerTainted: Boolean(input.triggerTainted),
+          triggerTainted: true,
         });
         return { ok: true, result };
       } catch (err) {
@@ -157,7 +198,7 @@ export function registerWorkflowIpc(
   ipcMain.handle(
     'workflow:resolveApproval',
     async (
-      _event,
+      event,
       input: {
         runId?: string;
         nodeId?: string;
@@ -167,6 +208,9 @@ export function registerWorkflowIpc(
         reviewerNote?: string;
       },
     ) => {
+      if (!assertTrustedWorkflowSender(event)) {
+        return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+      }
       if (
         !input ||
         typeof input.runId !== 'string' ||
@@ -193,7 +237,10 @@ export function registerWorkflowIpc(
     },
   );
 
-  ipcMain.handle('workflow:cancelRun', (_event, runId: unknown, reason?: unknown) => {
+  ipcMain.handle('workflow:cancelRun', (event, runId: unknown, reason?: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) {
+      return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+    }
     if (typeof runId !== 'string' || !runId.trim()) {
       return { ok: false, error: 'Thiếu runId' };
     }
@@ -208,20 +255,27 @@ export function registerWorkflowIpc(
     }
   });
 
-  ipcMain.handle('workflow:listGrants', (_event, workflowId?: unknown) => {
-    return actionGate.listGrants(typeof workflowId === 'string' && workflowId.trim() ? workflowId.trim() : undefined);
+  ipcMain.handle('workflow:listGrants', (event, workflowId?: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) return [];
+    // P2 #10: never expose raw main-process HMAC signatures to renderer!
+    return actionGate.listPublicGrants(
+      typeof workflowId === 'string' && workflowId.trim() ? workflowId.trim() : undefined,
+    );
   });
 
   ipcMain.handle(
     'workflow:reconcileInDoubt',
     async (
-      _event,
+      event,
       input: {
         grantId?: string;
         outcome?: 'confirmed_applied' | 'confirmed_not_applied';
         reconciliationMarker?: string;
       },
     ) => {
+      if (!assertTrustedWorkflowSender(event)) {
+        return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+      }
       if (
         !input ||
         typeof input.grantId !== 'string' ||
@@ -231,26 +285,13 @@ export function registerWorkflowIpc(
       ) {
         return { ok: false, error: 'Tham số đối chiếu in_doubt không hợp lệ' };
       }
-      if (!confirmReconcile) {
-        return { ok: false, error: 'Thiếu hộp thoại xác nhận gốc của main process để đối chiếu in_doubt' };
-      }
-      const grantId = input.grantId.trim();
-      const reconciliationMarker = input.reconciliationMarker.trim();
-      const confirmed = await confirmReconcile({
-        grantId,
-        outcome: input.outcome,
-        reconciliationMarker,
-      });
-      if (!confirmed) {
-        return { ok: false, error: 'Chủ doanh nghiệp từ chối xác nhận đối chiếu in_doubt' };
-      }
       try {
-        const grant = actionGate.reconcileInDoubt(grantId, {
+        // P2 #3: Main-process native confirmation is enforced inside `actionGate.reconcileInDoubt()` itself!
+        const grant = await actionGate.reconcileInDoubt(input.grantId.trim(), {
           outcome: input.outcome,
-          reconciliationMarker,
-          ownerConfirmed: true,
+          reconciliationMarker: input.reconciliationMarker,
         });
-        return { ok: true, grant };
+        return { ok: true, grant: toPublicGrantRecord(grant) };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
