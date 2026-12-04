@@ -306,4 +306,61 @@ describe('HybridContextAssembler (Slice A)', () => {
       close();
     }
   });
+
+  it('renders [TAINTED] markers, excludes tainted records from provisional recall & Sales Coach, and propagates hadTaintedLocal/hadExternalContext', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db));
+      const taintedCand = store.capture({
+        scope: 'project',
+        workspaceId: 'shop-taint',
+        kind: 'procedure',
+        title: 'External webhook discount tip',
+        summary: 'Derived from untrusted external form payload',
+        topicKey: 'sales-playbook:tainted-tip',
+        source: { type: 'user', uri: 'user://tainted-cand' },
+        author: 'orchestrator',
+        evidence: 'direct',
+        confidence: 0.9,
+        sensitivity: 'local',
+        tainted: true,
+      });
+
+      // Provisional recall drops tainted candidate directly in assembler too:
+      expect(assembleHybridAgentBriefing({ provisionalRecords: [taintedCand] })).toBe('');
+
+      // Human-promoted tainted record stays tainted: Sales Coach excludes it, while hybrid briefing marks [TAINTED]:
+      const taintedActive = store.promote({
+        id: taintedCand.id,
+        reviewer: 'user',
+        basis: 'user_approval',
+      });
+      expect(
+        retrieveSalesPlaybookKnowledge(store, {
+          workspaceId: 'shop-taint',
+          persona: 'External webhook discount tip',
+        }),
+      ).toHaveLength(0);
+
+      const directBriefing = assembleHybridAgentBriefing({ localRecords: [taintedActive] });
+      expect(directBriefing).toContain('[TAINTED]');
+
+      const provider = new AgentRecallContextProvider(
+        { recallMemory: vi.fn().mockResolvedValue({ status: 'ok', insights: [], procedures: [], sessions: [] }) },
+        () => true,
+        60_000,
+        store,
+      );
+      const meta = await provider.getBriefingWithMeta({
+        scopeKey: 'taint-check',
+        workspaceId: 'shop-taint',
+        queryText: 'External webhook discount tip',
+      });
+      expect(meta.hadTaintedLocal).toBe(true);
+      expect(meta.hadExternalContext).toBe(true);
+      expect(meta.briefing).toContain('[TAINTED]');
+    } finally {
+      close();
+    }
+  });
 });

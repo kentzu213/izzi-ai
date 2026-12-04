@@ -135,6 +135,10 @@ export interface IzziAgentChatResult {
   execution?: IzziAgentModelExecution;
   /** True when the model stopped because it hit the output budget, not because it finished. */
   truncated?: boolean;
+  /** Main-process-only: true when this turn recalled or read tainted local knowledge. */
+  tainted?: boolean;
+  /** Main-process-only: true when this turn consumed external/graph/extension/history context. */
+  externalTaint?: boolean;
 }
 
 export interface IzziAgentChatRequestOptions {
@@ -402,11 +406,19 @@ export class IzziAgent {
     // provenance and may carry restated web/CRM/cloud text from an earlier turn, so any turn
     // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
     const hasPriorHistory = history.length > 0;
-    const taintScopeKey = `${payload.agentId?.trim() || 'izzi-agent'}:${payload.workspaceId?.trim() || 'default'}`;
-    // Session-sticky local taint: if an earlier turn in this agent/workspace scope read tainted local
-    // knowledge (via briefing or memory tools), any follow-up turn carrying history inherits taint.
-    let turnTaintedLocal = Boolean(hasPriorHistory && this.taintedScopes.has(taintScopeKey));
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
+    const taintScopeKey = `${normalizedAgentId || 'izzi-agent'}:${(payload.workspaceId?.trim() || 'default').toLowerCase()}`;
+    // Fail-closed sticky local taint across follow-up turns, restarts, and LRU evictions:
+    // any follow-up turn carrying prior history inherits taint UNLESS this scope was explicitly
+    // verified clean in-process and never tainted.
+    let turnTaintedLocal = Boolean(
+      hasPriorHistory && (this.taintedScopes.has(taintScopeKey) || !this.knownCleanScopes.has(taintScopeKey)),
+    );
+    let turnExternalTaint = hasPriorHistory;
+    let turnUsedExtensionTool = false;
+    if (turnTaintedLocal) {
+      this.markScopeTainted(taintScopeKey);
+    }
     // Strict opt-in allowlist (AgentRoleRegistry): only registered interactive personas
     // with `readsProfile: true` receive MyGraph recall (unknown roles, external containers,
     // public content agents, and omitted-agentId internal callers all fail closed).
@@ -432,12 +444,13 @@ export class IzziAgent {
               injectedProcedureIds: [],
               injectedProcedures: [],
             };
+        turnExternalTaint = turnExternalTaint || Boolean(recallMeta.hadExternalContext);
         turnTaintedLocal = turnTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
         if (turnTaintedLocal) {
           this.markScopeTainted(taintScopeKey);
         }
         if (turnId) {
-          this.rememberTurnExternalTaint(turnId, recallMeta.hadExternalContext || hasPriorHistory);
+          this.rememberTurnExternalTaint(turnId, turnExternalTaint);
           this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
           this.rememberTurnInjectedProcedures(
             turnId,
@@ -450,6 +463,7 @@ export class IzziAgent {
         }
       } catch {
         // Recall is strictly best-effort and must never fail a chat turn.
+        turnExternalTaint = true;
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, true);
           this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
@@ -457,7 +471,7 @@ export class IzziAgent {
         }
       }
     } else if (turnId) {
-      this.rememberTurnExternalTaint(turnId, hasPriorHistory);
+      this.rememberTurnExternalTaint(turnId, turnExternalTaint);
       this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
       this.rememberTurnInjectedProcedures(turnId, []);
     }
@@ -522,13 +536,21 @@ export class IzziAgent {
         // No tools available or model returned a final answer → done.
         if (!tools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
           const content = msg?.content;
+          if (!turnTaintedLocal && !this.taintedScopes.has(taintScopeKey)) {
+            this.markScopeClean(taintScopeKey);
+          }
+          const taintFields = {
+            ...(turnTaintedLocal ? { tainted: true } : {}),
+            ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
+          };
           return typeof content === 'string' && content.length > 0
             ? {
               reply: content,
               execution: parseModelExecution(data, model),
+              ...taintFields,
               ...(truncated ? { truncated: true } : {}),
             }
-            : { reply: '', error: 'empty-response' };
+            : { reply: '', error: 'empty-response', ...taintFields };
         }
 
         // Execute each requested tool and feed results back.
@@ -562,8 +584,15 @@ export class IzziAgent {
                   this.markScopeTainted(taintScopeKey);
                   if (turnId) this.rememberTurnTaintedLocal(turnId, true);
                 },
+                onExternalRead: () => {
+                  turnExternalTaint = true;
+                  if (turnId) this.rememberTurnExternalTaint(turnId, true);
+                },
               });
             } else if (toolIndex && this.toolHost) {
+              // Extension tools fetch external/remote/CRM data -> tracked via step origin='extension'
+              // AND exposed via `externalTaint` on the chat result for workflow callers.
+              turnUsedExtensionTool = true;
               const result = await executeExtensionTool(this.toolHost, toolIndex, toolName, args);
               resultStr = JSON.stringify(result ?? null);
             } else {
@@ -620,7 +649,13 @@ export class IzziAgent {
         if (res.ok) {
           const data = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
           const content = data?.choices?.[0]?.message?.content;
-          if (typeof content === 'string' && content.trim().length > 0) return { reply: content };
+          if (typeof content === 'string' && content.trim().length > 0) {
+            return {
+              reply: content,
+              ...(turnTaintedLocal ? { tainted: true } : {}),
+              ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
+            };
+          }
         }
       } catch {
         /* fall through to a static wrap-up */
@@ -628,6 +663,8 @@ export class IzziAgent {
       return {
         reply:
           'Mình đã chạy nhiều bước cho tác vụ này nhưng chưa xong trong một lượt. Nhắn "tiếp tục" để mình làm tiếp.',
+        ...(turnTaintedLocal ? { tainted: true } : {}),
+        ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
       };
     } catch {
       return { reply: '', error: 'network' };
@@ -637,15 +674,27 @@ export class IzziAgent {
   private turnExternalTaint = new Map<string, boolean>();
   private turnTaintedLocal = new Map<string, boolean>();
   private taintedScopes = new Set<string>();
+  private knownCleanScopes = new Set<string>();
   private turnInjectedProcedures = new Map<string, InjectedProcedureRef[]>();
 
   private markScopeTainted(scopeKey: string): void {
+    this.knownCleanScopes.delete(scopeKey);
     this.taintedScopes.delete(scopeKey);
     if (this.taintedScopes.size >= 256) {
       const oldest = this.taintedScopes.values().next().value;
       if (oldest !== undefined) this.taintedScopes.delete(oldest);
     }
     this.taintedScopes.add(scopeKey);
+  }
+
+  private markScopeClean(scopeKey: string): void {
+    if (this.taintedScopes.has(scopeKey)) return;
+    this.knownCleanScopes.delete(scopeKey);
+    if (this.knownCleanScopes.size >= 256) {
+      const oldest = this.knownCleanScopes.values().next().value;
+      if (oldest !== undefined) this.knownCleanScopes.delete(oldest);
+    }
+    this.knownCleanScopes.add(scopeKey);
   }
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
@@ -746,12 +795,15 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
     const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
     const effectiveTurnId = turnId || `internal-${randomUUID()}`;
     const startedAt = new Date().toISOString();
-    // Forward live process events to the renderer; collect steps for the record.
-    const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
+    // Always collect tool steps (including origin='extension' even when turnId is omitted),
+    // while forwarding live stream events to the renderer ONLY when the caller supplied a turnId.
+    const collector = createStreamCollector((evt) => {
+      if (turnId) event.sender.send('agentStream:event', evt);
+    });
     // The record keeps the owner's own request; main's additions only go to the model.
     const augmentedPayload = withMainContext(payload, options);
     const chatPayload = turnId ? augmentedPayload : { ...augmentedPayload, turnId: effectiveTurnId };
-    const result = await agent.chat(chatPayload, turnId ? collector.onEvent : undefined);
+    const result = await agent.chat(chatPayload, collector.onEvent);
 
     // Record the finished turn into the unified surfaces (my-graph + Replay tasks).
     const steps = collector.steps();

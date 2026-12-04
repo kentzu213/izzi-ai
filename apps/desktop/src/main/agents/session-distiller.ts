@@ -138,6 +138,7 @@ export class DistilledSessionCapturer {
       }
 
       // Persist local L1–L2 episodic observations (100% offline, redacted inside EpisodicStore).
+      const turnTainted = Boolean(input.tainted);
       if (this.episodicStore) {
         try {
           this.episodicStore.recordTurn({
@@ -148,7 +149,7 @@ export class DistilledSessionCapturer {
             request: input.request,
             reply: input.reply,
             outcome: workBlock.outcome,
-            ...(input.tainted === true ? { tainted: true } : {}),
+            ...(turnTainted ? { tainted: true } : {}),
             steps: input.steps,
           });
         } catch {
@@ -157,7 +158,7 @@ export class DistilledSessionCapturer {
       }
 
       // Notify local selective knowledge inbox (Slice 2) — always best-effort.
-      // When `input.tainted === true`, local hooks tag derived candidates `tainted: true`.
+      // When `turnTainted` is true, local hooks tag derived candidates `tainted: true`.
       for (const hook of this.candidateHooks) {
         try {
           hook.onWorkBlockDistilled(workBlock, input);
@@ -168,7 +169,7 @@ export class DistilledSessionCapturer {
 
       // Security (taint-across-memory boundary): turns that recalled tainted local knowledge
       // MUST NEVER sync distilled work blocks, procedure feedback, or graph fallback notes to cloud!
-      if (input.tainted === true) {
+      if (turnTainted) {
         return { ok: true, via: 'skipped', reason: 'tainted-local-only' };
       }
 

@@ -116,9 +116,14 @@ const FINANCE_DIALOG_MAX_LINE_CHARS = 320;
 /** Main-process-owned Electron native confirmation presenter for manual entries, reversals & reconciliation drafts. */
 export function createElectronFinanceConfirmationPresenter(
   getParentWindow: () => BrowserWindow | null,
-  getOwnerId: () => string,
+  getOwnerId: () => string | null | undefined,
 ): FinanceOwnerConfirmationPresenter {
   return async (request: FinanceOwnerConfirmationRequest) => {
+    const ownerId = (getOwnerId() ?? '').trim();
+    // Fail closed when owner identity is unavailable (never silently fall back to a synthetic owner).
+    if (!ownerId) {
+      return { approved: false, reviewerId: '' };
+    }
     const win = getParentWindow();
     // Fail closed if detailLines would ever be silently truncated from the owner confirmation dialog!
     if (request.detailLines.length > FINANCE_DIALOG_MAX_DETAIL_LINES) {
@@ -159,7 +164,7 @@ export function createElectronFinanceConfirmationPresenter(
       : await dialog.showMessageBox(dialogOpts);
     return {
       approved: res.response === 1,
-      reviewerId: getOwnerId() || 'desktop-owner',
+      reviewerId: ownerId,
     };
   };
 }

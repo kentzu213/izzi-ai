@@ -4,7 +4,6 @@
  *
  * @module main/work/slice5-live-events-taint-memory.test
  */
-import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -221,8 +220,15 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     };
     const socSave = engine.saveWorkflow(wfSocrates);
     expect(socSave.ok, socSave.ok ? '' : socSave.errors.join('; ')).toBe(true);
-    const socUnavailRes = await engine.runWorkflow({ workflowId: wfSocrates.id });
+    let socSyncDigest1 = '';
+    const unsubSoc1 = eventBus.subscribe('workflow.approval_needed', (evt) => {
+      socSyncDigest1 = engine.getRunResult(evt.payload.runId)?.pendingApproval?.artifactDigest ?? '';
+    });
+    const socUnavailRes = await engine.runWorkflow({ workflowId: wfSocrates.id, workspaceId: 'ws-1' });
+    unsubSoc1();
     expect(socUnavailRes.status).toBe('awaiting_approval');
+    expect(socSyncDigest1).toBe(socUnavailRes.pendingApproval?.artifactDigest);
+    expect(socSyncDigest1).toMatch(/^[0-9a-f]{64}$/);
 
     const engineWithEscalatingSocrates = new WorkflowEngine({
       db,
@@ -243,14 +249,26 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
         actualOutputTokens: 0,
       }),
     });
-    const socEscRes = await engineWithEscalatingSocrates.runWorkflow({ workflowId: wfSocrates.id });
+    let socSyncDigest2 = '';
+    const unsubSoc2 = eventBus.subscribe('workflow.approval_needed', (evt) => {
+      socSyncDigest2 = engineWithEscalatingSocrates.getRunResult(evt.payload.runId)?.pendingApproval?.artifactDigest ?? '';
+    });
+    const socEscRes = await engineWithEscalatingSocrates.runWorkflow({ workflowId: wfSocrates.id, workspaceId: 'ws-1' });
+    unsubSoc2();
     expect(socEscRes.status).toBe('awaiting_approval');
+    expect(socSyncDigest2).toBe(socEscRes.pendingApproval?.artifactDigest);
 
     const allApprovalEvts = eventBus.listRecent(10, 'workflow.approval_needed');
     expect(allApprovalEvts).toHaveLength(3);
     expect(allApprovalEvts.map((e) => e.payload.runId).sort()).toEqual(
       [res.runId, socUnavailRes.runId, socEscRes.runId].sort(),
     );
+    const socEvts = allApprovalEvts.filter((e) => e.payload.workflowId === wfSocrates.id);
+    expect(socEvts).toHaveLength(2);
+    for (const evt of socEvts) {
+      expect(evt.payload.nodeId).toBe('n_soc');
+      expect(evt.payload.department).toBe('finance');
+    }
   });
 
   it('emits Zero-PII ads.spend_synced and ads.anomaly_detected from AdsWatchdogService (even with 18-digit Meta IDs) and blocks on tenant switch', async () => {
@@ -431,7 +449,9 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(eurEvt).toBeDefined();
     expect(eurEvt!.payload.spendVnd).toBe(200 * 27_000 - Math.round(120 * 25_400));
 
-    // Tenant switch mid-run MUST NOT emit any events!
+    // R3f P2-4: Tenant switch mid-run tested on a FRESH store & bus (no prior watermark masking!) MUST emit 0 events!
+    const freshSwitchBus = new DepartmentEventBus(makeWorkDb());
+    const freshSwitchSettings = makeMemorySettingsStore();
     let callCount = 0;
     const switchingWatchdog = new AdsWatchdogService({
       resolveAuthority: async () => {
@@ -439,16 +459,74 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
         return callCount <= 1 ? OWNER_AUTH : { ...OWNER_AUTH, workspaceId: 'ws-other' };
       },
       currentIdentityId: () => OWNER_AUTH.identityId,
-      settingsStore,
+      settingsStore: freshSwitchSettings,
       getOverview: async () => ({ ok: true, overview: redOverview }),
       getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
-      eventBus,
+      eventBus: freshSwitchBus,
       now: () => nowMs + 1000,
     });
-    const beforeCount = eventBus.listRecent(50).length;
     const switchedRes = await switchingWatchdog.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
     expect(switchedRes.ok).toBe(false);
-    expect(eventBus.listRecent(50).length).toBe(beforeCount);
+    expect(freshSwitchBus.listRecent(50)).toHaveLength(0);
+
+    // R3c P2-1: Far-future `syncedAt` (clock skew) MUST be clamped and a corrupt future watermark MUST recover!
+    const skewSettings = makeMemorySettingsStore();
+    const skewBus = new DepartmentEventBus(makeWorkDb());
+    // Seed a corrupt watermark dated 10 days in the future:
+    skewSettings.setSetting(
+      `ads_watch_event_watermarks:v1:${OWNER_AUTH.workspaceId}`,
+      JSON.stringify({ date: '2026-12-20', emittedSpendVnd: 99_999_999, emittedAnomalyKeys: [] }),
+    );
+    const wdSkew = new AdsWatchdogService({
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      settingsStore: skewSettings,
+      getOverview: async () => ({
+        ok: true,
+        overview: { ...redOverview, syncedAt: '2027-01-15T00:00:00.000Z' },
+      }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
+      eventBus: skewBus,
+      now: () => nowMs,
+    });
+    await wdSkew.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    const skewSpends = skewBus.listRecent(10, 'ads.spend_synced');
+    expect(skewSpends).toHaveLength(1);
+    expect(skewSpends[0]!.payload.periodDate).toBe('2026-12-04');
+
+    // R3c P2-2: Non-UTC+7 ad account timezone (e.g. America/Los_Angeles) skips VN-midnight spend delta!
+    const tzBus = new DepartmentEventBus(makeWorkDb());
+    const wdForeignTz = new AdsWatchdogService({
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      settingsStore: makeMemorySettingsStore(),
+      getOverview: async () => ({
+        ok: true,
+        overview: {
+          ...redOverview,
+          accounts: [
+            {
+              id: 'act_9988776655443322',
+              accountId: '9988776655443322',
+              provider: 'facebook_ads',
+              name: 'US Account',
+              currency: 'USD',
+              timezoneName: 'America/Los_Angeles',
+              businessName: null,
+              accountStatus: 1,
+              amountSpent: 120,
+              enabled: true,
+              defaultPageId: null,
+            },
+          ],
+        },
+      }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
+      eventBus: tzBus,
+      now: () => nowMs,
+    });
+    await wdForeignTz.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(tzBus.listRecent(10, 'ads.spend_synced')).toHaveLength(0);
 
     // R2b F1: Cached older-date (D-1) alert MUST NOT clobber day D's watermark or cause re-emits on day D!
     const spendCountBeforeStale = eventBus.listRecent(50, 'ads.spend_synced').length;
@@ -501,7 +579,16 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(partialBus.listRecent(10, 'ads.spend_synced')).toHaveLength(1);
     expect(partialBus.listRecent(10, 'ads.anomaly_detected').length).toBeGreaterThanOrEqual(1);
 
-    // R2b F4: DepartmentEventBus MUST reject observedRatioBp > 10_000 fail-closed!
+    // R2b F4: DepartmentEventBus accepts exact boundary 10_000 and rejects 10_001 fail-closed!
+    const exactBoundaryEvt = eventBus.publish('ads.anomaly_detected', {
+      campaignId: opaqueEventEntityId('camp', OWNER_AUTH.workspaceId, '1'),
+      platform: 'facebook_ads',
+      metric: 'budget_pacing',
+      observedRatioBp: 10_000,
+      severity: 'critical',
+      department: 'growth',
+    });
+    expect(exactBoundaryEvt.payload.observedRatioBp).toBe(10_000);
     expect(() =>
       eventBus.publish('ads.anomaly_detected', {
         campaignId: opaqueEventEntityId('camp', OWNER_AUTH.workspaceId, '1'),
@@ -589,6 +676,7 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
         syncOrdersAggregate: async () => ({ ok: true, value: snapshots[syncStep++]! }),
       } as never,
       eventBus,
+      now: () => Date.parse('2026-12-04T18:00:00.000Z'),
     });
 
     const connRes = await optimizer.connectPancakePos({ apiKey: 'test-key-123456', shopId: '9876543210' });
@@ -728,6 +816,27 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(serialized).not.toContain('0987654321');
     expect(serialized).not.toContain('Anh Hùng');
     expect(lostEvents[0]!.payload.dealId).toBe(opaqueEventEntityId('lead', OWNER_AUTH.workspaceId, rawLeadId));
+
+    // R3d P2-4: Purging the lead MUST erase its opaque pseudonym from the dedup settings store!
+    const dedupKey = `crm_lost_event_dedup:v1:${OWNER_AUTH.workspaceId}`;
+    const opaqueLead = opaqueEventEntityId('lead', OWNER_AUTH.workspaceId, rawLeadId);
+    expect(settingsStore.getSetting(dedupKey)).toContain(opaqueLead);
+    const careWithLeads = new CustomerCareService({
+      store: settingsStore,
+      crypto: makeFakeSafeStorage(),
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      leads: {
+        listLeads: async () => ({ ok: false, error: 'unsupported' }),
+        setLeadStatus: async () => ({ ok: false, error: 'unsupported' }),
+        purgeLead: async (_ws: string, id: string) => ({ ok: true as const, value: { leadId: id } }),
+      } as never,
+      eventBus,
+      now: () => new Date('2026-12-04T10:10:00.000Z'),
+    });
+    const purgeRes = await careWithLeads.purgeLead({ leadId: rawLeadId });
+    expect(purgeRes.ok).toBe(true);
+    expect(settingsStore.getSetting(dedupKey)).not.toContain(opaqueLead);
   });
 
   it('exports MAX_LINES_PER_ENTRY and verifies finance.payment_matched integrates on the shared bus', async () => {
@@ -737,6 +846,7 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     const ledger = new ManagementLedger(db, {
       confirmOwnerAction: async () => ({ approved: true, reviewerId: 'owner-1' }),
       eventBus,
+      now: () => Date.parse('2026-12-04T18:00:00.000Z'),
     });
 
     const imported = ledger.importBankStatementCsv(
@@ -757,7 +867,7 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(matched).toHaveLength(1);
     expect(matched[0]!.payload.matchedAmountVnd).toBe(2_500_000);
 
-    // P2-4 + R2b F5 + R2c P2-E: Finance owner confirmation presenter positive control + fail-closed checks!
+    // P2-4 + R2b F5 + R2c P2-E + R3f P2-5: Finance presenter positive, decline, identity-null, exact-boundary & fail-closed checks!
     showMessageBoxMock.mockClear();
     showMessageBoxMock.mockResolvedValueOnce({ response: 1 });
     const presenter = createElectronFinanceConfirmationPresenter(() => null, () => 'owner-1');
@@ -767,7 +877,37 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       detailLines: ['Nợ 112: 1.000.000 đ', 'Có 511: 1.000.000 đ'],
     });
     expect(validConfirm).toEqual({ approved: true, reviewerId: 'owner-1' });
-    expect(showMessageBoxMock).toHaveBeenCalledTimes(1);
+
+    // Owner decline (response: 0) -> approved: false
+    showMessageBoxMock.mockResolvedValueOnce({ response: 0 });
+    const declined = await presenter({
+      kind: 'reverse_entry',
+      title: 'Owner declined reversal',
+      detailLines: ['Đảo bút toán'],
+    });
+    expect(declined).toEqual({ approved: false, reviewerId: 'owner-1' });
+
+    // Exact boundary accepted: MAX_LINES_PER_ENTRY lines and a 320-char line
+    showMessageBoxMock.mockResolvedValueOnce({ response: 1 });
+    const exactBoundary = await presenter({
+      kind: 'post_entry',
+      title: 'Exact boundary check',
+      detailLines: [
+        'x'.repeat(320),
+        ...Array.from({ length: MAX_LINES_PER_ENTRY - 1 }, (_, i) => `Line ${i}`),
+      ],
+    });
+    expect(exactBoundary).toEqual({ approved: true, reviewerId: 'owner-1' });
+    expect(showMessageBoxMock).toHaveBeenCalledTimes(3);
+
+    // Null / empty owner identity MUST fail closed without opening the dialog!
+    const noIdentityPresenter = createElectronFinanceConfirmationPresenter(() => null, () => null);
+    const missingIdRes = await noIdentityPresenter({
+      kind: 'post_entry',
+      title: 'Missing owner id',
+      detailLines: ['Nợ 112: 1000'],
+    });
+    expect(missingIdRes).toEqual({ approved: false, reviewerId: '' });
 
     const tooManyLines = await presenter({
       kind: 'post_entry',
@@ -788,7 +928,8 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       detailLines: [`${' '.repeat(300)}valid short text ${' '.repeat(40)}`],
     });
     expect(rawWhitespaceOverlong.approved).toBe(false);
-    expect(showMessageBoxMock).toHaveBeenCalledTimes(1);
+    // Dialog was NEVER opened for missing identity or any overflow/overlong input!
+    expect(showMessageBoxMock).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -989,7 +1130,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       store.recallProvisional({ workspaceId: 'ws-1', query: 'Tainted procedure alpha' }),
     ).toHaveLength(0);
 
-    // 4. Full promote authority matrix (R2c P2-F): ONLY ('user', 'user_approval') is accepted!
+    // 4. Full 9/9 promote authority matrix: ONLY ('user', 'user_approval') is accepted!
     expect(() =>
       store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'user_instruction' }),
     ).toThrow(KnowledgeAuthorityError);
@@ -997,16 +1138,22 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'user_approval' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
-      store.promote({ id: rec.id, reviewer: 'user', basis: 'user_instruction' }),
+      store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'verified_artifact' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
-      store.promote({ id: rec.id, reviewer: 'user', basis: 'verified_artifact' }),
+      store.promote({ id: rec.id, reviewer: 'root', basis: 'user_instruction' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
       store.promote({ id: rec.id, reviewer: 'root', basis: 'user_approval' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
-      store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'verified_artifact' }),
+      store.promote({ id: rec.id, reviewer: 'root', basis: 'verified_artifact' }),
+    ).toThrow(KnowledgeAuthorityError);
+    expect(() =>
+      store.promote({ id: rec.id, reviewer: 'user', basis: 'user_instruction' }),
+    ).toThrow(KnowledgeAuthorityError);
+    expect(() =>
+      store.promote({ id: rec.id, reviewer: 'user', basis: 'verified_artifact' }),
     ).toThrow(KnowledgeAuthorityError);
 
     // 5. Human cannot promote tainted record to `shareable`
@@ -1084,6 +1231,24 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(c.sensitivity).toBe('local');
       expect(c.confidence).toBe(0.45);
     }
+
+    // Clean-twin positive control for DistilledSessionCapturer (R3f P2-2): untainted turn DOES call cloudCaptureSpy!
+    const cleanDistillRes = await capturer.capture({
+      agentId: 'orchestrator',
+      agentName: 'Orchestrator',
+      workspaceId: 'ws-1',
+      turnId: 'turn-clean-distill-1',
+      request: 'Ghi nhận quy trình xác nhận đơn hàng sạch không có nguồn ngoài',
+      reply:
+        'Quyết định: Luôn đối chiếu mã đơn hàng và tổng tiền trước khi lập phiếu xuất kho trong quy trình nội bộ.',
+      steps: [],
+      startedAt: '2026-12-04T10:02:00.000Z',
+      finishedAt: '2026-12-04T10:03:00.000Z',
+      briefingHadExternalContext: false,
+      tainted: false,
+    });
+    expect(cleanDistillRes.ok).toBe(true);
+    expect(cloudCaptureSpy).toHaveBeenCalledTimes(1);
   });
 
   it('propagates taint across sessions through WorkflowEngine capture -> recall AND AgentRecallContextProvider', async () => {
@@ -1097,9 +1262,9 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       confirmReconcileWithOwner: async () => true,
     });
 
-    // R2c P2-B: Exercise the REAL production `createWorkflowRecallProvider` factory directly!
-    let activeWs = 'ws-1';
-    const recallProvider = createWorkflowRecallProvider(knowledgeStore, () => activeWs);
+    // R2c P2-B + R3d P1-1: Exercise the REAL production `createWorkflowRecallProvider` bound to run workspace!
+    let activeWs: string | null = 'ws-1';
+    const recallProvider = createWorkflowRecallProvider(knowledgeStore);
 
     const wfCapture: WorkflowDefinition = {
       schemaVersion: WORKFLOW_SCHEMA_VERSION,
@@ -1154,7 +1319,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
           kind: 'mygraph_recall',
           label: 'Recall Procedure',
           position: { x: 200, y: 0 },
-          config: { queryTemplate: 'wf-tainted-capture', limit: 5, sensitivity: 'internal' },
+          config: { queryTemplate: 'crm_draft', limit: 5, sensitivity: 'internal' },
         },
       ],
       edges: [{ id: 'e1', source: 't1', target: 'r1', sourceHandle: 'default' }],
@@ -1165,6 +1330,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       kernel,
       ledger,
       actionGate,
+      resolveWorkspaceId: () => activeWs,
       recallProvider,
       connectorExecutors: {
         crm_draft: async () => ({ ok: true, externalRef: 'draft-tainted-ref-1' }),
@@ -1182,12 +1348,14 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     expect(recSave.ok, recSave.ok ? '' : recSave.errors.join('; ')).toBe(true);
 
     // Session 1: tainted external trigger commits & captures procedure into KnowledgeStore
+    // Switch activeWs AFTER pause -> run MUST still capture into its originally bound `ws-1` (R3d P1-1)!
     const paused = await engine.runWorkflow({
       workflowId: wfCapture.id,
       triggerPayload: { leadSource: 'untrusted-form' },
       triggerTainted: true,
     });
     expect(paused.status).toBe('awaiting_approval');
+    activeWs = 'ws-switched-mid-run';
     const approvalTrace = paused.nodeTraces.find((t) => t.nodeId === 'h1')!;
     const completed = await engine.resolveHumanApproval({
       runId: paused.runId,
@@ -1197,35 +1365,85 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       approved: true,
     });
     expect(completed.status).toBe('completed');
+    activeWs = 'ws-1';
 
-    // Verify KnowledgeStore persisted `tainted: true`
-    const captured = knowledgeStore.search('wf-tainted-capture', 5);
+    // Verify KnowledgeStore persisted `tainted: true` strictly in `ws-1` (NOT `ws-switched-mid-run`!)
+    const captured = knowledgeStore.search('crm_draft', 5, { workspaceId: 'ws-1' });
     expect(captured).toHaveLength(1);
     expect(captured[0]!.tainted).toBe(true);
+    expect(captured[0]!.workspaceId).toBe('ws-1');
+    expect(knowledgeStore.search('crm_draft', 5, { workspaceId: 'ws-switched-mid-run' })).toHaveLength(0);
 
     // Promote explicitly as human -> still `tainted: true`!
     knowledgeStore.promote({ id: captured[0]!.id, reviewer: 'user', basis: 'user_approval' });
 
-    // Session 2 (WorkflowEngine): clean manual trigger recalls the promoted tainted record -> MUST become tainted!
+    // Session 2 (WorkflowEngine): clean manual trigger in `ws-1` recalls the promoted tainted record -> MUST become tainted & escalate sensitivity!
     const run2 = await engine.runWorkflow({
       workflowId: wfRecall.id,
+      workspaceId: 'ws-1',
       triggerTainted: false,
     });
     expect(run2.status).toBe('completed');
     expect(run2.nodeTraces.find((t) => t.nodeId === 'r1')?.tainted).toBe(true);
     expect(kernel.getRun(run2.runId)?.tainted).toBe(true);
+    expect(run2.sensitivity).toBe('crm_pii');
 
-    // Session 3 (Chat AgentRecallContextProvider): recalling active tainted record MUST set `hadExternalContext: true` and tag `[TAINTED]`!
+    // Absent workspaceId MUST fail closed on recall & capture (R3d P1-1 — never reads/writes 'default'!):
+    const missingWsRecall = await recallProvider.recall({
+      query: 'crm_draft',
+      limit: 5,
+      sensitivity: 'internal_work',
+    });
+    expect(missingWsRecall.items).toHaveLength(0);
+    expect(missingWsRecall.tainted).toBe(true);
+    await expect(
+      recallProvider.capture!({
+        workflowId: 'wf-no-ws',
+        runId: 'run-no-ws',
+        nodeId: 'n1',
+        summary: 'Should refuse',
+        tainted: false,
+        sensitivity: 'internal_work',
+      }),
+    ).rejects.toThrow(/workflow_workspace_id_required/);
+
+    // Session 3 (Chat AgentRecallContextProvider): clean query control + tainted query check!
+    const cleanChatRec = knowledgeStore.capture({
+      scope: 'project',
+      workspaceId: 'ws-clean-chat',
+      kind: 'procedure',
+      title: 'Clean operational deployment rule',
+      summary: 'Always verify checksum before shipping',
+      topicKey: 'ops:clean-rule',
+      author: 'user',
+      source: { type: 'user', uri: 'user://clean-chat' },
+      evidence: 'direct',
+      confidence: 0.95,
+      sensitivity: 'local',
+      tainted: false,
+    });
+    knowledgeStore.promote({ id: cleanChatRec.id, reviewer: 'user', basis: 'user_approval' });
+
     const agentRecall = new AgentRecallContextProvider(
       { recallMemory: async () => ({ status: 'ok', insights: [], procedures: [], sessions: [] }) },
       () => true,
       60_000,
       knowledgeStore,
     );
+    // R3f P2-2: Positive clean control -> hadTaintedLocal: false and NO [TAINTED] marker!
+    const cleanMeta = await agentRecall.getBriefingWithMeta({
+      scopeKey: 'chat-clean-control',
+      workspaceId: 'ws-clean-chat',
+      queryText: 'Clean operational deployment rule',
+    });
+    expect(cleanMeta.hadTaintedLocal).toBe(false);
+    expect(cleanMeta.briefing).not.toContain('[TAINTED]');
+    expect(cleanMeta.briefing).toContain('Clean operational deployment rule');
+
     const meta = await agentRecall.getBriefingWithMeta({
       scopeKey: 'chat-session-3',
       workspaceId: 'ws-1',
-      queryText: 'wf-tainted-capture',
+      queryText: 'crm_draft',
     });
     expect(meta.hadExternalContext).toBe(true);
     expect(meta.hadTaintedLocal).toBe(true);
@@ -1234,46 +1452,63 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     const cachedMeta = await agentRecall.getBriefingWithMeta({
       scopeKey: 'chat-session-3',
       workspaceId: 'ws-1',
-      queryText: 'wf-tainted-capture',
+      queryText: 'crm_draft',
     });
     expect(cachedMeta.hadTaintedLocal).toBe(true);
     expect(cachedMeta.hadExternalContext).toBe(true);
 
-    // R2c P2-E + P2-B: Workspace isolation & clean-twin positive control on production `createWorkflowRecallProvider`!
-    activeWs = 'ws-clean-control';
+    // R2c P2-E + P2-B + R3d P2-1: Workspace isolation, clean-twin positive control & deterministic opaque corpus!
     const foreignRecall = await recallProvider.recall({
-      query: 'wf-tainted-capture',
+      query: 'crm_draft',
       limit: 5,
       sensitivity: 'internal_work',
+      workspaceId: 'ws-clean-control',
     });
     expect(foreignRecall.items).toHaveLength(0);
     expect(foreignRecall.tainted).toBe(false);
 
     const cleanCap = await recallProvider.capture!({
-      workflowId: 'wf-clean-control-9988776655', // numeric workflowId must be opaque-hashed so PII regex never trips!
-      runId: randomUUID(),
+      workflowId: 'wf-clean-control-0912345678', // phone digits in workflowId MUST be opaque-hashed everywhere!
+      runId: 'run-fixed-00000000-0000-4000-8000-000000000001',
       nodeId: 'n1',
       summary: 'Clean verified operational summary',
       tainted: false,
       sensitivity: 'internal_work',
+      workspaceId: 'ws-clean-control',
     });
+    const cleanCapStored = knowledgeStore.get(cleanCap.capturedId)!;
+    expect(cleanCapStored.title).not.toContain('0912345678');
+    expect(cleanCapStored.topicKey).not.toContain('0912345678');
+    expect(cleanCapStored.source.uri).not.toContain('0912345678');
+
     knowledgeStore.promote({ id: cleanCap.capturedId, reviewer: 'user', basis: 'user_approval' });
     const cleanRecalled = await recallProvider.recall({
-      query: 'wf-clean-control-9988776655',
+      query: 'Clean verified operational summary',
       limit: 5,
       sensitivity: 'internal_work',
+      workspaceId: 'ws-clean-control',
     });
     expect(cleanRecalled.items).toHaveLength(1);
     expect(cleanRecalled.tainted).toBe(false);
-    // Fuzz 25 random UUIDv4 runs through `createWorkflowRecallProvider.capture` -> ZERO phone-regex false positives!
-    for (let i = 0; i < 25; i++) {
+
+    // Deterministic corpus of phone-like & UUIDv4 workflow/run IDs -> ZERO PII false positives!
+    const deterministicIds = [
+      '0912345678',
+      '0987654321',
+      'wf-run-09123456-7890-4123-8456-091234567890',
+      'wf-run-00000000-0000-4000-8000-000912345678',
+      'wf-run-12345678-9012-4345-8678-901234567890',
+      'wf-run-84912345-6789-4000-8000-000000000002',
+    ];
+    for (let i = 0; i < deterministicIds.length; i++) {
       const fuzzRes = await recallProvider.capture!({
-        workflowId: `wf-fuzz-${randomUUID()}`,
-        runId: `wf-run-${randomUUID()}`,
+        workflowId: deterministicIds[i]!,
+        runId: deterministicIds[i]!,
         nodeId: `n-${i}`,
-        summary: `Fuzz summary ${i}`,
+        summary: `Deterministic capture ${i}`,
         tainted: false,
         sensitivity: 'internal_work',
+        workspaceId: 'ws-clean-control',
       });
       expect(fuzzRes.capturedId).toMatch(/^kn-/);
     }
@@ -1311,9 +1546,15 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       request: 'Kiểm tra lịch sử chiến dịch quảng cáo Tết năm nay',
       reply: 'Đã đối chiếu dữ liệu chiến dịch Tết và ghi nhận chi phí quảng cáo tăng đột biến ở nhóm mục tiêu mở rộng.',
       tainted: false,
+      steps: [
+        { label: 'ads.fetch', status: 'done', detail: 'Fetched campaign stats' },
+        { label: 'ads.audit', status: 'done', detail: 'Audited pacing rules' },
+      ],
     });
-    expect(obsFirst[0]?.tainted).toBe(false);
-    // Re-recording identical turn as tainted escalates dedup hit 0 -> 1 in place:
+    expect(obsFirst).toHaveLength(3);
+    expect(obsFirst.every((o) => o.tainted === false)).toBe(true);
+    const countBeforeReplay = db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_observations')!.cnt;
+    // R3a P2-1 + R3f P2-3: Replaying identical turnId as tainted escalates turn row AND ALL sibling tool rows IN-PLACE!
     const obsEscalated = episodicStore.recordTurn({
       turnId: 'ep-turn-1',
       workspaceId: 'ws-ep',
@@ -1321,8 +1562,17 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       request: 'Kiểm tra lịch sử chiến dịch quảng cáo Tết năm nay',
       reply: 'Đã đối chiếu dữ liệu chiến dịch Tết và ghi nhận chi phí quảng cáo tăng đột biến ở nhóm mục tiêu mở rộng.',
       tainted: true,
+      steps: [
+        { label: 'ads.fetch', status: 'done', detail: 'Fetched campaign stats' },
+        { label: 'ads.audit', status: 'done', detail: 'Audited pacing rules' },
+      ],
     });
-    expect(obsEscalated[0]?.tainted).toBe(true);
+    expect(obsEscalated[0]!.id).toBe(obsFirst[0]!.id);
+    expect(obsEscalated[0]!.tainted).toBe(true);
+    expect(db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_observations')!.cnt).toBe(countBeforeReplay);
+    const allTurnObs = episodicStore.getByIds(obsFirst.map((o) => o.id));
+    expect(allTurnObs).toHaveLength(3);
+    expect(allTurnObs.every((o) => o.tainted === true)).toBe(true);
 
     // 2. memory_search & memory_get fire `onTaintedRead` and tag `tainted: true` on tainted episodic + knowledge records!
     const taintedRec = knowledgeStore.capture({
@@ -1386,11 +1636,12 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     expect(episodicTaintHits).toBe(1);
     expect(epGet).toContain('"tainted":true');
 
-    // 3. AgentSessionCapturer defense-in-depth blocks direct tainted cloud graph upload!
-    const createNodeSpy = vi.fn(async () => ({ id: 'should-not-write' }));
+    // 3. AgentSessionCapturer defense-in-depth blocks tainted upload AND clean control DOES upload (R3f P2-2)!
+    const createNodeSpy = vi.fn(async () => ({ id: 'written-node-1' }));
     const rawCapturer = new AgentSessionCapturer({
-      listNodes: vi.fn(async () => []),
+      searchNodes: vi.fn(async () => []),
       createNode: createNodeSpy,
+      createLink: vi.fn(async () => ({})),
     });
     const rawCapRes = await rawCapturer.capture({
       agentId: 'socrates',
@@ -1405,43 +1656,74 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     expect(rawCapRes).toEqual({ ok: false, reason: 'tainted-local-only' });
     expect(createNodeSpy).not.toHaveBeenCalled();
 
-    // 4. IzziAgent: fail-closed omitted turnId + mid-turn memory_get taint + sticky follow-up turn taint + fallback recall!
-    const origFetch = globalThis.fetch;
+    const cleanRawCapRes = await rawCapturer.capture({
+      agentId: 'socrates',
+      agentName: 'Socrates',
+      request: 'clean turn',
+      reply: 'clean reply',
+      steps: [],
+      startedAt: '2026-12-04T10:02:00.000Z',
+      finishedAt: '2026-12-04T10:03:00.000Z',
+      tainted: false,
+    });
+    expect(cleanRawCapRes.ok).toBe(true);
+    expect(createNodeSpy).toHaveBeenCalled();
+
+    // 4. IzziAgent: discriminating clean control, explicit-turnId memory_get taint, external read (graph:/extension),
+    //    omitted-turnId fail-closed, post-restart fail-closed history, and fallback recall control!
     try {
       let fetchCall = 0;
+      let nextResponseMode: 'clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => {
           fetchCall += 1;
-          // Call 1 (turn 1): model calls memory_get on taintedRec
-          // Call 2 (turn 1): model produces final answer
-          // Call 3 (turn 2, follow-up with history, clean recall): model produces answer
-          const body =
-            fetchCall === 1
-              ? {
-                  choices: [
-                    {
-                      message: {
-                        content: '',
-                        tool_calls: [
-                          {
-                            id: 'tc-mem-1',
-                            function: { name: 'memory_get', arguments: JSON.stringify({ ids: [taintedRec.id] }) },
-                          },
-                        ],
+          let body: Record<string, unknown>;
+          if (nextResponseMode === 'memory_get_tainted') {
+            nextResponseMode = 'clean';
+            body = {
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc-mem-1',
+                        function: { name: 'memory_get', arguments: JSON.stringify({ ids: [taintedRec.id] }) },
                       },
-                    },
-                  ],
-                }
-              : {
-                  choices: [
-                    {
-                      message: {
-                        content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.',
+                    ],
+                  },
+                },
+              ],
+            };
+          } else if (nextResponseMode === 'memory_get_graph') {
+            nextResponseMode = 'clean';
+            body = {
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc-graph-1',
+                        function: { name: 'memory_get', arguments: JSON.stringify({ ids: ['graph:ext-node-1'] }) },
                       },
-                    },
-                  ],
-                };
+                    ],
+                  },
+                },
+              ],
+            };
+          } else {
+            body = {
+              choices: [
+                {
+                  message: {
+                    content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.',
+                  },
+                },
+              ],
+            };
+          }
           return new Response(JSON.stringify(body), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
@@ -1459,11 +1741,22 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
           injectedProcedures: [],
         }),
       };
+      const memoryDepsWithGraph = {
+        knowledgeStore,
+        episodicStore,
+        graphSearcher: {
+          searchLocal: () => [],
+          getLocalNode: (id: string) =>
+            id === 'ext-node-1'
+              ? { id: 'ext-node-1', title: 'External Graph Note', nodeType: 'note', content: 'External web summary' }
+              : null,
+        },
+      };
       const agent = new IzziAgent(
         { getApiKey: () => 'izzi-test-key' } as never,
         undefined,
         cleanRecall as never,
-        { knowledgeStore, episodicStore },
+        memoryDepsWithGraph,
       );
 
       // Unknown / empty turnId fails closed to `true`!
@@ -1480,21 +1773,76 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       const handler = ipcHandlers.get('izziAgent:chat')!;
       const fakeEvt = { sender: { send: vi.fn() } };
 
-      // Turn 1 WITHOUT turnId: calls `memory_get` on tainted record -> MUST record `tainted: true`!
+      // 4a (R3f P1-1 clean control): Explicit turnId, clean recall, no tainted read -> MUST record untainted!
+      nextResponseMode = 'clean';
+      fetchCall = 0;
       await handler(fakeEvt, {
         systemPrompt: 'Bạn là Socrates.',
-        message: 'Đọc bài học bị taint qua memory_get',
+        message: 'Lượt sạch đối chứng có turnId đầy đủ',
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-clean-ctrl',
+        model: 'gpt-4o',
+        enableTools: false,
+        turnId: 'turn-clean-ctrl-1',
+      });
+      expect(fetchCall).toBe(1);
+      expect(recordedPayloads).toHaveLength(1);
+      expect(recordedPayloads[0]?.tainted).toBeUndefined();
+      expect(recordedPayloads[0]?.briefingHadExternalContext).toBe(false);
+
+      // 4b (R3f P1-1 discriminating test): Explicit turnId calling `memory_get` on taintedRec -> fetchCall === 2 AND tainted: true!
+      nextResponseMode = 'memory_get_tainted';
+      fetchCall = 0;
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Đọc bài học bị taint qua memory_get có turnId',
         agentId: 'socrates',
         agentName: 'Socrates',
         workspaceId: 'ws-ep',
         model: 'gpt-4o',
         enableTools: true,
-        // turnId intentionally omitted (R2a P2-A)
+        turnId: 'turn-mem-taint-explicit',
       });
-      expect(recordedPayloads).toHaveLength(1);
-      expect(recordedPayloads[0]?.tainted).toBe(true);
+      expect(fetchCall).toBe(2);
+      expect(recordedPayloads).toHaveLength(2);
+      expect(recordedPayloads[1]?.tainted).toBe(true);
 
-      // Turn 2 WITH history & clean recall, NO memory tools: MUST inherit session-sticky `tainted: true` (R2a P1-A)!
+      // 4c (R3b P1-1): Reading external `graph:` id via memory_get raises external taint (briefingHadExternalContext: true)!
+      nextResponseMode = 'memory_get_graph';
+      fetchCall = 0;
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Đọc node graph ngoài hệ thống',
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-clean-ctrl',
+        model: 'gpt-4o',
+        enableTools: true,
+        turnId: 'turn-graph-ext-1',
+      });
+      expect(fetchCall).toBe(2);
+      expect(recordedPayloads).toHaveLength(3);
+      expect(recordedPayloads[2]?.briefingHadExternalContext).toBe(true);
+
+      // 4d (R2a P2-A): Omitted turnId with tainted memory_get STILL records `tainted: true`!
+      nextResponseMode = 'memory_get_tainted';
+      fetchCall = 0;
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Đọc bài học bị taint không truyền turnId',
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        enableTools: true,
+      });
+      expect(fetchCall).toBe(2);
+      expect(recordedPayloads).toHaveLength(4);
+      expect(recordedPayloads[3]?.tainted).toBe(true);
+
+      // 4e (R2a P1-A): Follow-up turn WITH history & clean recall inherits session-sticky `tainted: true`!
+      nextResponseMode = 'clean';
       await handler(fakeEvt, {
         systemPrompt: 'Bạn là Socrates.',
         message: 'Viết lại quy trình trên thành tài liệu chuẩn',
@@ -1509,10 +1857,44 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         enableTools: false,
         turnId: 'turn-followup-2',
       });
-      expect(recordedPayloads).toHaveLength(2);
-      expect(recordedPayloads[1]?.tainted).toBe(true);
+      expect(recordedPayloads).toHaveLength(5);
+      expect(recordedPayloads[4]?.tainted).toBe(true);
 
-      // Legacy fallback recallProvider without `getBriefingWithMeta` MUST fail closed (`hadTaintedLocal: true`)!
+      // 4f (R3b P2-1): Simulated app restart (fresh IzziAgent with empty in-memory sets) + non-empty history FAILS CLOSED to `tainted: true`!
+      const restartedAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+      );
+      nextResponseMode = 'clean';
+      const restartRes = await restartedAgent.chat({
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Tiếp tục sau khi khởi động lại app',
+        history: [{ role: 'user', content: 'Lượt trước khi restart' }],
+        agentId: 'socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        turnId: 'turn-post-restart',
+      });
+      expect(restartRes.tainted).toBe(true);
+      expect(restartedAgent.consumeTurnBriefingTaintedLocal('turn-post-restart')).toBe(true);
+
+      // 4g (R3f P2-1 discriminating fallback control):
+      // Same turnId pattern: clean `getBriefingWithMeta` -> `false`, legacy `getBriefing`-only fallback -> `true`!
+      const cleanMetaAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+      );
+      await cleanMetaAgent.chat({
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Clean meta recall control',
+        agentId: 'socrates',
+        model: 'gpt-4o',
+        turnId: 'turn-fallback-ctrl',
+      });
+      expect(cleanMetaAgent.consumeTurnBriefingTaintedLocal('turn-fallback-ctrl')).toBe(false);
+
       const fallbackAgent = new IzziAgent(
         { getApiKey: () => 'izzi-test-key' } as never,
         undefined,
@@ -1527,7 +1909,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       });
       expect(fallbackAgent.consumeTurnBriefingTaintedLocal('turn-fallback-1')).toBe(true);
     } finally {
-      globalThis.fetch = origFetch;
+      vi.unstubAllGlobals();
     }
   });
 });

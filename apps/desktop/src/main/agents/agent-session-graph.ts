@@ -147,7 +147,7 @@ export class AgentSessionCapturer {
 
   async capture(input: AgentSessionInput): Promise<{ ok: boolean; nodeId?: string; reason?: string }> {
     // Defense-in-depth (taint-across-memory): never upload tainted turns to cloud MyGraph nodes.
-    if (input.tainted === true) {
+    if (Boolean(input.tainted)) {
       return { ok: false, reason: 'tainted-local-only' };
     }
     try {

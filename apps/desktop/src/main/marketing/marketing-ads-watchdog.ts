@@ -103,6 +103,33 @@ function localVnBusinessDateIso(ms: number): string {
   return new Date(safeMs + 7 * 3_600_000).toISOString().slice(0, 10);
 }
 
+const MAX_FUTURE_SKEW_MS = 24 * 3_600_000;
+const UTC7_ACCOUNT_TIMEZONES = new Set([
+  'asia/ho_chi_minh',
+  'asia/saigon',
+  'asia/bangkok',
+  'asia/jakarta',
+  'asia/phnom_penh',
+  'asia/vientiane',
+  'asia/pontianak',
+  'etc/gmt-7',
+  'utc+7',
+  '+07:00',
+]);
+
+/** True when any enabled ad account declares an explicit non-UTC+7 timezone (skip VN-midnight spend delta). */
+function hasNonUtc7AdAccount(overview: AdsOverviewPayload): boolean {
+  if (!Array.isArray(overview.accounts) || overview.accounts.length === 0) return false;
+  for (const acct of overview.accounts) {
+    if (acct?.enabled === false) continue;
+    const tz = typeof acct?.timezoneName === 'string' ? acct.timezoneName.trim().toLowerCase() : '';
+    if (tz.length > 0 && !UTC7_ACCOUNT_TIMEZONES.has(tz)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 interface AdsEventWatermarkState {
   date: string;
   emittedSpendVnd: number;
@@ -234,6 +261,14 @@ export class AdsWatchdogService {
             emittedSpendVnd: parsed.emittedSpendVnd,
             emittedAnomalyKeys: parsed.emittedAnomalyKeys.filter((k): k is string => typeof k === 'string').slice(-100),
           };
+          const maxAllowedDate = localVnBusinessDateIso(this.now() + MAX_FUTURE_SKEW_MS);
+          // Corrupt far-future watermark (> 1 day ahead of clock) resets cleanly instead of freezing events forever!
+          if (parsed.date > maxAllowedDate) {
+            return {
+              state: { date: businessDate, emittedSpendVnd: 0, emittedAnomalyKeys: [] },
+              isOlderDate: false,
+            };
+          }
           // Date-monotonic guard: NEVER let an older/cached D-1 snapshot overwrite day D's watermark!
           if (parsed.date > businessDate) {
             return { state: persisted, isOlderDate: true };
@@ -555,14 +590,20 @@ export class AdsWatchdogService {
             errorMessage: null,
           };
           // Prepare strictly Zero-PII cross-department telemetry (published ONLY after post-await authority + stop re-check).
+          const nowMs = this.now();
           const syncedMs = Date.parse(overview.syncedAt);
-          const businessDate = localVnBusinessDateIso(Number.isFinite(syncedMs) ? syncedMs : this.now());
+          // Clamp far-future `syncedAt` (> 1 day ahead of clock) so clock skew never poisons the watermark date!
+          const clampedSyncedMs =
+            Number.isFinite(syncedMs) && syncedMs <= nowMs + MAX_FUTURE_SKEW_MS ? syncedMs : nowMs;
+          const businessDate = localVnBusinessDateIso(clampedSyncedMs);
           pendingAnomalyBusinessDate = businessDate;
           const platformToken = overview.connectedProviders.length === 1 ? overview.connectedProviders[0]! : 'blended';
-          // Emit `ads.spend_synced` ONLY for fresh `today` snapshots (never 7d/14d cumulative windows or cached data!)
+          // Emit `ads.spend_synced` ONLY for fresh `today` snapshots on UTC+7-compatible accounts
+          // (never 7d/14d cumulative windows, cached data, or non-UTC+7 ad account day boundaries!).
           if (
             datePreset === 'today'
             && !overview.cached
+            && !hasNonUtc7AdAccount(overview)
             && fx.multiplier !== null
             && Number.isSafeInteger(spendVnd)
             && spendVnd > 0

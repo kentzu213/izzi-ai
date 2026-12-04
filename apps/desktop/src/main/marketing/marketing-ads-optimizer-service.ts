@@ -805,9 +805,12 @@ export class MarketingAdsOptimizerService {
 
     const snapshot = res.value;
     const current = this.readWorkspaceConfig(workspaceId);
-    // P1-2: Reject out-of-order stale snapshots (concurrent sync vs apply flights) so an older
-    // response NEVER overwrites a newer snapshot or causes double-counted deal_won deltas.
+    // P1-2 + R3c P2-1: Reject out-of-order stale snapshots (concurrent sync vs apply flights) so an older
+    // response NEVER overwrites a newer snapshot or causes double-counted deal_won deltas, while recovering
+    // automatically if a previously stored timestamp was corrupted > 1 day in the future!
     const existingPresetSnap = current.pancakeSnapshotsByPreset?.[datePreset];
+    const nowMs = this.now();
+    const maxAllowedFutureMs = nowMs + 24 * 3_600_000;
     const incomingSyncedMs = Date.parse(snapshot.syncedAt);
     const existingSyncedMs = existingPresetSnap ? Date.parse(existingPresetSnap.syncedAt) : NaN;
     if (
@@ -815,6 +818,7 @@ export class MarketingAdsOptimizerService {
       && existingPresetSnap.shopId === snapshot.shopId
       && Number.isFinite(incomingSyncedMs)
       && Number.isFinite(existingSyncedMs)
+      && existingSyncedMs <= maxAllowedFutureMs
       && incomingSyncedMs < existingSyncedMs
     ) {
       return {
@@ -872,7 +876,9 @@ export class MarketingAdsOptimizerService {
     if (this.options.eventBus && datePreset === 'today') {
       try {
         const syncedMs = Date.parse(snapshot.syncedAt);
-        const businessDay = localVnBusinessDateIso(Number.isFinite(syncedMs) ? syncedMs : this.now());
+        const clampedSyncedMs =
+          Number.isFinite(syncedMs) && syncedMs <= nowMs + 24 * 3_600_000 ? syncedMs : nowMs;
+        const businessDay = localVnBusinessDateIso(clampedSyncedMs);
         const grossTotal = Math.trunc(snapshot.deliveredRevenueVnd);
         let wm: DealWonWatermarkState = {
           shopId: cred.shopId,

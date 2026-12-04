@@ -100,7 +100,14 @@ export interface WorkflowRecallProvider {
     query: string;
     limit: number;
     sensitivity: DataSensitivityClass;
-  }) => Promise<{ items: Array<{ id: string; title: string; snippet: string }>; tainted?: boolean }>;
+    /** Run-bound workspace id captured at `runWorkflow` start (never switches mid-run!). */
+    workspaceId?: string;
+  }) => Promise<{
+    items: Array<{ id: string; title: string; snippet: string }>;
+    tainted?: boolean;
+    /** Effective sensitivity floor of the recalled memory items (raises runSensitivity when local/tainted). */
+    maxSensitivity?: DataSensitivityClass;
+  }>;
   capture?: (input: {
     workflowId: string;
     runId: string;
@@ -108,42 +115,65 @@ export interface WorkflowRecallProvider {
     summary: string;
     tainted: boolean;
     sensitivity: DataSensitivityClass;
+    /** Run-bound workspace id captured at `runWorkflow` start (never switches mid-run!). */
+    workspaceId?: string;
   }) => Promise<{ capturedId: string }>;
 }
 
 /**
- * Shared production `WorkflowRecallProvider` wiring `KnowledgeStore` with workspace isolation,
- * fail-closed cross-session taint propagation, secret redaction, and digit-free opaque source URIs.
+ * Shared production `WorkflowRecallProvider` wiring `KnowledgeStore` with strict run-bound
+ * workspace isolation (fails closed when workspaceId is missing), sensitivity propagation,
+ * fail-closed cross-session taint propagation, secret redaction, and fully opaque digit-free IDs.
  */
 export function createWorkflowRecallProvider(
   knowledgeStore: Pick<KnowledgeStore, 'search' | 'capture'>,
-  getActiveWorkspaceId: () => string | null | undefined,
+  getFallbackWorkspaceId?: () => string | null | undefined,
 ): WorkflowRecallProvider {
+  const resolveBoundWorkspace = (runWorkspaceId?: string): string | null => {
+    const candidate = (runWorkspaceId?.trim() || getFallbackWorkspaceId?.()?.trim() || '');
+    return candidate.length > 0 ? candidate : null;
+  };
   return {
-    recall: async ({ query, limit }) => {
-      const activeWsId = getActiveWorkspaceId() ?? 'default';
+    recall: async ({ query, limit, workspaceId }) => {
+      const boundWs = resolveBoundWorkspace(workspaceId);
+      // Fail closed when no workspace is bound — NEVER read a shared `'default'` bucket!
+      if (!boundWs) {
+        return { items: [], tainted: true, maxSensitivity: 'crm_pii' };
+      }
       const hits = knowledgeStore.search(query, Math.min(Math.max(1, limit), 10), {
-        workspaceId: activeWsId,
+        workspaceId: boundWs,
       });
+      const tainted = hits.some((h) => h.tainted || h.state !== 'active');
+      const hasLocalOnly = hits.some((h) => h.sensitivity === 'local' || h.tainted);
+      const maxSensitivity: DataSensitivityClass | undefined =
+        hits.length > 0 ? (hasLocalOnly ? 'crm_pii' : 'internal') : undefined;
       return {
         items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
         // Fail-closed taint propagation across memory: ANY tainted or unreviewed candidate hit taints the run!
-        tainted: hits.some((h) => h.tainted || h.state !== 'active'),
+        tainted,
+        ...(maxSensitivity ? { maxSensitivity } : {}),
       };
     },
-    capture: async ({ workflowId, runId, nodeId, summary, tainted }) => {
-      const activeWsId = getActiveWorkspaceId() ?? 'default';
+    capture: async ({ workflowId, runId, nodeId, summary, tainted, workspaceId }) => {
+      const boundWs = resolveBoundWorkspace(workspaceId);
+      // Fail closed when no workspace is bound — NEVER write into a shared `'default'` bucket!
+      if (!boundWs) {
+        throw new Error('workflow_workspace_id_required');
+      }
+      const opaqueWf = opaqueEventEntityId('wf', workflowId);
+      const opaqueRun = opaqueEventEntityId('run', runId);
+      const opaqueNode = opaqueEventEntityId('node', nodeId);
       const rec = knowledgeStore.capture({
         scope: 'project',
-        workspaceId: activeWsId,
+        workspaceId: boundWs,
         kind: 'procedure',
-        title: `Workflow ${workflowId} (${nodeId})`.slice(0, 160),
+        title: `Workflow ${opaqueWf} (${opaqueNode})`.slice(0, 160),
         summary: redactSensitiveText(summary).text.slice(0, 1200),
-        topicKey: `workflow:${workflowId}`.slice(0, 120),
+        topicKey: `workflow:${opaqueWf}`.slice(0, 120),
         author: 'orchestrator',
         source: {
           type: 'inference',
-          uri: `workflow://${opaqueEventEntityId('wf', workflowId)}/${opaqueEventEntityId('run', runId)}/${opaqueEventEntityId('node', nodeId)}`,
+          uri: `workflow://${opaqueWf}/${opaqueRun}/${opaqueNode}`,
         },
         evidence: 'derived',
         confidence: 0.85,
@@ -157,6 +187,8 @@ export function createWorkflowRecallProvider(
 
 export interface WorkflowAgentExecutorInput {
   runId: string;
+  /** Run-bound workspace id captured at `runWorkflow` start. */
+  workspaceId?: string;
   node: WorkflowNodeDefinition;
   config: AgentStepNodeConfig;
   route: HarnessRouteDecision;
@@ -197,12 +229,16 @@ export interface WorkflowEngineDeps {
   ssrfOptions?: PinnedHttpsRequestOptions;
   /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for `workflow.approval_needed`. */
   eventBus?: DepartmentEventPublisher;
+  /** Optional resolver capturing the active workspace id once at `runWorkflow` start. */
+  resolveWorkspaceId?: () => string | null | undefined;
   nowMs?: () => number;
 }
 
 export interface RunWorkflowInput {
   workflowId: string;
   runId?: string;
+  /** Explicit workspace id bound immutably to this workflow run (defaults to `deps.resolveWorkspaceId`). */
+  workspaceId?: string;
   /** Optional stable business entity key (e.g. `deal-42`) for provider-side idempotency key derivation (P1-7). */
   businessKey?: string;
   triggerPayload?: Record<string, unknown>;
@@ -249,6 +285,7 @@ interface PersistedBranchState {
   skippedNodeIds: string[];
   runSensitivity: DataSensitivityClass;
   businessKey?: string;
+  workspaceId?: string;
   nodeMeta: Record<string, { roleId?: string; modelFamily?: ModelFamily }>;
 }
 
@@ -686,6 +723,9 @@ export class WorkflowEngine {
       sensitivity: 'general',
     }));
 
+    const boundWorkspaceId =
+      (input.workspaceId?.trim() || this.deps.resolveWorkspaceId?.()?.trim() || '') || undefined;
+
     this.saveRunState({
       runId,
       workflowId: def.id,
@@ -700,6 +740,7 @@ export class WorkflowEngine {
         skippedNodeIds: [],
         runSensitivity: 'general',
         businessKey: input.businessKey?.trim() || undefined,
+        workspaceId: boundWorkspaceId,
         nodeMeta: {},
       },
     });
@@ -1176,11 +1217,17 @@ export class WorkflowEngine {
 
       case 'mygraph_recall': {
         const cfg = node.config as MyGraphRecallNodeConfig;
-        const sens = maxDataSensitivity(claimed.runSensitivity, cfg.sensitivity);
-        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, sens);
+        const baseSens = maxDataSensitivity(claimed.runSensitivity, cfg.sensitivity);
         const recalled = this.deps.recallProvider
-          ? await this.deps.recallProvider.recall({ query: cfg.queryTemplate, limit: cfg.limit, sensitivity: sens })
+          ? await this.deps.recallProvider.recall({
+              query: cfg.queryTemplate,
+              limit: cfg.limit,
+              sensitivity: baseSens,
+              workspaceId: state.branchState.workspaceId,
+            })
           : { items: [], tainted: false };
+        const sens = maxDataSensitivity(baseSens, recalled.maxSensitivity);
+        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, sens);
         const tainted = Boolean(claimed.runTainted || recalled.tainted);
         const out = { query: cfg.queryTemplate, items: recalled.items };
         nodeOutputs[node.id] = out;
@@ -1264,6 +1311,7 @@ export class WorkflowEngine {
         try {
           agentRes = await this.deps.executeAgentNode({
             runId,
+            workspaceId: state.branchState.workspaceId,
             node,
             config: cfg,
             route: routeRes.route,
@@ -1711,16 +1759,17 @@ export class WorkflowEngine {
           throw new Error(`${gateRes.code}:${gateRes.reason}`);
         }
 
-        // Optional sanitized capture back into MyGraph after confirmed commit (carries sticky runSensitivity!).
+        // Optional sanitized capture back into MyGraph after confirmed commit (carries run-bound workspaceId & sticky runSensitivity; omits raw pinned IP!).
         let capturedId: string | null = null;
         if (cfg.captureToMyGraph && this.deps.recallProvider?.capture) {
           const cap = await this.deps.recallProvider.capture({
             workflowId: state.workflowId,
             runId,
             nodeId: node.id,
-            summary: `Committed ${cfg.connector}/${cfg.action} (${gateRes.externalRef})`,
+            summary: `Committed ${cfg.connector}/${cfg.action}`,
             tainted: claimed.runTainted,
             sensitivity: effectiveSens,
+            workspaceId: state.branchState.workspaceId,
           });
           capturedId = cap.capturedId;
         }
@@ -1806,6 +1855,7 @@ export class WorkflowEngine {
         skippedNodeIds: Array.isArray(parsedBranch.skippedNodeIds) ? parsedBranch.skippedNodeIds : [],
         runSensitivity: parsedBranch.runSensitivity ?? 'general',
         businessKey: parsedBranch.businessKey,
+        workspaceId: parsedBranch.workspaceId,
         nodeMeta: parsedBranch.nodeMeta ?? {},
       },
     };
@@ -1827,9 +1877,12 @@ export class WorkflowEngine {
       try {
         this.deps.eventBus.publish('workflow.approval_needed', basePayload);
       } catch {
-        // Fallback to fully digit-free opaque IDs if caller-supplied custom IDs tripped inline PII checks.
+        // Fallback: preserve valid system `wf-run-<uuid>` so subscribers can correlate `getRunResult(runId)`,
+        // while opaque-hashing caller-authored workflowId/nodeId/department (or non-UUID runId) that tripped PII checks.
+        const isSafeSystemRunUuid =
+          /^wf-run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(state.runId);
         this.deps.eventBus.publish('workflow.approval_needed', {
-          runId: opaqueEventEntityId('run', state.runId),
+          runId: isSafeSystemRunUuid ? state.runId : opaqueEventEntityId('run', state.runId),
           workflowId: opaqueEventEntityId('wf', state.workflowId),
           nodeId: opaqueEventEntityId('node', nodeId),
           department: opaqueEventEntityId('dept', state.definition.department || 'executive'),

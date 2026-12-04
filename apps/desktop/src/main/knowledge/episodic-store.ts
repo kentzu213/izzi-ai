@@ -368,8 +368,20 @@ export class EpisodicStore {
       return existing.title === turnDraft.title && existing.detail === turnDraft.detail;
     });
     if (dupRow && (drafts.length === 1 || (turnId !== null && dupRow.turn_id === turnId))) {
-      if (tainted && (dupRow.tainted ?? 0) === 0) {
-        this.db.run(`UPDATE agent_observations SET tainted = 1 WHERE id = ?`, dupRow.id);
+      if (tainted) {
+        if (dupRow.turn_id !== null) {
+          // Escalate the entire turn (turn row + sibling tool/error rows) atomically so
+          // sibling tool observations from the same turn never stay untainted on replay.
+          this.db.run(
+            `UPDATE agent_observations
+               SET tainted = 1
+             WHERE turn_id = ? AND agent_id = ? AND COALESCE(tainted, 0) = 0`,
+            dupRow.turn_id,
+            agentId,
+          );
+        } else if ((dupRow.tainted ?? 0) === 0) {
+          this.db.run(`UPDATE agent_observations SET tainted = 1 WHERE id = ?`, dupRow.id);
+        }
         return [{ ...toObservation(dupRow), tainted: true }];
       }
       return [toObservation(dupRow)];

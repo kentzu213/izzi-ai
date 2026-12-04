@@ -1261,10 +1261,12 @@ export class KnowledgeStore implements SessionCandidateHook {
     });
   }
 
-  /** Link an active shareable record to its synced cloud `user_nodes.id`. */
+  /** Link an active shareable, untainted record to its synced cloud `user_nodes.id`. */
   markCloudSynced(id: string, cloudNodeId: string): void {
     this.db.run(
-      `UPDATE knowledge_records SET cloud_node_id = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE knowledge_records
+          SET cloud_node_id = ?, updated_at = ?
+        WHERE id = ? AND state = 'active' AND sensitivity = 'shareable' AND COALESCE(tainted, 0) = 0`,
       cloudNodeId,
       this.nowIso(),
       id,
@@ -2240,7 +2242,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       const norm = normalizeStepLabel(rawLabel);
       return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
-    const isTaintedTurn = raw.tainted === true;
+    const isTaintedTurn = Boolean(raw.tainted);
     const derivedConfidence =
       !isTaintedTurn && block.outcome === 'success' && allStepsLocallySafe && raw.briefingHadExternalContext === false
         ? 0.75

@@ -563,8 +563,11 @@ export function FinanceLedgerPage() {
         {reversingEntryId && (
           <div className="fl-status-banner">
             <div className="fl-row-actions">
-              <span id="fl-reversal-reason-label">Đảo bút toán {reversingEntryId}:</span>
+              <label id="fl-reversal-reason-label" htmlFor="fl-reversal-reason-input">
+                Đảo bút toán {reversingEntryId}:
+              </label>
               <input
+                id="fl-reversal-reason-input"
                 className="fl-input"
                 type="text"
                 aria-label="Lý do đảo bút toán"

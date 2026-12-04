@@ -88,6 +88,8 @@ export interface MemoryToolScope {
   sessionId?: string;
   /** Optional callback fired whenever a memory tool returns a tainted knowledge or episodic record. */
   onTaintedRead?: () => void;
+  /** Optional callback fired whenever a memory tool reads externally sourced graph/agent_memory data. */
+  onExternalRead?: () => void;
 }
 
 type MemorySource = 'knowledge' | 'episodic' | 'graph' | 'agent_memory';
@@ -365,7 +367,7 @@ function searchEpisodic(deps: MemoryToolDeps, query: string, limit: number, scop
     });
 }
 
-function searchGraph(deps: MemoryToolDeps, query: string, limit: number): IndexItem[] {
+function searchGraph(deps: MemoryToolDeps, query: string, limit: number, scope: MemoryToolScope): IndexItem[] {
   if (!deps.graphSearcher) return [];
   // Skip both direct knowledge hits AND cloud-mirrored selective-knowledge nodes so
   // retracted/expired/conflicting KnowledgeStore items can never bypass eligibility.
@@ -380,6 +382,7 @@ function searchGraph(deps: MemoryToolDeps, query: string, limit: number): IndexI
     .flatMap((hit) => {
       const id = safeId(`graph:${hit.id}`);
       if (!id) return [];
+      scope.onExternalRead?.();
       return [
         {
           id,
@@ -415,6 +418,7 @@ function searchAgentMemories(
     .flatMap(({ mem }) => {
       const id = safeId(`mem:${mem.id}`);
       if (!id) return [];
+      scope.onExternalRead?.();
       return [
         {
           id,
@@ -480,7 +484,7 @@ async function runSearch(
     [
       safeSource(() => searchKnowledge(deps, query, limit, scope, queryVector)),
       safeSource(() => searchEpisodic(deps, query, limit, scope)),
-      safeSource(() => searchGraph(deps, query, limit)),
+      safeSource(() => searchGraph(deps, query, limit, scope)),
       safeSource(() => searchAgentMemories(deps, query, limit, scope)),
     ],
     limit,
@@ -581,6 +585,7 @@ function resolveAgentMemory(deps: MemoryToolDeps, id: string, scope: MemoryToolS
   const rawId = id.slice('mem:'.length);
   const mem = deps.agentMemoryReader.listAgentMemories(scope.sessionId).find((m) => m.id === rawId);
   if (!mem) return 'not_found';
+  scope.onExternalRead?.();
   return {
     id,
     source: 'agent_memory',
@@ -591,11 +596,12 @@ function resolveAgentMemory(deps: MemoryToolDeps, id: string, scope: MemoryToolS
   };
 }
 
-function resolveGraph(deps: MemoryToolDeps, id: string, textMax: number): GetItem | string {
+function resolveGraph(deps: MemoryToolDeps, id: string, scope: MemoryToolScope, textMax: number): GetItem | string {
   if (!deps.graphSearcher?.getLocalNode) return 'source_unavailable';
   const node = deps.graphSearcher.getLocalNode(id.slice('graph:'.length));
   if (!node) return 'not_found';
   if (isKnowledgeMirrorNode(node)) return 'knowledge_mirror';
+  scope.onExternalRead?.();
   return {
     id,
     source: 'graph',
@@ -638,7 +644,7 @@ function runGet(deps: MemoryToolDeps, args: Record<string, unknown>, scope: Memo
       if (id.startsWith('kn-')) result = resolveKnowledge(deps, id, scope, textMax);
       else if (id.startsWith('obs-')) result = resolveObservation(observations.get(id), scope, textMax);
       else if (id.startsWith('mem:')) result = resolveAgentMemory(deps, id, scope, textMax);
-      else if (id.startsWith('graph:')) result = resolveGraph(deps, id, textMax);
+      else if (id.startsWith('graph:')) result = resolveGraph(deps, id, scope, textMax);
       else result = 'unknown_id';
     } catch {
       result = 'source_error';

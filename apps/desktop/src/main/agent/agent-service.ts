@@ -58,6 +58,45 @@ export class AgentService extends EventEmitter {
       if (oldest !== undefined) this.taintedSessions.delete(oldest);
     }
     this.taintedSessions.add(sessionId);
+    try {
+      if (typeof this.db.setSetting === 'function') {
+        this.db.setSetting(`agent_session_taint:v1:${sessionId}`, '1');
+      }
+    } catch {
+      // Best-effort durable persistence; in-memory fail-closed tracking remains active.
+    }
+  }
+
+  private isSessionTaintedOrUnknown(sessionId: string, hasPriorHistory: boolean): boolean {
+    if (this.taintedSessions.has(sessionId)) return true;
+    try {
+      if (typeof this.db.getSetting === 'function') {
+        const persisted = this.db.getSetting(`agent_session_taint:v1:${sessionId}`);
+        if (persisted === '1') {
+          this.markSessionTainted(sessionId);
+          return true;
+        }
+        if (persisted === '0') return false;
+      }
+    } catch {
+      return hasPriorHistory;
+    }
+    // Fail closed after app restart or LRU eviction whenever persisted history exists without clean proof.
+    return hasPriorHistory;
+  }
+
+  private markSessionCleanIfUntainted(sessionId: string): void {
+    if (this.taintedSessions.has(sessionId)) return;
+    try {
+      if (typeof this.db.getSetting === 'function' && this.db.getSetting(`agent_session_taint:v1:${sessionId}`) === '1') {
+        return;
+      }
+      if (typeof this.db.setSetting === 'function') {
+        this.db.setSetting(`agent_session_taint:v1:${sessionId}`, '0');
+      }
+    } catch {
+      // Best-effort clean marker; absence fails closed on future restarts.
+    }
   }
 
   constructor(options: { db: DatabaseManager; auth: AuthManager }) {
@@ -369,17 +408,18 @@ export class AgentService extends EventEmitter {
           content: message.content,
         }));
 
-      const activeWorkspaceId = this.getActiveWorkspaceId?.() ?? undefined;
+      const activeWorkspaceId = this.getActiveWorkspaceId?.()?.trim() || undefined;
+      const hasPriorMessages = history.length > 1;
       let briefingHadExternalContext = history.length > 0;
-      let briefingHadTaintedLocal = this.taintedSessions.has(input.sessionId);
+      let briefingHadTaintedLocal = this.isSessionTaintedOrUnknown(input.sessionId, hasPriorMessages);
       if (this.recallProvider) {
         try {
           const recallOpts = {
-            scopeKey: input.sessionId,
+            scopeKey: `${input.sessionId}:${activeWorkspaceId ?? '__no_active_workspace__'}`,
             queryText: input.message,
             agentId: 'izzi-main',
             sessionId: input.sessionId,
-            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+            workspaceId: activeWorkspaceId ?? '__no_active_workspace__',
           };
           const recallMeta = this.recallProvider.getBriefingWithMeta
             ? await this.recallProvider.getBriefingWithMeta(recallOpts)
@@ -400,6 +440,9 @@ export class AgentService extends EventEmitter {
           briefingHadExternalContext = true;
           // Best-effort L4–L5 recall; never block chat.
         }
+      }
+      if (!briefingHadTaintedLocal) {
+        this.markSessionCleanIfUntainted(input.sessionId);
       }
 
       this.emitStatus(input.requestId, input.sessionId, 'running');
