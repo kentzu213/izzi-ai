@@ -653,6 +653,7 @@ export function validatePancakePosSnapshot(raw: unknown): AdsPancakePosSnapshot 
     || (raw.observedReturnRatePct !== null && raw.observedReturnRatePct !== undefined && observedReturnRatePct === null)
     || (raw.observedGrossMarginPct !== null && raw.observedGrossMarginPct !== undefined && observedGrossMarginPct === null)
     || deliveredOrders > confirmedOrders
+    || (deliveredOrders + returningOrReturnedOrders) > confirmedOrders
   ) return null;
 
   return {
@@ -1068,19 +1069,28 @@ export function computeAdsUnitEconomics(
     economics.codMaturityDays,
     nowMs,
   );
-  const effectiveReturnRateForMargin = returnRateMeetsCodMaturity
-    ? usablePancake!.observedReturnRatePct!
+  const clampedObservedReturnRate = returnRateMeetsCodMaturity
+    ? Math.min(80, Math.max(0, usablePancake!.observedReturnRatePct!))
+    : null;
+  const effectiveReturnRateForMargin = clampedObservedReturnRate !== null
+    ? clampedObservedReturnRate
     : economics.returnRatePct;
+  let emittedCodMaturityNote = false;
   if (usablePancake && usablePancake.observedReturnRatePct !== null && !returnRateMeetsCodMaturity) {
     const maturedRatioPct = usablePancake.confirmedOrders > 0
       ? Math.round(
         ((usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders) / usablePancake.confirmedOrders) * 100,
       )
       : 0;
+    emittedCodMaturityNote = true;
     assumptions.push(
       !windowMeetsCodMaturity
         ? `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" chưa đủ độ chín COD (${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`
         : `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" mới có ${maturedRatioPct}% đơn đã chín (< ${Math.round(PANCAKE_COD_MATURED_RATIO_MIN * 100)}%, độ trễ COD ${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`,
+    );
+  } else if (returnRateMeetsCodMaturity && usablePancake!.observedReturnRatePct! > 80) {
+    assumptions.push(
+      `Tỷ lệ hoàn quan sát từ Pancake POS (${usablePancake!.observedReturnRatePct}%) vượt trần mô hình 80%, tạm giới hạn ở 80% đồng nhất với cấu hình lưu.`,
     );
   }
   const aov =
@@ -1180,7 +1190,7 @@ export function computeAdsUnitEconomics(
       assumptions.push(
         `Đồng bộ trực tiếp toàn shop từ Pancake POS (${usablePancake.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn đã xác nhận, ${deliveredOrdersUsed} đơn giao thành công, ${usablePancake.returningOrReturnedOrders} đơn hoàn${inTransitOrders > 0 ? `, ${inTransitOrders} đơn đang giao (chưa tính vào doanh thu thực & phí ship đã chín)` : ''}. Chỉ số phản ánh toàn shop (Blended MER / Blended POAS), không tách riêng đơn Ads.`,
       );
-      if (!windowMeetsCodMaturity || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN) {
+      if ((!windowMeetsCodMaturity || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN) && !emittedCodMaturityNote) {
         assumptions.push(
           `Độ chín đơn COD đạt ${Math.round(maturedRatio * 100)}% (cửa sổ độ trễ ${economics.codMaturityDays} ngày) nên dữ liệu lợi nhuận đang ở mức một phần.`,
         );
@@ -1544,23 +1554,93 @@ export const EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES: ReadonlySet<string> = new S
   'MESSAGES',
 ]);
 
+export const EXPLICIT_MESSAGING_OPTIMIZATION_GOALS: ReadonlySet<string> = new Set([
+  'CONVERSATIONS',
+]);
+
+export const EXPLICIT_MESSAGING_DESTINATION_TYPES: ReadonlySet<string> = new Set([
+  'MESSENGER',
+  'WHATSAPP',
+  'INSTAGRAM_DIRECT',
+  'MESSAGING_INSTAGRAM_DIRECT_MESSENGER',
+  'MESSAGING_INSTAGRAM_DIRECT_MESSENGER_WHATSAPP',
+  'MESSAGING_MESSENGER_WHATSAPP',
+]);
+
+export const NON_MESSAGING_OPTIMIZATION_GOALS: ReadonlySet<string> = new Set([
+  'THRUPLAY',
+  'TWO_SECOND_CONTINUOUS_VIDEO_VIEWS',
+  'POST_ENGAGEMENT',
+  'PAGE_LIKES',
+  'EVENT_RESPONSES',
+  'LINK_CLICKS',
+  'LANDING_PAGE_VIEWS',
+  'REACH',
+  'IMPRESSIONS',
+  'AD_RECALL_LIFT',
+  'OFFSITE_CONVERSIONS',
+  'VALUE',
+  'LEAD_GENERATION',
+  'QUALITY_LEAD',
+  'APP_INSTALLS',
+  'VISIT_INSTAGRAM_PROFILE',
+]);
+
+export const NON_MESSAGING_DESTINATION_TYPES: ReadonlySet<string> = new Set([
+  'WEBSITE',
+  'APP',
+  'ON_AD',
+  'ON_POST',
+  'ON_EVENT',
+  'ON_VIDEO',
+  'ON_PAGE',
+  'SHOP_AUTOMATIC',
+  'FACEBOOK_LIVE',
+  'INSTAGRAM_PROFILE',
+  'PHONE_CALL',
+]);
+
 /**
- * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3).
+ * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3/R2-M1).
  * - Google/YouTube & TikTok: NEVER messaging-optimized.
  * - Explicit non-messaging Facebook objectives: NEVER messaging-optimized (even if incidental messages occurred - M3).
+ * - Ad set `optimizationGoal` / `destinationType` (when provided by backend - R2-M1):
+ *   explicit messaging (`CONVERSATIONS`, `MESSENGER`, `WHATSAPP`, `INSTAGRAM_DIRECT`, `MESSAGING_*`) -> `true`;
+ *   explicit non-messaging (`THRUPLAY`, `ON_VIDEO`, `POST_ENGAGEMENT`, `ON_POST`, `WEBSITE`, etc.) -> `false`
+ *   even on ODAX `OUTCOME_ENGAGEMENT` with incidental stray messages!
  * - Explicit `MESSAGES` objective: ALWAYS messaging-optimized.
- * - Ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`, unknown): ONLY messaging-optimized
- *   when actual `messagingConversations > 0`; at 0 messages, fail-closed to `false` (`insufficient_data`)
- *   so non-messaging engagement/unknown campaigns NEVER receive false `not_met` cuts (H1).
+ * - Legacy payloads lacking ad set metadata with ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`):
+ *   ONLY messaging-optimized when `messagingConversations > 0`; at 0 messages, fail-closed to `false` (`insufficient_data`).
  */
 export function isMessagingOptimizedCampaign(
-  campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'>,
+  campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'> & {
+    optimizationGoal?: string | null;
+    destinationType?: string | null;
+  },
 ): boolean {
   if (campaign.provider !== 'facebook_ads') return false;
   const normalizedObj = typeof campaign.objective === 'string'
     ? campaign.objective.trim().toUpperCase()
     : '';
   if (normalizedObj && NON_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
+    return false;
+  }
+  const normalizedGoal = typeof campaign.optimizationGoal === 'string'
+    ? campaign.optimizationGoal.trim().toUpperCase()
+    : '';
+  const normalizedDest = typeof campaign.destinationType === 'string'
+    ? campaign.destinationType.trim().toUpperCase()
+    : '';
+  if (
+    (normalizedGoal && EXPLICIT_MESSAGING_OPTIMIZATION_GOALS.has(normalizedGoal))
+    || (normalizedDest && (EXPLICIT_MESSAGING_DESTINATION_TYPES.has(normalizedDest) || normalizedDest.startsWith('MESSAGING_')))
+  ) {
+    return true;
+  }
+  if (
+    (normalizedGoal && NON_MESSAGING_OPTIMIZATION_GOALS.has(normalizedGoal))
+    || (normalizedDest && NON_MESSAGING_DESTINATION_TYPES.has(normalizedDest))
+  ) {
     return false;
   }
   if (normalizedObj && EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {

@@ -15,6 +15,7 @@ export const META_CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
 export const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
 export const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
 export const UNIFIED_CAMPAIGN_ID_PATTERN = /^(?:[0-9]{5,30}|gads_[0-9]{1,30}|tt_[0-9]{1,30})$/;
+export const META_ENUM_CODE_PATTERN = /^[A-Z0-9_]{2,64}$/;
 
 export function isValidAdsCampaignIdForProvider(provider: AdsProvider, campaignId: string): boolean {
   if (provider === 'facebook_ads') return META_CAMPAIGN_ID_PATTERN.test(campaignId);
@@ -91,6 +92,8 @@ export interface UnifiedAdCampaign {
   status: string;
   effectiveStatus: string;
   objective: string | null;
+  optimizationGoal?: string | null;
+  destinationType?: string | null;
   dailyBudget: number | null;
   lifetimeBudget: number | null;
   pageId: string | null;

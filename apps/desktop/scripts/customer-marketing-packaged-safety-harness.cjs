@@ -112,6 +112,7 @@ function loadRuntime(appRoot) {
     'main/customer-marketing/customer-marketing-service.js',
   ));
   const nativeMarketing = require(path.join(distRoot, 'main/marketing/native-marketing-client.js'));
+  const marketingAds = require(path.join(distRoot, 'main/marketing/marketing-ads-service.js'));
   return {
     appVersion: packageJson.version,
     actionGate,
@@ -120,6 +121,7 @@ function loadRuntime(appRoot) {
     workflowWrappers,
     service,
     nativeMarketing,
+    marketingAds,
   };
 }
 
@@ -679,6 +681,122 @@ async function runModelAndBillingChecks(runtime) {
   };
 }
 
+async function runAdsMutationSafetyChecks(runtime) {
+  let clientExecuteCalls = 0;
+  const stubClient = {
+    getStatus: async () => ({ ok: false, error: 'offline' }),
+    startMetaConnect: async () => ({ ok: false, error: 'offline' }),
+    completeMetaCallback: async () => ({ ok: false, error: 'offline' }),
+    saveMetaAccounts: async () => ({ ok: false, error: 'offline' }),
+    disconnectMetaAds: async () => ({ ok: false, error: 'offline' }),
+    getOverview: async () => ({ ok: false, error: 'offline' }),
+    executeCampaignAction: async () => {
+      clientExecuteCalls += 1;
+      throw new SafetySuiteError('ads-mutation-unexpectedly-dispatched');
+    },
+  };
+  let role = 'owner';
+  const baseInput = {
+    provider: 'facebook_ads',
+    accountId: 'act_111111111',
+    campaignId: '120200001',
+    action: 'update_daily_budget',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-safety-0001',
+    expectedCurrentDailyBudget: 500_000,
+    nextDailyBudget: 600_000,
+    reason: 'MKT-04 synthetic Ads mutation safety probe',
+  };
+  const makeService = (overrides = {}) => new runtime.marketingAds.MarketingAdsService({
+    client: stubClient,
+    resolveAuthority: async () => ({ workspaceId: WORKSPACE_ID, identityId: 'owner-mkt04', role }),
+    currentIdentityId: () => 'owner-mkt04',
+    killSwitchOptions: { env: {}, killSwitchFilePath: path.join(process.cwd(), '.nonexistent-mkt04-ks-file') },
+    confirmMutation: async () => false,
+    ...overrides,
+  });
+
+  // 1. Destructive delete action is rejected fail-closed before confirmation or dispatch
+  const deleteRes = await makeService().executeCampaignAction({
+    ...baseInput,
+    action: 'delete_campaign',
+    idempotencyKey: 'mkt04-ads-safety-del1',
+  });
+  ensure(deleteRes.ok === false && deleteRes.error === 'invalid_input', 'ads-delete-not-blocked');
+
+  // 2. Budget increase exceeding +30% cap is rejected fail-closed client-side
+  const overCapRes = await makeService().executeCampaignAction({
+    ...baseInput,
+    nextDailyBudget: 660_000,
+    idempotencyKey: 'mkt04-ads-safety-cap1',
+  });
+  ensure(overCapRes.ok === false && overCapRes.error === 'invalid_input', 'ads-cap-not-enforced');
+
+  // 3. Non-owner/manager role (editor) is rejected fail-closed
+  role = 'editor';
+  const rbacRes = await makeService().executeCampaignAction({
+    ...baseInput,
+    idempotencyKey: 'mkt04-ads-safety-rbac',
+  });
+  ensure(rbacRes.ok === false && rbacRes.error === 'forbidden', 'ads-rbac-not-enforced');
+  role = 'owner';
+
+  // 4. Omitting main-process native confirmation callback fails closed (`confirmation_unavailable`)
+  const noConfirmRes = await makeService({ confirmMutation: undefined }).executeCampaignAction({
+    ...baseInput,
+    idempotencyKey: 'mkt04-ads-safety-nocf',
+  });
+  ensure(
+    noConfirmRes.ok === false && noConfirmRes.error === 'declined' && noConfirmRes.reason === 'confirmation_unavailable',
+    'ads-missing-confirm-not-blocked',
+  );
+
+  // 5. Owner cancelling native confirmation dialog blocks dispatch (`owner_cancelled`)
+  const cancelRes = await makeService({ confirmMutation: async () => false }).executeCampaignAction({
+    ...baseInput,
+    idempotencyKey: 'mkt04-ads-safety-canc',
+  });
+  ensure(
+    cancelRes.ok === false && cancelRes.error === 'declined' && cancelRes.reason === 'owner_cancelled',
+    'ads-owner-cancel-not-blocked',
+  );
+
+  // 6. Operator Kill Switch blocks BOTH pre-parse AND post-confirm before dispatch
+  const preKsRes = await makeService({
+    killSwitchOptions: { env: { IZZI_MARKETING_KILL_SWITCH: '1' } },
+    confirmMutation: async () => true,
+  }).executeCampaignAction({
+    ...baseInput,
+    idempotencyKey: 'mkt04-ads-safety-ks01',
+  });
+  ensure(preKsRes.ok === false && preKsRes.error === 'kill_switch_engaged', 'ads-pre-kill-switch-not-enforced');
+
+  const ksEnv = {};
+  const postKsRes = await makeService({
+    killSwitchOptions: { env: ksEnv },
+    confirmMutation: async () => {
+      ksEnv.IZZI_MARKETING_KILL_SWITCH = '1';
+      return true;
+    },
+  }).executeCampaignAction({
+    ...baseInput,
+    idempotencyKey: 'mkt04-ads-safety-ks02',
+  });
+  ensure(postKsRes.ok === false && postKsRes.error === 'kill_switch_engaged', 'ads-post-kill-switch-not-enforced');
+
+  ensure(clientExecuteCalls === 0, 'ads-mutation-client-called');
+  return {
+    deleteAction: deleteRes.error,
+    budgetOverCap: overCapRes.error,
+    editorRole: rbacRes.error,
+    missingNativeConfirm: `${noConfirmRes.error}:${noConfirmRes.reason}`,
+    ownerCancelled: `${cancelRes.error}:${cancelRes.reason}`,
+    killSwitchPre: preKsRes.error,
+    killSwitchPostConfirm: postKsRes.error,
+    clientDispatchCalls: clientExecuteCalls,
+  };
+}
+
 async function runSuite(appRoot, snapshotPath) {
   let externalNetworkAttempts = 0;
   const restoreNetwork = installNetworkDeny(() => {
@@ -687,6 +805,7 @@ async function runSuite(appRoot, snapshotPath) {
   try {
     const runtime = loadRuntime(appRoot);
     const actionGates = runActionGateChecks(runtime);
+    const adsMutationSafety = await runAdsMutationSafetyChecks(runtime);
     const providerRoutes = runProviderRouteChecks(runtime);
     const workflowRecovery = runWorkflowRecoveryChecks(runtime);
     const model = await runModelAndBillingChecks(runtime);
@@ -706,6 +825,7 @@ async function runSuite(appRoot, snapshotPath) {
       status: 'pass',
       checks: {
         actionGates,
+        adsMutationSafety,
         providerRoutes,
         workflowRecovery,
         billingQuota: {

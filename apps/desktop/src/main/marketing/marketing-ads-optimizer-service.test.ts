@@ -1106,4 +1106,58 @@ describe('MarketingAdsOptimizerService', () => {
       expect(syncRes.config.economics.returnRatePct).toBe(8);
     }
   });
+
+  it('closes R2-M1 in sanitizeOverviewForOptimizer: preserves sanitized Meta optimizationGoal/destinationType and drops malformed enum codes', async () => {
+    const store = new Map<string, string>();
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-r2m1' })) } as never,
+      chat: vi.fn(async () => ({ reply: 'Kết luận nhanh: chiến dịch ThruPlay không đánh giá theo Giá/Tin nhắn.' })),
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    const ov: AdsOverviewPayload = {
+      ...makeOverview(),
+      campaigns: [
+        {
+          ...makeOverview().campaigns[0],
+          id: '100000601',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'thruplay', // normalized to THRUPLAY -> non-messaging even with 1 stray msg!
+          destinationType: 'on_video',
+          spend: 2_000_000,
+          messagingConversations: 1,
+          costPerMessagingConversation: 2_000_000,
+        },
+        {
+          ...makeOverview().campaigns[0],
+          id: '100000602',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'BAD<script>', // rejected to null -> falls back to messagingConversations > 0
+          destinationType: 'INVALID SPACE',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+      ],
+    };
+    const res = await service.analyzeWithPrompt({
+      prompt: 'Kiểm tra chiến dịch ODAX',
+      selectedCampaignIds: [],
+      overview: ov,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.accountSummary.evaluationsById['100000601']?.status).toBe('insufficient_data');
+      expect(res.accountSummary.evaluationsById['100000602']?.status).toBe('insufficient_data');
+      expect(res.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+    }
+  });
 });

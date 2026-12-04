@@ -1,6 +1,6 @@
 # Izzi AI Marketing Room - Master Task List
 
-Status date: 2026-09-04 (Asia/Ho_Chi_Minh)
+Status date: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 This file is the execution task list for the customer-facing Izzi AI Marketing Room. The older `CUSTOMER-AI-MARKETING-ROOM-PLAN.md` remains the historical product rubric; current delivery state, owners, dependencies, and evidence are maintained here.
 
@@ -10,12 +10,14 @@ Give an IzziAPI customer one low-cost, approval-gated marketing workspace that c
 
 ## Operating Rules
 
-- Codex owns orchestration, state, integration, verification, release, and user reporting.
-- Claude Code is required only for deep T2/T3 technical work unless the user explicitly authorizes `relaxed_mode`; Codex remains the sole orchestrator, integrator, verifier, and reporter.
-- No ChatGPT web lane unless the user explicitly requests it in that task.
-- Fable is the default Claude lane; only the configured Claude-lane Fable to Opus 5 fallback is allowed for quota/rate-limit/overload.
-- Never run a real post, upload, spend, bulk send, or destructive external action in smoke tests without a separately bounded approval.
-- Finish each product milestone as a small public release: focused tests, full relevant checks, build, installer smoke, GitHub update, and evidence. Documentation-only reconciliation uses a reviewed GitHub PR and does not create a product release when application bytes are unchanged.
+- Antigravity / Codex owns orchestration, state, integration, independent verification, release, and user reporting.
+- Claude Code (`claude-opus-5-5`, effort `high`, no silent fallback) is required for deep T2/T3 technical work and sensitive financial/security surfaces via the signed JCA completion gate unless the user explicitly authorizes `relaxed_mode` in the current turn.
+- No ChatGPT web lane unless the user explicitly requests it in that task (`user_requested_web: true`).
+- **Two distinct external-action boundaries (F3 governance rule):**
+  - **Customer Marketing Room (`MKT-00`–`MKT-07`):** autonomous or workflow-driven publish, schedule, spend, bulk send, and destructive actions remain fail-closed (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false` in `apps/desktop/src/main/customer-marketing/customer-marketing-action-gate.ts`) until `MKT-05`–`MKT-07` gates are met.
+  - **Guarded Multi-Platform Ads Hub (`ADS-00`–`ADS-03`):** reversible-only campaign mutations (`pause_campaign`, `enable_campaign`, `update_daily_budget`; zero delete) are authorized ONLY through `apps/desktop/src/main/marketing/marketing-ads-service.ts` under Owner/Manager RBAC, Operator Kill Switch (checked pre-parse and post-confirm), single-flight main-process native Electron confirmation (`defaultId=0`/`cancelId=0`), +30%/24h rolling provider-account cap, immutable audit ledger, and 24h Undo. Background Watchdog and optimizer loops remain strictly read-only (`draft_only`).
+- Never run a real post, upload, spend, bulk send, or destructive external action in automated smoke tests; `pnpm --filter @openclaw/desktop run test:marketing-safety-core` must pass with `externalActionsPerformed = 0`, `externalNetworkAttempts = 0`, and `secretLeakCount = 0` across both the Marketing Room gate and `adsMutationSafety`.
+- Finish each product milestone as a small public release: focused tests, full relevant checks, build, safety suite, GitHub release, SHA-512 installer verification, live workstation startup check, and evidence. Documentation-only reconciliation uses a reviewed PR and does not create a product release when application bytes are unchanged.
 - Video/F5-TTS commercial production remains deferred. Local preview/runtime evidence is retained, but it is not a marketing launch dependency.
 
 ## Verified Baseline
@@ -31,7 +33,8 @@ Give an IzziAPI customer one low-cost, approval-gated marketing workspace that c
 - Marketing Channels now has the Auto Post master control, Facebook Test Page, YouTube Private, Telegram Sandbox, role guards, clear retry states, and redacted OAuth boundaries.
 - Beta.53 UX correction: the first-run bridge state no longer calls `listAccounts()` before Auto Post is connected; the Home view links directly to the connection center; OAuth feedback and the reload action are visible above the fold; the provider vault heading is distinct.
 - Current evidence: Claude technical audit/gate `izzi-ai-marketing-channel-ux-20260821`, connection contract `15/15`, room contract `16/16`, renderer typecheck, lint, and build pass. GitHub CI and Release Desktop passed; public release `v1.14.0-beta.53`, commit `ba57eac`, installer SHA-256 `4bf2b11d88d5913c1791ed5c884389a7f6858ac44c85c5ed0a56f777ece27d1c`, installed FileVersion `1.14.0-beta.53` at `F:\IzziAI\Izzi\Izzi AI.exe`, and packaged smoke opened `AI Marketing → Kênh → Trung tâm kết nối`. Full local suite `1576/1577` is blocked only by the local `better-sqlite3` Node ABI mismatch (`140` binary vs `137` runtime), unrelated to this renderer change; GitHub Desktop CI passed its full test job.
-- Current installed baseline is `v1.14.0-beta.67` at desktop merge commit `7db596054627d4390e4477cc2102989b639edc29`; the Windows registry and installed executable both report `1.14.0-beta.67`, and the launched application is responsive at `F:\IzziAI\Izzi\Izzi AI.exe`.
+- Historical MKT-01/MKT-03 checkpoint baseline was `v1.14.0-beta.67` at desktop merge commit `7db596054627d4390e4477cc2102989b639edc29`.
+- Current verified installed public Desktop baseline (verified 2026-12-05 via `F:\IzziAI\Izzi\Izzi AI.exe` FileVersion, `app.asar` `package.json`, and `PRAGMA integrity_check=ok`) is `v1.14.0-beta.163` at commit `cdc5899dd61ceb0677b9521230b79e128cdf05e7`.
 
 ## Ordered Backlog
 
@@ -133,15 +136,44 @@ Dependencies: MKT-02 through MKT-06. This task never becomes an unattended autop
 
 Restore persistent MCP/index health for the active worktree, retain CLI/shell fallback, and add a small health receipt. This improves developer throughput but does not block customer marketing milestones.
 
+## Guarded Multi-Platform Ads Hub Lane (`ADS-00`–`ADS-04`)
+
+Separate, explicitly bounded governance track for the customer-facing Ads Hub (`apps/desktop/src/renderer/pages/CustomerAdsHubPanel.tsx`, `apps/desktop/src/main/marketing/marketing-ads-service.ts`, `apps/desktop/src/shared/marketing-ads-optimizer.ts`). Autonomous optimization remains strictly `draft_only`; every real-money campaign change requires explicit Owner/Manager confirmation through the main-process native dialog and backend immutable audit ledger.
+
+### ADS-00 - Multi-platform read-only Ads reporting, CRM attribution & Pancake POS economics [done]
+
+- Connects Meta Ads (Graph v22.0), Google & YouTube Ads (v26), and TikTok Ads (v1.3) behind backend AES-256-GCM OAuth token vaults; normalizes multi-currency spend to VND and reconciles non-PII CRM phone leads and deposits.
+- Deterministic 5-layer optimizer (`apps/desktop/src/shared/marketing-ads-optimizer.ts`), whole-shop Pancake POS Blended MER/POAS sync (`apps/desktop/src/main/marketing/marketing-ads-optimizer-service.ts`), and read-only OS Watchdog scheduler (`apps/desktop/src/main/marketing/marketing-ads-watchdog.ts`).
+
+### ADS-01 - Guarded human-approved campaign mutations & provider-scoped backend ledger [done]
+
+- Reversible-only mutation set (`pause_campaign`, `enable_campaign`, `update_daily_budget`; zero campaign deletion) with server-enforced rolling +30%/24h budget cap, 24h single-use Undo verification, optimistic concurrency checks, and append-only `public.marketing_ads_mutation_audits` ledger.
+- Production `api.izziapi.com` verified live on 2026-12-05 (`GET /healthz/ready`: `ok=true`, `supabase=ok`, `codex_lb=ok`) with both `20261204` Supabase migrations applied (`idx_mkt_ads_mut_audits_provider_campaign_24h`, `uq_mkt_ads_mut_audits_one_pending_per_provider_campaign`, RLS enabled, and all 3 immutability/no-delete/no-truncate triggers active).
+
+### ADS-02 - P0 Desktop Ads hardening, Kill Switch, native confirmation & COD maturity gate [done]
+
+- Shipped as public prerelease `v1.14.0-beta.163` (`cdc5899dd61ceb0677b9521230b79e128cdf05e7`) after independent Claude Opus 5.5 R3 review (`agy-ads-dot1-hardening-r3-20261204`, `verdict=pass`, `fallback_used=false`) and `assert-gate`.
+- Closed Socrates findings F1–F2, F5–F9, F11–F14, plus Claude R1/R2 findings (`R2-H1`, `R2-L1`, `R2-L2`): strict messaging KPI classification, multi-provider campaign/selection preservation, fail-closed Operator Kill Switch (pre-parse + post-confirm), single-flight native Electron confirmation dialog (`apps/desktop/src/main/index.ts`), shared `isPancakeReturnRateMature` gate (`codMaturityDays` window + `>= 85%` settled COD orders across both live POAS and `applyToEconomics`), and SHA-256 Watchdog alert deduplication.
+- Verified with 8/8 Ads & Marketing Vitest files (`84` tests passing via `pnpm --filter @openclaw/desktop exec vitest run`), `tsc --noEmit`, `build`, `pnpm test:renderer-budget`, `pnpm --filter @openclaw/desktop run test:marketing-safety-core`, `pnpm lint`, GitHub `Release Desktop` (`12` assets), SHA-512 installer check, and live workstation startup on `F:\IzziAI\Izzi\Izzi AI.exe`.
+
+### ADS-03 - Governance closure (F3), safety receipt expansion & Meta ad set signal (`R2-M1`) [in_progress]
+
+- Extends `apps/desktop/scripts/customer-marketing-packaged-safety-harness.cjs` (`test:marketing-safety-core`) and `apps/desktop/src/main/customer-marketing/customer-marketing-packaged-safety-suite.contract.test.ts` with `checks.adsMutationSafety`, verifying fail-closed rejection of `delete_campaign`, >30% budget increases, `editor` RBAC, omitted or cancelled native confirmation, and pre-/post-confirm Operator Kill Switch engagement with `clientDispatchCalls = 0` and `externalActionsPerformed = 0`.
+- Consumes sanitized Meta ad set `optimizationGoal` and `destinationType` (`apps/desktop/src/shared/marketing-ads-types.ts`, `apps/desktop/src/shared/marketing-ads-optimizer.ts`, `apps/desktop/src/main/marketing/marketing-ads-optimizer-service.ts`) so ODAX `OUTCOME_ENGAGEMENT` video/post campaigns with stray messages never trigger Cost-per-Message cuts (`R2-M1`), plus enforces `deliveredOrders + returningOrReturnedOrders <= confirmedOrders` in `validatePancakePosSnapshot`, deduplicates COD maturity notes, and aligns the live 80% return-rate clamp with `applyToEconomics`.
+
+### ADS-04 - Phase 2/3 Ads expansion backlog [planned]
+
+- Telegram Watchdog delivery, AdSet/Ad drill-down views, live TikTok mutation E2E verification once an active TikTok campaign is running, and CAPI / offline conversions sync.
+
 ## Release Gate Per Task
 
 1. Read current repo state and task-specific instructions.
-2. For Claude-routed T2/T3 work, obtain the current Claude Code receipt and pass the completion gate; for Codex-local or authorized `relaxed_mode`, record the route and verify independently.
+2. For Claude-routed T2/T3 work, obtain the current Claude Opus 5.5 receipt (`fallback_used = false`) and pass the completion gate (`assert-gate`); for Antigravity/Codex-local or authorized `relaxed_mode`, record the route and verify independently.
 3. Implement only the bounded task scope.
-4. Run focused tests, full relevant tests, lint/build, security/diff checks, and packaged smoke when the task touches the desktop.
+4. Run focused tests, full relevant tests, lint/build, `test:marketing-safety-core`, `node tools/socrates-tier1.mjs --changed`, and packaged smoke when the task touches the desktop.
 5. Update this task list and an evidence note.
-6. Commit, push, tag a prerelease, wait for the GitHub release workflow, verify asset digests, install/open the release, and report the exact version.
+6. Commit, push, tag a prerelease, wait for the GitHub release workflow, verify SHA-512 asset digests, install/open the release, run `jca_verify`, and report the exact version.
 
 ## Current Next Action
 
-Prepare MKT-05 staging deployment and security-review inputs: disposable host, exact allowlist, secret owner, rollback command, migration digest, and reviewer sign-off. Keep publish, schedule, spend, customer import, bulk send, and provider execution disabled; no production cutover is authorized by MKT-04.
+Complete `ADS-03` release verification (backend Meta ad set metadata live on `api.izziapi.com` + Desktop prerelease passing Claude Opus 5.5 review, `test:marketing-safety-core` with `adsMutationSafety`, and live workstation install). Separately, keep Customer Marketing Room `MKT-05`–`MKT-07` publish/bulk-send execution disabled pending explicit staging deployment inputs and reviewer approval.
