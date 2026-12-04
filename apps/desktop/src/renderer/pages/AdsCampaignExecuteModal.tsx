@@ -18,9 +18,12 @@ export interface AdsCampaignExecuteDraft {
   campaignId: string;
   campaignName: string;
   action: AdsCampaignMutationAction;
-  currency: string;
+  /** Native currency of the campaign's ad account; null fails closed for budget edits. */
+  currency: string | null;
   currentStatus: 'ACTIVE' | 'PAUSED';
   currentDailyBudget: number | null;
+  /** Oldest pre-mutation budget in the rolling 24h window for cumulative +30% cap display. */
+  baseline24hBudget?: number | null;
   suggestedDailyBudget?: number | null;
   defaultReason: string;
   revertsAuditId?: string | null;
@@ -41,9 +44,31 @@ export interface AdsCampaignExecuteModalProps {
 }
 
 function initialBudgetTextForDraft(draft: AdsCampaignExecuteDraft | null): string {
-  if (!draft || draft.action !== 'update_daily_budget') return '';
+  if (!draft || draft.action !== 'update_daily_budget' || !draft.currency) return '';
   const initial = draft.suggestedDailyBudget ?? draft.currentDailyBudget ?? 0;
   return initial > 0 ? String(quantizeAdsBudgetAmount(initial, draft.currency)) : '';
+}
+
+function providerScopeNotice(provider: AdsProvider): { title: string; body: string; cta: string } {
+  if (provider === 'facebook_ads') {
+    return {
+      title: 'Cần cấp thêm quyền chỉnh sửa Meta (ads_management)',
+      body: 'Phiên Facebook Ads hiện tại chỉ có quyền đọc (ads_read). Bấm nút bên dưới để kết nối lại và cấp quyền ads_management trước khi áp dụng thay đổi thật.',
+      cta: 'Cấp quyền sửa (Meta)',
+    };
+  }
+  if (provider === 'youtube_ads') {
+    return {
+      title: 'Cần kết nối lại Google & YouTube Ads để bật quyền chỉnh sửa',
+      body: 'Phiên Google Ads hiện tại chưa xác nhận quyền chỉnh sửa chiến dịch. Hãy kết nối lại Google & YouTube Ads rồi thử lại.',
+      cta: 'Kết nối lại Google Ads',
+    };
+  }
+  return {
+    title: 'Cần cấp quyền chỉnh sửa chiến dịch TikTok Ads',
+    body: 'Phiên TikTok Ads hiện tại chưa có quyền Create and update campaigns hoặc phiên đang chờ xác thực lại. Hãy kết nối lại TikTok Ads sau khi ứng dụng được cấp quyền sửa.',
+    cta: 'Kết nối lại TikTok Ads',
+  };
 }
 
 function actionHeading(action: AdsCampaignMutationAction, isUndo: boolean): string {
@@ -66,14 +91,16 @@ export function AdsCampaignExecuteModal({
   const [draftDailyAmount, setDraftDailyAmount] = useState<string>(() => initialBudgetTextForDraft(draft));
   const [reasonText, setReasonText] = useState<string>(() => draft?.defaultReason ?? '');
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const submittingRef = useRef<boolean>(false);
   const draftIdentity = draft
-    ? `${draft.provider}:${draft.accountId}:${draft.campaignId}:${draft.action}:${draft.revertsAuditId ?? ''}:${draft.currentDailyBudget ?? ''}:${draft.suggestedDailyBudget ?? ''}`
+    ? `${draft.provider}:${draft.accountId}:${draft.campaignId}:${draft.action}:${draft.revertsAuditId ?? ''}:${draft.currentDailyBudget ?? ''}:${draft.suggestedDailyBudget ?? ''}:${draft.currency ?? ''}`
     : '';
   const prevDraftIdentityRef = useRef<string>('');
 
   useEffect(() => {
     if (!open || !draft) {
       prevDraftIdentityRef.current = '';
+      submittingRef.current = false;
       return;
     }
     if (prevDraftIdentityRef.current !== draftIdentity) {
@@ -97,60 +124,78 @@ export function AdsCampaignExecuteModal({
 
   const isUndo = Boolean(draft.revertsAuditId);
   const isBudgetAction = draft.action === 'update_daily_budget';
+  const normalizedCurrency = draft.currency ? draft.currency.trim().toUpperCase() : '';
+  const currencyUnknown = isBudgetAction && !normalizedCurrency;
   const currentBudget = draft.currentDailyBudget;
-  const maxAllowedBudget = currentBudget !== null && currentBudget > 0
-    ? maxAllowedAdsDailyBudget(currentBudget, draft.currency)
+  const effective24hBase =
+    currentBudget !== null && currentBudget > 0
+      ? (draft.baseline24hBudget !== null && draft.baseline24hBudget !== undefined && draft.baseline24hBudget > 0
+        ? Math.min(currentBudget, draft.baseline24hBudget)
+        : currentBudget)
+      : null;
+  const maxAllowedBudget = effective24hBase !== null && normalizedCurrency
+    ? maxAllowedAdsDailyBudget(effective24hBase, normalizedCurrency)
     : null;
+  const hasPrior24hIncrease =
+    currentBudget !== null && effective24hBase !== null && effective24hBase < currentBudget - 0.0001;
   const parsedBudget = Number.parseFloat(draftDailyAmount.replace(/,/g, '').trim());
   const budgetValidNumber = Number.isFinite(parsedBudget) && parsedBudget > 0;
-  const quantizedBudget = budgetValidNumber ? quantizeAdsBudgetAmount(parsedBudget, draft.currency) : null;
+  const quantizedBudget = budgetValidNumber && normalizedCurrency
+    ? quantizeAdsBudgetAmount(parsedBudget, normalizedCurrency)
+    : null;
   const deltaPct = isBudgetAction && currentBudget && currentBudget > 0 && quantizedBudget !== null
     ? Math.round(((quantizedBudget - currentBudget) / currentBudget) * 1000) / 10
     : null;
   const budgetUnchanged = isBudgetAction && currentBudget !== null && quantizedBudget !== null
     && Math.abs(quantizedBudget - currentBudget) < 0.01;
-  const budgetOverCap = isBudgetAction && !isUndo && currentBudget !== null && currentBudget > 0
-    && quantizedBudget !== null && quantizedBudget > currentBudget * ADS_MAX_BUDGET_INCREASE_RATIO + 0.0001;
-  const budgetUnavailable = isBudgetAction && (currentBudget === null || currentBudget <= 0);
+  const budgetOverCap = isBudgetAction && !isUndo && effective24hBase !== null && effective24hBase > 0
+    && quantizedBudget !== null && quantizedBudget > effective24hBase * ADS_MAX_BUDGET_INCREASE_RATIO + 0.0001;
+  const budgetUnavailable = isBudgetAction && (currencyUnknown || currentBudget === null || currentBudget <= 0);
   const cleanReason = reasonText.replace(/\s+/g, ' ').trim();
   const reasonValid = cleanReason.length >= 4 && cleanReason.length <= 300;
-  const needsMetaWriteScope = draft.provider === 'facebook_ads' && !draft.canMutateProvider;
+  const needsProviderWriteScope = !draft.canMutateProvider;
+  const scopeNotice = needsProviderWriteScope ? providerScopeNotice(draft.provider) : null;
 
   const canSubmit =
     !submitting
-    && !needsMetaWriteScope
+    && !needsProviderWriteScope
     && reasonValid
     && (!isBudgetAction || (!budgetUnavailable && quantizedBudget !== null && !budgetUnchanged && !budgetOverCap));
 
   const applyBudgetPreset = (multiplier: number) => {
-    if (!currentBudget || currentBudget <= 0 || isUndo) return;
+    if (!currentBudget || currentBudget <= 0 || !normalizedCurrency || isUndo) return;
     const nextValue = multiplier >= ADS_MAX_BUDGET_INCREASE_RATIO
-      ? maxAllowedAdsDailyBudget(currentBudget, draft.currency)
-      : quantizeAdsBudgetAmount(currentBudget * multiplier, draft.currency);
+      ? maxAllowedAdsDailyBudget(effective24hBase ?? currentBudget, normalizedCurrency)
+      : quantizeAdsBudgetAmount(currentBudget * multiplier, normalizedCurrency);
     setDraftDailyAmount(String(nextValue));
   };
 
   const handleSubmit = async () => {
-    if (!canSubmit) return;
-    const payload: MarketingAdsExecuteActionInput = {
-      provider: draft.provider,
-      accountId: draft.accountId,
-      campaignId: draft.campaignId,
-      action: draft.action,
-      confirm: true,
-      idempotencyKey: draft.idempotencyKey,
-      reason: cleanReason,
-      ...(isBudgetAction
-        ? {
-            expectedCurrentDailyBudget: currentBudget!,
-            nextDailyBudget: quantizedBudget!,
-          }
-        : {
-            expectedCurrentStatus: draft.currentStatus,
-          }),
-      ...(draft.revertsAuditId ? { revertsAuditId: draft.revertsAuditId } : {}),
-    };
-    await onConfirm(payload);
+    if (!canSubmit || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const payload: MarketingAdsExecuteActionInput = {
+        provider: draft.provider,
+        accountId: draft.accountId,
+        campaignId: draft.campaignId,
+        action: draft.action,
+        confirm: true,
+        idempotencyKey: draft.idempotencyKey,
+        reason: cleanReason,
+        ...(isBudgetAction
+          ? {
+              expectedCurrentDailyBudget: currentBudget!,
+              nextDailyBudget: quantizedBudget!,
+            }
+          : {
+              expectedCurrentStatus: draft.currentStatus,
+            }),
+        ...(draft.revertsAuditId ? { revertsAuditId: draft.revertsAuditId } : {}),
+      };
+      await onConfirm(payload);
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   return (
@@ -188,21 +233,19 @@ export function AdsCampaignExecuteModal({
           </button>
         </div>
 
-        {needsMetaWriteScope && (
+        {scopeNotice && (
           <div className="cmr-alert cmr-alert--warning v2-ads__exec-alert" role="alert">
             <div>
-              <strong>Cần cấp thêm quyền chỉnh sửa Meta (ads_management)</strong>
-              <p>
-                Phiên Facebook Ads hiện tại chỉ có quyền đọc (ads_read). Bấm nút bên dưới để kết nối lại và cấp quyền ads_management trước khi áp dụng thay đổi thật.
-              </p>
+              <strong>{scopeNotice.title}</strong>
+              <p>{scopeNotice.body}</p>
             </div>
             {onReconnectProvider && (
               <button
                 type="button"
                 className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
-                onClick={() => onReconnectProvider('facebook_ads')}
+                onClick={() => onReconnectProvider(draft.provider)}
               >
-                Cấp quyền sửa (Meta)
+                {scopeNotice.cta}
               </button>
             )}
           </div>
@@ -214,9 +257,11 @@ export function AdsCampaignExecuteModal({
             <span className="v2-ads__kpi-label">Hiện tại (Trước)</span>
             <strong>
               {isBudgetAction
-                ? (currentBudget !== null && currentBudget > 0
-                  ? `${formatCurrency(currentBudget, draft.currency)} / ngày`
-                  : 'Không có ngân sách ngày cấp chiến dịch')
+                ? (currentBudget !== null && currentBudget > 0 && normalizedCurrency
+                  ? `${formatCurrency(currentBudget, normalizedCurrency)} / ngày`
+                  : currencyUnknown
+                    ? 'Chưa xác định tiền tệ gốc của TKQC'
+                    : 'Không có ngân sách ngày cấp chiến dịch')
                 : (draft.currentStatus === 'ACTIVE' ? 'Đang chạy (ACTIVE)' : 'Tạm dừng (PAUSED)')}
             </strong>
           </div>
@@ -225,9 +270,11 @@ export function AdsCampaignExecuteModal({
             <span className="v2-ads__kpi-label">Sau khi áp dụng (Thật)</span>
             <strong>
               {isBudgetAction
-                ? (quantizedBudget !== null
-                  ? `${formatCurrency(quantizedBudget, draft.currency)} / ngày`
-                  : 'Nhập mức ngân sách mới')
+                ? (quantizedBudget !== null && normalizedCurrency
+                  ? `${formatCurrency(quantizedBudget, normalizedCurrency)} / ngày`
+                  : currencyUnknown
+                    ? 'Đã khóa (thiếu tiền tệ gốc)'
+                    : 'Nhập mức ngân sách mới')
                 : (draft.action === 'pause_campaign' ? 'Tạm dừng (PAUSED)' : 'Đang chạy (ACTIVE)')}
             </strong>
             {isBudgetAction && deltaPct !== null && (
@@ -250,16 +297,16 @@ export function AdsCampaignExecuteModal({
           <div className="v2-ads__exec-field">
             <label htmlFor="v2-ads-exec-budget">
               <span>
-                Ngân sách ngày mới ({draft.currency})
-                {maxAllowedBudget !== null && !isUndo
-                  ? ` · Trần +${ADS_MAX_BUDGET_INCREASE_PCT}% (24h): ${formatCurrency(maxAllowedBudget, draft.currency)}`
+                Ngân sách ngày mới ({normalizedCurrency || 'Chưa rõ tiền tệ'})
+                {maxAllowedBudget !== null && normalizedCurrency && !isUndo
+                  ? ` · Trần +${ADS_MAX_BUDGET_INCREASE_PCT}% (24h${hasPrior24hIncrease ? ', cộng dồn' : ''}): ${formatCurrency(maxAllowedBudget, normalizedCurrency)}`
                   : ''}
               </span>
               <input
                 id="v2-ads-exec-budget"
                 type="number"
-                min="1"
-                step={ADS_ZERO_DECIMAL_CURRENCIES.has(draft.currency.toUpperCase()) ? '1000' : '0.5'}
+                min={ADS_ZERO_DECIMAL_CURRENCIES.has(normalizedCurrency) ? '1' : '0.01'}
+                step={ADS_ZERO_DECIMAL_CURRENCIES.has(normalizedCurrency) ? '1000' : '0.5'}
                 disabled={submitting || budgetUnavailable || isUndo}
                 value={draftDailyAmount}
                 onChange={(e) => setDraftDailyAmount(e.currentTarget.value)}
@@ -286,14 +333,19 @@ export function AdsCampaignExecuteModal({
                 Chế độ Hoàn tác trong 24h: khôi phục đúng mức ngân sách gốc đã lưu trong nhật ký kiểm toán.
               </p>
             )}
-            {budgetUnavailable && (
+            {currencyUnknown && (
+              <p className="v2-ads__exec-warn" role="alert">
+                Không xác định được tiền tệ gốc của tài khoản quảng cáo nên hệ thống tạm khóa chỉnh ngân sách để tránh sai đơn vị tiền tệ.
+              </p>
+            )}
+            {!currencyUnknown && budgetUnavailable && (
               <p className="v2-ads__exec-warn">
                 Chiến dịch này không dùng ngân sách ngày cấp chiến dịch (ABO hoặc ngân sách trọn đời) nên không sửa ngân sách trực tiếp tại đây.
               </p>
             )}
             {budgetOverCap && (
               <p className="v2-ads__exec-warn" role="alert">
-                Vượt trần bảo vệ +{ADS_MAX_BUDGET_INCREASE_PCT}% trong 24 giờ. Hãy giảm về tối đa {maxAllowedBudget ? formatCurrency(maxAllowedBudget, draft.currency) : ''}.
+                Vượt trần bảo vệ +{ADS_MAX_BUDGET_INCREASE_PCT}% cộng dồn trong 24 giờ. Hãy giảm về tối đa {maxAllowedBudget && normalizedCurrency ? formatCurrency(maxAllowedBudget, normalizedCurrency) : ''}.
               </p>
             )}
             {budgetUnchanged && (

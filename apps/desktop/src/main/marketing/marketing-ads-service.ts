@@ -43,7 +43,7 @@ const ADS_MANAGE_ROLES: readonly CustomerCareRole[] = ['owner', 'manager'];
 const CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
 const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
 const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
-const UNSAFE_REASON_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+const UNSAFE_REASON_CHARS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g;
 
 export interface MarketingAdsBeginConnectResult {
   ok: true;
@@ -260,7 +260,8 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
   }
 
   if (action === 'pause_campaign' || action === 'enable_campaign') {
-    if (raw.expectedCurrentStatus !== 'ACTIVE' && raw.expectedCurrentStatus !== 'PAUSED') return null;
+    const requiredCurrent: 'ACTIVE' | 'PAUSED' = action === 'pause_campaign' ? 'ACTIVE' : 'PAUSED';
+    if (raw.expectedCurrentStatus !== requiredCurrent) return null;
     return {
       provider,
       accountId: raw.accountId,
@@ -269,7 +270,7 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
       confirm: true,
       idempotencyKey: raw.idempotencyKey,
       reason,
-      expectedCurrentStatus: raw.expectedCurrentStatus,
+      expectedCurrentStatus: requiredCurrent,
       ...(revertsAuditId ? { revertsAuditId } : {}),
     };
   }
@@ -596,7 +597,10 @@ export class MarketingAdsService {
     if (!g.ok) return g;
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
     const exec = this.options.client.executeCampaignAction.bind(this.options.client);
-    const res = await this.runCall(g.authority, () => exec(g.authority.workspaceId, parsed));
+    // Do NOT wrap in runCall: once a real-money campaign mutation succeeds on the backend,
+    // a transient post-call resolveAuthority() outage must never convert the real audit
+    // result into an error and invite a duplicate retry.
+    const res = await exec(g.authority.workspaceId, parsed);
     if (!res.ok) return res;
     return { ok: true, replayed: res.value.replayed, audit: res.value.audit };
   }

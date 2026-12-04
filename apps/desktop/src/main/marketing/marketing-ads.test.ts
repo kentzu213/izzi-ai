@@ -785,5 +785,142 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(editorAudits.audits[0]?.id).toBe(auditId);
     }
     expect(await viewerService.listCampaignActionAudits({ limit: 10 })).toEqual({ ok: false, error: 'forbidden' });
+
+    // H1/M/L R2 checks: pause/enable status matching, exact +30% boundary, bidi stripping,
+    // Google/TikTok campaign ID formats, post-call authority outage preservation, audit mismatch fail-closed.
+    expect(await ownerService.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'pause_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-pause-bad-0123456789',
+      reason: 'Tam dung sai trang thai',
+      expectedCurrentStatus: 'PAUSED',
+    })).toEqual({ ok: false, error: 'invalid_input' });
+
+    expect(await ownerService.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'enable_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-enable-bad-0123456789',
+      reason: 'Bat lai sai trang thai',
+      expectedCurrentStatus: 'ACTIVE',
+    })).toEqual({ ok: false, error: 'invalid_input' });
+
+    const pauseOk = await ownerService.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_2345678901',
+      action: 'pause_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-gads-pause-0123456789',
+      reason: 'Tam dung Google\u202E camp',
+      expectedCurrentStatus: 'ACTIVE',
+    });
+    expect(pauseOk.ok).toBe(true);
+    if (pauseOk.ok) {
+      expect(pauseOk.audit.reason).not.toContain('\u202E');
+    }
+
+    const tiktokOk = await ownerService.executeCampaignAction({
+      provider: 'tiktok_ads',
+      accountId: 'tt_7123456789',
+      campaignId: 'tt_9876543210',
+      action: 'enable_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-tt-enable-0123456789',
+      reason: 'Bat lai TikTok camp dat KPI',
+      expectedCurrentStatus: 'PAUSED',
+    });
+    expect(tiktokOk.ok).toBe(true);
+
+    // Cross-provider campaignId mismatch rejected
+    expect(await ownerService.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'tt_9876543210',
+      action: 'pause_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-mismatch-0123456789ab',
+      reason: 'Sai kenh campaign ID',
+      expectedCurrentStatus: 'ACTIVE',
+    })).toEqual({ ok: false, error: 'invalid_input' });
+
+    // Exact +30% boundary accepted (zero-decimal VND and 2-decimal USD); +30.0001% rejected
+    expect((await ownerService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-cap-exact-vnd-0123456',
+      expectedCurrentDailyBudget: 1_000_000,
+      nextDailyBudget: 1_300_000,
+    })).ok).toBe(true);
+    expect((await ownerService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-cap-exact-usd-0123456',
+      expectedCurrentDailyBudget: 10.00,
+      nextDailyBudget: 13.00,
+    })).ok).toBe(true);
+    expect(await ownerService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-cap-over-vnd-01234567',
+      expectedCurrentDailyBudget: 1_000_000,
+      nextDailyBudget: 1_300_001,
+    })).toEqual({ ok: false, error: 'invalid_input' });
+
+    // H1: Post-call authority outage MUST NOT convert a real succeeded mutation into access_changed
+    let resolveCount = 0;
+    const flakyAuthorityService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => {
+        resolveCount += 1;
+        return resolveCount === 1
+          ? { identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }
+          : 'unavailable';
+      },
+      currentIdentityId: () => 'u1',
+    });
+    const postOutageRes = await flakyAuthorityService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-flaky-auth-0123456789',
+    });
+    expect(postOutageRes.ok).toBe(true);
+
+    // M: Client rejects mismatched audit response (campaignId/idempotencyKey mismatch -> invalid-response)
+    const mismatchedClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          replayed: false,
+          audit: {
+            id: auditId,
+            workspaceId: WORKSPACE,
+            actorUserId: actorUuid,
+            idempotencyKey: 'ads-different-key-0123456',
+            provider: 'facebook_ads',
+            accountId: ACCOUNT_ID,
+            campaignId: '12345678',
+            campaignName: 'Camp Test',
+            action: 'update_daily_budget',
+            status: 'succeeded',
+            previousValue: { dailyBudget: 1_000_000 },
+            newValue: { dailyBudget: 1_150_000 },
+            currency: 'VND',
+            reason: 'Scale +15%',
+            failureReason: null,
+            revertsAuditId: null,
+            createdAt: '2026-12-04T08:10:00.000Z',
+            completedAt: '2026-12-04T08:10:01.000Z',
+          },
+        })) as unknown as typeof fetch,
+      },
+    );
+    expect(await mismatchedClient.executeCampaignAction(WORKSPACE, validInput)).toEqual({
+      ok: false,
+      error: 'invalid-response',
+    });
   });
 });

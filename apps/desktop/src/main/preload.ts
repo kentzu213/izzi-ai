@@ -822,7 +822,7 @@ const electronAPI = {
     }): Promise<{ ok: true; queuedCount: number; candidates: DistilledSalesLessonCandidate[] } | { ok: false; error: string }> =>
       ipcRenderer.invoke('salesCoach:distillFromCrm', input),
   },
-  // Unified Multi-Platform Ads Hub (`ads_read` + campaign-to-Page attribution mapping only).
+  // Unified Multi-Platform Ads Hub (reporting + guarded human-approved campaign edits).
   marketingAds: {
     getStatus: (): Promise<MarketingAdsStatusResult> =>
       ipcRenderer.invoke('marketingAds:getStatus'),

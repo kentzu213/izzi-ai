@@ -6,7 +6,8 @@
  *   - Origin comes strictly from `resolveNativeMarketingBaseUrl`.
  *   - Every response is rebuilt from an explicit allowlist; Meta/Google/TikTok tokens
  *     never reach main/renderer responses.
- *   - Read-only `ads_read` + campaign-to-Page attribution mapping only.
+ *   - Read-only reporting + guarded human-approved campaign mutations (pause/enable/daily budget
+ *     capped at +30%/24h, zero campaign deletion) with server-side audit logging.
  *
  * @module main/marketing/marketing-ads-client
  */
@@ -1097,7 +1098,16 @@ export class MarketingAdsClient {
       return INVALID_RESPONSE;
     }
     const audit = parseMutationAuditEntry(envelope.audit, workspaceId);
-    if (!audit) return INVALID_RESPONSE;
+    if (
+      !audit
+      || audit.provider !== input.provider
+      || audit.accountId !== input.accountId
+      || audit.campaignId !== input.campaignId
+      || audit.action !== input.action
+      || audit.idempotencyKey !== input.idempotencyKey
+    ) {
+      return INVALID_RESPONSE;
+    }
     return {
       ok: true,
       value: {

@@ -301,9 +301,15 @@ export function AdsOptimizerDrawer({
                   const pMeta = priorityMeta(card.priority);
                   const isSaved = savedLessonIds.has(card.id);
                   const proposal = card.executableAction ?? null;
-                  const needsMetaScope = Boolean(
-                    proposal && proposal.provider === 'facebook_ads' && canMutateByProvider.facebook_ads === false,
+                  const needsWriteScope = Boolean(
+                    proposal && canMutateByProvider[proposal.provider] !== true,
                   );
+                  const shortProviderLabel =
+                    proposal?.provider === 'facebook_ads'
+                      ? 'Meta'
+                      : proposal?.provider === 'youtube_ads'
+                        ? 'Google'
+                        : 'TikTok';
                   return (
                     <article key={card.id} className="v2-ads__action-card">
                       <div className="v2-ads__action-card-head">
@@ -321,13 +327,13 @@ export function AdsOptimizerDrawer({
                         <small>{learningRiskLabel(card.learningPhaseRisk)} · Hoàn tác: {card.rollbackNote}</small>
                         <div className="v2-ads__row-actions">
                           {proposal && canManage && onExecuteProposal && (
-                            needsMetaScope && onReconnectProvider ? (
+                            needsWriteScope && onReconnectProvider ? (
                               <button
                                 type="button"
                                 className="v2-button v2-button--primary v2-ads__reset-btn"
-                                onClick={() => onReconnectProvider('facebook_ads')}
+                                onClick={() => onReconnectProvider(proposal.provider)}
                               >
-                                Cấp quyền sửa (Meta)
+                                Cấp quyền sửa ({shortProviderLabel})
                               </button>
                             ) : (
                               <button

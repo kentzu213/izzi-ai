@@ -331,6 +331,161 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
   }
 }
 
+export function resolveConfiguredCampaignStatus(rawStatus: string | null | undefined): 'ACTIVE' | 'PAUSED' | null {
+  if (typeof rawStatus !== 'string') return null;
+  const upper = rawStatus.trim().toUpperCase();
+  if (upper === 'ACTIVE' || upper === 'ENABLED') return 'ACTIVE';
+  if (upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED') return 'PAUSED';
+  return null;
+}
+
+export function resolveAuthoritativeCampaignCurrency(
+  camp: Pick<UnifiedAdCampaign, 'provider' | 'adAccountId' | 'currency'>,
+  accounts: readonly Pick<UnifiedAdAccount, 'provider' | 'id' | 'currency'>[],
+): string | null {
+  const direct = typeof camp.currency === 'string' ? camp.currency.trim().toUpperCase() : '';
+  if (/^[A-Z]{3}$/.test(direct)) return direct;
+  const matched = accounts.find((a) => a.provider === camp.provider && a.id === camp.adAccountId);
+  const fromAcc = typeof matched?.currency === 'string' ? matched.currency.trim().toUpperCase() : '';
+  return /^[A-Z]{3}$/.test(fromAcc) ? fromAcc : null;
+}
+
+export function compute24hBudgetBaseline(
+  audits: readonly AdsCampaignActionAuditEntry[],
+  provider: AdsProvider,
+  accountId: string,
+  campaignId: string,
+  nowMs: number = Date.now(),
+): number | null {
+  const cutoff = nowMs - 24 * 60 * 60_000;
+  let oldestTs = Infinity;
+  let oldestBaseline: number | null = null;
+  for (const audit of audits) {
+    if (
+      audit.provider !== provider
+      || audit.accountId !== accountId
+      || audit.campaignId !== campaignId
+      || audit.action !== 'update_daily_budget'
+      || (audit.status !== 'succeeded' && audit.status !== 'unknown')
+    ) {
+      continue;
+    }
+    const ts = Date.parse(audit.createdAt);
+    if (!Number.isFinite(ts) || ts < cutoff) continue;
+    const prevBudget = audit.previousValue.dailyBudget;
+    if (typeof prevBudget === 'number' && Number.isFinite(prevBudget) && prevBudget > 0 && ts < oldestTs) {
+      oldestTs = ts;
+      oldestBaseline = prevBudget;
+    }
+  }
+  return oldestBaseline;
+}
+
+export interface ExecuteFailureDisposition {
+  ambiguous: boolean;
+  shouldRotateKey: boolean;
+  shouldCloseModal: boolean;
+  shouldRefreshAudits: boolean;
+  shouldRefreshOverview: boolean;
+  message: string;
+}
+
+export function classifyExecuteFailure(
+  res: { error: string; reason?: string },
+  provider: AdsProvider,
+): ExecuteFailureDisposition {
+  const ambiguous =
+    res.error === 'unavailable'
+    || res.error === 'invalid-response'
+    || res.error === 'access_changed'
+    || res.reason === 'provider_timeout'
+    || res.reason === 'provider_unavailable'
+    || res.reason === 'action_in_progress';
+  if (ambiguous) {
+    const base =
+      res.reason === 'action_in_progress'
+        ? 'Thao tác này đang được xử lý trên máy chủ. Đã tự tải lại nhật ký kiểm toán, hãy kiểm tra kết quả trước khi thử lại.'
+        : 'Kết quả áp dụng từ máy chủ chưa rõ ràng (có thể nền tảng quảng cáo đã nhận thay đổi). Đã giữ nguyên khóa chống trùng lặp và tự tải lại nhật ký kiểm toán để bạn đối chiếu.';
+    return {
+      ambiguous: true,
+      shouldRotateKey: false,
+      shouldCloseModal: false,
+      shouldRefreshAudits: true,
+      shouldRefreshOverview: false,
+      message: base,
+    };
+  }
+  if (res.reason === 'state_changed') {
+    return {
+      ambiguous: false,
+      shouldRotateKey: true,
+      shouldCloseModal: true,
+      shouldRefreshAudits: true,
+      shouldRefreshOverview: true,
+      message: formatAdsErrorMessage(res.error, res.reason, provider),
+    };
+  }
+  return {
+    ambiguous: false,
+    shouldRotateKey: true,
+    shouldCloseModal: false,
+    shouldRefreshAudits: false,
+    shouldRefreshOverview: false,
+    message: formatAdsErrorMessage(res.error, res.reason, provider),
+  };
+}
+
+export interface ExecuteSuccessDisposition {
+  kind: 'succeeded' | 'failed' | 'uncertain';
+  shouldCloseModal: boolean;
+  shouldRotateKey: boolean;
+  shouldRefreshOverview: boolean;
+  notice: string | null;
+  error: string | null;
+}
+
+export function classifyExecuteSuccess(
+  res: { replayed: boolean; audit: AdsCampaignActionAuditEntry },
+  provider: AdsProvider,
+  isUndo: boolean,
+): ExecuteSuccessDisposition {
+  const label = PROVIDER_DISPLAY_LABEL[provider];
+  if (res.audit.status === 'succeeded') {
+    const replaySuffix = res.replayed ? ' (khớp khóa chống trùng lặp trước đó)' : '';
+    return {
+      kind: 'succeeded',
+      shouldCloseModal: true,
+      shouldRotateKey: false,
+      shouldRefreshOverview: true,
+      notice: isUndo
+        ? `Đã hoàn tác thay đổi thật trên ${label} và ghi nhật ký kiểm toán${replaySuffix}.`
+        : `Đã áp dụng thay đổi thật trên ${label} (${res.audit.campaignName}) và ghi nhật ký kiểm toán${replaySuffix}.`,
+      error: null,
+    };
+  }
+  if (res.audit.status === 'failed') {
+    const reasonText = formatAdsErrorMessage('rejected', res.audit.failureReason ?? undefined, provider);
+    const replayPrefix = res.replayed ? 'Yêu cầu trước đó đã thất bại: ' : '';
+    return {
+      kind: 'failed',
+      shouldCloseModal: false,
+      shouldRotateKey: true,
+      shouldRefreshOverview: false,
+      notice: null,
+      error: `${replayPrefix}${reasonText}`,
+    };
+  }
+  const stateLabel = res.audit.status === 'pending' ? 'Đang xử lý' : 'Cần đối chiếu';
+  return {
+    kind: 'uncertain',
+    shouldCloseModal: false,
+    shouldRotateKey: false,
+    shouldRefreshOverview: false,
+    notice: null,
+    error: `Thao tác trên ${label} (${res.audit.campaignName}) đang ở trạng thái "${stateLabel}"${res.replayed ? ' (trùng khóa cũ)' : ''}. Hãy kiểm tra Nhật ký áp dụng và trình quản lý quảng cáo trước khi thử lại.`,
+  };
+}
+
 function normalizePageOptions(snapshot: Awaited<ReturnType<NonNullable<ReturnType<typeof getCareSnapshotApi>>['getSnapshot']>> | null, overview: AdsOverviewPayload | null): PageOption[] {
   const byId = new Map<string, string>();
   const conn = snapshot?.pageConnection;
@@ -498,7 +653,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const loadData = useCallback(async (forceRefresh = false) => {
+  const loadData = useCallback(async (
+    forceRefresh = false,
+    options?: { suppressCooldownError?: boolean },
+  ) => {
     const adsApi = getAdsApi();
     if (!adsApi) {
       setLoading(false);
@@ -556,7 +714,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         setOverview(overviewRes.overview);
         setPageOptions((prev) => mergePageOptions(prev, normalizePageOptions(snapshotRes, overviewRes.overview)));
       } else {
-        setError(formatAdsErrorMessage(overviewRes.error, overviewRes.reason));
+        if (!(options?.suppressCooldownError && overviewRes.reason === 'refresh_too_soon')) {
+          setError(formatAdsErrorMessage(overviewRes.error, overviewRes.reason));
+        }
         setPageOptions((prev) => mergePageOptions(prev, normalizePageOptions(snapshotRes, null)));
       }
     } finally {
@@ -566,6 +726,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
     }
   }, [accountId, datePreset, pageId, platform]);
+
+  const refreshActionAudits = useCallback(async () => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.listCampaignActionAudits) return;
+    const res = await adsApi.listCampaignActionAudits({ limit: 25 }).catch(() => null);
+    if (res && res.ok) {
+      setActionAudits(res.audits);
+    }
+  }, []);
 
   useEffect(() => {
     void loadData(false);
@@ -1116,14 +1285,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     }
   }, [canAnalyze]);
 
-  const canMutateByProvider = useMemo<Partial<Record<AdsProvider, boolean>>>(() => {
+  const canMutateByProvider = useMemo<Record<AdsProvider, boolean>>(() => {
     const fb = status?.providers.facebook_ads;
     const gg = status?.providers.youtube_ads;
     const tt = status?.providers.tiktok_ads;
+    // Fail-closed: only trust explicit backend canMutate === true (plus ads_management scope for Meta).
     return {
-      facebook_ads: fb ? (fb.canMutate ?? fb.scopes.includes('ads_management')) : false,
-      youtube_ads: gg ? (gg.canMutate ?? (gg.connected && gg.status === 'connected')) : false,
-      tiktok_ads: tt ? (tt.canMutate ?? (tt.connected && tt.status === 'connected')) : false,
+      facebook_ads: Boolean(fb?.connected && fb.status === 'connected' && fb.canMutate === true && fb.scopes.includes('ads_management')),
+      youtube_ads: Boolean(gg?.connected && gg.status === 'connected' && gg.canMutate === true),
+      tiktok_ads: Boolean(tt?.connected && tt.status === 'connected' && tt.canMutate === true),
     };
   }, [status]);
 
@@ -1141,41 +1311,89 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openProposalExecuteModal = useCallback((proposal: AdsCampaignMutationProposal) => {
     if (!canManage) return;
+    // Re-resolve campaign strictly from live overview by (provider, adAccountId, campaignId)
+    // so Before->After display values and expected guards never trust unverified proposal fields.
+    const liveCamp = overview?.campaigns.find(
+      (c) => c.provider === proposal.provider && c.adAccountId === proposal.accountId && c.id === proposal.campaignId,
+    );
+    if (!liveCamp) {
+      setError('Chiến dịch trong đề xuất không còn khớp với dữ liệu hiện tại. Hãy bấm Làm mới rồi thử lại.');
+      return;
+    }
+    const configuredStatus = resolveConfiguredCampaignStatus(liveCamp.status);
+    if (proposal.action !== 'update_daily_budget') {
+      if (!configuredStatus) {
+        setError(`Chiến dịch "${liveCamp.name}" đang ở trạng thái "${liveCamp.status}" nên chưa hỗ trợ bật/tắt trực tiếp.`);
+        return;
+      }
+      if (
+        (proposal.action === 'pause_campaign' && configuredStatus !== 'ACTIVE')
+        || (proposal.action === 'enable_campaign' && configuredStatus !== 'PAUSED')
+      ) {
+        setError('Trạng thái chiến dịch đã thay đổi so với đề xuất. Hãy bấm Làm mới rồi kiểm tra lại.');
+        return;
+      }
+    }
+    const nativeCurrency = resolveAuthoritativeCampaignCurrency(liveCamp, allAccounts);
+    if (proposal.action === 'update_daily_budget' && !nativeCurrency) {
+      setError('Không xác định được tiền tệ gốc của tài khoản quảng cáo nên tạm khóa chỉnh ngân sách để tránh sai đơn vị.');
+      return;
+    }
+    const suggestedDailyBudget =
+      proposal.action === 'update_daily_budget' && liveCamp.dailyBudget && liveCamp.dailyBudget > 0 && nativeCurrency
+        ? (typeof proposal.deltaPct === 'number' && Number.isFinite(proposal.deltaPct)
+          ? quantizeAdsBudgetAmount(liveCamp.dailyBudget * (1 + proposal.deltaPct / 100), nativeCurrency)
+          : (proposal.suggestedDailyBudget ?? null))
+        : null;
+    setError(null);
     setExecError(null);
     setExecDraft({
-      provider: proposal.provider,
-      accountId: proposal.accountId,
-      campaignId: proposal.campaignId,
-      campaignName: proposal.campaignName,
+      provider: liveCamp.provider,
+      accountId: liveCamp.adAccountId,
+      campaignId: liveCamp.id,
+      campaignName: liveCamp.name,
       action: proposal.action,
-      currency: proposal.currency,
-      currentStatus: proposal.currentStatus,
-      currentDailyBudget: proposal.currentDailyBudget,
-      suggestedDailyBudget: proposal.suggestedDailyBudget ?? null,
+      currency: nativeCurrency,
+      currentStatus: configuredStatus ?? 'ACTIVE',
+      currentDailyBudget: liveCamp.dailyBudget,
+      baseline24hBudget: compute24hBudgetBaseline(actionAudits, liveCamp.provider, liveCamp.adAccountId, liveCamp.id),
+      suggestedDailyBudget,
       defaultReason: proposal.defaultReason,
       revertsAuditId: null,
       idempotencyKey: makeClientIdempotencyKey(),
       sourceLabel: 'Đề xuất AI',
-      canMutateProvider: canMutateByProvider[proposal.provider] ?? true,
+      canMutateProvider: canMutateByProvider[liveCamp.provider],
     });
-  }, [canManage, canMutateByProvider, makeClientIdempotencyKey]);
+  }, [actionAudits, allAccounts, canManage, canMutateByProvider, makeClientIdempotencyKey, overview?.campaigns]);
 
   const openQuickCampaignExecuteModal = useCallback((camp: UnifiedAdCampaign, action: AdsCampaignMutationAction) => {
     if (!canManage) return;
-    const upper = camp.effectiveStatus.trim().toUpperCase();
-    const currentStatus: 'ACTIVE' | 'PAUSED' = upper === 'ACTIVE' || upper === 'ENABLED' ? 'ACTIVE' : 'PAUSED';
-    const cur = (
-      camp.currency
-      ?? overview?.accounts.find((a) => a.id === camp.adAccountId)?.currency
-      ?? overview?.reportingCurrency
-      ?? 'VND'
-    ).trim().toUpperCase();
+    const configuredStatus = resolveConfiguredCampaignStatus(camp.status);
+    if (action !== 'update_daily_budget') {
+      if (!configuredStatus) {
+        setError(`Chiến dịch "${camp.name}" đang ở trạng thái "${camp.status}" nên chưa hỗ trợ bật/tắt trực tiếp.`);
+        return;
+      }
+      if (
+        (action === 'pause_campaign' && configuredStatus !== 'ACTIVE')
+        || (action === 'enable_campaign' && configuredStatus !== 'PAUSED')
+      ) {
+        setError('Trạng thái chiến dịch không khớp với thao tác này. Hãy bấm Làm mới để đồng bộ trạng thái thật.');
+        return;
+      }
+    }
+    const nativeCurrency = resolveAuthoritativeCampaignCurrency(camp, allAccounts);
+    if (action === 'update_daily_budget' && !nativeCurrency) {
+      setError('Không xác định được tiền tệ gốc của tài khoản quảng cáo nên tạm khóa chỉnh ngân sách để tránh sai đơn vị.');
+      return;
+    }
     const defaultReason =
       action === 'pause_campaign'
         ? `Tạm dừng chiến dịch "${camp.name}" theo quyết định quản trị`
         : action === 'enable_campaign'
           ? `Bật lại chiến dịch "${camp.name}" theo quyết định quản trị`
           : `Điều chỉnh ngân sách ngày chiến dịch "${camp.name}"`;
+    setError(null);
     setExecError(null);
     setExecDraft({
       provider: camp.provider,
@@ -1183,34 +1401,49 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       campaignId: camp.id,
       campaignName: camp.name,
       action,
-      currency: cur,
-      currentStatus,
+      currency: nativeCurrency,
+      currentStatus: configuredStatus ?? 'ACTIVE',
       currentDailyBudget: camp.dailyBudget,
-      suggestedDailyBudget: action === 'update_daily_budget' && camp.dailyBudget && camp.dailyBudget > 0
-        ? quantizeAdsBudgetAmount(camp.dailyBudget * 1.15, cur)
+      baseline24hBudget: compute24hBudgetBaseline(actionAudits, camp.provider, camp.adAccountId, camp.id),
+      suggestedDailyBudget: action === 'update_daily_budget' && camp.dailyBudget && camp.dailyBudget > 0 && nativeCurrency
+        ? quantizeAdsBudgetAmount(camp.dailyBudget * 1.15, nativeCurrency)
         : null,
       defaultReason,
       revertsAuditId: null,
       idempotencyKey: makeClientIdempotencyKey(),
       sourceLabel: 'Thao tác nhanh',
-      canMutateProvider: canMutateByProvider[camp.provider] ?? true,
+      canMutateProvider: canMutateByProvider[camp.provider],
     });
-  }, [canManage, canMutateByProvider, makeClientIdempotencyKey, overview]);
+  }, [actionAudits, allAccounts, canManage, canMutateByProvider, makeClientIdempotencyKey]);
 
   const openUndoAuditModal = useCallback((audit: AdsCampaignActionAuditEntry) => {
     if (!canManage || audit.status !== 'succeeded' || audit.revertsAuditId) return;
-    const cur = (audit.currency ?? 'VND').trim().toUpperCase();
-    const liveCamp = overview?.campaigns.find((c) => c.provider === audit.provider && c.id === audit.campaignId);
+    const liveCamp = overview?.campaigns.find(
+      (c) => c.provider === audit.provider && c.adAccountId === audit.accountId && c.id === audit.campaignId,
+    );
     const reverseAction: AdsCampaignMutationAction =
       audit.action === 'pause_campaign'
         ? 'enable_campaign'
         : audit.action === 'enable_campaign'
           ? 'pause_campaign'
           : 'update_daily_budget';
-    const liveUpper = liveCamp?.effectiveStatus.trim().toUpperCase();
-    const currentStatus: 'ACTIVE' | 'PAUSED' = liveUpper
-      ? (liveUpper === 'ACTIVE' || liveUpper === 'ENABLED' ? 'ACTIVE' : 'PAUSED')
-      : (audit.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE');
+    const liveConfiguredStatus = liveCamp ? resolveConfiguredCampaignStatus(liveCamp.status) : null;
+    if (liveCamp && reverseAction !== 'update_daily_budget' && !liveConfiguredStatus) {
+      setError(`Chiến dịch "${liveCamp.name}" đang ở trạng thái "${liveCamp.status}" nên không thể hoàn tác trạng thái lúc này.`);
+      return;
+    }
+    const currentStatus: 'ACTIVE' | 'PAUSED' = liveConfiguredStatus
+      ?? (audit.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE');
+    if (
+      (reverseAction === 'pause_campaign' && currentStatus !== 'ACTIVE')
+      || (reverseAction === 'enable_campaign' && currentStatus !== 'PAUSED')
+    ) {
+      setError('Chiến dịch hiện đã quay về trạng thái ban đầu hoặc đã thay đổi trên nền tảng quảng cáo.');
+      return;
+    }
+    const nativeCurrency = liveCamp
+      ? (resolveAuthoritativeCampaignCurrency(liveCamp, allAccounts) ?? (audit.currency?.trim().toUpperCase() || null))
+      : (audit.currency?.trim().toUpperCase() || null);
     const currentDailyBudget =
       typeof liveCamp?.dailyBudget === 'number' && liveCamp.dailyBudget > 0
         ? liveCamp.dailyBudget
@@ -1219,26 +1452,31 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0
         ? audit.previousValue.dailyBudget
         : null;
-    if (reverseAction === 'update_daily_budget' && priorDailyBudget === null) return;
+    if (reverseAction === 'update_daily_budget' && (priorDailyBudget === null || !nativeCurrency)) {
+      setError('Thiếu thông tin tiền tệ gốc hoặc ngân sách cũ nên không thể mở hoàn tác tự động.');
+      return;
+    }
 
+    setError(null);
     setExecError(null);
     setExecDraft({
       provider: audit.provider,
       accountId: audit.accountId,
       campaignId: audit.campaignId,
-      campaignName: audit.campaignName,
+      campaignName: liveCamp?.name ?? audit.campaignName,
       action: reverseAction,
-      currency: cur,
+      currency: nativeCurrency,
       currentStatus,
       currentDailyBudget,
+      baseline24hBudget: compute24hBudgetBaseline(actionAudits, audit.provider, audit.accountId, audit.campaignId),
       suggestedDailyBudget: priorDailyBudget,
       defaultReason: `Hoàn tác thao tác trước (${audit.reason.slice(0, 120)})`,
       revertsAuditId: audit.id,
       idempotencyKey: makeClientIdempotencyKey(),
       sourceLabel: 'Hoàn tác 1 chạm',
-      canMutateProvider: canMutateByProvider[audit.provider] ?? true,
+      canMutateProvider: canMutateByProvider[audit.provider],
     });
-  }, [canManage, canMutateByProvider, makeClientIdempotencyKey, overview?.campaigns]);
+  }, [actionAudits, allAccounts, canManage, canMutateByProvider, makeClientIdempotencyKey, overview?.campaigns]);
 
   const handleConfirmCampaignExecute = useCallback(async (payload: MarketingAdsExecuteActionInput) => {
     const adsApi = getAdsApi();
@@ -1251,38 +1489,52 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     try {
       const res = await adsApi.executeCampaignAction(payload);
       if (!res.ok) {
-        setExecError(formatAdsErrorMessage(res.error, res.reason, payload.provider));
-        // Rotate idempotencyKey after deterministic business rejections so edited retries
-        // do not collide with a prior failed claim; keep the same key on transport/timeout uncertainty.
-        const isAmbiguousTransport =
-          res.error === 'unavailable'
-          || res.reason === 'provider_timeout'
-          || res.reason === 'provider_unavailable'
-          || res.reason === 'mutation_in_progress';
-        if (!isAmbiguousTransport) {
-          setExecDraft((prev) => (prev ? { ...prev, idempotencyKey: makeClientIdempotencyKey() } : prev));
+        const disposition = classifyExecuteFailure(res, payload.provider);
+        if (disposition.shouldCloseModal) {
+          setExecDraft(null);
+          setExecError(null);
+          setError(disposition.message);
+        } else {
+          setExecError(disposition.message);
+          if (disposition.shouldRotateKey) {
+            setExecDraft((prev) => (prev ? { ...prev, idempotencyKey: makeClientIdempotencyKey() } : prev));
+          }
         }
-        if (res.reason === 'state_changed') {
-          void loadData(true);
+        if (disposition.shouldRefreshOverview) {
+          void loadData(true, { suppressCooldownError: true });
+        } else if (disposition.shouldRefreshAudits) {
+          void refreshActionAudits();
         }
         return;
       }
+
       setActionAudits((prev) => [res.audit, ...prev.filter((a) => a.id !== res.audit.id)].slice(0, 25));
-      setExecDraft(null);
-      setExecError(null);
-      const label = PROVIDER_DISPLAY_LABEL[payload.provider];
-      setNotice(
-        payload.revertsAuditId
-          ? `Đã hoàn tác thay đổi thật trên ${label} và ghi nhật ký kiểm toán.`
-          : `Đã áp dụng thay đổi thật trên ${label} (${res.audit.campaignName}) và ghi nhật ký kiểm toán.`,
-      );
-      void loadData(true);
+      const outcome = classifyExecuteSuccess(res, payload.provider, Boolean(payload.revertsAuditId));
+      if (outcome.shouldCloseModal) {
+        setExecDraft(null);
+        setExecError(null);
+      } else {
+        setExecError(outcome.error);
+        if (outcome.shouldRotateKey) {
+          setExecDraft((prev) => (prev ? { ...prev, idempotencyKey: makeClientIdempotencyKey() } : prev));
+        }
+      }
+      if (outcome.notice) {
+        setNotice(outcome.notice);
+      }
+      if (outcome.shouldRefreshOverview) {
+        void loadData(true, { suppressCooldownError: true });
+      }
     } catch {
-      setExecError(formatAdsErrorMessage('unavailable', undefined, payload.provider));
+      // Transport exception is ambiguous: keep idempotencyKey and reload audits for reconciliation.
+      setExecError(
+        'Kết nối gián đoạn khi áp dụng thay đổi. Đã giữ nguyên khóa chống trùng lặp và tự tải lại nhật ký kiểm toán để bạn đối chiếu.',
+      );
+      void refreshActionAudits();
     } finally {
       setExecSubmitting(false);
     }
-  }, [canManage, loadData]);
+  }, [canManage, loadData, makeClientIdempotencyKey, refreshActionAudits]);
 
   const toggleCampaignSelected = useCallback((id: string) => {
     setSelectedCampaignIds((prev) =>
@@ -1773,7 +2025,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             <TrendUpIcon className="v2-ads__future-icon" />
             <div>
               <div className="v2-ads__title-row">
-                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Đồng bộ báo cáo chỉ đọc qua IzziAPI</h3>
+                <h3>{platform === 'youtube_ads' ? 'Google & YouTube Ads' : 'TikTok Ads'} · Đồng bộ báo cáo &amp; duyệt chỉnh an toàn</h3>
                 <span className="v2-ads__meta-chip">
                   <StatusIcon className="v2-ads__chip-icon" />
                   Đa kênh mốc MKT {targetCirPct}%
@@ -1781,8 +2033,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </div>
               <p>
                 {platform === 'youtube_ads'
-                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. Máy chủ IzziAPI chỉ thực thi truy vấn báo cáo GAQL SELECT, không bao giờ sửa ngân sách hay tắt chiến dịch.'
-                  : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. Máy chủ IzziAPI chỉ gọi endpoint đọc báo cáo, không bao giờ sửa ngân sách hay tắt chiến dịch.'}
+                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. AI chỉ đề xuất phương án tối ưu; mọi thay đổi ngân sách (+30% tối đa/24h) hoặc bật/tắt chiến dịch chỉ thực thi sau khi bạn bấm xác nhận trước/sau (tuyệt đối không xóa chiến dịch).'
+                  : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. AI chỉ đề xuất phương án tối ưu; mọi thay đổi ngân sách (+30% tối đa/24h) hoặc bật/tắt chiến dịch chỉ thực thi sau khi bạn bấm xác nhận trước/sau (tuyệt đối không xóa chiến dịch).'}
               </p>
             </div>
           </div>
@@ -1828,7 +2080,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         : 'Skill AI chỉ đọc: phát hiện creative tụt hook sớm và gợi ý 3 hook mở đầu mới.'}
                     </li>
                     <li>
-                      Chế độ an toàn: máy chủ IzziAPI chỉ gọi endpoint đọc báo cáo TikTok Marketing API v1.3, token mã hóa AES-256-GCM trên máy chủ.
+                      Chế độ an toàn: kết nối TikTok Marketing API v1.3, đọc báo cáo và hỗ trợ duyệt chỉnh chiến dịch 1 chạm (+30% tối đa/24h, tuyệt đối không xóa) khi ứng dụng được cấp quyền, token mã hóa AES-256-GCM trên máy chủ.
                     </li>
                   </ul>
                 );
@@ -2266,9 +2518,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             <td>
                               <div className="v2-ads__row-actions">
                                 {canManage && (() => {
-                                  const upper = camp.effectiveStatus.trim().toUpperCase();
+                                  const upper = camp.status.trim().toUpperCase();
                                   const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
-                                  const isPaused = upper === 'PAUSED' || upper === 'CAMPAIGN_PAUSED';
+                                  const isPaused = upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED';
                                   return (
                                     <>
                                       {(isActive || isPaused) && (
@@ -2596,9 +2848,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           <div className="v2-ads__modal">
             <div className="v2-ads__modal-head">
               <div>
-                <h3 id="v2-ads-modal-title">Quản lý Kênh &amp; Tài khoản Quảng cáo (Chỉ đọc)</h3>
+                <h3 id="v2-ads-modal-title">Quản lý Kênh &amp; Tài khoản Quảng cáo</h3>
                 <p className="v2-ads__subtitle">
-                  Kết nối Facebook, Google &amp; YouTube, TikTok Ads và tích chọn các TKQC muốn theo dõi.
+                  Kết nối Facebook, Google &amp; YouTube, TikTok Ads, tích chọn TKQC theo dõi và bật quyền duyệt chỉnh 1 chạm (+30% tối đa/24h, không bao giờ tự chạy).
                 </p>
               </div>
               <button
@@ -2653,10 +2905,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 </strong>
                 <p className="v2-ads__subtitle">
                   {modalProvider === 'facebook_ads'
-                    ? 'Kết nối Meta Ads ở chế độ chỉ đọc (ads_read) để lấy chi tiêu, tin nhắn và đối soát SĐT CRM theo từng Page.'
+                    ? 'Kết nối Meta Ads với quyền ads_read + ads_management để lấy chi tiêu, đối soát SĐT CRM theo Page và chỉ chỉnh chiến dịch sau khi bạn bấm xác nhận trước/sau (trần +30%/24h, không bao giờ xóa).'
                     : modalProvider === 'youtube_ads'
-                      ? 'Kết nối Google & YouTube Ads API v19 (IzziAPI chỉ chạy truy vấn đọc GAQL SELECT) để tổng hợp chi tiêu, click, CPC và ngân sách đa kênh.'
-                      : 'Kết nối TikTok Marketing API v1.3 (IzziAPI chỉ đọc báo cáo) để theo dõi chi tiêu, lượt hiển thị, click, tần suất và độ mỏi video.'}
+                      ? 'Kết nối Google & YouTube Ads API v26 để tổng hợp chi tiêu, click, CPC đa kênh và chỉ chỉnh ngân sách/tạm dừng chiến dịch sau khi bạn bấm xác nhận trước/sau.'
+                      : 'Kết nối TikTok Marketing API v1.3 để theo dõi chi tiêu, lượt hiển thị, độ mỏi video và duyệt chỉnh chiến dịch an toàn sau khi bạn bấm xác nhận trước/sau.'}
                 </p>
                 {canManage && (
                   <button
@@ -2668,9 +2920,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                     <SetupIcon className="v2-ads__btn-icon" />
                     {connectingProvider === modalProvider
                       ? 'Đang chờ trình duyệt...'
-                      : modalProvider === 'facebook_ads'
-                        ? `Kết nối ${PROVIDER_DISPLAY_LABEL[modalProvider]} (Chỉ đọc)`
-                        : `Kết nối ${PROVIDER_DISPLAY_LABEL[modalProvider]}`}
+                      : `Kết nối ${PROVIDER_DISPLAY_LABEL[modalProvider]}`}
                   </button>
                 )}
               </div>

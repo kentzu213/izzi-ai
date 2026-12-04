@@ -6,11 +6,16 @@ import { fileURLToPath } from 'node:url';
 import {
   ADS_HEALTH_META,
   CustomerAdsHubPanel,
+  classifyExecuteFailure,
+  classifyExecuteSuccess,
+  compute24hBudgetBaseline,
   formatAdsCurrency,
   formatAdsMetricCost,
   formatCampaignEffectiveStatus,
   formatMetaAccountStatus,
   formatOriginalSpendSummary,
+  resolveAuthoritativeCampaignCurrency,
+  resolveConfiguredCampaignStatus,
   sortAdAccountsForModal,
   splitActivePages,
 } from './CustomerAdsHubPanel';
@@ -1352,7 +1357,7 @@ describe('CustomerAdsHubPanel', () => {
         status: 'ACTIVE',
         effectiveStatus: 'ACTIVE',
         objective: 'OUTCOME_ENGAGEMENT',
-        dailyBudget: 1_000_000,
+        dailyBudget: 1_150_000,
         lifetimeBudget: null,
         pageId: 'page_1',
         pageName: 'Page Chinh',
@@ -1508,5 +1513,231 @@ describe('CustomerAdsHubPanel', () => {
     expect(viewerCommandHtml).not.toContain('Duyệt &amp; Áp dụng');
     expect(viewerCommandHtml).not.toContain('>Hoàn tác</button>');
     expect(viewerCommandHtml).not.toContain('Sửa NS');
+
+    // H1: Ambiguous failures retain idempotencyKey & refresh audits; state_changed closes modal & reloads
+    for (const ambiguousCase of [
+      { error: 'invalid-response' },
+      { error: 'access_changed' },
+      { error: 'unavailable' },
+      { error: 'rejected', reason: 'action_in_progress' },
+      { error: 'unavailable', reason: 'provider_timeout' },
+      { error: 'unavailable', reason: 'provider_unavailable' },
+    ]) {
+      const disp = classifyExecuteFailure(ambiguousCase, 'facebook_ads');
+      expect(disp.ambiguous).toBe(true);
+      expect(disp.shouldRotateKey).toBe(false);
+      expect(disp.shouldRefreshAudits).toBe(true);
+    }
+    const stateChangedDisp = classifyExecuteFailure({ error: 'rejected', reason: 'state_changed' }, 'youtube_ads');
+    expect(stateChangedDisp.ambiguous).toBe(false);
+    expect(stateChangedDisp.shouldCloseModal).toBe(true);
+    expect(stateChangedDisp.shouldRefreshOverview).toBe(true);
+    const capDisp = classifyExecuteFailure({ error: 'rejected', reason: 'budget_cap_exceeded' }, 'facebook_ads');
+    expect(capDisp.ambiguous).toBe(false);
+    expect(capDisp.shouldRotateKey).toBe(true);
+    expect(capDisp.shouldCloseModal).toBe(false);
+
+    // H2: Success disposition branches on audit.status and surfaces replayed
+    const baseAudit = audits[0];
+    const okSucc = classifyExecuteSuccess({ replayed: true, audit: baseAudit }, 'facebook_ads', false);
+    expect(okSucc.kind).toBe('succeeded');
+    expect(okSucc.shouldCloseModal).toBe(true);
+    expect(okSucc.notice).toContain('khớp khóa chống trùng lặp');
+
+    const okFailed = classifyExecuteSuccess(
+      { replayed: true, audit: { ...baseAudit, status: 'failed', failureReason: 'budget_cap_exceeded' } },
+      'facebook_ads',
+      false,
+    );
+    expect(okFailed.kind).toBe('failed');
+    expect(okFailed.shouldCloseModal).toBe(false);
+    expect(okFailed.shouldRotateKey).toBe(true);
+    expect(okFailed.error).toContain('Yêu cầu trước đó đã thất bại');
+
+    const okUnknown = classifyExecuteSuccess(
+      { replayed: false, audit: { ...baseAudit, status: 'unknown' } },
+      'youtube_ads',
+      false,
+    );
+    expect(okUnknown.kind).toBe('uncertain');
+    expect(okUnknown.shouldCloseModal).toBe(false);
+    expect(okUnknown.shouldRotateKey).toBe(false);
+    expect(okUnknown.error).toContain('Cần đối chiếu');
+
+    const okPending = classifyExecuteSuccess(
+      { replayed: true, audit: { ...baseAudit, status: 'pending' } },
+      'tiktok_ads',
+      false,
+    );
+    expect(okPending.kind).toBe('uncertain');
+    expect(okPending.shouldRotateKey).toBe(false);
+    expect(okPending.error).toContain('Đang xử lý');
+
+    // H3: Fail-closed configured status & native currency (never coerces WITH_ISSUES/IN_PROCESS or falls back to VND)
+    expect(resolveConfiguredCampaignStatus('ACTIVE')).toBe('ACTIVE');
+    expect(resolveConfiguredCampaignStatus('ENABLED')).toBe('ACTIVE');
+    expect(resolveConfiguredCampaignStatus('PAUSED')).toBe('PAUSED');
+    expect(resolveConfiguredCampaignStatus('DISABLE')).toBe('PAUSED');
+    expect(resolveConfiguredCampaignStatus('WITH_ISSUES')).toBeNull();
+    expect(resolveConfiguredCampaignStatus('IN_PROCESS')).toBeNull();
+    expect(resolveConfiguredCampaignStatus('PENDING_REVIEW')).toBeNull();
+    expect(resolveAuthoritativeCampaignCurrency({ provider: 'youtube_ads', adAccountId: 'gads_1', currency: undefined }, [])).toBeNull();
+    expect(
+      resolveAuthoritativeCampaignCurrency(
+        { provider: 'youtube_ads', adAccountId: 'gads_1', currency: undefined },
+        [{ provider: 'youtube_ads', id: 'gads_1', currency: 'USD' }],
+      ),
+    ).toBe('USD');
+
+    // M5: 24h cumulative baseline picks oldest succeeded/unknown within 24h and ignores failed/stale
+    const nowMs = Date.parse(nowIso);
+    const baseline = compute24hBudgetBaseline(
+      [
+        { ...baseAudit, id: '77777777-7777-4777-8777-777777777777', status: 'failed', previousValue: { dailyBudget: 500_000 }, createdAt: new Date(nowMs - 5 * 3600_000).toISOString() },
+        { ...baseAudit, id: '88888888-8888-4888-8888-888888888888', status: 'unknown', previousValue: { dailyBudget: 900_000 }, createdAt: new Date(nowMs - 2 * 3600_000).toISOString() },
+        { ...baseAudit, id: '99999999-9999-4999-8999-999999999999', status: 'succeeded', previousValue: { dailyBudget: 700_000 }, createdAt: new Date(nowMs - 30 * 3600_000).toISOString() },
+        baseAudit,
+      ],
+      'facebook_ads',
+      'act_11111',
+      '120201',
+      nowMs,
+    );
+    expect(baseline).toBe(900_000);
+
+    // Modal gates: Google/TikTok write-scope block, unknown currency block, cumulative 24h cap warning
+    const tiktokGateHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'tiktok_ads',
+          accountId: 'tt_123456',
+          campaignId: 'tt_987654',
+          campaignName: 'TikTok Spark 1',
+          action: 'pause_campaign',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 500_000,
+          defaultReason: 'Tam dung TikTok camp',
+          idempotencyKey: 'ads-key-0123456789ttgate',
+          sourceLabel: 'Đề xuất AI',
+          canMutateProvider: false,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onReconnectProvider: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(tiktokGateHtml).toContain('Cần cấp quyền chỉnh sửa chiến dịch TikTok Ads');
+    expect(tiktokGateHtml).toContain('Kết nối lại TikTok Ads');
+
+    const unknownCurrencyModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'youtube_ads',
+          accountId: 'gads_1317776474',
+          campaignId: 'gads_2345678901',
+          campaignName: 'Google No Currency',
+          action: 'update_daily_budget',
+          currency: null,
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 20,
+          suggestedDailyBudget: 23,
+          defaultReason: 'Scale +15%',
+          idempotencyKey: 'ads-key-0123456789nocurr',
+          sourceLabel: 'Thao tác nhanh',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(unknownCurrencyModalHtml).toContain('Không xác định được tiền tệ gốc');
+    expect(unknownCurrencyModalHtml).not.toContain('20 đ');
+
+    const cumulativeCapModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'facebook_ads',
+          accountId: 'act_11111',
+          campaignId: '120201',
+          campaignName: 'Cumulative Camp',
+          action: 'update_daily_budget',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 1_200_000,
+          baseline24hBudget: 1_000_000,
+          suggestedDailyBudget: 1_380_000,
+          defaultReason: 'Scale lan 2 trong 24h',
+          idempotencyKey: 'ads-key-0123456789cumcap',
+          sourceLabel: 'Đề xuất AI',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(cumulativeCapModalHtml).toContain('cộng dồn');
+    expect(cumulativeCapModalHtml).toContain('Vượt trần bảo vệ +30% cộng dồn trong 24 giờ');
+    expect(cumulativeCapModalHtml).toContain('1.300.000');
+
+    // M6 + M2 in AdsAiCommandView: pending/unknown revert hides Undo; missing canMutateByProvider fails closed to scope CTA
+    const pendingRevertAudits: AdsCampaignActionAuditEntry[] = [
+      baseAudit,
+      {
+        ...baseAudit,
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        idempotencyKey: 'ads-pending-rev-012345678',
+        status: 'pending',
+        revertsAuditId: baseAudit.id,
+      },
+    ];
+    const pendingUndoHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: overviewWithWinner,
+        config: cfg,
+        platform: 'facebook_ads',
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: {},
+        recentAudits: pendingRevertAudits,
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onConnectProvider: () => undefined,
+        onExecuteProposal: () => undefined,
+        onQuickCampaignAction: () => undefined,
+        onUndoAudit: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(pendingUndoHtml).toContain('Cấp quyền sửa (Meta)');
+    expect(pendingUndoHtml).toContain('Đang hoàn tác');
+    expect(pendingUndoHtml).not.toContain('>Hoàn tác</button>');
   });
 });

@@ -1177,9 +1177,9 @@ export function AdsAiCommandView({
                       <td className="is-num">
                         <div className="v2-ads__row-actions">
                           {canManage && onQuickCampaignAction && (() => {
-                            const upper = camp.effectiveStatus.trim().toUpperCase();
+                            const upper = camp.status.trim().toUpperCase();
                             const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
-                            const isPaused = upper === 'PAUSED' || upper === 'CAMPAIGN_PAUSED';
+                            const isPaused = upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED';
                             return (
                               <>
                                 {(isActive || isPaused) && (
@@ -1393,8 +1393,8 @@ export function AdsAiCommandView({
                 const isSaved = savedLessonIds.has(card.id);
                 const isDismissed = dismissedIds.has(card.id);
                 const proposal = card.executableAction ?? null;
-                const needsMetaScope = Boolean(
-                  proposal && proposal.provider === 'facebook_ads' && canMutateByProvider.facebook_ads === false,
+                const needsWriteScope = Boolean(
+                  proposal && canMutateByProvider?.[proposal.provider] !== true,
                 );
                 const proposalSummary = proposal
                   ? (proposal.action === 'pause_campaign'
@@ -1424,13 +1424,13 @@ export function AdsAiCommandView({
 
                     <div className="v2-ads__queue-actions">
                       {proposal && canManage && onExecuteProposal && (
-                        needsMetaScope && onConnectProvider ? (
+                        needsWriteScope && onConnectProvider ? (
                           <button
                             type="button"
                             className="v2-button v2-button--primary v2-ads__reset-btn"
-                            onClick={() => onConnectProvider('facebook_ads')}
+                            onClick={() => onConnectProvider(proposal.provider)}
                           >
-                            Cấp quyền sửa (Meta)
+                            Cấp quyền sửa ({CHANNEL_SHORT_LABEL[proposal.provider]})
                           </button>
                         ) : (
                           <button
@@ -1490,7 +1490,17 @@ export function AdsAiCommandView({
           </div>
           <div className="v2-ads__audit-list">
             {(() => {
-              const revertedAuditIds = new Set(
+              // Block duplicate Undo whenever a revert is already succeeded, pending, or unknown
+              const blockedRevertIds = new Set(
+                recentAudits
+                  .filter(
+                    (a) =>
+                      (a.status === 'succeeded' || a.status === 'pending' || a.status === 'unknown')
+                      && a.revertsAuditId,
+                  )
+                  .map((a) => a.revertsAuditId!),
+              );
+              const succeededRevertIds = new Set(
                 recentAudits
                   .filter((a) => a.status === 'succeeded' && a.revertsAuditId)
                   .map((a) => a.revertsAuditId!),
@@ -1523,17 +1533,39 @@ export function AdsAiCommandView({
                         : 'Đang xử lý';
                 const within24h = Number.isFinite(Date.parse(audit.createdAt))
                   && (Date.now() - Date.parse(audit.createdAt) <= 24 * 60 * 60_000);
-                const alreadyReverted = revertedAuditIds.has(audit.id);
+                const alreadyReverted = succeededRevertIds.has(audit.id);
+                const revertInFlightOrUncertain = !alreadyReverted && blockedRevertIds.has(audit.id);
                 const hasBudgetPrior = audit.action !== 'update_daily_budget'
                   || (typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0);
+                // Hide Undo if the live campaign already equals audit.previousValue
+                const liveCamp = overview.campaigns.find(
+                  (c) => c.provider === audit.provider && c.adAccountId === audit.accountId && c.id === audit.campaignId,
+                );
+                const liveAlreadyAtPrior = (() => {
+                  if (!liveCamp) return false;
+                  if (audit.action === 'update_daily_budget') {
+                    return (
+                      typeof liveCamp.dailyBudget === 'number'
+                      && typeof audit.previousValue.dailyBudget === 'number'
+                      && Math.abs(liveCamp.dailyBudget - audit.previousValue.dailyBudget) < 0.01
+                    );
+                  }
+                  const priorStatus = audit.previousValue.status?.toUpperCase();
+                  const liveStatus = liveCamp.status.trim().toUpperCase();
+                  if (priorStatus === 'ACTIVE') return liveStatus === 'ACTIVE' || liveStatus === 'ENABLED';
+                  if (priorStatus === 'PAUSED') return liveStatus === 'PAUSED' || liveStatus === 'DISABLE' || liveStatus === 'DISABLED';
+                  return false;
+                })();
                 const canUndo = Boolean(
                   canManage
                   && onUndoAudit
                   && audit.status === 'succeeded'
                   && within24h
                   && !alreadyReverted
+                  && !revertInFlightOrUncertain
                   && !audit.revertsAuditId
-                  && hasBudgetPrior,
+                  && hasBudgetPrior
+                  && !liveAlreadyAtPrior,
                 );
                 return (
                   <div key={audit.id} className="v2-ads__audit-row">
@@ -1545,6 +1577,7 @@ export function AdsAiCommandView({
                         <span className="v2-ads__draft-tag">{actionText}: {valueDiff}</span>
                         {audit.revertsAuditId && <span className="v2-ads__pill">Hoàn tác</span>}
                         {alreadyReverted && <span className="v2-ads__pill">Đã hoàn tác</span>}
+                        {revertInFlightOrUncertain && <span className="v2-ads__pill v2-ads__pill--warn">Đang hoàn tác</span>}
                       </div>
                       <p className="v2-ads__queue-obs">
                         {audit.reason} · {new Date(audit.createdAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })}
