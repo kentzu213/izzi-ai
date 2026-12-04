@@ -22,6 +22,12 @@ import { redactSensitiveText, validateSourceUri } from './secret-pii-gate';
 
 export type SessionOutcome = 'success' | 'partial' | 'failed' | 'abandoned';
 
+/**
+ * Shared fail-closed sentinel used whenever no active workspace is selected.
+ * Ensures project/task recall and writes NEVER bleed across real tenant workspaces.
+ */
+export const NO_ACTIVE_WORKSPACE_SCOPE = '__no_active_workspace__' as const;
+
 const VALID_OUTCOMES = new Set<string>(['success', 'partial', 'failed', 'abandoned']);
 
 /** Payload sent to `POST /api/aibase/memory/session`. */

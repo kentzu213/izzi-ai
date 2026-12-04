@@ -9,7 +9,7 @@ import { app, autoUpdater as nativeAutoUpdater, BrowserWindow, ipcMain, shell, d
 import * as path from 'path';
 import * as fs from 'fs';
 import * as net from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'child_process';
 
 /**
@@ -115,6 +115,7 @@ import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
 import { redactSensitiveText } from '../shared/secret-pii-gate';
+import { NO_ACTIVE_WORKSPACE_SCOPE } from '../shared/memory-loop-types';
 import { canAgentReadPersonaProfile } from '../shared/agent-role-contracts';
 import { QuickCaptureMiniController } from './quick-capture-window';
 import { registerMarketingIpc } from './marketing/marketing-ipc';
@@ -792,9 +793,8 @@ function setupIPC() {
     distilledSink: distilledCapturer,
   });
   // Unified workspace resolver: returns trimmed active workspace id or null when no workspace is selected.
-  // Chat/memory recall uses `NO_ACTIVE_WORKSPACE_SCOPE` when null so unscoped calls NEVER read across workspaces;
-  // WorkflowEngine binds `resolveActiveWorkspaceId()` at run start and fails closed if null!
-  const NO_ACTIVE_WORKSPACE_SCOPE = '__no_active_workspace__';
+  // Chat/memory recall & writes use the shared `NO_ACTIVE_WORKSPACE_SCOPE` sentinel when null so
+  // unscoped calls NEVER read or write across workspaces; WorkflowEngine fails closed if null!
   const resolveActiveWorkspaceId = (): string | null =>
     customerMarketingService?.getActiveWorkspaceId()?.trim() || null;
 
@@ -1000,6 +1000,7 @@ function setupIPC() {
         maxTokens: params.maxOutputTokens,
         enableTools: false,
         agentId: 'socrates',
+        workspaceId: resolveActiveWorkspaceId() ?? NO_ACTIVE_WORKSPACE_SCOPE,
       }, undefined, { signal: params.signal });
       if (chatRes.error) {
         throw new Error(`socrates_model_error:${chatRes.error}`);
@@ -1895,7 +1896,7 @@ function setupIPC() {
   });
 
   const taintedDockerScopes = new Set<string>();
-  const taintedHostScopes = new Set<string>();
+  const knownCleanHostHistoryDigests = new Set<string>();
   const markBoundedTaintScope = (set: Set<string>, key: string): void => {
     set.delete(key);
     if (set.size >= 256) {
@@ -1903,6 +1904,21 @@ function setupIPC() {
       if (oldest !== undefined) set.delete(oldest);
     }
     set.add(key);
+  };
+  const hashHostHistoryKey = (
+    scopeKey: string,
+    messages: ReadonlyArray<{ role: string; content: string }>,
+  ): string => {
+    const h = createHash('sha256');
+    h.update(scopeKey, 'utf8');
+    h.update('\0', 'utf8');
+    for (const m of messages) {
+      h.update(m.role, 'utf8');
+      h.update('\x1f', 'utf8');
+      h.update(m.content.trim(), 'utf8');
+      h.update('\x1e', 'utf8');
+    }
+    return h.digest('hex');
   };
 
   ipcMain.handle(
@@ -1971,7 +1987,7 @@ function setupIPC() {
           agentName: payload.agentName || payload.id,
           model: 'hermes',
           reasoningEffort: payload.reasoningEffort,
-          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+          workspaceId: recallWorkspaceId,
           request: message,
           reply: hasReply
             ? result.reply!
@@ -2493,9 +2509,17 @@ function setupIPC() {
       const activeWorkspaceId = resolveActiveWorkspaceId() ?? undefined;
       const recallWorkspaceId = activeWorkspaceId ?? NO_ACTIVE_WORKSPACE_SCOPE;
       const hostScopeKey = `host-agent:${recallWorkspaceId}`;
+      const incomingHostHistoryKey = history.length > 0 ? hashHostHistoryKey(hostScopeKey, history) : null;
       let memoryBriefing = '';
       let hostBriefingExternal = history.length > 0;
-      let hostBriefingTaintedLocal = Boolean(history.length > 0 && taintedHostScopes.has(hostScopeKey));
+      // Fail-closed restart-safe sticky taint: any non-empty renderer history inherits local taint
+      // unless its exact SHA-256 history digest was recorded clean in this process!
+      let hostBriefingTaintedLocal = Boolean(
+        history.length > 0 && (!incomingHostHistoryKey || !knownCleanHostHistoryDigests.has(incomingHostHistoryKey)),
+      );
+      if (!hostBriefingTaintedLocal && incomingHostHistoryKey) {
+        markBoundedTaintScope(knownCleanHostHistoryDigests, incomingHostHistoryKey);
+      }
       try {
         const meta = await recallProvider.getBriefingWithMeta({
           scopeKey: hostScopeKey,
@@ -2508,7 +2532,6 @@ function setupIPC() {
         hostBriefingExternal = hostBriefingExternal || meta.hadExternalContext;
         if (meta.hadTaintedLocal) {
           hostBriefingTaintedLocal = true;
-          markBoundedTaintScope(taintedHostScopes, hostScopeKey);
         }
       } catch {
         hostBriefingExternal = true;
@@ -2554,7 +2577,6 @@ function setupIPC() {
                 agentId: 'host-agent',
                 onTaintedRead: () => {
                   hostBriefingTaintedLocal = true;
-                  markBoundedTaintScope(taintedHostScopes, hostScopeKey);
                 },
                 onExternalRead: () => {
                   hostBriefingExternal = true;
@@ -2628,12 +2650,20 @@ function setupIPC() {
         const steps = collector.steps();
         const hasReply = !result.error && typeof result.reply === 'string' && result.reply.trim().length > 0;
         const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
+        if (hasReply && !hostBriefingTaintedLocal) {
+          const nextHostHist = [
+            ...history,
+            ...(message ? [{ role: 'user', content: message }] : []),
+            { role: 'assistant', content: result.reply },
+          ].slice(-8);
+          markBoundedTaintScope(knownCleanHostHistoryDigests, hashHostHistoryKey(hostScopeKey, nextHostHist));
+        }
         if (hasReply || failedToolRun) {
           sessionRecorder.record({
             agentId: 'host-agent',
             agentName: 'Host Agent',
             model: cfg.selectedModel,
-            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+            workspaceId: recallWorkspaceId,
             request: message,
             reply: hasReply
               ? result.reply
@@ -2666,11 +2696,19 @@ function setupIPC() {
         return { error: secrets.redact(err instanceof Error ? err.message : String(err)) };
       }
       if (reply.trim().length > 0) {
+        if (!hostBriefingTaintedLocal) {
+          const nextHostHist = [
+            ...history,
+            ...(message ? [{ role: 'user', content: message }] : []),
+            { role: 'assistant', content: reply },
+          ].slice(-8);
+          markBoundedTaintScope(knownCleanHostHistoryDigests, hashHostHistoryKey(hostScopeKey, nextHostHist));
+        }
         sessionRecorder.record({
           agentId: 'host-agent',
           agentName: 'Host Agent',
           model: cfg.selectedModel,
-          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+          workspaceId: recallWorkspaceId,
           request: message,
           reply,
           briefingHadExternalContext: hostBriefingExternal,

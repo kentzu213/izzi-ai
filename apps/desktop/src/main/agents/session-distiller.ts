@@ -23,6 +23,7 @@
  */
 
 import {
+  NO_ACTIVE_WORKSPACE_SCOPE,
   extractWorkBlockFromTurn,
   isValidProcedureId,
   recallFoldedTokens,
@@ -445,9 +446,10 @@ export class AgentRecallContextProvider {
           })()
         : [];
 
-    // 1b. Offline Local MyGraph FTS5 hints (dedicated graph-only query so knowledge items never starve graph hits).
+    // 1b. Offline Local MyGraph FTS5 hints (skipped when no workspace is active to prevent cross-workspace leaks).
+    const isUnscopedWorkspace = opts.workspaceId === NO_ACTIVE_WORKSPACE_SCOPE;
     const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
-      if (!effectiveQuery) return [];
+      if (!effectiveQuery || isUnscopedWorkspace) return [];
       try {
         const searcher = this.extraSources?.graphSearcher?.();
         if (!searcher) return [];
@@ -478,8 +480,9 @@ export class AgentRecallContextProvider {
       }
     })();
 
-    // 1c. Pinned + query-relevant `agent_memories` (unified local pool).
+    // 1c. Pinned + query-relevant `agent_memories` (skipped for unscoped no-workspace turns without a sessionId).
     const pinnedMemories: Array<{ id: string; kind: string; content: string }> = (() => {
+      if (isUnscopedWorkspace && !opts.sessionId) return [];
       try {
         const reader = this.extraSources?.agentMemoryReader?.();
         if (!reader) return [];

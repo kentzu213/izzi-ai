@@ -14,7 +14,7 @@
  *
  * @module main/agents/izzi-agent
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ipcMain } from 'electron';
 import type { AuthManager } from '../auth/auth-manager';
 import { buildIzziRequestHeaders, isOfficialIzziApiUrl, modelSupportsTools } from '../agent/izzi-request-headers';
@@ -36,7 +36,11 @@ import type { AgentRecallContextProvider } from './session-distiller';
 import { canAgentReadPersonaProfile } from '../../shared/agent-role-contracts';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
-import { isValidProcedureId, type InjectedProcedureRef } from '../../shared/memory-loop-types';
+import {
+  NO_ACTIVE_WORKSPACE_SCOPE,
+  isValidProcedureId,
+  type InjectedProcedureRef,
+} from '../../shared/memory-loop-types';
 
 const TRANSIENT_INFRA_ERROR_RE =
   /^(?:network|aborted|canceled|cancelled|timeout|timed out|http 5\d\d|http 429|rate[_ -]?limit)/i;
@@ -337,6 +341,22 @@ function buildUserContent(message: string, images: string[]): unknown {
   ];
 }
 
+function hashCleanHistoryKey(
+  scopeKey: string,
+  messages: ReadonlyArray<{ role: string; content: string }>,
+): string {
+  const h = createHash('sha256');
+  h.update(scopeKey, 'utf8');
+  h.update('\0', 'utf8');
+  for (const m of messages) {
+    h.update(m.role, 'utf8');
+    h.update('\x1f', 'utf8');
+    h.update(m.content.trim(), 'utf8');
+    h.update('\x1e', 'utf8');
+  }
+  return h.digest('hex');
+}
+
 export class IzziAgent {
   constructor(
     private readonly auth: AuthManager,
@@ -402,22 +422,22 @@ export class IzziAgent {
           )
           .slice(-10)
       : [];
-    // Fail-closed anti-laundering (P2-b): renderer-supplied prior `history` has no cryptographic
-    // provenance and may carry restated web/CRM/cloud text from an earlier turn, so any turn
-    // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
+    // Fail-closed anti-laundering (P2-b + R4b P2-1): renderer-supplied prior `history` has no
+    // cryptographic provenance. Bind clean-history verification to the exact SHA-256 digest of
+    // (scopeKey + normalized messages) so neither an app restart nor LRU eviction nor an unrelated
+    // clean new chat can ever clear local taint on a previously tainted conversation history!
     const hasPriorHistory = history.length > 0;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
-    const taintScopeKey = `${normalizedAgentId || 'izzi-agent'}:${(payload.workspaceId?.trim() || 'default').toLowerCase()}`;
-    // Fail-closed sticky local taint across follow-up turns, restarts, and LRU evictions:
-    // any follow-up turn carrying prior history inherits taint UNLESS this scope was explicitly
-    // verified clean in-process and never tainted.
+    const effectiveWorkspaceId = payload.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE;
+    const taintScopeKey = `${normalizedAgentId || 'izzi-agent'}:${effectiveWorkspaceId.toLowerCase()}`;
+    const incomingHistoryKey = hasPriorHistory ? hashCleanHistoryKey(taintScopeKey, history) : null;
     let turnTaintedLocal = Boolean(
-      hasPriorHistory && (this.taintedScopes.has(taintScopeKey) || !this.knownCleanScopes.has(taintScopeKey)),
+      hasPriorHistory && (!incomingHistoryKey || !this.knownCleanHistoryDigests.has(incomingHistoryKey)),
     );
     let turnExternalTaint = hasPriorHistory;
     let turnUsedExtensionTool = false;
-    if (turnTaintedLocal) {
-      this.markScopeTainted(taintScopeKey);
+    if (!turnTaintedLocal && incomingHistoryKey) {
+      this.markHistoryDigestClean(incomingHistoryKey);
     }
     // Strict opt-in allowlist (AgentRoleRegistry): only registered interactive personas
     // with `readsProfile: true` receive MyGraph recall (unknown roles, external containers,
@@ -432,7 +452,7 @@ export class IzziAgent {
           scopeKey: payload.agentId || 'izzi-agent',
           queryText: message,
           agentId: payload.agentId,
-          workspaceId: payload.workspaceId,
+          workspaceId: effectiveWorkspaceId,
           ...(canUseMemoryTools ? { hasMemoryTools: true } : {}),
         };
         const recallMeta = this.recallProvider.getBriefingWithMeta
@@ -446,9 +466,6 @@ export class IzziAgent {
             };
         turnExternalTaint = turnExternalTaint || Boolean(recallMeta.hadExternalContext);
         turnTaintedLocal = turnTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
-        if (turnTaintedLocal) {
-          this.markScopeTainted(taintScopeKey);
-        }
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, turnExternalTaint);
           this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
@@ -536,8 +553,13 @@ export class IzziAgent {
         // No tools available or model returned a final answer → done.
         if (!tools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
           const content = msg?.content;
-          if (!turnTaintedLocal && !this.taintedScopes.has(taintScopeKey)) {
-            this.markScopeClean(taintScopeKey);
+          if (!turnTaintedLocal && typeof content === 'string' && content.length > 0) {
+            const nextHistory = [
+              ...history,
+              ...(message ? [{ role: 'user', content: message }] : []),
+              { role: 'assistant', content },
+            ].slice(-10);
+            this.markHistoryDigestClean(hashCleanHistoryKey(taintScopeKey, nextHistory));
           }
           const taintFields = {
             ...(turnTaintedLocal ? { tainted: true } : {}),
@@ -577,11 +599,10 @@ export class IzziAgent {
                 ? (args as Record<string, unknown>)
                 : {};
               resultStr = await executeMemoryTool(this.memoryToolDeps, toolName, objArgs, {
-                workspaceId: payload.workspaceId,
+                workspaceId: effectiveWorkspaceId,
                 agentId: payload.agentId,
                 onTaintedRead: () => {
                   turnTaintedLocal = true;
-                  this.markScopeTainted(taintScopeKey);
                   if (turnId) this.rememberTurnTaintedLocal(turnId, true);
                 },
                 onExternalRead: () => {
@@ -673,28 +694,16 @@ export class IzziAgent {
 
   private turnExternalTaint = new Map<string, boolean>();
   private turnTaintedLocal = new Map<string, boolean>();
-  private taintedScopes = new Set<string>();
-  private knownCleanScopes = new Set<string>();
+  private knownCleanHistoryDigests = new Set<string>();
   private turnInjectedProcedures = new Map<string, InjectedProcedureRef[]>();
 
-  private markScopeTainted(scopeKey: string): void {
-    this.knownCleanScopes.delete(scopeKey);
-    this.taintedScopes.delete(scopeKey);
-    if (this.taintedScopes.size >= 256) {
-      const oldest = this.taintedScopes.values().next().value;
-      if (oldest !== undefined) this.taintedScopes.delete(oldest);
+  private markHistoryDigestClean(digest: string): void {
+    this.knownCleanHistoryDigests.delete(digest);
+    if (this.knownCleanHistoryDigests.size >= 256) {
+      const oldest = this.knownCleanHistoryDigests.values().next().value;
+      if (oldest !== undefined) this.knownCleanHistoryDigests.delete(oldest);
     }
-    this.taintedScopes.add(scopeKey);
-  }
-
-  private markScopeClean(scopeKey: string): void {
-    if (this.taintedScopes.has(scopeKey)) return;
-    this.knownCleanScopes.delete(scopeKey);
-    if (this.knownCleanScopes.size >= 256) {
-      const oldest = this.knownCleanScopes.values().next().value;
-      if (oldest !== undefined) this.knownCleanScopes.delete(oldest);
-    }
-    this.knownCleanScopes.add(scopeKey);
+    this.knownCleanHistoryDigests.add(digest);
   }
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {

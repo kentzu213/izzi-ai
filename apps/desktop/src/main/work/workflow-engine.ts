@@ -96,6 +96,8 @@ export interface SavedWorkflowRecord {
 }
 
 export interface WorkflowRecallProvider {
+  /** When true, `WorkflowEngine.runWorkflow` fails closed BEFORE `kernel.createRun` if no workspaceId resolves. */
+  requiresWorkspaceId?: boolean;
   recall: (input: {
     query: string;
     limit: number;
@@ -122,21 +124,18 @@ export interface WorkflowRecallProvider {
 
 /**
  * Shared production `WorkflowRecallProvider` wiring `KnowledgeStore` with strict run-bound
- * workspace isolation (fails closed when workspaceId is missing), sensitivity propagation,
- * fail-closed cross-session taint propagation, secret redaction, and fully opaque digit-free IDs.
+ * workspace isolation (no per-call fallback — fails closed when workspaceId is missing),
+ * sensitivity propagation, fail-closed cross-session taint propagation, secret redaction,
+ * and fully opaque digit-free IDs.
  */
 export function createWorkflowRecallProvider(
   knowledgeStore: Pick<KnowledgeStore, 'search' | 'capture'>,
-  getFallbackWorkspaceId?: () => string | null | undefined,
 ): WorkflowRecallProvider {
-  const resolveBoundWorkspace = (runWorkspaceId?: string): string | null => {
-    const candidate = (runWorkspaceId?.trim() || getFallbackWorkspaceId?.()?.trim() || '');
-    return candidate.length > 0 ? candidate : null;
-  };
   return {
+    requiresWorkspaceId: true,
     recall: async ({ query, limit, workspaceId }) => {
-      const boundWs = resolveBoundWorkspace(workspaceId);
-      // Fail closed when no workspace is bound — NEVER read a shared `'default'` bucket!
+      const boundWs = workspaceId?.trim() || '';
+      // Fail closed when no workspace is bound — NEVER read a shared `'default'` bucket or live switched workspace!
       if (!boundWs) {
         return { items: [], tainted: true, maxSensitivity: 'crm_pii' };
       }
@@ -155,7 +154,7 @@ export function createWorkflowRecallProvider(
       };
     },
     capture: async ({ workflowId, runId, nodeId, summary, tainted, workspaceId }) => {
-      const boundWs = resolveBoundWorkspace(workspaceId);
+      const boundWs = workspaceId?.trim() || '';
       // Fail closed when no workspace is bound — NEVER write into a shared `'default'` bucket!
       if (!boundWs) {
         throw new Error('workflow_workspace_id_required');
@@ -670,6 +669,19 @@ export class WorkflowEngine {
     const runId = input.runId?.trim() || `wf-run-${randomUUID()}`;
     const now = this.nowMs();
 
+    // R4d P2-A & P3-1: Resolve run-bound workspaceId UP FRONT (before creating any WorkKernel run!)
+    // and fail closed before ANY side effect when a memory-using graph has no workspace bound.
+    const boundWorkspaceId =
+      (input.workspaceId?.trim() || this.deps.resolveWorkspaceId?.()?.trim() || '') || undefined;
+    const usesMemoryNodes = def.nodes.some(
+      (n) =>
+        n.kind === 'mygraph_recall' ||
+        (n.kind === 'connector_action' && Boolean((n.config as ConnectorActionNodeConfig).captureToMyGraph)),
+    );
+    if (usesMemoryNodes && this.deps.recallProvider?.requiresWorkspaceId && !boundWorkspaceId) {
+      throw new Error('workflow_workspace_id_required');
+    }
+
     // R2B #3: Callers can NEVER downgrade taint below external-trigger / non-empty-payload baseline!
     const hasExternalTriggerMode = def.nodes.some((n) => {
       if (n.kind !== 'trigger') return false;
@@ -722,9 +734,6 @@ export class WorkflowEngine {
       tainted: initiallyTainted,
       sensitivity: 'general',
     }));
-
-    const boundWorkspaceId =
-      (input.workspaceId?.trim() || this.deps.resolveWorkspaceId?.()?.trim() || '') || undefined;
 
     this.saveRunState({
       runId,
@@ -1759,19 +1768,25 @@ export class WorkflowEngine {
           throw new Error(`${gateRes.code}:${gateRes.reason}`);
         }
 
-        // Optional sanitized capture back into MyGraph after confirmed commit (carries run-bound workspaceId & sticky runSensitivity; omits raw pinned IP!).
+        // R4d P2-A: Record the committed connector receipt & complete trace BEFORE post-commit memory capture,
+        // and keep post-commit capture strictly best-effort so a capture failure NEVER marks a committed
+        // external connector as failed or triggers duplicate re-execution!
         let capturedId: string | null = null;
         if (cfg.captureToMyGraph && this.deps.recallProvider?.capture) {
-          const cap = await this.deps.recallProvider.capture({
-            workflowId: state.workflowId,
-            runId,
-            nodeId: node.id,
-            summary: `Committed ${cfg.connector}/${cfg.action}`,
-            tainted: claimed.runTainted,
-            sensitivity: effectiveSens,
-            workspaceId: state.branchState.workspaceId,
-          });
-          capturedId = cap.capturedId;
+          try {
+            const cap = await this.deps.recallProvider.capture({
+              workflowId: state.workflowId,
+              runId,
+              nodeId: node.id,
+              summary: `Committed ${cfg.connector}/${cfg.action}`,
+              tainted: claimed.runTainted,
+              sensitivity: effectiveSens,
+              workspaceId: state.branchState.workspaceId,
+            });
+            capturedId = cap.capturedId;
+          } catch {
+            capturedId = null;
+          }
         }
 
         const out = {

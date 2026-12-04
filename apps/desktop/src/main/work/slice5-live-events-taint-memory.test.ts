@@ -525,8 +525,44 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       eventBus: tzBus,
       now: () => nowMs,
     });
-    await wdForeignTz.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    const foreignTzRun = await wdForeignTz.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(foreignTzRun.ok).toBe(true);
     expect(tzBus.listRecent(10, 'ads.spend_synced')).toHaveLength(0);
+
+    // Positive control: explicit Asia/Ho_Chi_Minh account DOES emit ads.spend_synced!
+    const vnTzBus = new DepartmentEventBus(makeWorkDb());
+    const wdVnTz = new AdsWatchdogService({
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      settingsStore: makeMemorySettingsStore(),
+      getOverview: async () => ({
+        ok: true,
+        overview: {
+          ...redOverview,
+          accounts: [
+            {
+              id: 'act_9988776655443322',
+              accountId: '9988776655443322',
+              provider: 'facebook_ads',
+              name: 'VN Account',
+              currency: 'USD',
+              timezoneName: 'Asia/Ho_Chi_Minh',
+              businessName: null,
+              accountStatus: 1,
+              amountSpent: 120,
+              enabled: true,
+              defaultPageId: null,
+            },
+          ],
+        },
+      }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
+      eventBus: vnTzBus,
+      now: () => nowMs,
+    });
+    const vnTzRun = await wdVnTz.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(vnTzRun.ok).toBe(true);
+    expect(vnTzBus.listRecent(10, 'ads.spend_synced')).toHaveLength(1);
 
     // R2b F1: Cached older-date (D-1) alert MUST NOT clobber day D's watermark or cause re-emits on day D!
     const spendCountBeforeStale = eventBus.listRecent(50, 'ads.spend_synced').length;
@@ -887,20 +923,20 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     });
     expect(declined).toEqual({ approved: false, reviewerId: 'owner-1' });
 
-    // Exact boundary accepted: MAX_LINES_PER_ENTRY lines and a 320-char line
+    // Exact boundary accepted: MAX_LINES_PER_ENTRY + 8 (28) lines and a 320-char line
     showMessageBoxMock.mockResolvedValueOnce({ response: 1 });
     const exactBoundary = await presenter({
       kind: 'post_entry',
       title: 'Exact boundary check',
       detailLines: [
         'x'.repeat(320),
-        ...Array.from({ length: MAX_LINES_PER_ENTRY - 1 }, (_, i) => `Line ${i}`),
+        ...Array.from({ length: MAX_LINES_PER_ENTRY + 7 }, (_, i) => `Line ${i}`),
       ],
     });
     expect(exactBoundary).toEqual({ approved: true, reviewerId: 'owner-1' });
     expect(showMessageBoxMock).toHaveBeenCalledTimes(3);
 
-    // Null / empty owner identity MUST fail closed without opening the dialog!
+    // Null AND empty owner identity MUST both fail closed without opening the dialog!
     const noIdentityPresenter = createElectronFinanceConfirmationPresenter(() => null, () => null);
     const missingIdRes = await noIdentityPresenter({
       kind: 'post_entry',
@@ -908,7 +944,12 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       detailLines: ['Nợ 112: 1000'],
     });
     expect(missingIdRes).toEqual({ approved: false, reviewerId: '' });
+    const emptyIdPresenter = createElectronFinanceConfirmationPresenter(() => null, () => '   ');
+    expect(
+      await emptyIdPresenter({ kind: 'post_entry', title: 'Empty owner id', detailLines: ['Nợ 112: 1000'] }),
+    ).toEqual({ approved: false, reviewerId: '' });
 
+    // Exact overflow boundaries: 29 lines (cap + 1) and 321 chars (cap + 1) fail closed!
     const tooManyLines = await presenter({
       kind: 'post_entry',
       title: 'Overflow test',
@@ -918,7 +959,7 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     const overlongLine = await presenter({
       kind: 'post_entry',
       title: 'Long line test',
-      detailLines: ['x'.repeat(325)],
+      detailLines: ['x'.repeat(321)],
     });
     expect(overlongLine.approved).toBe(false);
     // Raw whitespace-padded line > 320 chars BEFORE sanitization MUST also fail closed!
@@ -1231,6 +1272,26 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(c.sensitivity).toBe('local');
       expect(c.confidence).toBe(0.45);
     }
+
+    // R4f P2-2: Discriminating local-tainted case (tainted: true, briefingHadExternalContext: false!)
+    // Proves cloud/fallback skip is driven strictly by `tainted: true`, NOT by `briefingHadExternalContext`!
+    const localTaintOnlyRes = await capturer.capture({
+      agentId: 'orchestrator',
+      agentName: 'Orchestrator',
+      workspaceId: 'ws-1',
+      turnId: 'turn-local-taint-only-1',
+      request: 'Kiểm tra lưu quy trình từ nguồn cục bộ bị taint nhưng không có nguồn ngoài',
+      reply:
+        'Quyết định: Phải giữ hoàn toàn cục bộ khi lượt trò chuyện chỉ đọc bản ghi cục bộ bị gắn cờ taint.',
+      steps: [],
+      startedAt: '2026-12-04T10:01:30.000Z',
+      finishedAt: '2026-12-04T10:01:50.000Z',
+      briefingHadExternalContext: false,
+      tainted: true,
+    });
+    expect(localTaintOnlyRes).toEqual({ ok: true, via: 'skipped', reason: 'tainted-local-only' });
+    expect(cloudCaptureSpy).not.toHaveBeenCalled();
+    expect(fallbackGraphSpy).not.toHaveBeenCalled();
 
     // Clean-twin positive control for DistilledSessionCapturer (R3f P2-2): untainted turn DOES call cloudCaptureSpy!
     const cleanDistillRes = await capturer.capture({
@@ -1669,17 +1730,35 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     expect(cleanRawCapRes.ok).toBe(true);
     expect(createNodeSpy).toHaveBeenCalled();
 
-    // 4. IzziAgent: discriminating clean control, explicit-turnId memory_get taint, external read (graph:/extension),
-    //    omitted-turnId fail-closed, post-restart fail-closed history, and fallback recall control!
+    // 4. IzziAgent: isolated memory_get clean vs tainted controls, external graph: read,
+    //    isolated omitted-turnId on fresh agent, clean vs tainted history follow-up,
+    //    restart + new-clean-chat + old-history (R4b P2-1), eviction, and fallback recall control!
     try {
       let fetchCall = 0;
-      let nextResponseMode: 'clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
+      let nextResponseMode: 'clean' | 'memory_get_clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => {
           fetchCall += 1;
           let body: Record<string, unknown>;
-          if (nextResponseMode === 'memory_get_tainted') {
+          if (nextResponseMode === 'memory_get_clean') {
+            nextResponseMode = 'clean';
+            body = {
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc-mem-clean-1',
+                        function: { name: 'memory_get', arguments: JSON.stringify({ ids: [cleanRec.id] }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          } else if (nextResponseMode === 'memory_get_tainted') {
             nextResponseMode = 'clean';
             body = {
               choices: [
@@ -1773,7 +1852,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       const handler = ipcHandlers.get('izziAgent:chat')!;
       const fakeEvt = { sender: { send: vi.fn() } };
 
-      // 4a (R3f P1-1 clean control): Explicit turnId, clean recall, no tainted read -> MUST record untainted!
+      // 4a (clean baseline in ws-clean-ctrl): Explicit turnId, clean recall -> untainted!
       nextResponseMode = 'clean';
       fetchCall = 0;
       await handler(fakeEvt, {
@@ -1791,7 +1870,26 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(recordedPayloads[0]?.tainted).toBeUndefined();
       expect(recordedPayloads[0]?.briefingHadExternalContext).toBe(false);
 
-      // 4b (R3f P1-1 discriminating test): Explicit turnId calling `memory_get` on taintedRec -> fetchCall === 2 AND tainted: true!
+      // 4a' (R4f P2-1 discriminating memory_get clean control):
+      // SAME ws-ep, enableTools: true, explicit turnId, calling memory_get on cleanRec -> fetchCall === 2 AND untainted!
+      nextResponseMode = 'memory_get_clean';
+      fetchCall = 0;
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Đọc bài học sạch qua memory_get có turnId',
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        enableTools: true,
+        turnId: 'turn-mem-clean-explicit',
+      });
+      expect(fetchCall).toBe(2);
+      expect(recordedPayloads).toHaveLength(2);
+      expect(recordedPayloads[1]?.tainted).toBeUndefined();
+
+      // 4b (R3f P1-1 / R4f P2-1 discriminating memory_get tainted case):
+      // Identical ws-ep + enableTools: true + explicit turnId, ONLY target id switches cleanRec -> taintedRec!
       nextResponseMode = 'memory_get_tainted';
       fetchCall = 0;
       await handler(fakeEvt, {
@@ -1805,10 +1903,10 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         turnId: 'turn-mem-taint-explicit',
       });
       expect(fetchCall).toBe(2);
-      expect(recordedPayloads).toHaveLength(2);
-      expect(recordedPayloads[1]?.tainted).toBe(true);
+      expect(recordedPayloads).toHaveLength(3);
+      expect(recordedPayloads[2]?.tainted).toBe(true);
 
-      // 4c (R3b P1-1): Reading external `graph:` id via memory_get raises external taint (briefingHadExternalContext: true)!
+      // 4c (R3b P1-1): Reading external `graph:` id via memory_get raises external taint!
       nextResponseMode = 'memory_get_graph';
       fetchCall = 0;
       await handler(fakeEvt, {
@@ -1822,13 +1920,24 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         turnId: 'turn-graph-ext-1',
       });
       expect(fetchCall).toBe(2);
-      expect(recordedPayloads).toHaveLength(3);
-      expect(recordedPayloads[2]?.briefingHadExternalContext).toBe(true);
+      expect(recordedPayloads).toHaveLength(4);
+      expect(recordedPayloads[3]?.briefingHadExternalContext).toBe(true);
 
-      // 4d (R2a P2-A): Omitted turnId with tainted memory_get STILL records `tainted: true`!
+      // 4d (R4f P2-3 isolated on a FRESH IzziAgent): Omitted turnId with tainted memory_get -> records `tainted: true`!
+      const freshOmittedAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+        memoryDepsWithGraph,
+      );
+      const freshOmittedPayloads: Array<Record<string, unknown>> = [];
+      registerIzziAgentIpc(freshOmittedAgent, {
+        record: vi.fn((input: Record<string, unknown>) => freshOmittedPayloads.push(input)),
+      } as never);
+      const freshOmittedHandler = ipcHandlers.get('izziAgent:chat')!;
       nextResponseMode = 'memory_get_tainted';
       fetchCall = 0;
-      await handler(fakeEvt, {
+      await freshOmittedHandler(fakeEvt, {
         systemPrompt: 'Bạn là Socrates.',
         message: 'Đọc bài học bị taint không truyền turnId',
         agentId: 'socrates',
@@ -1838,16 +1947,39 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         enableTools: true,
       });
       expect(fetchCall).toBe(2);
-      expect(recordedPayloads).toHaveLength(4);
-      expect(recordedPayloads[3]?.tainted).toBe(true);
+      expect(freshOmittedPayloads).toHaveLength(1);
+      expect(freshOmittedPayloads[0]?.tainted).toBe(true);
 
-      // 4e (R2a P1-A): Follow-up turn WITH history & clean recall inherits session-sticky `tainted: true`!
+      // Re-register main agent handler for 4e & 4e':
+      registerIzziAgentIpc(agent, mockRecorder as never);
+      const mainHandler = ipcHandlers.get('izziAgent:chat')!;
+
+      // 4e' (R4f P2-3 clean follow-up counterpart): Matching exact history of clean turn 4a stays UNTAINTED!
       nextResponseMode = 'clean';
-      await handler(fakeEvt, {
+      await mainHandler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Tiếp tục hội thoại sạch khớp digest lịch sử',
+        history: [
+          { role: 'user', content: 'Lượt sạch đối chứng có turnId đầy đủ' },
+          { role: 'assistant', content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.' },
+        ],
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-clean-ctrl',
+        model: 'gpt-4o',
+        enableTools: false,
+        turnId: 'turn-clean-followup',
+      });
+      expect(recordedPayloads).toHaveLength(5);
+      expect(recordedPayloads[4]?.tainted).toBeUndefined();
+
+      // 4e (R2a P1-A): Follow-up turn WITH history from tainted turn 4b inherits `tainted: true`!
+      nextResponseMode = 'clean';
+      await mainHandler(fakeEvt, {
         systemPrompt: 'Bạn là Socrates.',
         message: 'Viết lại quy trình trên thành tài liệu chuẩn',
         history: [
-          { role: 'user', content: 'Đọc bài học bị taint qua memory_get' },
+          { role: 'user', content: 'Đọc bài học bị taint qua memory_get có turnId' },
           { role: 'assistant', content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.' },
         ],
         agentId: 'socrates',
@@ -1857,27 +1989,73 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         enableTools: false,
         turnId: 'turn-followup-2',
       });
-      expect(recordedPayloads).toHaveLength(5);
-      expect(recordedPayloads[4]?.tainted).toBe(true);
+      expect(recordedPayloads).toHaveLength(6);
+      expect(recordedPayloads[5]?.tainted).toBe(true);
 
-      // 4f (R3b P2-1): Simulated app restart (fresh IzziAgent with empty in-memory sets) + non-empty history FAILS CLOSED to `tainted: true`!
+      // 4f (R4b P2-1 restart + clean new chat + old history):
+      // Even AFTER starting a brand-new clean chat in `ws-ep` after restart, reopening an OLD
+      // conversation's history STILL fails closed to `tainted: true`!
       const restartedAgent = new IzziAgent(
         { getApiKey: () => 'izzi-test-key' } as never,
         undefined,
         cleanRecall as never,
       );
       nextResponseMode = 'clean';
-      const restartRes = await restartedAgent.chat({
+      const freshAfterRestart = await restartedAgent.chat({
         systemPrompt: 'Bạn là Socrates.',
-        message: 'Tiếp tục sau khi khởi động lại app',
-        history: [{ role: 'user', content: 'Lượt trước khi restart' }],
+        message: 'Bắt đầu một hội thoại mới sạch sau restart',
         agentId: 'socrates',
         workspaceId: 'ws-ep',
         model: 'gpt-4o',
-        turnId: 'turn-post-restart',
+        turnId: 'turn-fresh-after-restart',
       });
-      expect(restartRes.tainted).toBe(true);
-      expect(restartedAgent.consumeTurnBriefingTaintedLocal('turn-post-restart')).toBe(true);
+      expect(freshAfterRestart.tainted).toBeUndefined();
+
+      const oldHistoryAfterRestart = await restartedAgent.chat({
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Mở lại hội thoại cũ trước khi restart',
+        history: [
+          { role: 'user', content: 'Lượt cũ đã đọc bộ nhớ bị taint trước restart' },
+          { role: 'assistant', content: 'Trả lời cũ' },
+        ],
+        agentId: 'socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        turnId: 'turn-post-restart-old-hist',
+      });
+      expect(oldHistoryAfterRestart.tainted).toBe(true);
+      expect(restartedAgent.consumeTurnBriefingTaintedLocal('turn-post-restart-old-hist')).toBe(true);
+
+      // 4f' (R4b P2-1 LRU eviction > 256 clean entries):
+      // Evicting an earlier clean history digest from the 256-entry LRU fails CLOSED to `tainted: true`!
+      const evictAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+      );
+      for (let i = 0; i < 260; i++) {
+        await evictAgent.chat({
+          systemPrompt: 's',
+          message: `Clean conv ${i}`,
+          agentId: 'socrates',
+          workspaceId: 'ws-evict',
+          model: 'gpt-4o',
+          turnId: `evict-${i}`,
+        });
+      }
+      const evictedHistoryRes = await evictAgent.chat({
+        systemPrompt: 's',
+        message: 'Follow-up on evicted conv 0',
+        history: [
+          { role: 'user', content: 'Clean conv 0' },
+          { role: 'assistant', content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.' },
+        ],
+        agentId: 'socrates',
+        workspaceId: 'ws-evict',
+        model: 'gpt-4o',
+        turnId: 'evict-followup-0',
+      });
+      expect(evictedHistoryRes.tainted).toBe(true);
 
       // 4g (R3f P2-1 discriminating fallback control):
       // Same turnId pattern: clean `getBriefingWithMeta` -> `false`, legacy `getBriefing`-only fallback -> `true`!

@@ -15,6 +15,7 @@ import type { ProviderTestResult } from './chat-provider';
 import { CustomOpenAIProvider } from './custom-openai-provider';
 import type { AgentRecallContextProvider } from '../agents/session-distiller';
 import type { SessionRecorder } from '../agents/agent-session-recorder';
+import { NO_ACTIVE_WORKSPACE_SCOPE } from '../../shared/memory-loop-types';
 import type {
   AgentBootstrapPayload,
   AgentMemory,
@@ -50,6 +51,7 @@ export class AgentService extends EventEmitter {
   private sessionRecorder: SessionRecorder | null = null;
   private getActiveWorkspaceId: (() => string | null | undefined) | null = null;
   private readonly taintedSessions = new Set<string>();
+  private readonly taintPersistFailedSessions = new Set<string>();
 
   private markSessionTainted(sessionId: string): void {
     this.taintedSessions.delete(sessionId);
@@ -61,14 +63,15 @@ export class AgentService extends EventEmitter {
     try {
       if (typeof this.db.setSetting === 'function') {
         this.db.setSetting(`agent_session_taint:v1:${sessionId}`, '1');
+        this.taintPersistFailedSessions.delete(sessionId);
       }
     } catch {
-      // Best-effort durable persistence; in-memory fail-closed tracking remains active.
+      this.taintPersistFailedSessions.add(sessionId);
     }
   }
 
   private isSessionTaintedOrUnknown(sessionId: string, hasPriorHistory: boolean): boolean {
-    if (this.taintedSessions.has(sessionId)) return true;
+    if (this.taintedSessions.has(sessionId) || this.taintPersistFailedSessions.has(sessionId)) return true;
     try {
       if (typeof this.db.getSetting === 'function') {
         const persisted = this.db.getSetting(`agent_session_taint:v1:${sessionId}`);
@@ -86,7 +89,7 @@ export class AgentService extends EventEmitter {
   }
 
   private markSessionCleanIfUntainted(sessionId: string): void {
-    if (this.taintedSessions.has(sessionId)) return;
+    if (this.taintedSessions.has(sessionId) || this.taintPersistFailedSessions.has(sessionId)) return;
     try {
       if (typeof this.db.getSetting === 'function' && this.db.getSetting(`agent_session_taint:v1:${sessionId}`) === '1') {
         return;
@@ -408,18 +411,18 @@ export class AgentService extends EventEmitter {
           content: message.content,
         }));
 
-      const activeWorkspaceId = this.getActiveWorkspaceId?.()?.trim() || undefined;
+      const recallWorkspaceId = this.getActiveWorkspaceId?.()?.trim() || NO_ACTIVE_WORKSPACE_SCOPE;
       const hasPriorMessages = history.length > 1;
       let briefingHadExternalContext = history.length > 0;
       let briefingHadTaintedLocal = this.isSessionTaintedOrUnknown(input.sessionId, hasPriorMessages);
       if (this.recallProvider) {
         try {
           const recallOpts = {
-            scopeKey: `${input.sessionId}:${activeWorkspaceId ?? '__no_active_workspace__'}`,
+            scopeKey: `${input.sessionId}:${recallWorkspaceId}`,
             queryText: input.message,
             agentId: 'izzi-main',
             sessionId: input.sessionId,
-            workspaceId: activeWorkspaceId ?? '__no_active_workspace__',
+            workspaceId: recallWorkspaceId,
           };
           const recallMeta = this.recallProvider.getBriefingWithMeta
             ? await this.recallProvider.getBriefingWithMeta(recallOpts)
@@ -555,7 +558,7 @@ export class AgentService extends EventEmitter {
               agentId: 'izzi-main',
               agentName: 'Izzi Assistant',
               sessionId: input.sessionId,
-              ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+              workspaceId: recallWorkspaceId,
               request: input.message,
               reply: assistantReplyText,
               briefingHadExternalContext,
@@ -593,7 +596,7 @@ export class AgentService extends EventEmitter {
             agentId: 'izzi-main',
             agentName: 'Izzi Assistant',
             sessionId: input.sessionId,
-            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+            workspaceId: recallWorkspaceId,
             request: input.message,
             reply: assistantReplyText,
             briefingHadExternalContext,
