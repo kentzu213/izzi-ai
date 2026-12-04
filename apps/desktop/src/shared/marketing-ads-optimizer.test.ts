@@ -411,8 +411,9 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(result.findings.some((f) => f.layer === 'creative_attention' && f.title.includes('CTR cao'))).toBe(true);
     // Layer 2 detects Paused Winner (TN Đồng ĐL 26.6k/tin) + Active Not Met (Khung Đồng T11)
     expect(result.findings.some((f) => f.layer === 'auction_targeting' && f.title.includes('Tạm dừng'))).toBe(true);
-    // Layer 3 isolates weak Page funnel (Đông Thờ Hồng Hưng 17.7% < 22%)
-    expect(result.findings.some((f) => f.layer === 'messenger_crm_funnel' && f.state === 'fail')).toBe(true);
+    // Layer 3 pauses Page/Sale bottleneck blame when unattributed CRM leads >= 40% (74.4% here)
+    expect(result.findings.some((f) => f.layer === 'messenger_crm_funnel' && f.state === 'unknown')).toBe(true);
+    expect(result.draftActions.some((c) => c.id.startsWith('draft-funnel-'))).toBe(false);
     // Layer 4 flags missing sales data honestly
     expect(result.findings.some((f) => f.layer === 'sales_profit_poas' && f.state === 'unknown')).toBe(true);
 
@@ -619,7 +620,7 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       refNowMs,
     );
     expect(implausibleMarginEcon.orderSource).toBe('pancake_pos');
-    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('nằm ngoài dải hợp lệ 5% đến 95%'))).toBe(true);
+    expect(implausibleMarginEcon.assumptions.some((a) => a.includes('nằm ngoài dải hợp lệ -100% đến 95%'))).toBe(true);
     expect(implausibleMarginEcon.assumptions.some((a) => a.includes('Biên gộp 45%'))).toBe(true);
     expect(implausibleMarginEcon.blendedPoas).not.toBeNull();
     expect(implausibleMarginEcon.blendedPoas!).toBeLessThan(econ.blendedPoas!);
@@ -739,5 +740,106 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(maxAllowedAdsDailyBudget(100_003, 'VND')).toBeLessThanOrEqual(100_003 * 1.3);
     expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBe(13.03);
     expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBeLessThanOrEqual(10.03 * 1.3 + 1e-9);
+  });
+
+  it('triggers high-unattributed gating at >=40% (and suppresses Layer 3 weakFunnelPages) without triggering at 39.9% or 0 CRM leads', () => {
+    const baseOverview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    // Exact 40.0% unattributed -> incomplete attribution: phoneCir insufficient_data, Layer 0 & Layer 3 unknown, zero draft-funnel cards
+    const at40Overview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 100,
+        attributedCrmPhoneLeads: 60,
+        unattributedCrmPhoneLeads: 40,
+      },
+    };
+    const at40Diag = diagnoseAdsSnapshot(at40Overview, [], cfg);
+    expect(at40Diag.accountSummary.unattributedRatioPct).toBe(40);
+    expect(at40Diag.accountSummary.phoneCir.overallStatus).toBe('insufficient_data');
+    expect(at40Diag.findings.find((f) => f.layer === 'tracking_attribution')?.state).toBe('unknown');
+    expect(at40Diag.findings.find((f) => f.layer === 'messenger_crm_funnel')?.state).toBe('unknown');
+    expect(at40Diag.draftActions.some((c) => c.id.startsWith('draft-funnel-'))).toBe(false);
+
+    // 39.9% unattributed -> below threshold, Layer 3 isolates weak Page Đông Thờ Hồng Hưng (17.7% < 22%)
+    const below40Overview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 1000,
+        attributedCrmPhoneLeads: 601,
+        unattributedCrmPhoneLeads: 399,
+      },
+    };
+    const below40Diag = diagnoseAdsSnapshot(below40Overview, [], cfg);
+    expect(below40Diag.accountSummary.unattributedRatioPct).toBe(39.9);
+    expect(below40Diag.findings.find((f) => f.layer === 'messenger_crm_funnel')?.state).toBe('fail');
+    expect(below40Diag.draftActions.some((c) => c.id === 'draft-funnel-100001')).toBe(true);
+
+    // 0 CRM leads -> unattributedRatioPct is null and Layer 0 does not mention unattributed SĐT
+    const zeroLeadsOverview: AdsOverviewPayload = {
+      ...baseOverview,
+      blended: {
+        ...baseOverview.blended,
+        crmPhoneLeads: 0,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+    };
+    const zeroLeadsDiag = diagnoseAdsSnapshot(zeroLeadsOverview, [], cfg);
+    expect(zeroLeadsDiag.accountSummary.unattributedRatioPct).toBeNull();
+    expect(zeroLeadsDiag.findings.find((f) => f.layer === 'tracking_attribution')?.observation ?? '').not.toContain('chưa gắn nguồn Ads');
+  });
+
+  it('retains real low and negative Pancake observed gross margin [-100, 95] with warning, and rejects >95%', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-01T09:20:00.000Z');
+    const baseSnap = {
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng Đại Long',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-01T09:10:00.000Z',
+      totalOrdersFetched: 20,
+      truncated: false,
+      confirmedOrders: 20,
+      deliveredOrders: 15,
+      returningOrReturnedOrders: 1,
+      canceledOrders: 0,
+      grossRevenueVnd: 100_000_000,
+      deliveredRevenueVnd: 75_000_000,
+      totalCogsVnd: 97_000_000,
+      cogsCoveredOrders: 20,
+      avgOrderValueVnd: 5_000_000,
+      observedReturnRatePct: 5,
+      observedGrossMarginPct: 3,
+    };
+
+    const lowMarginEcon = computeAdsUnitEconomics(overview, cfg.economics, baseSnap, nowMs);
+    expect(lowMarginEcon.assumptions.some((a) => a.includes('Biên gộp 3%'))).toBe(true);
+    expect(lowMarginEcon.assumptions.some((a) => a.includes('< 5%'))).toBe(true);
+
+    const negMarginEcon = computeAdsUnitEconomics(
+      overview,
+      cfg.economics,
+      { ...baseSnap, observedGrossMarginPct: -10 },
+      nowMs,
+    );
+    expect(negMarginEcon.assumptions.some((a) => a.includes('Biên gộp -10%'))).toBe(true);
+    expect(negMarginEcon.assumptions.some((a) => a.includes('< 5%'))).toBe(true);
+    expect(negMarginEcon.netContributionMarginPct).not.toBeNull();
+    expect(negMarginEcon.netContributionMarginPct!).toBeLessThan(0);
+    expect(negMarginEcon.breakEvenRoas).toBeNull();
+
+    const over95Econ = computeAdsUnitEconomics(
+      overview,
+      cfg.economics,
+      { ...baseSnap, observedGrossMarginPct: 96 },
+      nowMs,
+    );
+    expect(over95Econ.assumptions.some((a) => a.includes(`Biên gộp ${cfg.economics.grossMarginPct}%`))).toBe(true);
+    expect(over95Econ.assumptions.some((a) => a.includes('-100% đến 95%'))).toBe(true);
   });
 });

@@ -1318,7 +1318,7 @@ function setupIPC() {
       const result = await izziAgent.chat({
         systemPrompt: system,
         message: user,
-        model: 'gpt-5.6-sol',
+        model: 'gpt-5.6-luna',
         enableTools: false,
         maxTokens: 512,
       }, undefined, { signal });

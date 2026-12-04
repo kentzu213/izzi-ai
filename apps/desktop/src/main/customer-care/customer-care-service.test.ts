@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   CustomerCareAssistInput,
@@ -1137,5 +1138,46 @@ describe('CustomerCareService assist drafts', () => {
     expect(store.writes.length).toBe(writes);
     expect(store.values).toEqual(before);
     expect(JSON.stringify([...store.values.entries()])).not.toContain('0901');
+  });
+
+  it('uses monotonic clock for resolveReadAuthority cache TTL even when wall clock jumps backward', async () => {
+    const store = new MemorySettings();
+    const crypto = new FakeSafeStorage();
+    let resolveCount = 0;
+    let monoMs = 1_000;
+    let wallMs = Date.parse(NOW);
+    const monoSpy = vi.spyOn(performance, 'now').mockImplementation(() => monoMs);
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => wallMs);
+
+    try {
+      const service = new CustomerCareService({
+        store,
+        crypto,
+        authorityReadCacheMs: 5_000,
+        resolveAuthority: async () => {
+          resolveCount += 1;
+          return { identityId: IDENTITY_A, workspaceId: WORKSPACE_A, role: 'owner' };
+        },
+        currentIdentityId: () => IDENTITY_A,
+        currentWorkspaceId: () => WORKSPACE_A,
+      });
+
+      await service.getSnapshot();
+      expect(resolveCount).toBe(1);
+
+      // Wall clock jumps backward by 1 hour; monotonic clock advances 1s -> still cached
+      wallMs -= 3_600_000;
+      monoMs += 1_000;
+      await service.getSnapshot();
+      expect(resolveCount).toBe(1);
+
+      // Monotonic clock advances past 5s TTL -> cache expires despite wall clock being behind
+      monoMs += 5_000;
+      await service.getSnapshot();
+      expect(resolveCount).toBe(2);
+    } finally {
+      monoSpy.mockRestore();
+      dateNowSpy.mockRestore();
+    }
   });
 });

@@ -59,6 +59,68 @@ function fmtVnd(amount: number): string {
   return `${Math.round(amount).toLocaleString('vi-VN')} đ`;
 }
 
+/**
+ * 3-way merges an incoming server/modal config update into the user's dirty Goals draft:
+ * preserves only fields that changed locally relative to `lastSynced`, while adopting
+ * upstream updates (including COGS/POAS/budget changes from Advanced modal) for untouched fields.
+ */
+export function mergeDirtyGoalsConfig(
+  currentDraft: AdsWorkspaceOptimizerConfig,
+  lastSynced: AdsWorkspaceOptimizerConfig,
+  incoming: AdsWorkspaceOptimizerConfig,
+  texts?: { closeRateText: string; cirText: string },
+): { merged: AdsWorkspaceOptimizerConfig; refreshCloseRate: boolean; refreshCir: boolean } {
+  const baselineCloseText =
+    lastSynced.economics.phoneCloseRatePct !== null ? String(lastSynced.economics.phoneCloseRatePct) : '';
+  const baselineCirText = String(lastSynced.economics.targetMarketingCostPct);
+  const closeRateModified = texts
+    ? texts.closeRateText !== baselineCloseText
+    : currentDraft.economics.phoneCloseRatePct !== lastSynced.economics.phoneCloseRatePct;
+  const cirModified = texts
+    ? texts.cirText !== baselineCirText
+    : currentDraft.economics.targetMarketingCostPct !== lastSynced.economics.targetMarketingCostPct;
+
+  return {
+    merged: {
+      ...incoming,
+      kpi: {
+        ...incoming.kpi,
+        targetPhoneCaptureRatePct:
+          currentDraft.kpi.targetPhoneCaptureRatePct !== lastSynced.kpi.targetPhoneCaptureRatePct
+            ? currentDraft.kpi.targetPhoneCaptureRatePct
+            : incoming.kpi.targetPhoneCaptureRatePct,
+        targetCostPerMessageVnd:
+          currentDraft.kpi.targetCostPerMessageVnd !== lastSynced.kpi.targetCostPerMessageVnd
+            ? currentDraft.kpi.targetCostPerMessageVnd
+            : incoming.kpi.targetCostPerMessageVnd,
+        targetCostPerPhoneLeadVnd:
+          currentDraft.kpi.targetCostPerPhoneLeadVnd !== lastSynced.kpi.targetCostPerPhoneLeadVnd
+            ? currentDraft.kpi.targetCostPerPhoneLeadVnd
+            : incoming.kpi.targetCostPerPhoneLeadVnd,
+      },
+      economics: {
+        ...incoming.economics,
+        avgOrderValueVnd:
+          currentDraft.economics.avgOrderValueVnd !== lastSynced.economics.avgOrderValueVnd
+            ? currentDraft.economics.avgOrderValueVnd
+            : incoming.economics.avgOrderValueVnd,
+        phoneCloseRatePct: closeRateModified
+          ? currentDraft.economics.phoneCloseRatePct
+          : incoming.economics.phoneCloseRatePct,
+        targetMarketingCostPct: cirModified
+          ? currentDraft.economics.targetMarketingCostPct
+          : incoming.economics.targetMarketingCostPct,
+        useCirPhoneCap:
+          currentDraft.economics.useCirPhoneCap !== lastSynced.economics.useCirPhoneCap
+            ? currentDraft.economics.useCirPhoneCap
+            : incoming.economics.useCirPhoneCap,
+      },
+    },
+    refreshCloseRate: !closeRateModified,
+    refreshCir: !cirModified,
+  };
+}
+
 export function AdsGoalsScheduleView({
   config,
   activeDatePreset,
@@ -91,38 +153,47 @@ export function AdsGoalsScheduleView({
   const [pancakeShopId, setPancakeShopId] = useState<string>('');
   const [pancakeFormError, setPancakeFormError] = useState<string | null>(null);
   const configSigRef = useRef<string>(JSON.stringify(config));
+  const lastSyncedConfigRef = useRef<AdsWorkspaceOptimizerConfig>(config);
+  const closeRateTextRef = useRef<string>(closeRateText);
+  const cirTextRef = useRef<string>(cirText);
+  closeRateTextRef.current = closeRateText;
+  cirTextRef.current = cirText;
 
   useEffect(() => {
     const nextSig = JSON.stringify(config);
     if (nextSig === configSigRef.current) return;
-    configSigRef.current = nextSig;
     if (dirty) {
-      if (config.updatedAt === draft.updatedAt) return;
-      // Preserve unsaved Goals fields while merging non-Goals updates (e.g. COGS/POAS saved in Advanced modal)
-      setDraft((prev) => ({
-        ...config,
-        kpi: {
-          ...config.kpi,
-          targetPhoneCaptureRatePct: prev.kpi.targetPhoneCaptureRatePct,
-          targetCostPerMessageVnd: prev.kpi.targetCostPerMessageVnd,
-          targetCostPerPhoneLeadVnd: prev.kpi.targetCostPerPhoneLeadVnd,
-        },
-        economics: {
-          ...config.economics,
-          avgOrderValueVnd: prev.economics.avgOrderValueVnd,
-          phoneCloseRatePct: prev.economics.phoneCloseRatePct,
-          targetMarketingCostPct: prev.economics.targetMarketingCostPct,
-          useCirPhoneCap: prev.economics.useCirPhoneCap,
-        },
-      }));
+      const baseline = lastSyncedConfigRef.current;
+      if (config.updatedAt === baseline.updatedAt && config.updatedAt === draft.updatedAt) {
+        return;
+      }
+      const { merged, refreshCloseRate, refreshCir } = mergeDirtyGoalsConfig(
+        draft,
+        baseline,
+        config,
+        { closeRateText: closeRateTextRef.current, cirText: cirTextRef.current },
+      );
+      configSigRef.current = nextSig;
+      lastSyncedConfigRef.current = config;
+      setDraft(merged);
+      if (refreshCloseRate) {
+        setCloseRateText(
+          config.economics.phoneCloseRatePct !== null ? String(config.economics.phoneCloseRatePct) : '',
+        );
+      }
+      if (refreshCir) {
+        setCirText(String(config.economics.targetMarketingCostPct));
+      }
       return;
     }
+    configSigRef.current = nextSig;
+    lastSyncedConfigRef.current = config;
     setDraft(config);
     setCloseRateText(config.economics.phoneCloseRatePct !== null ? String(config.economics.phoneCloseRatePct) : '');
     setCirText(String(config.economics.targetMarketingCostPct));
     setDirty(false);
     setLocalError(null);
-  }, [config, dirty, draft.updatedAt]);
+  }, [config, dirty, draft]);
 
   const parsedCir = useMemo(() => parseNullableDecimal(cirText), [cirText]);
   const parsedCloseRate = useMemo(() => parseNullableDecimal(closeRateText), [closeRateText]);

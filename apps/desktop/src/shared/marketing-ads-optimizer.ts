@@ -42,6 +42,11 @@ export type AdsDiagnosticLayerId =
 
 export type AdsEvidenceCheckState = 'pass' | 'fail' | 'unknown' | 'not_applicable';
 
+export const HIGH_UNATTRIBUTED_THRESHOLD_PCT = 40;
+export const PANCAKE_OBSERVED_MARGIN_MIN_PCT = -100;
+export const PANCAKE_OBSERVED_MARGIN_MAX_PCT = 95;
+export const PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT = 5;
+
 export interface AdsKpiConfig {
   targetCostPerMessageVnd: number;
   targetCostPerPhoneLeadVnd: number;
@@ -968,14 +973,18 @@ export function computeAdsUnitEconomics(
     && (usablePancake!.cogsCoveredOrders / usablePancake!.confirmedOrders) >= 0.8;
   const observedMarginInBounds =
     hasCoveredObservedMargin
-    && usablePancake!.observedGrossMarginPct! >= 5
-    && usablePancake!.observedGrossMarginPct! <= 95;
+    && usablePancake!.observedGrossMarginPct! >= PANCAKE_OBSERVED_MARGIN_MIN_PCT
+    && usablePancake!.observedGrossMarginPct! <= PANCAKE_OBSERVED_MARGIN_MAX_PCT;
   const effectiveGrossMarginPct = observedMarginInBounds
     ? usablePancake!.observedGrossMarginPct!
     : economics.grossMarginPct;
   if (hasCoveredObservedMargin && !observedMarginInBounds) {
     assumptions.push(
-      `Biên gộp quan sát từ Pancake POS (${usablePancake!.observedGrossMarginPct}%) nằm ngoài dải hợp lệ 5% đến 95% nên tạm dùng biên gộp cấu hình (${economics.grossMarginPct}%) để tránh sai lệch POAS.`,
+      `Biên gộp quan sát từ Pancake POS (${usablePancake!.observedGrossMarginPct}%) nằm ngoài dải hợp lệ ${PANCAKE_OBSERVED_MARGIN_MIN_PCT}% đến ${PANCAKE_OBSERVED_MARGIN_MAX_PCT}% nên tạm dùng biên gộp cấu hình (${economics.grossMarginPct}%) để tránh sai lệch POAS.`,
+    );
+  } else if (observedMarginInBounds && usablePancake!.observedGrossMarginPct! < PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT) {
+    assumptions.push(
+      `Biên gộp quan sát từ Pancake POS đang rất thấp/âm (${usablePancake!.observedGrossMarginPct}% < ${PANCAKE_OBSERVED_MARGIN_LOW_WARN_PCT}%); giữ nguyên số thực tế trong tính toán POAS — kiểm tra lại giá vốn/giảm giá trước khi tăng ngân sách.`,
     );
   }
   const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
@@ -1370,7 +1379,7 @@ export function computePhoneCirSummary(
   if (
     spendVnd === null
     || (spendVnd < config.kpi.minSpendSampleVnd && msgs < config.kpi.minMessagesSample)
-    || (unattributedRatioPct !== null && unattributedRatioPct >= 40)
+    || (unattributedRatioPct !== null && unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT)
   ) {
     overallStatus = 'insufficient_data';
   } else {
@@ -1574,7 +1583,7 @@ export function evaluateAccountKpiSummary(
     ? overview.blended.unattributedCrmPhoneLeads
     : Math.max(0, totalCrm - attributedLeads);
   const unattributedRatioPct = computeUnattributedRatioPct(totalCrm, unattributedLeads);
-  const attributionIncomplete = unattributedRatioPct !== null && unattributedRatioPct >= 40;
+  const attributionIncomplete = unattributedRatioPct !== null && unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT;
 
   const counts: Record<AdsKpiStatus, number> = {
     not_met: 0,
@@ -1670,7 +1679,7 @@ export function diagnoseAdsSnapshot(
   const unmappedCamps = targetCampaigns.filter((c) => c.spend > 0 && !c.pageId);
   const unnamedPages = overview.pages.filter((p) => !p.pageName && (p.spend > 0 || p.crmPhoneLeads > 0));
   const hasHighUnattributed =
-    accountSummary.unattributedRatioPct !== null && accountSummary.unattributedRatioPct >= 40;
+    accountSummary.unattributedRatioPct !== null && accountSummary.unattributedRatioPct >= HIGH_UNATTRIBUTED_THRESHOLD_PCT;
   const missingSales = accountSummary.economics.dataCoverageStatus === 'missing_sales_data';
 
   if (unmappedCamps.length > 0 || hasHighUnattributed || missingSales || unnamedPages.length > 0) {
@@ -2019,61 +2028,78 @@ export function diagnoseAdsSnapshot(
   }
 
   // LAYER 3: Messenger & CRM Phone Capture Funnel (Ads vs Page/Sale isolation)
-  const weakFunnelPages = overview.pages.filter(
-    (p) =>
-      p.messagingConversations >= config.kpi.minMessagesSample
-      && p.phoneCaptureRate !== null
-      && p.phoneCaptureRate < config.kpi.targetPhoneCaptureRatePct,
-  );
-  if (weakFunnelPages.length > 0) {
-    const worstPage = [...weakFunnelPages].sort((a, b) => (a.phoneCaptureRate ?? 100) - (b.phoneCaptureRate ?? 100))[0];
-    const pageDisplay = worstPage.pageName || `Page ${worstPage.pageId.slice(-6)}`;
-    const pageCostMsgOk =
-      vndMult !== null
-      && worstPage.costPerMessagingConversation !== null
-      && (worstPage.costPerMessagingConversation * vndMult) <= config.kpi.targetCostPerMessageVnd * 1.15;
+  // Gate on !hasHighUnattributed so incomplete attribution (>=40%) does not falsely blame Pages/Sale or emit a false pass.
+  if (hasHighUnattributed) {
+    if (overview.blended.messagingConversations > 0) {
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'unknown',
+        title: 'Chưa đủ dữ liệu gán nguồn để đánh giá phễu Tin nhắn -> SĐT',
+        observation: `${accountSummary.unattributedLeads}/${overview.blended.crmPhoneLeads} SĐT CRM (${accountSummary.unattributedRatioPct}% >= ${HIGH_UNATTRIBUTED_THRESHOLD_PCT}%) chưa gắn được nguồn chiến dịch/Page nên tỷ lệ chuyển đổi Page đang bị thiếu mẫu đối soát.`,
+        diagnosis: 'Tạm dừng kết luận yếu hay đạt ở tầng Sale/Page để tránh đổ lỗi nhầm khi tỷ lệ SĐT chưa rõ nguồn vượt ngưỡng 40%.',
+        recommendation: 'Hoàn thiện gán nguồn SĐT (ad_id/ctwa_clid/Page) rồi đánh giá lại tỷ lệ ra SĐT theo từng Page.',
+        confidence: 'medium',
+        affectedCampaignIds: [],
+      });
+    }
+  } else {
+    const weakFunnelPages = overview.pages.filter(
+      (p) =>
+        p.messagingConversations >= config.kpi.minMessagesSample
+        && p.phoneCaptureRate !== null
+        && p.phoneCaptureRate < config.kpi.targetPhoneCaptureRatePct,
+    );
+    if (weakFunnelPages.length > 0) {
+      const worstPage = [...weakFunnelPages].sort((a, b) => (a.phoneCaptureRate ?? 100) - (b.phoneCaptureRate ?? 100))[0];
+      const pageDisplay = worstPage.pageName || `Page ${worstPage.pageId.slice(-6)}`;
+      const pageCostMsgOk =
+        vndMult !== null
+        && worstPage.costPerMessagingConversation !== null
+        && (worstPage.costPerMessagingConversation * vndMult) <= config.kpi.targetCostPerMessageVnd * 1.15;
 
-    findings.push({
-      layer: 'messenger_crm_funnel',
-      layerLabel: LAYER_LABELS.messenger_crm_funnel,
-      state: 'fail',
-      title: `Nút thắt phễu Hội thoại -> SĐT tại ${pageDisplay}`,
-      observation: `${pageDisplay} có ${worstPage.messagingConversations} tin nhắn Ads nhưng chỉ thu được ${worstPage.crmPhoneLeads} SĐT (tỷ lệ ${worstPage.phoneCaptureRate?.toFixed(1)}% < KPI ${config.kpi.targetPhoneCaptureRatePct}%).`,
-      diagnosis: pageCostMsgOk
-        ? 'Giá/Tin nhắn đang tốt -> Lỗi KHÔNG nằm ở việc mua traffic Ads, mà nằm ở tốc độ phản hồi Saler, kịch bản xin SĐT hoặc tỷ lệ khách hỏi dạo (Persona P4).'
-        : 'Cả chi phí đầu vào lẫn tỷ lệ thu SĐT đều kém -> cần kiểm tra đồng thời nhóm khách hàng mục tiêu và kịch bản tư vấn Page.',
-      recommendation: 'Đẩy nhiệm vụ rà soát tốc độ phản hồi & kịch bản tư vấn sang tab Chăm sóc khách hàng (AI Sales Coach) và lọc tệp khách có nhu cầu thật (P1/P2) để tạo Lookalike.',
-      confidence: 'high',
-      affectedCampaignIds: targetCampaigns.filter((c) => c.pageId === worstPage.pageId).map((c) => c.id),
-    });
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'fail',
+        title: `Nút thắt phễu Hội thoại -> SĐT tại ${pageDisplay}`,
+        observation: `${pageDisplay} có ${worstPage.messagingConversations} tin nhắn Ads nhưng chỉ thu được ${worstPage.crmPhoneLeads} SĐT (tỷ lệ ${worstPage.phoneCaptureRate?.toFixed(1)}% < KPI ${config.kpi.targetPhoneCaptureRatePct}%).`,
+        diagnosis: pageCostMsgOk
+          ? 'Giá/Tin nhắn đang tốt -> Lỗi KHÔNG nằm ở việc mua traffic Ads, mà nằm ở tốc độ phản hồi Saler, kịch bản xin SĐT hoặc tỷ lệ khách hỏi dạo (Persona P4).'
+          : 'Cả chi phí đầu vào lẫn tỷ lệ thu SĐT đều kém -> cần kiểm tra đồng thời nhóm khách hàng mục tiêu và kịch bản tư vấn Page.',
+        recommendation: 'Đẩy nhiệm vụ rà soát tốc độ phản hồi & kịch bản tư vấn sang tab Chăm sóc khách hàng (AI Sales Coach) và lọc tệp khách có nhu cầu thật (P1/P2) để tạo Lookalike.',
+        confidence: 'high',
+        affectedCampaignIds: targetCampaigns.filter((c) => c.pageId === worstPage.pageId).map((c) => c.id),
+      });
 
-    draftActions.push({
-      id: `draft-funnel-${worstPage.pageId}`,
-      title: `Tối ưu kịch bản xin SĐT & tốc độ phản hồi trên ${pageDisplay}`,
-      category: 'sales_funnel',
-      priority: 'high',
-      targetCampaignId: null,
-      targetCampaignName: pageDisplay,
-      observation: `Tỷ lệ ra SĐT đạt ${worstPage.phoneCaptureRate?.toFixed(1)}% (${worstPage.crmPhoneLeads}/${worstPage.messagingConversations} tin).`,
-      diagnosis: 'Khách có nhắn tin từ quảng cáo nhưng bị rơi ở khâu tư vấn, làm đội Giá/SĐT lên cao.',
-      proposedChange: 'Mở Tab Chăm sóc khách hàng / AI Sales Coach để chuẩn hóa câu mở đầu 3 phút đầu, bổ sung câu hỏi phân loại nhu cầu và kiểm tra tỷ lệ tin chưa được rep kịp.',
-      expectedImpact: `Nâng tỷ lệ ra SĐT từ ${worstPage.phoneCaptureRate?.toFixed(1)}% lên >= ${config.kpi.targetPhoneCaptureRatePct}% sẽ giảm trực tiếp 20-35% Giá/SĐT mà không cần tốn thêm tiền Ads.`,
-      learningPhaseRisk: 'none',
-      rollbackNote: 'Chỉ điều chỉnh kịch bản tư vấn nội bộ, không tác động tới chiến dịch Meta.',
-      executionMode: 'draft_only',
-    });
-  } else if (overview.blended.messagingConversations > 0) {
-    findings.push({
-      layer: 'messenger_crm_funnel',
-      layerLabel: LAYER_LABELS.messenger_crm_funnel,
-      state: 'pass',
-      title: 'Phễu chuyển đổi Tin nhắn -> SĐT đạt chuẩn',
-      observation: `Tỷ lệ ra SĐT toàn cục đạt ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%.`,
-      diagnosis: 'Đội ngũ tư vấn đang chuyển hóa tin nhắn Ads sang SĐT ở mức chấp nhận được.',
-      recommendation: 'Tiếp tục theo dõi tỷ lệ chuyển từ SĐT sang Cọc/Chốt đơn để hoàn thiện phễu.',
-      confidence: 'medium',
-      affectedCampaignIds: [],
-    });
+      draftActions.push({
+        id: `draft-funnel-${worstPage.pageId}`,
+        title: `Tối ưu kịch bản xin SĐT & tốc độ phản hồi trên ${pageDisplay}`,
+        category: 'sales_funnel',
+        priority: 'high',
+        targetCampaignId: null,
+        targetCampaignName: pageDisplay,
+        observation: `Tỷ lệ ra SĐT đạt ${worstPage.phoneCaptureRate?.toFixed(1)}% (${worstPage.crmPhoneLeads}/${worstPage.messagingConversations} tin).`,
+        diagnosis: 'Khách có nhắn tin từ quảng cáo nhưng bị rơi ở khâu tư vấn, làm đội Giá/SĐT lên cao.',
+        proposedChange: 'Mở Tab Chăm sóc khách hàng / AI Sales Coach để chuẩn hóa câu mở đầu 3 phút đầu, bổ sung câu hỏi phân loại nhu cầu và kiểm tra tỷ lệ tin chưa được rep kịp.',
+        expectedImpact: `Nâng tỷ lệ ra SĐT từ ${worstPage.phoneCaptureRate?.toFixed(1)}% lên >= ${config.kpi.targetPhoneCaptureRatePct}% sẽ giảm trực tiếp 20-35% Giá/SĐT mà không cần tốn thêm tiền Ads.`,
+        learningPhaseRisk: 'none',
+        rollbackNote: 'Chỉ điều chỉnh kịch bản tư vấn nội bộ, không tác động tới chiến dịch Meta.',
+        executionMode: 'draft_only',
+      });
+    } else if (overview.blended.messagingConversations > 0) {
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'pass',
+        title: 'Phễu chuyển đổi Tin nhắn -> SĐT đạt chuẩn',
+        observation: `Tỷ lệ ra SĐT toàn cục đạt ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%.`,
+        diagnosis: 'Đội ngũ tư vấn đang chuyển hóa tin nhắn Ads sang SĐT ở mức chấp nhận được.',
+        recommendation: 'Tiếp tục theo dõi tỷ lệ chuyển từ SĐT sang Cọc/Chốt đơn để hoàn thiện phễu.',
+        confidence: 'medium',
+        affectedCampaignIds: [],
+      });
+    }
   }
 
   // LAYER 4: Sales Profit, COD & POAS / ROAS (or Phone-First CIR 15% benchmark when POS not yet linked)

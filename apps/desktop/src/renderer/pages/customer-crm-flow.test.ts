@@ -948,9 +948,9 @@ describe('multi-Page source attribution and unified filter bar', () => {
       consentAsk: null,
     });
     const pages = [
-      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111101' })], 'c1'),
-      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111102' })], 'c2'),
-      mkOk([row({ leadId: '11111111-1111-4111-8111-111111111103' })], null),
+      mkOk([row({}, { leadId: '11111111-1111-4111-8111-111111111101' })], 'c1'),
+      mkOk([row({}, { leadId: '11111111-1111-4111-8111-111111111102' })], 'c2'),
+      mkOk([row({}, { leadId: '11111111-1111-4111-8111-111111111103' })], null),
     ];
     const emittedCounts: number[] = [];
     let calls = 0;

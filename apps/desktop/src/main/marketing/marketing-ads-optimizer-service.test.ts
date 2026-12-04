@@ -310,6 +310,12 @@ describe('MarketingAdsOptimizerService', () => {
             }),
           };
         }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }) };
+        }
+        if (url.includes('/api/v1/shops/6036603?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036603, currency: 'USD' } }) };
+        }
         return {
           ok: true,
           status: 200,
@@ -478,6 +484,9 @@ describe('MarketingAdsOptimizerService', () => {
               shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' }],
             }),
           };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return { ok: true, status: 200, json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }) };
         }
         orderFetches += 1;
         await new Promise<void>((resolve) => {
@@ -735,6 +744,81 @@ describe('MarketingAdsOptimizerService', () => {
       expect(forgedAnalysis.accountSummary.economics.orderSource).not.toBe('pancake_pos');
       expect(forgedAnalysis.accountSummary.economics.estimatedGrossRevenueVnd).not.toBe(250_000_000);
       expect(forgedAnalysis.skillsUsed.map((s) => s.id)).toContain('google-youtube-ads-audit');
+    }
+  });
+
+  it('re-verifies VND currency on syncPancakePos for an already-connected shop before fetching orders', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(`enc:${v}`, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8').replace(/^enc:/, ''),
+    };
+
+    let detailCurrency: 'VND' | 'USD' = 'VND';
+    let orderFetches = 0;
+    const pancakeClient = new PancakePosClient({
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+      fetchImpl: vi.fn(async (url: string) => {
+        if (url.includes('/api/v1/shops?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              shops: [{ id: 6036602, name: 'Xưởng Đồng Đại Long', currency: 'VND' }],
+            }),
+          };
+        }
+        if (url.includes('/api/v1/shops/6036602?')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, shop: { id: 6036602, currency: detailCurrency } }),
+          };
+        }
+        orderFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            total_pages: 1,
+            data: [{ status: 3, total_price: 5_000_000 }],
+          }),
+        };
+      }),
+    });
+
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-6' })) } as never,
+      chat: vi.fn(),
+      pancakeClient,
+      pancakeCrypto: fakeCrypto,
+    });
+
+    const connRes = await service.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', datePreset: 'last_7d' });
+    expect(connRes.ok).toBe(true);
+    expect(orderFetches).toBe(1);
+
+    // Shop currency flips to USD later -> syncPancakePos MUST reject before fetching orders
+    detailCurrency = 'USD';
+    const flipSync = await service.syncPancakePos({ datePreset: 'today', applyToEconomics: false });
+    expect(flipSync).toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(orderFetches).toBe(1);
+    const statusAfter = await service.getPancakePosStatus();
+    expect(statusAfter.ok).toBe(true);
+    if (statusAfter.ok) {
+      expect(statusAfter.summary.lastSyncError).toContain('USD');
     }
   });
 });

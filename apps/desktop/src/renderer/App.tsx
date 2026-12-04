@@ -11,6 +11,7 @@ import { ChatPage } from './pages/Chat';
 import { useAgentWorkspaceStore } from './store/agentWorkspace';
 import { useAgentGatewayStore } from './store/agentGateway';
 import { applyV2Identity } from './components/v2/identity';
+import { setCustomerCareWorkspaceIdentity } from './pages/customer-care-snapshot-cache';
 import { setDeepReviewIdentity } from './pages/customer-marketing-deep-review-store';
 import { vi } from './i18n/vi';
 import { isUiShellV2Enabled } from './uiShellV2';
@@ -147,6 +148,7 @@ function MainApp() {
   useEffect(() => {
     useAgentGatewayStore.getState().setGatewayIdentity(currentUserId);
     setDeepReviewIdentity(currentUserId);
+    setCustomerCareWorkspaceIdentity(currentUserId);
   }, [currentUserId]);
 
   useEffect(() => {

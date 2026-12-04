@@ -464,13 +464,14 @@ export function classifyExecuteSuccess(
     };
   }
   if (res.audit.status === 'failed') {
+    const isStateChanged = res.audit.failureReason === 'state_changed';
     const reasonText = formatAdsErrorMessage('rejected', res.audit.failureReason ?? undefined, provider);
     const replayPrefix = res.replayed ? 'Yêu cầu trước đó đã thất bại: ' : '';
     return {
       kind: 'failed',
-      shouldCloseModal: false,
+      shouldCloseModal: isStateChanged,
       shouldRotateKey: true,
-      shouldRefreshOverview: false,
+      shouldRefreshOverview: isStateChanged,
       notice: null,
       error: `${replayPrefix}${reasonText}`,
     };

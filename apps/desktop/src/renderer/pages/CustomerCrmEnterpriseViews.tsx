@@ -325,7 +325,9 @@ export function CrmSalerWorkspace({
   const [lessonNoticeByLead, setLessonNoticeByLead] = useState<Record<string, string>>({});
 
   const dailyTriage = useMemo(
-    () => (showTriage ? buildDailySalesTriage(rows, { products, salers, identityEnabled, nowMs }) : null),
+    () => (showTriage
+      ? buildDailySalesTriage(rows, { products, salers, identityEnabled: identityEnabled ?? undefined, nowMs })
+      : null),
     [showTriage, rows, products, salers, identityEnabled, nowMs],
   );
 

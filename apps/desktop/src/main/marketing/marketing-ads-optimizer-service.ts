@@ -527,6 +527,7 @@ export class MarketingAdsOptimizerService {
       g.authority.identityId,
       requestedPreset,
       false,
+      true,
     );
     if (syncRes.ok) {
       return {
@@ -606,6 +607,7 @@ export class MarketingAdsOptimizerService {
     identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
+    verifiedVnd = false,
   ): Promise<AdsPancakePosSyncResult> {
     const liveCred = this.pancakeStore.readCredential(workspaceId);
     const connectionKey = liveCred ? `${liveCred.shopId}:${liveCred.connectedAt}` : 'disconnected';
@@ -613,7 +615,7 @@ export class MarketingAdsOptimizerService {
     const existingFlight = this.pancakeSyncInFlight.get(dedupKey);
     if (existingFlight) return existingFlight;
 
-    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics, liveCred).finally(() => {
+    const run = this.executePancakeSync(workspaceId, identityId, datePreset, applyToEconomics, liveCred, verifiedVnd).finally(() => {
       if (this.pancakeSyncInFlight.get(dedupKey) === run) {
         this.pancakeSyncInFlight.delete(dedupKey);
       }
@@ -622,12 +624,30 @@ export class MarketingAdsOptimizerService {
     return run;
   }
 
+  private recordPancakeSyncFailure(
+    workspaceId: string,
+    cred: { shopId: string; connectedAt: string },
+    error: 'auth' | 'invalid_input' | 'unavailable',
+    message: string,
+  ): AdsPancakePosSyncResult {
+    const liveAfterFailure = this.pancakeStore.readCredential(workspaceId);
+    if (
+      liveAfterFailure
+      && liveAfterFailure.shopId === cred.shopId
+      && liveAfterFailure.connectedAt === cred.connectedAt
+    ) {
+      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: message });
+    }
+    return { ok: false, error, message };
+  }
+
   private async executePancakeSync(
     workspaceId: string,
     identityId: string,
     datePreset: AdsDatePreset,
     applyToEconomics: boolean,
     initialCred?: ReturnType<PancakePosCredentialStore['readCredential']>,
+    verifiedVnd = false,
   ): Promise<AdsPancakePosSyncResult> {
     const cred = initialCred !== undefined ? initialCred : this.pancakeStore.readCredential(workspaceId);
     if (!cred) {
@@ -641,6 +661,26 @@ export class MarketingAdsOptimizerService {
       };
     }
 
+    if (!verifiedVnd) {
+      const currencyRes = await this.pancakeClient.getShopCurrency(cred.apiKey, cred.shopId);
+      if (!currencyRes.ok) {
+        return this.recordPancakeSyncFailure(
+          workspaceId,
+          cred,
+          currencyRes.error === 'auth' ? 'auth' : 'unavailable',
+          currencyRes.message,
+        );
+      }
+      if (currencyRes.value !== 'VND') {
+        return this.recordPancakeSyncFailure(
+          workspaceId,
+          cred,
+          'invalid_input',
+          `Shop "${cred.shopName}" dùng tiền tệ ${currencyRes.value ?? 'chưa rõ'}; hiện chỉ hỗ trợ đồng bộ trực tiếp shop Pancake POS dùng VND.`,
+        );
+      }
+    }
+
     const res = await this.pancakeClient.syncOrdersAggregate({
       apiKey: cred.apiKey,
       shopId: cred.shopId,
@@ -648,19 +688,12 @@ export class MarketingAdsOptimizerService {
       datePreset,
     });
     if (!res.ok) {
-      const liveAfterFailure = this.pancakeStore.readCredential(workspaceId);
-      if (
-        liveAfterFailure
-        && liveAfterFailure.shopId === cred.shopId
-        && liveAfterFailure.connectedAt === cred.connectedAt
-      ) {
-        this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: res.message });
-      }
-      return {
-        ok: false,
-        error: res.error === 'auth' ? 'auth' : 'unavailable',
-        message: res.message,
-      };
+      return this.recordPancakeSyncFailure(
+        workspaceId,
+        cred,
+        res.error === 'auth' ? 'auth' : 'unavailable',
+        res.message,
+      );
     }
 
     // Re-check authority AND confirm the exact same Pancake connection is still active before persisting

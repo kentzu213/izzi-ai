@@ -26,7 +26,7 @@ import {
 } from './AdsAiCommandView';
 import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
-import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import { AdsGoalsScheduleView, mergeDirtyGoalsConfig } from './AdsGoalsScheduleView';
 import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
   diagnoseAdsSnapshot,
@@ -1739,5 +1739,53 @@ describe('CustomerAdsHubPanel', () => {
     expect(pendingUndoHtml).toContain('Cấp quyền sửa (Meta)');
     expect(pendingUndoHtml).toContain('Đang hoàn tác');
     expect(pendingUndoHtml).not.toContain('>Hoàn tác</button>');
+
+    // P0: audit status 'failed' + failureReason 'state_changed' closes modal & refreshes overview (matches classifyExecuteFailure)
+    for (const replayed of [false, true]) {
+      const stateChangedFailed = classifyExecuteSuccess(
+        { replayed, audit: { ...baseAudit, status: 'failed', failureReason: 'state_changed' } },
+        'facebook_ads',
+        false,
+      );
+      expect(stateChangedFailed.kind).toBe('failed');
+      expect(stateChangedFailed.shouldCloseModal).toBe(true);
+      expect(stateChangedFailed.shouldRotateKey).toBe(true);
+      expect(stateChangedFailed.shouldRefreshOverview).toBe(true);
+    }
+
+    // P0: 3-way merge preserves dirty Goals fields while adopting external updates to untouched fields
+    const lastSynced = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const dirtyDraft = {
+      ...lastSynced,
+      kpi: { ...lastSynced.kpi, targetCostPerMessageVnd: 77_000 },
+    };
+    const incoming = {
+      ...lastSynced,
+      economics: {
+        ...lastSynced.economics,
+        avgOrderValueVnd: 9_000_000,
+        phoneCloseRatePct: 30,
+        targetMarketingCostPct: 12,
+      },
+      updatedAt: '2026-12-04T10:00:00.000Z',
+    };
+    const mergedCleanTexts = mergeDirtyGoalsConfig(dirtyDraft, lastSynced, incoming, {
+      closeRateText: String(lastSynced.economics.phoneCloseRatePct ?? ''),
+      cirText: String(lastSynced.economics.targetMarketingCostPct),
+    });
+    expect(mergedCleanTexts.merged.kpi.targetCostPerMessageVnd).toBe(77_000);
+    expect(mergedCleanTexts.merged.economics.avgOrderValueVnd).toBe(9_000_000);
+    expect(mergedCleanTexts.merged.economics.phoneCloseRatePct).toBe(30);
+    expect(mergedCleanTexts.merged.economics.targetMarketingCostPct).toBe(12);
+    expect(mergedCleanTexts.refreshCloseRate).toBe(true);
+    expect(mergedCleanTexts.refreshCir).toBe(true);
+
+    // If user modified cirText locally, do NOT overwrite cirText on incoming update
+    const mergedDirtyCir = mergeDirtyGoalsConfig(dirtyDraft, lastSynced, incoming, {
+      closeRateText: String(lastSynced.economics.phoneCloseRatePct ?? ''),
+      cirText: '18',
+    });
+    expect(mergedDirtyCir.refreshCir).toBe(false);
+    expect(mergedDirtyCir.refreshCloseRate).toBe(true);
   });
 });
