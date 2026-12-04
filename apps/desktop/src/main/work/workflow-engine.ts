@@ -5,8 +5,9 @@
  *
  * Security & architecture invariants (fail-closed):
  *  - Executes directly on `WorkKernel` (NO 4th orchestration engine!).
- *  - Per-run async mutex (`withRunLock`) serializes `runWorkflow`, `resolveHumanApproval`,
- *    and `cancelWorkflowRun` so concurrent IPC calls never race or overwrite cancelled traces (P2 #5).
+ *  - Per-run async mutex (`withRunLock`) serializes `runWorkflow` and `resolveHumanApproval`,
+ *    while immediate `cancelWorkflowRun` marks cancellation in `WorkKernel`, revokes unconsumed
+ *    grants, and post-await merge preserves any in-flight `in_doubt` or committed connector receipt (P2 #5).
  *  - Persists cumulative run-level `disabledEdgeIds` and `skippedNodeIds` in `workflow_run_state`
  *    across pauses, routers, and approvals — untaken branches NEVER run after resume and diamond
  *    merges with all dead incoming edges are cleanly skipped (P1-3, P1-4).
@@ -71,7 +72,6 @@ import {
 import { BudgetLedger, type BudgetLimitsPolicy } from './budget-ledger';
 import {
   UnifiedActionGate,
-  extractPayloadMetrics,
   type ActionGateConnectorExecutor,
   type ConnectorExecutionOutcome,
 } from './unified-action-gate';
@@ -581,7 +581,7 @@ export class WorkflowEngine {
     const runId = input.runId?.trim() || `wf-run-${randomUUID()}`;
     const now = this.nowMs();
 
-    // P2 #6: Default tainted = true for external triggers (event/hmac_webhook) or non-empty external payloads.
+    // R2B #3: Callers can NEVER downgrade taint below external-trigger / non-empty-payload baseline!
     const hasExternalTriggerMode = def.nodes.some((n) => {
       if (n.kind !== 'trigger') return false;
       const mode = (n.config as TriggerNodeConfig).mode;
@@ -590,9 +590,7 @@ export class WorkflowEngine {
     const triggerPayload = isPlainRecord(input.triggerPayload) ? input.triggerPayload : {};
     const hasNonEmptyTrigger = Object.keys(triggerPayload).length > 0;
     const initiallyTainted =
-      input.triggerTainted !== undefined
-        ? Boolean(input.triggerTainted)
-        : (hasExternalTriggerMode || hasNonEmptyTrigger);
+      Boolean(input.triggerTainted) || hasExternalTriggerMode || hasNonEmptyTrigger;
 
     // Compile validated workflow graph directly onto `WorkKernel` (single execution substrate!).
     const incomingByNode = new Map<string, string[]>();
@@ -774,7 +772,6 @@ export class WorkflowEngine {
       }
 
       const newlyIssuedGrantIds: string[] = [];
-      const extractedMetrics = extractPayloadMetrics(payloadSnapshot);
       const effectiveRunSensitivity = maxDataSensitivity(
         state.branchState.runSensitivity,
         this.deps.kernel.getRun(input.runId)?.sensitivity,
@@ -789,81 +786,89 @@ export class WorkflowEngine {
         }
       };
 
-      for (const connNode of downstreamConnectorNodes) {
-        const cfg = connNode.config as ConnectorActionNodeConfig;
-        let destinationOrigin: string | null = null;
-        try {
-          destinationOrigin =
+      // R2B #2 & #4: Wrap entire mint loop in try/catch (rolling back on ANY throw) and check cancel before each dialog!
+      try {
+        for (const connNode of downstreamConnectorNodes) {
+          if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
+            rollbackNewlyIssued('run_cancelled_during_approval');
+            const freshCancelled = this.loadRunState(input.runId) ?? state;
+            return this.buildExecutionResult(freshCancelled, 'cancelled');
+          }
+
+          const cfg = connNode.config as ConnectorActionNodeConfig;
+          const destinationOrigin: string | null =
             cfg.connector === DEDICATED_WEBHOOK_CONNECTOR_ID && cfg.action === 'webhook_post'
               ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
               : cfg.endpointUrl
                 ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
                 : null;
-        } catch (err) {
-          rollbackNewlyIssued('invalid_endpoint_url_rollback');
-          throw err;
-        }
 
-        // P1-7 & P2 #4: Derive idempotency key from stable business key when provided (preventing cross-run dupes)
-        // or unique approval instance + node digest (preventing two-approval collisions!).
-        const idempotencyBasis = state.branchState.businessKey
-          ? `biz:${state.workflowId}:${input.nodeId}:${connNode.id}:${state.branchState.businessKey}:${actualArtifactDigest}`
-          : `run:${state.runId}:${input.nodeId}:${connNode.id}:${actualArtifactDigest}:${randomUUID()}`;
-        const idempotencyKey = `uagk-${createHash('sha256').update(idempotencyBasis, 'utf8').digest('hex').slice(0, 32)}`;
+          // P1-7 & P2 #4: Derive idempotency key from stable business key when provided
+          // or unique approval instance + node digest.
+          const idempotencyBasis = state.branchState.businessKey
+            ? `biz:${state.workflowId}:${input.nodeId}:${connNode.id}:${state.branchState.businessKey}:${actualArtifactDigest}`
+            : `run:${state.runId}:${input.nodeId}:${connNode.id}:${actualArtifactDigest}:${randomUUID()}`;
+          const idempotencyKey = `uagk-${createHash('sha256').update(idempotencyBasis, 'utf8').digest('hex').slice(0, 32)}`;
 
-        const maxSpendVnd = Math.max(
-          approvalCfg.maxSpendVnd ?? cfg.estimatedSpendVnd ?? 0,
-          extractedMetrics.ok ? extractedMetrics.spendVnd : 0,
-        );
-        const maxItems = Math.max(
-          approvalCfg.maxItems ?? cfg.estimatedItems ?? 1,
-          extractedMetrics.ok ? extractedMetrics.items : 0,
-        );
-        const maxRecipients = Math.max(
-          approvalCfg.maxRecipients ?? cfg.estimatedRecipients ?? 0,
-          extractedMetrics.ok ? extractedMetrics.recipients : 0,
-        );
+          // R2A N2: Use exact declared approval caps as CEILING (NEVER inflate with payload metrics!).
+          const maxSpendVnd = approvalCfg.maxSpendVnd ?? cfg.estimatedSpendVnd ?? 0;
+          const maxItems = approvalCfg.maxItems ?? cfg.estimatedItems ?? 1;
+          const maxRecipients = approvalCfg.maxRecipients ?? cfg.estimatedRecipients ?? 0;
 
-        const grantRes = await this.deps.actionGate.issueSignedGrant({
-          workflowId: state.workflowId,
-          runId: state.runId,
-          stepId: connNode.id,
-          connector: cfg.connector,
-          action: cfg.action,
-          destinationOrigin,
-          sensitivity: effectiveRunSensitivity,
-          idempotencyKey,
-          graphDigest: state.graphDigest,
-          payload: payloadSnapshot,
-          limits: { maxSpendVnd, maxItems, maxRecipients },
-          nowMs: this.nowMs(),
-        });
-        if (!grantRes.ok) {
-          rollbackNewlyIssued('partial_approval_denied_rollback');
-          this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
-            approved: false,
-            expectedArtifactDigest: input.expectedArtifactDigest,
-            reviewerNote: `${grantRes.code}:${grantRes.reason}`,
+          const grantRes = await this.deps.actionGate.issueSignedGrant({
+            workflowId: state.workflowId,
+            runId: state.runId,
+            stepId: connNode.id,
+            connector: cfg.connector,
+            action: cfg.action,
+            destinationOrigin,
+            sensitivity: effectiveRunSensitivity,
+            idempotencyKey,
+            graphDigest: state.graphDigest,
+            payload: payloadSnapshot,
+            limits: { maxSpendVnd, maxItems, maxRecipients },
             nowMs: this.nowMs(),
           });
-          const idx = state.traces.findIndex((t) => t.nodeId === input.nodeId);
-          if (idx !== -1) {
-            state.traces[idx] = { ...state.traces[idx], status: 'failed', error: `${grantRes.code}:${grantRes.reason}` };
+          if (!grantRes.ok) {
+            rollbackNewlyIssued('partial_approval_denied_rollback');
+            if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
+              const freshCancelled = this.loadRunState(input.runId) ?? state;
+              return this.buildExecutionResult(freshCancelled, 'cancelled');
+            }
+            this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
+              approved: false,
+              expectedArtifactDigest: input.expectedArtifactDigest,
+              reviewerNote: `${grantRes.code}:${grantRes.reason}`,
+              nowMs: this.nowMs(),
+            });
+            const idx = state.traces.findIndex((t) => t.nodeId === input.nodeId);
+            if (idx !== -1) {
+              state.traces[idx] = { ...state.traces[idx], status: 'failed', error: `${grantRes.code}:${grantRes.reason}` };
+            }
+            this.saveRunState(state);
+            return this.buildExecutionResult(state, 'failed');
           }
-          this.saveRunState(state);
-          return this.buildExecutionResult(state, 'failed');
+          // Revoke any superseded unconsumed binding before replacing it.
+          const previousBinding = state.activeGrants[connNode.id];
+          if (previousBinding && previousBinding.grantId !== grantRes.grant.grantId) {
+            this.deps.actionGate.revokeGrant(previousBinding.grantId, 'superseded_by_new_approval');
+          }
+          newlyIssuedGrantIds.push(grantRes.grant.grantId);
+          state.activeGrants[connNode.id] = {
+            grantId: grantRes.grant.grantId,
+            destinationOrigin,
+          };
         }
-        newlyIssuedGrantIds.push(grantRes.grant.grantId);
-        state.activeGrants[connNode.id] = {
-          grantId: grantRes.grant.grantId,
-          destinationOrigin,
-        };
+      } catch (err) {
+        rollbackNewlyIssued('grant_mint_exception_rollback');
+        throw err;
       }
 
-      // Guard against concurrent cancellation that arrived while native confirmation dialog was open.
+      // Guard against concurrent cancellation that arrived during the last native confirmation dialog.
       if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
         rollbackNewlyIssued('run_cancelled_during_approval');
-        return this.buildExecutionResult(state, 'cancelled');
+        const freshCancelled = this.loadRunState(input.runId) ?? state;
+        return this.buildExecutionResult(freshCancelled, 'cancelled');
       }
 
       // Complete the paused step cleanly in WorkKernel; revoke all newly issued grants on any throw (P2 #4)!
@@ -900,7 +905,16 @@ export class WorkflowEngine {
     });
   }
 
-  /** Operator Kill Switch for a workflow run (immediately cancels in kernel & revokes active grants). */
+  private hasRunInDoubtGrant(workflowId: string, runId: string): boolean {
+    return this.deps.actionGate
+      .listGrants(workflowId)
+      .some((g) => g.runId === runId && g.status === 'in_doubt');
+  }
+
+  /**
+   * Operator Kill Switch for a workflow run: immediately cancels in WorkKernel and revokes
+   * unconsumed `issued` grants, while NEVER erasing any `in_doubt` or committed receipt (R2B #4).
+   */
   cancelWorkflowRun(runId: string, reason = 'cancelled_by_operator'): WorkflowExecutionResult {
     this.deps.kernel.cancelRun(runId, reason, this.nowMs());
     const state = this.loadRunState(runId);
@@ -916,14 +930,19 @@ export class WorkflowEngine {
         : t,
     );
     this.saveRunState(state);
-    return this.buildExecutionResult(state, 'cancelled');
+    const hasInDoubt =
+      state.traces.some((t) => t.status === 'in_doubt') ||
+      this.hasRunInDoubtGrant(state.workflowId, runId);
+    return this.buildExecutionResult(state, hasInDoubt ? 'in_doubt' : 'cancelled');
   }
 
   getRunResult(runId: string): WorkflowExecutionResult | null {
     const state = this.loadRunState(runId);
     if (!state) return null;
     const run = this.deps.kernel.getRun(runId);
-    const hasInDoubt = state.traces.some((t) => t.status === 'in_doubt');
+    const hasInDoubt =
+      state.traces.some((t) => t.status === 'in_doubt') ||
+      this.hasRunInDoubtGrant(state.workflowId, runId);
     const status: WorkflowExecutionResult['status'] = hasInDoubt
       ? 'in_doubt'
       : run?.status === 'completed'
@@ -1006,10 +1025,24 @@ export class WorkflowEngine {
           startMs,
           updateTrace,
         );
-        // Never overwrite cancelled traces if operator engaged Kill Switch during async node execution (P2 #5).
+        // R2B #4: If cancel landed while an external connector was in-flight, NEVER discard an `in_doubt`
+        // or committed connector trace! Merge that authoritative trace into the latest state first.
         if (this.deps.kernel.getRun(runId)?.status === 'cancelled') {
           const fresh = this.loadRunState(runId) ?? state;
-          return this.buildExecutionResult(fresh, 'cancelled');
+          const nodeTrace = traceIdx !== -1 ? state.traces[traceIdx] : undefined;
+          if (
+            nodeTrace &&
+            (outcome === 'in_doubt' || (node.kind === 'connector_action' && nodeTrace.status === 'completed'))
+          ) {
+            const fIdx = fresh.traces.findIndex((t) => t.nodeId === node.id);
+            if (fIdx !== -1) fresh.traces[fIdx] = nodeTrace;
+            this.saveRunState(fresh);
+          }
+          const hasInDoubt =
+            outcome === 'in_doubt' ||
+            fresh.traces.some((t) => t.status === 'in_doubt') ||
+            this.hasRunInDoubtGrant(fresh.workflowId, runId);
+          return this.buildExecutionResult(fresh, hasInDoubt ? 'in_doubt' : 'cancelled');
         }
         state.branchState.disabledEdgeIds = [...disabledEdges];
         state.branchState.skippedNodeIds = [...skippedNodes];
@@ -1026,7 +1059,10 @@ export class WorkflowEngine {
       } catch (err) {
         if (this.deps.kernel.getRun(runId)?.status === 'cancelled') {
           const fresh = this.loadRunState(runId) ?? state;
-          return this.buildExecutionResult(fresh, 'cancelled');
+          const hasInDoubt =
+            fresh.traces.some((t) => t.status === 'in_doubt') ||
+            this.hasRunInDoubtGrant(fresh.workflowId, runId);
+          return this.buildExecutionResult(fresh, hasInDoubt ? 'in_doubt' : 'cancelled');
         }
         const msg = err instanceof Error ? err.message : String(err);
         try {
@@ -1406,6 +1442,7 @@ export class WorkflowEngine {
         state.context.nodes = nodeOutputs;
 
         if (socRes.decision.effectiveVerdict !== 'APPROVE') {
+          const pausedArtifactDigest = sha256CanonicalJson(artifact);
           this.deps.kernel.pauseStepForApproval(
             runId,
             node.id,
@@ -1420,7 +1457,7 @@ export class WorkflowEngine {
             model: socRes.route?.model ?? null,
             microUsd: socRes.usage.microUsd,
             sensitivity: sens,
-            artifactDigest: socRes.decision.verdict.artifactDigest ?? null,
+            artifactDigest: pausedArtifactDigest,
             error: socRes.decision.reason,
           });
           return 'paused';
@@ -1601,17 +1638,23 @@ export class WorkflowEngine {
 
         if (!gateRes.ok) {
           if (gateRes.status === 'in_doubt') {
-            this.deps.kernel.failStep(runId, node.id, claimed.leaseToken, {
-              error: `in_doubt:${gateRes.reason}`,
-              noRetry: true,
-              nowMs: this.nowMs(),
-            });
+            // Update trace FIRST so even if cancelWorkflowRun already transitioned the kernel run,
+            // the authoritative `in_doubt` signal is NEVER lost (R2B #4)!
             updateTrace({
               status: 'in_doubt',
               grantId: gateRes.grantId ?? grantBinding.grantId,
               sensitivity: effectiveSens,
               error: gateRes.reason,
             });
+            try {
+              this.deps.kernel.failStep(runId, node.id, claimed.leaseToken, {
+                error: `in_doubt:${gateRes.reason}`,
+                noRetry: true,
+                nowMs: this.nowMs(),
+              });
+            } catch {
+              /* run may already be cancelled concurrently; in_doubt trace + grant remain authoritative */
+            }
             return 'in_doubt';
           }
           throw new Error(`${gateRes.code}:${gateRes.reason}`);
@@ -1640,17 +1683,21 @@ export class WorkflowEngine {
         nodeOutputs[node.id] = out;
         state.context.nodes = nodeOutputs;
 
-        this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
-          output: out,
-          taintedOutput: claimed.runTainted,
-          nowMs: this.nowMs(),
-        });
         updateTrace({
           status: 'completed',
           grantId: gateRes.grantId,
           sensitivity: effectiveSens,
           receiptDigest: gateRes.receiptDigest,
         });
+        try {
+          this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+            output: out,
+            taintedOutput: claimed.runTainted,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          /* run may have been cancelled while connector committed; receipt trace preserved */
+        }
         return 'continue';
       }
     }

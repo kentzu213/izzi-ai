@@ -15,8 +15,9 @@
  *      IPv6: ::/128, ::1/128, fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast),
  *            IPv4-mapped (::ffff:0:0/96), NAT64 (64:ff9b::/96), 6to4 (2002::/16), Teredo (2001::/32).
  *  - DNS-pinning: resolves ALL A/AAAA records, verifies EVERY returned address is public,
- *    pins the verified IP directly for TCP connection (`pinnedIp`), disables automatic redirects
- *    (`redirect: 'manual'`), and re-runs full URL + DNS validation on every redirect hop (max 3).
+ *    pins the verified IP directly for TCP connection (`pinnedIp`), refuses ALL redirects on
+ *    POST (zero redirects), and re-runs full URL + DNS validation with a safe-header allowlist
+ *    on every GET redirect hop (max 3) under a total AbortController wall-clock deadline.
  *
  * @module main/security/ssrf-guard
  */

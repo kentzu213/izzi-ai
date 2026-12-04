@@ -530,6 +530,15 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         if (!c.mode || !VALID_TRIGGER_MODES.has(c.mode)) {
           errors.push(`Trigger node "${node.id}" has invalid mode`);
         }
+        if (c.eventTopic !== undefined && (typeof c.eventTopic !== 'string' || c.eventTopic.length > 200)) {
+          errors.push(`Trigger node "${node.id}" eventTopic must be string <= 200 chars`);
+        }
+        if (c.scheduleCron !== undefined && (typeof c.scheduleCron !== 'string' || c.scheduleCron.length > 100)) {
+          errors.push(`Trigger node "${node.id}" scheduleCron must be string <= 100 chars`);
+        }
+        if (c.webhookPath !== undefined && (typeof c.webhookPath !== 'string' || c.webhookPath.length > 200)) {
+          errors.push(`Trigger node "${node.id}" webhookPath must be string <= 200 chars`);
+        }
         break;
       }
       case 'mygraph_recall': {
@@ -628,6 +637,9 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         if (c.instructions !== undefined && (typeof c.instructions !== 'string' || c.instructions.length > 600)) {
           errors.push(`HumanApproval node "${node.id}" instructions must be <= 600 chars`);
         }
+        if (typeof c.requireNativeConfirmation !== 'boolean') {
+          errors.push(`HumanApproval node "${node.id}" must set boolean requireNativeConfirmation`);
+        }
         if (
           c.maxSpendVnd !== undefined &&
           (!Number.isSafeInteger(c.maxSpendVnd) || c.maxSpendVnd < 0 || c.maxSpendVnd > MAX_DECLARED_SPEND_VND)
@@ -658,6 +670,9 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         }
         if (typeof c.supportsIdempotencyKey !== 'boolean') {
           errors.push(`ConnectorAction node "${node.id}" must declare boolean supportsIdempotencyKey`);
+        }
+        if (typeof c.captureToMyGraph !== 'boolean') {
+          errors.push(`ConnectorAction node "${node.id}" must declare boolean captureToMyGraph`);
         }
         // P1-1 & P1-7: strict (connector, action) pairing + endpointUrl validation at save time!
         if (c.action === 'webhook_post') {
@@ -721,8 +736,8 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
     errors.push('Workflow must include at least 1 trigger node');
   }
 
-  // Validate edges, typed port compatibility, DAG acyclicity, and ancestor human_approval requirement.
-  const outgoing = new Map<string, string[]>();
+  // Validate edges, typed port compatibility, sourceHandle restrictions, DAG acyclicity, and ancestor human_approval requirement.
+  const outgoing = new Map<string, Array<{ target: string; sourceHandle: WorkflowEdgeBranch }>>();
   const incoming = new Map<string, string[]>();
   const inDegree = new Map<string, number>();
   for (const id of nodeMap.keys()) {
@@ -758,10 +773,17 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
       errors.push(`Self-loop edge rejected on node "${edge.source}"`);
       continue;
     }
-    if (edge.sourceHandle !== undefined && !VALID_BRANCHES.has(edge.sourceHandle)) {
+    const handle: WorkflowEdgeBranch = edge.sourceHandle ?? 'default';
+    if (!VALID_BRANCHES.has(handle)) {
       errors.push(`Edge "${edge.id}" has invalid sourceHandle "${String(edge.sourceHandle)}"`);
+    } else if (src.kind === 'condition_router' && handle !== 'true' && handle !== 'false' && handle !== 'default') {
+      errors.push(`Edge "${edge.id}" from condition_router cannot use sourceHandle "${handle}"`);
+    } else if (src.kind === 'human_approval' && handle !== 'approved' && handle !== 'rejected' && handle !== 'default') {
+      errors.push(`Edge "${edge.id}" from human_approval cannot use sourceHandle "${handle}"`);
+    } else if (src.kind !== 'condition_router' && src.kind !== 'human_approval' && handle !== 'default') {
+      errors.push(`Edge "${edge.id}" from ${src.kind} cannot use branch sourceHandle "${handle}"`);
     }
-    const pairKey = `${edge.source}->${edge.target}:${edge.sourceHandle ?? 'default'}`;
+    const pairKey = `${edge.source}->${edge.target}:${handle}`;
     if (seenEdgePairs.has(pairKey)) {
       errors.push(`Duplicate edge connection "${pairKey}"`);
       continue;
@@ -772,7 +794,7 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
       errors.push(`Incompatible port connection: ${src.kind} ("${src.id}") -> ${dst.kind} ("${dst.id}")`);
     }
 
-    outgoing.get(edge.source)!.push(edge.target);
+    outgoing.get(edge.source)!.push({ target: edge.target, sourceHandle: handle });
     incoming.get(edge.target)!.push(edge.source);
     inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
   }
@@ -786,22 +808,22 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
   while (queue.length > 0) {
     const cur = queue.shift()!;
     visited += 1;
-    for (const next of outgoing.get(cur) ?? []) {
-      const nextDeg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, nextDeg);
-      if (nextDeg === 0) queue.push(next);
+    for (const edgeRef of outgoing.get(cur) ?? []) {
+      const nextDeg = (inDegree.get(edgeRef.target) ?? 1) - 1;
+      inDegree.set(edgeRef.target, nextDeg);
+      if (nextDeg === 0) queue.push(edgeRef.target);
     }
   }
   if (visited !== nodeMap.size) {
     errors.push('Workflow graph contains a cycle (DAG required)');
   }
 
-  // Every connector_action node MUST have an upstream human_approval ancestor on ALL paths from trigger!
+  // Every connector_action node MUST be gated by an approving `human_approval` edge (`approved`/`default`)
+  // on ALL paths from every trigger! A `rejected` edge out of `human_approval` does NOT count as gating (R2A N4).
   for (const node of nodeMap.values()) {
     if (node.kind !== 'connector_action') continue;
     const cfg = node.config as ConnectorActionNodeConfig;
     if (!HIGH_IMPACT_CONNECTOR_ACTIONS.has(cfg.action)) continue;
-    // Check whether ANY path from a trigger reaches `node.id` WITHOUT passing through a `human_approval` node.
     const reachedWithoutApproval = new Set<string>();
     const bfs: string[] = [];
     for (const n of nodeMap.values()) {
@@ -812,18 +834,24 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
     }
     while (bfs.length > 0) {
       const cur = bfs.shift()!;
-      for (const next of outgoing.get(cur) ?? []) {
-        const nextNode = nodeMap.get(next);
-        if (!nextNode || nextNode.kind === 'human_approval') continue;
-        if (!reachedWithoutApproval.has(next)) {
-          reachedWithoutApproval.add(next);
-          bfs.push(next);
+      const curNode = nodeMap.get(cur);
+      for (const edgeRef of outgoing.get(cur) ?? []) {
+        // ONLY an approving edge (`approved` or `default`) leaving `human_approval` gates downstream connectors!
+        if (
+          curNode?.kind === 'human_approval' &&
+          (edgeRef.sourceHandle === 'approved' || edgeRef.sourceHandle === 'default')
+        ) {
+          continue;
+        }
+        if (!reachedWithoutApproval.has(edgeRef.target)) {
+          reachedWithoutApproval.add(edgeRef.target);
+          bfs.push(edgeRef.target);
         }
       }
     }
     if (reachedWithoutApproval.has(node.id)) {
       errors.push(
-        `ConnectorAction node "${node.id}" (${cfg.action}) MUST be gated by an upstream human_approval node on every execution path`,
+        `ConnectorAction node "${node.id}" (${cfg.action}) MUST be gated by an upstream approving human_approval edge on every execution path`,
       );
     }
   }

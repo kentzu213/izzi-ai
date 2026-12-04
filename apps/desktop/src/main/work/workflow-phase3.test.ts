@@ -20,6 +20,7 @@ import {
 import { BudgetLedger } from './budget-ledger';
 import {
   UnifiedActionGate,
+  extractPayloadMetrics,
   toPublicGrantRecord,
   type MainProcessConfirmationPresenter,
   type MainProcessConfirmationSummary,
@@ -597,6 +598,7 @@ describe('Phase 3a — UnifiedActionGate 2-Phase Security, Egress Allowlist, Pay
       connector: DEDICATED_WEBHOOK_CONNECTOR_ID,
       action: 'webhook_post',
       destinationOrigin: 'https://hooks.example.com',
+      sensitivity: 'internal',
       idempotencyKey: 'idem-ni',
       graphDigest: validGraphDigest,
       payload: { orderId: 'ORD-1' },
@@ -661,6 +663,7 @@ describe('Phase 3a — UnifiedActionGate 2-Phase Security, Egress Allowlist, Pay
       connector: DEDICATED_WEBHOOK_CONNECTOR_ID,
       action: 'webhook_post',
       destinationOrigin: 'https://hooks.example.com',
+      sensitivity: 'internal',
       idempotencyKey: 'idem-race',
       graphDigest: validGraphDigest,
       payload: { orderId: 'ORD-RACE' },
@@ -1127,5 +1130,231 @@ describe('Phase 3a/3b — WorkflowEngine Hardening (R1 P1-3, P1-4, P1-5, P2 #4, 
     });
     expect(whAfter.status).toBe('in_doubt');
     expect(whAfter.nodeTraces.find((t) => t.nodeId === 'c1')?.status).toBe('in_doubt');
+  });
+
+  it('closes all R2A/R2B adversarial findings: strict sum/depth/array/VND-string metrics (N1), approval cap ceiling (N2), egress fail-closed sensitivity (N3), rejected-branch ungated (N4), mint-throw rollback & retry (R2B #2), non-downgradeable taint (R2B #3), and cancel-vs-in_doubt preservation (R2B #4)', async () => {
+    // 1. R2A N1 / R2B #1: extractPayloadMetrics sum, depth, array overflow, case/snake_case & formatted VND string rejection
+    const summed = extractPayloadMetrics({
+      batches: [
+        { budgetVnd: 40_000, recipients: ['a@x.com', 'b@x.com'] },
+        { budget_vnd: 40_000, Recipients: ['c@x.com', 'd@x.com'] },
+      ],
+    });
+    expect(summed.ok).toBe(true);
+    if (summed.ok) {
+      expect(summed.spendVnd).toBe(80_000);
+      expect(summed.recipients).toBe(4);
+    }
+
+    for (const badPayload of [
+      { amount: '1.000.000' },
+      { AmountVnd: '50000000đ' },
+      { spend_vnd: '5e7' },
+      { amountVnd: true },
+      { budgetVnd: { nested: 1 } },
+      { a: { b: { c: { d: { e: { f: { g: { amountVnd: 100 } } } } } } } }, // depth > 6
+      { items: Array.from({ length: 101 }, (_, i) => i) }, // array > 100
+    ]) {
+      expect(extractPayloadMetrics(badPayload).ok, `must reject ${JSON.stringify(badPayload).slice(0, 60)}`).toBe(false);
+    }
+
+    const db = makeWorkDb();
+    const kernel = new WorkKernel(db);
+    const ledger = new BudgetLedger(db);
+    let confirmCalls = 0;
+    let throwOnSecondConfirm = false;
+
+    const actionGate = new UnifiedActionGate(db, {
+      confirmWithOwner: async () => {
+        confirmCalls += 1;
+        if (throwOnSecondConfirm && confirmCalls === 2) {
+          throw new Error('simulated_dialog_crash_on_second_connector');
+        }
+        return { approved: true, reviewerId: 'founder' };
+      },
+      confirmReconcileWithOwner: approveReconcile,
+      enabledConnectorActions: [
+        'social_draft_sandbox:social_draft_sandbox',
+        `${DEDICATED_WEBHOOK_CONNECTOR_ID}:webhook_post`,
+      ],
+      policy: { maxSpendVndPerRun: 100_000_000, maxSpendVndPerDay: 100_000_000, maxItemsPerRun: 10, maxRecipientsPerRun: 10 },
+      killSwitchOptions: { env: {} },
+    });
+
+    // 2. R2A N2: Approval cap (500_000) is a CEILING, never inflated by 40_000_000 payload!
+    const ceilingRes = await actionGate.issueSignedGrant({
+      workflowId: 'wf-cap',
+      runId: 'run-cap',
+      stepId: 's1',
+      connector: 'social_draft_sandbox',
+      action: 'social_draft_sandbox',
+      idempotencyKey: 'idem-cap',
+      graphDigest: 'b'.repeat(64),
+      payload: { amountVnd: 40_000_000 },
+      limits: { maxSpendVnd: 500_000, maxItems: 1, maxRecipients: 0 },
+    });
+    expect(ceilingRes.ok).toBe(false);
+    if (!ceilingRes.ok) expect(ceilingRes.code).toBe('limit_exceeded');
+
+    // 3. R2A N3: Omitted sensitivity on external webhook defaults fail-closed to finance_confidential -> blocked!
+    const omittedSensRes = await actionGate.issueSignedGrant({
+      workflowId: 'wf-sens',
+      runId: 'run-sens',
+      stepId: 's1',
+      connector: DEDICATED_WEBHOOK_CONNECTOR_ID,
+      action: 'webhook_post',
+      destinationOrigin: 'https://unlisted.example.com',
+      idempotencyKey: 'idem-omitted-sens',
+      graphDigest: 'b'.repeat(64),
+      payload: { hello: 'world' },
+      limits: { maxSpendVnd: 0, maxItems: 1, maxRecipients: 0 },
+    });
+    expect(omittedSensRes.ok).toBe(false);
+    if (!omittedSensRes.ok) expect(omittedSensRes.code).toBe('sensitive_egress_blocked');
+
+    // 4. R2B #2: Prototype connector id (`toString`) returns connector_disabled cleanly (no TypeError!).
+    const protoConn = await actionGate.issueSignedGrant({
+      workflowId: 'wf-proto',
+      runId: 'run-proto',
+      stepId: 's1',
+      connector: 'toString',
+      action: 'social_draft_sandbox',
+      idempotencyKey: 'idem-proto',
+      graphDigest: 'b'.repeat(64),
+      payload: {},
+      limits: { maxSpendVnd: 0, maxItems: 1, maxRecipients: 0 },
+    });
+    expect(protoConn.ok).toBe(false);
+    if (!protoConn.ok) expect(protoConn.code).toBe('connector_disabled');
+
+    // 5. R2A N4: Connector behind human_approval's `rejected` handle MUST FAIL validation as ungated!
+    const rejectedGatedWf: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-rejected-conn',
+      name: 'Rejected Connector',
+      department: 'marketing',
+      version: 1,
+      nodes: [
+        { id: 't1', kind: 'trigger', label: 'T', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+        { id: 'h1', kind: 'human_approval', label: 'H', position: { x: 100, y: 0 }, config: { title: 'H', instructions: 'x', requireNativeConfirmation: true } },
+        { id: 'c1', kind: 'connector_action', label: 'C', position: { x: 200, y: 0 }, config: { connector: 'social_draft_sandbox', action: 'social_draft_sandbox', supportsIdempotencyKey: true, captureToMyGraph: false } },
+      ],
+      edges: [
+        { id: 'e1', source: 't1', target: 'h1' },
+        { id: 'e2', source: 'h1', target: 'c1', sourceHandle: 'rejected' },
+      ],
+    };
+    expect(validateWorkflowDefinition(rejectedGatedWf).ok).toBe(false);
+
+    // 6. R2B #2: Throw on 2nd connector mint revokes 1st grant AND frees businessKey for retry!
+    const twoConnWf: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-two-conn',
+      name: 'Two Connectors',
+      department: 'marketing',
+      version: 1,
+      nodes: [
+        { id: 't1', kind: 'trigger', label: 'T', position: { x: 0, y: 0 }, config: { mode: 'hmac_webhook' } },
+        { id: 'h1', kind: 'human_approval', label: 'H', position: { x: 100, y: 0 }, config: { title: 'Approve both', instructions: 'x', requireNativeConfirmation: true } },
+        { id: 'c1', kind: 'connector_action', label: 'C1', position: { x: 200, y: -40 }, config: { connector: 'social_draft_sandbox', action: 'social_draft_sandbox', supportsIdempotencyKey: true, captureToMyGraph: false } },
+        { id: 'c2', kind: 'connector_action', label: 'C2', position: { x: 200, y: 40 }, config: { connector: 'social_draft_sandbox', action: 'social_draft_sandbox', supportsIdempotencyKey: true, captureToMyGraph: false } },
+      ],
+      edges: [
+        { id: 'e1', source: 't1', target: 'h1' },
+        { id: 'e2', source: 'h1', target: 'c1', sourceHandle: 'approved' },
+        { id: 'e3', source: 'h1', target: 'c2', sourceHandle: 'approved' },
+      ],
+    };
+
+    let cancelDuringWebhook: (() => void) | null = null;
+    const engine = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate,
+      ssrfOptions: {
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async () => {
+          // Simulate operator hitting Kill Switch WHILE external POST is mid-flight, then upstream returns 503!
+          cancelDuringWebhook?.();
+          return { statusCode: 503, headers: {}, body: 'upstream_timeout' };
+        },
+      },
+      executeAgentNode: async () => ({
+        output: { ok: true },
+        actualInputTokens: 100,
+        actualOutputTokens: 50,
+        actualMicroUsd: 200,
+      }),
+    });
+    expect(engine.saveWorkflow(twoConnWf).ok).toBe(true);
+
+    // R2B #3: Explicit triggerTainted: false on hmac_webhook MUST NOT downgrade taint!
+    const pausedTwo = await engine.runWorkflow({
+      workflowId: twoConnWf.id,
+      businessKey: 'BIZ-RETRY-1',
+      triggerTainted: false,
+    });
+    expect(pausedTwo.tainted).toBe(true);
+
+    confirmCalls = 0;
+    throwOnSecondConfirm = true;
+    await expect(
+      engine.resolveHumanApproval({
+        runId: pausedTwo.runId,
+        nodeId: 'h1',
+        expectedGraphDigest: pausedTwo.pendingApproval!.graphDigest,
+        expectedArtifactDigest: pausedTwo.pendingApproval!.artifactDigest,
+        approved: true,
+      }),
+    ).rejects.toThrow(/simulated_dialog_crash_on_second_connector/);
+    // First grant MUST be rolled back (`revoked`) and zero `issued` grants remain!
+    const grantsAfterCrash = actionGate.listGrants(twoConnWf.id);
+    expect(grantsAfterCrash.filter((g) => g.status === 'issued')).toHaveLength(0);
+    expect(grantsAfterCrash.filter((g) => g.status === 'revoked')).toHaveLength(1);
+
+    // Retrying approval with the SAME businessKey now succeeds cleanly (no idempotency_conflict)!
+    throwOnSecondConfirm = false;
+    const retryRes = await engine.resolveHumanApproval({
+      runId: pausedTwo.runId,
+      nodeId: 'h1',
+      expectedGraphDigest: pausedTwo.pendingApproval!.graphDigest,
+      expectedArtifactDigest: pausedTwo.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    expect(retryRes.status).toBe('completed');
+
+    // 7. R2B #4: Cancel landing during an in-flight webhook 503 MUST preserve `in_doubt` (never hidden as `cancelled`)!
+    const cancelWhWf: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-cancel-indoubt',
+      name: 'Cancel vs InDoubt',
+      department: 'operations',
+      version: 1,
+      nodes: [
+        { id: 't1', kind: 'trigger', label: 'T', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+        { id: 'h1', kind: 'human_approval', label: 'H', position: { x: 100, y: 0 }, config: { title: 'Approve', instructions: 'x', requireNativeConfirmation: true } },
+        { id: 'c1', kind: 'connector_action', label: 'WH', position: { x: 200, y: 0 }, config: { connector: DEDICATED_WEBHOOK_CONNECTOR_ID, action: 'webhook_post', endpointUrl: 'https://hooks.example.com/slow', supportsIdempotencyKey: false, captureToMyGraph: false } },
+      ],
+      edges: [
+        { id: 'e1', source: 't1', target: 'h1' },
+        { id: 'e2', source: 'h1', target: 'c1', sourceHandle: 'approved' },
+      ],
+    };
+    expect(engine.saveWorkflow(cancelWhWf).ok).toBe(true);
+    const pCancel = await engine.runWorkflow({ workflowId: cancelWhWf.id });
+    cancelDuringWebhook = () => {
+      engine.cancelWorkflowRun(pCancel.runId, 'cancel_during_flight');
+    };
+    const afterCancelRace = await engine.resolveHumanApproval({
+      runId: pCancel.runId,
+      nodeId: 'h1',
+      expectedGraphDigest: pCancel.pendingApproval!.graphDigest,
+      expectedArtifactDigest: pCancel.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    expect(afterCancelRace.status).toBe('in_doubt');
+    expect(afterCancelRace.nodeTraces.find((t) => t.nodeId === 'c1')?.status).toBe('in_doubt');
+    expect(engine.getRunResult(pCancel.runId)?.status).toBe('in_doubt');
   });
 });

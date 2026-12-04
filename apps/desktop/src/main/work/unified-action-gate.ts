@@ -49,6 +49,7 @@ import {
   type WorkflowSensitivity,
 } from '../../shared/workflow-types';
 import { sha256CanonicalJson } from '../security/canonical-hash';
+import { maxDataSensitivity } from '../agent/provider-resolver';
 import { tableColumns, type WorkDb } from './work-sqlite';
 
 export const UNIFIED_ACTION_GATE_POLICY_REVISION = 'uag-v2' as const;
@@ -283,9 +284,18 @@ const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const VALID_SENSITIVITIES = new Set<WorkflowSensitivity>(['general', 'internal', 'crm_pii', 'finance_confidential']);
 const SENSITIVE_EGRESS_CLASSES = new Set<WorkflowSensitivity>(['crm_pii', 'finance_confidential']);
 
-const SPEND_PAYLOAD_KEYS = new Set(['spendVnd', 'amountVnd', 'amount', 'budgetVnd', 'totalVnd', 'costVnd']);
-const ITEM_PAYLOAD_KEYS = new Set(['items', 'itemCount', 'drafts', 'posts']);
-const RECIPIENT_PAYLOAD_KEYS = new Set(['recipients', 'recipientCount', 'emails', 'to', 'targets']);
+const SPEND_PAYLOAD_KEYS_NORM = new Set([
+  'spendvnd',
+  'amountvnd',
+  'amount',
+  'budgetvnd',
+  'totalvnd',
+  'costvnd',
+]);
+const ITEM_PAYLOAD_KEYS_NORM = new Set(['items', 'itemcount', 'drafts', 'posts']);
+const RECIPIENT_PAYLOAD_KEYS_NORM = new Set(['recipients', 'recipientcount', 'emails', 'to', 'targets']);
+const MAX_PAYLOAD_METRIC_DEPTH = 6;
+const MAX_PAYLOAD_METRIC_ARRAY_LEN = 100;
 
 function assertNonNegativeSafeInt(v: unknown, field: string): number {
   if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
@@ -326,8 +336,13 @@ function normalizeDestinationOrigin(raw: string | null | undefined): string | nu
 }
 
 /**
- * Extract spend, item count, and recipient count directly from a signed payload (P1-6).
- * Fails closed on negative/NaN/Infinity/spoofed numeric-string values!
+ * Extract cumulative spend, item count, and recipient count directly from a signed payload (P1-6, R2A N1).
+ *
+ * Fail-closed invariants:
+ *  - Sums all matching metric values across the entire payload (never `Math.max`).
+ *  - Rejects nesting deeper than `MAX_PAYLOAD_METRIC_DEPTH` (6) and arrays longer than `MAX_PAYLOAD_METRIC_ARRAY_LEN` (100).
+ *  - Normalizes keys case-insensitively stripping `_` and `-` (`amount_vnd`, `AmountVnd`, etc.).
+ *  - Rejects ANY non-integer / formatted-string (`"1.000.000"`, `"50000000đ"`, `"5e7"`) / boolean / object at metric keys!
  */
 export function extractPayloadMetrics(
   payload: unknown,
@@ -336,54 +351,70 @@ export function extractPayloadMetrics(
   let items = 0;
   let recipients = 0;
 
-  const parseStrictNumeric = (val: unknown, key: string): number | null => {
-    if (typeof val === 'number') {
-      if (!Number.isFinite(val) || val < 0) return null;
-      const ceil = Math.ceil(val);
-      return Number.isSafeInteger(ceil) ? ceil : null;
+  const addSafe = (current: number, delta: number, label: string): number | string => {
+    const next = current + delta;
+    if (!Number.isSafeInteger(next) || next < 0) {
+      return `Tràn số nguyên an toàn cho trục ${label}`;
     }
-    if (typeof val === 'string' && /^\s*-?\d+(?:[.,_]\d+)?\s*$/.test(val)) {
-      // Fail closed on string-encoded monetary/count spoofing (e.g. `{ amount: "50000000" }`).
-      return null;
-    }
-    return key ? 0 : 0;
+    return next;
   };
 
   const walk = (val: unknown, depth: number): string | null => {
-    if (depth > 6) return null;
+    if (depth > MAX_PAYLOAD_METRIC_DEPTH) {
+      return `Payload vượt quá giới hạn độ sâu lồng nhau (${MAX_PAYLOAD_METRIC_DEPTH})`;
+    }
     if (val === null || val === undefined || typeof val !== 'object') return null;
     if (Array.isArray(val)) {
-      for (const item of val.slice(0, 100)) {
+      if (val.length > MAX_PAYLOAD_METRIC_ARRAY_LEN) {
+        return `Mảng trong payload vượt quá giới hạn ${MAX_PAYLOAD_METRIC_ARRAY_LEN} phần tử`;
+      }
+      for (const item of val) {
         const err = walk(item, depth + 1);
         if (err) return err;
       }
       return null;
     }
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (SPEND_PAYLOAD_KEYS.has(k)) {
-        const n = parseStrictNumeric(v, k);
-        if (n === null) return `Giá trị chi tiêu không hợp lệ trong payload tại "${k}"`;
-        spendVnd = Math.max(spendVnd, n);
-      } else if (ITEM_PAYLOAD_KEYS.has(k)) {
-        if (Array.isArray(v)) {
-          items = Math.max(items, v.length);
-        } else {
-          const n = parseStrictNumeric(v, k);
-          if (n === null) return `Giá trị số mục không hợp lệ trong payload tại "${k}"`;
-          items = Math.max(items, n);
+      const normKey = k.toLowerCase().replace(/[_-]/g, '');
+      if (SPEND_PAYLOAD_KEYS_NORM.has(normKey)) {
+        if (!isNonNegativeSafeInt(v)) {
+          return `Giá trị chi tiêu tại "${k}" phải là số nguyên không âm an toàn (từ chối chuỗi/số thực/đối tượng)`;
         }
-      } else if (RECIPIENT_PAYLOAD_KEYS.has(k)) {
+        const summed = addSafe(spendVnd, v, 'spendVnd');
+        if (typeof summed === 'string') return summed;
+        spendVnd = summed;
+      } else if (ITEM_PAYLOAD_KEYS_NORM.has(normKey)) {
         if (Array.isArray(v)) {
-          recipients = Math.max(recipients, v.length);
-        } else if (typeof v === 'string' && v.trim()) {
-          recipients = Math.max(recipients, v.split(/[,;]/).filter((s) => s.trim().length > 0).length);
+          if (v.length > MAX_PAYLOAD_METRIC_ARRAY_LEN) {
+            return `Mảng mục "${k}" vượt quá giới hạn ${MAX_PAYLOAD_METRIC_ARRAY_LEN} phần tử`;
+          }
+          const summed = addSafe(items, v.length, 'items');
+          if (typeof summed === 'string') return summed;
+          items = summed;
+        } else if (isNonNegativeSafeInt(v)) {
+          const summed = addSafe(items, v, 'items');
+          if (typeof summed === 'string') return summed;
+          items = summed;
         } else {
-          const n = parseStrictNumeric(v, k);
-          if (n === null) return `Giá trị số người nhận không hợp lệ trong payload tại "${k}"`;
-          recipients = Math.max(recipients, n);
+          return `Giá trị số mục tại "${k}" phải là số nguyên không âm hoặc mảng`;
+        }
+      } else if (RECIPIENT_PAYLOAD_KEYS_NORM.has(normKey)) {
+        if (Array.isArray(v)) {
+          if (v.length > MAX_PAYLOAD_METRIC_ARRAY_LEN) {
+            return `Mảng người nhận "${k}" vượt quá giới hạn ${MAX_PAYLOAD_METRIC_ARRAY_LEN} phần tử`;
+          }
+          const summed = addSafe(recipients, v.length, 'recipients');
+          if (typeof summed === 'string') return summed;
+          recipients = summed;
+        } else if (isNonNegativeSafeInt(v)) {
+          const summed = addSafe(recipients, v, 'recipients');
+          if (typeof summed === 'string') return summed;
+          recipients = summed;
+        } else {
+          return `Giá trị người nhận tại "${k}" phải là số nguyên không âm hoặc mảng`;
         }
       }
-      if (v && typeof v === 'object') {
+      if (v !== null && typeof v === 'object') {
         const err = walk(v, depth + 1);
         if (err) return err;
       }
@@ -585,10 +616,19 @@ export class UnifiedActionGate {
       this.hmacSecret = randomBytes(32);
     }
 
-    this.capabilities = Object.freeze({
-      ...DEFAULT_CONNECTOR_CAPABILITIES,
-      ...(options.connectorCapabilities ?? {}),
-    });
+    const capMap: Record<string, ConnectorCapabilitySpec> = Object.create(null) as Record<
+      string,
+      ConnectorCapabilitySpec
+    >;
+    for (const [k, v] of Object.entries(DEFAULT_CONNECTOR_CAPABILITIES)) {
+      capMap[k] = v;
+    }
+    if (options.connectorCapabilities) {
+      for (const [k, v] of Object.entries(options.connectorCapabilities)) {
+        capMap[k] = v;
+      }
+    }
+    this.capabilities = Object.freeze(capMap);
 
     const pairSet = new Set<string>();
     if (options.enabledConnectorActions) {
@@ -598,7 +638,9 @@ export class UnifiedActionGate {
     }
     if (options.enabledConnectors) {
       for (const conn of options.enabledConnectors) {
-        const spec = this.capabilities[conn];
+        const spec = Object.prototype.hasOwnProperty.call(this.capabilities, conn)
+          ? this.capabilities[conn]
+          : undefined;
         if (spec) {
           for (const act of spec.allowedActions) {
             pairSet.add(`${conn}:${act}`);
@@ -646,12 +688,14 @@ export class UnifiedActionGate {
     this.killSwitchOptions = options.killSwitchOptions ?? {};
   }
 
-  /** Resolve authoritative main-process capability for `(connector, action)` (P1-1, P1-7). */
+  /** Resolve authoritative main-process capability for `(connector, action)` (P1-1, P1-7, R2B #2). */
   private resolveAuthorizedCapability(
     connector: string,
     action: string,
   ): { ok: true; spec: ConnectorCapabilitySpec; supportsIdempotencyKey: boolean } | { ok: false; code: UnifiedActionGateDenialCode; reason: string } {
-    const spec = this.capabilities[connector];
+    const spec = Object.prototype.hasOwnProperty.call(this.capabilities, connector)
+      ? this.capabilities[connector]
+      : undefined;
     if (!spec) {
       return {
         ok: false,
@@ -779,7 +823,6 @@ export class UnifiedActionGate {
       return { ok: false, code: 'kill_switch_engaged', reason: `Operator kill switch engaged (${ks.source})` };
     }
 
-    const sensitivity: WorkflowSensitivity = request.sensitivity ?? 'general';
     if (
       !SAFE_ID_RE.test(request.workflowId) ||
       !SAFE_ID_RE.test(request.runId) ||
@@ -788,7 +831,6 @@ export class UnifiedActionGate {
       !SAFE_ID_RE.test(request.action) ||
       !SAFE_ID_RE.test(request.idempotencyKey) ||
       !SHA256_HEX_RE.test(request.graphDigest) ||
-      !VALID_SENSITIVITIES.has(sensitivity) ||
       !isNonNegativeSafeInt(request.limits?.maxSpendVnd) ||
       !isNonNegativeSafeInt(request.limits?.maxItems) ||
       !isNonNegativeSafeInt(request.limits?.maxRecipients)
@@ -798,6 +840,18 @@ export class UnifiedActionGate {
 
     const capRes = this.resolveAuthorizedCapability(request.connector, request.action);
     if (!capRes.ok) return capRes;
+
+    // R2A N3: Fail closed on omitted sensitivity! External network connectors default to
+    // most-restrictive `finance_confidential` (requiring explicit owner egress host allowlist).
+    const sensitivity: WorkflowSensitivity =
+      request.sensitivity !== undefined
+        ? request.sensitivity
+        : capRes.spec.isExternalNetwork
+          ? 'finance_confidential'
+          : 'internal';
+    if (!VALID_SENSITIVITIES.has(sensitivity)) {
+      return { ok: false, code: 'invalid_request', reason: 'Độ nhạy dữ liệu không hợp lệ' };
+    }
 
     let destinationOrigin: string | null;
     try {
@@ -821,11 +875,11 @@ export class UnifiedActionGate {
       return { ok: false, code: 'invalid_request', reason: 'Payload không thể chuẩn hóa RFC 8785' };
     }
 
-    // Clamp requested grant limits against policy caps AND verify signed payload does not exceed them (P1-6)!
+    // R2A N2: Requested approval cap is a CEILING (never a floor inflated by payload!).
     const clampedLimits: UnifiedActionGateLimits = {
-      maxSpendVnd: Math.min(Math.max(request.limits.maxSpendVnd, extracted.spendVnd), this.policy.maxSpendVndPerRun),
-      maxItems: Math.min(Math.max(request.limits.maxItems, extracted.items), this.policy.maxItemsPerRun),
-      maxRecipients: Math.min(Math.max(request.limits.maxRecipients, extracted.recipients), this.policy.maxRecipientsPerRun),
+      maxSpendVnd: Math.min(request.limits.maxSpendVnd, this.policy.maxSpendVndPerRun),
+      maxItems: Math.min(request.limits.maxItems, this.policy.maxItemsPerRun),
+      maxRecipients: Math.min(request.limits.maxRecipients, this.policy.maxRecipientsPerRun),
     };
     if (
       extracted.spendVnd > clampedLimits.maxSpendVnd ||
@@ -835,7 +889,7 @@ export class UnifiedActionGate {
       return {
         ok: false,
         code: 'limit_exceeded',
-        reason: `Payload thực tế (${extracted.spendVnd} VND / ${extracted.items} mục / ${extracted.recipients} người nhận) vượt trần chính sách`,
+        reason: `Payload thực tế (${extracted.spendVnd} VND / ${extracted.items} mục / ${extracted.recipients} người nhận) vượt trần phê duyệt (${clampedLimits.maxSpendVnd} VND / ${clampedLimits.maxItems} mục / ${clampedLimits.maxRecipients} người nhận)`,
       };
     }
 
@@ -963,12 +1017,18 @@ export class UnifiedActionGate {
     });
   }
 
-  /** Revoke a single unconsumed (`issued`) grant atomically. */
+  /**
+   * Revoke a single unconsumed (`issued`) grant atomically.
+   * Frees the unique `idempotency_key` slot ONLY for unconsumed `issued` grants that never executed
+   * so rolled-back partial approvals can be cleanly retried with the same `businessKey` (R2B #2).
+   */
   revokeGrant(grantId: string, reason = 'revoked_by_owner'): boolean {
     return this.db.transaction(() => {
       const res = this.db.run(
         `UPDATE action_gate_grants
-         SET status = 'revoked', last_error = ?
+         SET status = 'revoked',
+             idempotency_key = idempotency_key || ':revoked:' || grant_id,
+             last_error = ?
          WHERE grant_id = ? AND status = 'issued'`,
         sanitizeSingleLineForDialog(reason, 200),
         grantId,
@@ -1101,10 +1161,15 @@ export class UnifiedActionGate {
         };
       }
 
-      const effectiveSensitivity: WorkflowSensitivity =
+      // R2A N3 & R2B #8: Always take the MORE restrictive of grant sensitivity and live sensitivity (never downgrade!).
+      const liveSens =
         input.sensitivity && VALID_SENSITIVITIES.has(input.sensitivity)
           ? input.sensitivity
-          : grant.sensitivity;
+          : undefined;
+      const effectiveSensitivity = maxDataSensitivity(
+        grant.sensitivity,
+        liveSens,
+      ) as WorkflowSensitivity;
       const egressCheck = this.checkSensitiveEgress(capRes.spec, liveDestinationOrigin, effectiveSensitivity);
       if (!egressCheck.ok) return egressCheck;
 
@@ -1383,10 +1448,13 @@ export class UnifiedActionGate {
       throw new Error('Reconciliation marker is required');
     }
 
-    // Verify existence & `in_doubt` status BEFORE showing any native OS dialog!
+    // Verify existence, valid HMAC, & `in_doubt` status BEFORE showing any native OS dialog!
     const preRow = this.db.get<RawGrantRow>('SELECT * FROM action_gate_grants WHERE grant_id = ?', grantId);
     if (!preRow) throw new Error(`Grant "${grantId}" not found`);
     const preGrant = mapGrant(preRow);
+    if (!this.verifyGrantHmac(preGrant)) {
+      throw new Error(`Grant "${grantId}" HMAC verification failed; refusing to reconcile tampered grant`);
+    }
     if (preGrant.status !== 'in_doubt') {
       throw new Error(`Grant "${grantId}" is not in_doubt (current: ${preGrant.status})`);
     }

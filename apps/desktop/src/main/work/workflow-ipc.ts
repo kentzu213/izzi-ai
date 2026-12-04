@@ -51,7 +51,10 @@ export function createElectronNativeConfirmationPresenter(
       `Hỗ trợ Idempotency Key: ${summary.supportsIdempotencyKey ? 'Có' : 'KHÔNG (lỗi giữa chừng sẽ vào in_doubt)'}`,
       `Graph SHA-256: ${summary.graphDigest.slice(0, 16)}…`,
       `Payload SHA-256: ${summary.payloadDigest.slice(0, 16)}…`,
-      `Xem trước Payload: ${sanitizeSingleLineForDialog(summary.payloadPreview, 200)}`,
+      `Xem trước Payload: ${(() => {
+        const clean = sanitizeSingleLineForDialog(summary.payloadPreview, 240);
+        return clean.length > 200 ? `${clean.slice(0, 200)}… (đã rút gọn)` : clean;
+      })()}`,
     ];
     const dialogOpts = {
       type: 'question' as const,
