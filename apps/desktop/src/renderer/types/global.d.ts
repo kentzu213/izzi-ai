@@ -1,4 +1,5 @@
 import type { GraphNode, GraphLink, MemoryItemDTO } from '../../shared/graph-types';
+import type { WorkflowDefinition, WorkflowExecutionResult } from '../../shared/workflow-types';
 import type {
   CaptureSessionResult,
   SessionMemoryWriteInput,
@@ -878,6 +879,43 @@ declare global {
       approve(input: AgentProfileActionInput): Promise<AgentProfilesResult>;
       discard(input: AgentProfileActionInput): Promise<AgentProfilesResult>;
       forget(input: AgentProfileActionInput): Promise<AgentProfilesResult>;
+    };
+    workflows?: {
+      listTemplates(): Promise<Array<{ template: WorkflowDefinition; graphDigest: string }>>;
+      listSaved(): Promise<Array<{ id: string; version: number; graphDigest: string; definition: WorkflowDefinition }>>;
+      save(definition: WorkflowDefinition): Promise<{
+        ok: boolean;
+        saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
+        revokedGrantsCount?: number;
+        errors?: string[];
+      }>;
+      importJson(rawJson: string): Promise<{
+        ok: boolean;
+        saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
+        revokedGrantsCount?: number;
+        errors?: string[];
+      }>;
+      exportJson(workflowId: string): Promise<{ ok: boolean; json?: string; graphDigest?: string; error?: string }>;
+      run(input: {
+        workflowId: string;
+        triggerPayload?: Record<string, unknown>;
+        triggerTainted?: boolean;
+      }): Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+      resolveApproval(input: {
+        runId: string;
+        nodeId: string;
+        expectedGraphDigest: string;
+        expectedArtifactDigest: string;
+        approved: boolean;
+        reviewerNote?: string;
+      }): Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+      cancelRun(runId: string, reason?: string): Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+      listGrants(workflowId?: string): Promise<unknown[]>;
+      reconcileInDoubt(input: {
+        grantId: string;
+        outcome: 'confirmed_applied' | 'confirmed_not_applied';
+        reconciliationMarker: string;
+      }): Promise<{ ok: boolean; grant?: unknown; error?: string }>;
     };
     knowledge?: ElectronKnowledgeApi;
     vault?: ElectronVaultApi;

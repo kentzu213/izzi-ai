@@ -1,0 +1,1801 @@
+/**
+ * WorkflowEngine — Executable 7-Node Visual Workflow Engine on `WorkKernel` +
+ * `BudgetLedger` + `SocratesVerificationGate` + 2-Phase `UnifiedActionGate` +
+ * DNS-Pinning `SsrfGuard` (Phase 3a + 3b).
+ *
+ * Security & architecture invariants (fail-closed):
+ *  - Executes directly on `WorkKernel` (NO 4th orchestration engine!).
+ *  - Per-run async mutex (`withRunLock`) serializes `runWorkflow` and `resolveHumanApproval`,
+ *    while immediate `cancelWorkflowRun` marks cancellation in `WorkKernel`, revokes unconsumed
+ *    grants, and post-await merge preserves any in-flight `in_doubt` or committed connector receipt (P2 #5).
+ *  - Persists cumulative run-level `disabledEdgeIds` and `skippedNodeIds` in `workflow_run_state`
+ *    across pauses, routers, and approvals — untaken branches NEVER run after resume and diamond
+ *    merges with all dead incoming edges are cleanly skipped (P1-3, P1-4).
+ *  - Strict ancestor-only dataflow: `condition_router`, `socrates_gate`, `human_approval`, and
+ *    `connector_action` read ONLY from active direct predecessors / DAG ancestors — NEVER from
+ *    non-ancestor sibling branches or global `lastArtifact` (P1-5).
+ *  - `expectedArtifactDigest` is verified BEFORE minting any `UnifiedActionGate` grants, with
+ *    automatic rollback revocation on any throw (P2 #4).
+ *  - Dedicated webhook egress: `executeSsrfGuardedHttpsRequest` runs ONLY for
+ *    `connector === 'webhook_outbound' && action === 'webhook_post'`, binds `destinationOrigin`
+ *    and effective sticky `sensitivity` into the signed grant, and enforces owner egress allowlists (P1-1).
+ *  - Saving ANY workflow edit atomically computes a new RFC 8785 `graphDigest` and revokes
+ *    all stale `issued` grants inside the same SQLite transaction.
+ *
+ * @module main/work/workflow-engine
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { getAgentRoleContract } from '../../shared/agent-role-contracts';
+import {
+  BUILT_IN_WORKFLOW_TEMPLATES,
+  DEDICATED_WEBHOOK_CONNECTOR_ID,
+  WORKFLOW_MAX_STEPS,
+  canonicalizeWorkflowForDigest,
+  evaluateSafeCondition,
+  validateWorkflowDefinition,
+  type AgentStepNodeConfig,
+  type ConditionRouterNodeConfig,
+  type ConnectorActionNodeConfig,
+  type HumanApprovalNodeConfig,
+  type MyGraphRecallNodeConfig,
+  type SocratesGateNodeConfig,
+  type TriggerNodeConfig,
+  type WorkflowDefinition,
+  type WorkflowEdgeBranch,
+  type WorkflowExecutionResult,
+  type WorkflowNodeDefinition,
+  type WorkflowNodeTraceRecord,
+  type WorkflowSensitivity,
+} from '../../shared/workflow-types';
+import {
+  maxDataSensitivity,
+  type DataSensitivityClass,
+  type ModelFamily,
+} from '../agent/provider-resolver';
+import {
+  DEFAULT_HARNESS_MODEL_PROFILES,
+  routeHarnessStep,
+  type HarnessModelProfile,
+  type HarnessRouteDecision,
+} from '../agents/harness-router';
+import {
+  runSocratesVerificationGate,
+  SOCRATES_ESTIMATED_OUTPUT_TOKENS,
+  type SocratesModelExecutor,
+} from '../agents/socrates-gate';
+import type { OwnerRoutingPolicy } from '../agents/orchestrator-runtime';
+import { sha256CanonicalJson } from '../security/canonical-hash';
+import {
+  executeSsrfGuardedHttpsRequest,
+  type PinnedHttpsRequestOptions,
+} from '../security/ssrf-guard';
+import { BudgetLedger, type BudgetLimitsPolicy } from './budget-ledger';
+import {
+  UnifiedActionGate,
+  type ActionGateConnectorExecutor,
+  type ConnectorExecutionOutcome,
+} from './unified-action-gate';
+import { WorkKernel } from './work-kernel';
+import { tableColumns, type WorkDb } from './work-sqlite';
+
+export interface SavedWorkflowRecord {
+  id: string;
+  name: string;
+  department: string;
+  version: number;
+  graphDigest: string;
+  definition: WorkflowDefinition;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowRecallProvider {
+  recall: (input: {
+    query: string;
+    limit: number;
+    sensitivity: DataSensitivityClass;
+  }) => Promise<{ items: Array<{ id: string; title: string; snippet: string }>; tainted?: boolean }>;
+  capture?: (input: {
+    workflowId: string;
+    runId: string;
+    nodeId: string;
+    summary: string;
+    tainted: boolean;
+    sensitivity: DataSensitivityClass;
+  }) => Promise<{ capturedId: string }>;
+}
+
+export interface WorkflowAgentExecutorInput {
+  runId: string;
+  node: WorkflowNodeDefinition;
+  config: AgentStepNodeConfig;
+  route: HarnessRouteDecision;
+  context: Record<string, unknown>;
+  tainted: boolean;
+  sensitivity: DataSensitivityClass;
+  maxOutputTokens: number;
+}
+
+export interface WorkflowAgentExecutorResult {
+  output: Record<string, unknown>;
+  taintedOutput?: boolean;
+  outputSensitivity?: DataSensitivityClass;
+  actualMicroUsd: number;
+  actualInputTokens: number;
+  actualOutputTokens: number;
+}
+
+export type WorkflowAgentExecutor = (
+  input: WorkflowAgentExecutorInput,
+) => Promise<WorkflowAgentExecutorResult>;
+
+export interface WorkflowEngineDeps {
+  db: WorkDb;
+  kernel: WorkKernel;
+  ledger: BudgetLedger;
+  actionGate: UnifiedActionGate;
+  executeAgentNode: WorkflowAgentExecutor;
+  executeSocratesReview?: SocratesModelExecutor;
+  recallProvider?: WorkflowRecallProvider;
+  /** Proved safe connector executors keyed by connector id. */
+  connectorExecutors?: Readonly<Record<string, ActionGateConnectorExecutor>>;
+  /** Trusted main-process model profiles. */
+  trustedProfiles?: readonly HarnessModelProfile[];
+  /** Trusted owner routing policy from ProviderSettingsStore. */
+  ownerRoutingPolicy?: OwnerRoutingPolicy | (() => OwnerRoutingPolicy);
+  /** SSRF guard options (extra blocked ports/hosts, injectable lookup/transport for tests). */
+  ssrfOptions?: PinnedHttpsRequestOptions;
+  nowMs?: () => number;
+}
+
+export interface RunWorkflowInput {
+  workflowId: string;
+  runId?: string;
+  /** Optional stable business entity key (e.g. `deal-42`) for provider-side idempotency key derivation (P1-7). */
+  businessKey?: string;
+  triggerPayload?: Record<string, unknown>;
+  /** Defaults to `true` for IPC/event/webhook/non-empty external trigger payloads (P2 #6). */
+  triggerTainted?: boolean;
+  budgetPolicy?: Partial<BudgetLimitsPolicy>;
+}
+
+export interface ApproveWorkflowPauseInput {
+  runId: string;
+  nodeId: string;
+  expectedGraphDigest: string;
+  expectedArtifactDigest: string;
+  approved: boolean;
+  reviewerNote?: string;
+}
+
+interface RawSavedWorkflowRow {
+  id: string;
+  name: string;
+  department: string;
+  version: number;
+  graph_digest: string;
+  definition_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawWorkflowRunStateRow {
+  run_id: string;
+  workflow_id: string;
+  graph_digest: string;
+  definition_json: string;
+  context_json: string;
+  traces_json: string;
+  active_grants_json: string;
+  budget_policy_json: string;
+  branch_state_json?: string;
+  updated_at: string;
+}
+
+interface PersistedBranchState {
+  disabledEdgeIds: string[];
+  skippedNodeIds: string[];
+  runSensitivity: DataSensitivityClass;
+  businessKey?: string;
+  nodeMeta: Record<string, { roleId?: string; modelFamily?: ModelFamily }>;
+}
+
+interface PersistedWorkflowRunState {
+  runId: string;
+  workflowId: string;
+  graphDigest: string;
+  definition: WorkflowDefinition;
+  context: Record<string, unknown>;
+  traces: WorkflowNodeTraceRecord[];
+  activeGrants: Record<string, { grantId: string; destinationOrigin: string | null }>;
+  budgetPolicy: Partial<BudgetLimitsPolicy>;
+  branchState: PersistedBranchState;
+}
+
+export function ensureWorkflowEngineSchema(db: WorkDb): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workflow_definitions (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      department TEXT NOT NULL DEFAULT 'executive',
+      version INTEGER NOT NULL DEFAULT 1,
+      graph_digest TEXT NOT NULL,
+      definition_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_run_state (
+      run_id TEXT PRIMARY KEY,
+      workflow_id TEXT NOT NULL,
+      graph_digest TEXT NOT NULL,
+      definition_json TEXT NOT NULL,
+      context_json TEXT NOT NULL DEFAULT '{}',
+      traces_json TEXT NOT NULL DEFAULT '[]',
+      active_grants_json TEXT NOT NULL DEFAULT '{}',
+      budget_policy_json TEXT NOT NULL DEFAULT '{}',
+      branch_state_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  const runCols = tableColumns(db, 'workflow_run_state');
+  if (!runCols.has('branch_state_json')) {
+    db.exec("ALTER TABLE workflow_run_state ADD COLUMN branch_state_json TEXT NOT NULL DEFAULT '{}'");
+  }
+}
+
+export function computeWorkflowGraphDigest(def: WorkflowDefinition): string {
+  const canonical = canonicalizeWorkflowForDigest(def);
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function topologicalOrder(def: WorkflowDefinition): WorkflowNodeDefinition[] {
+  const nodeMap = new Map(def.nodes.map((n) => [n.id, n]));
+  const inDeg = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const n of def.nodes) {
+    inDeg.set(n.id, 0);
+    adj.set(n.id, []);
+  }
+  for (const e of def.edges) {
+    adj.get(e.source)?.push(e.target);
+    inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
+  }
+  const q: string[] = [...def.nodes.filter((n) => (inDeg.get(n.id) ?? 0) === 0).map((n) => n.id)].sort();
+  const ordered: WorkflowNodeDefinition[] = [];
+  while (q.length > 0) {
+    const cur = q.shift()!;
+    const node = nodeMap.get(cur);
+    if (node) ordered.push(node);
+    for (const next of adj.get(cur) ?? []) {
+      const d = (inDeg.get(next) ?? 1) - 1;
+      inDeg.set(next, d);
+      if (d === 0) {
+        q.push(next);
+        q.sort();
+      }
+    }
+  }
+  return ordered;
+}
+
+function canonicalRoleForWorkflowNode(node: WorkflowNodeDefinition): string {
+  if (node.kind === 'agent_step') {
+    const cfg = node.config as AgentStepNodeConfig;
+    if (getAgentRoleContract(cfg.roleId)) return cfg.roleId;
+  }
+  if (node.kind === 'socrates_gate') return 'socrates';
+  return 'orchestrator';
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Compute exact transitive ancestor IDs of `nodeId` in the DAG (P1-5). */
+function getAncestorNodeIds(def: WorkflowDefinition, nodeId: string): Set<string> {
+  const incoming = new Map<string, string[]>();
+  for (const e of def.edges) {
+    const list = incoming.get(e.target) ?? [];
+    list.push(e.source);
+    incoming.set(e.target, list);
+  }
+  const ancestors = new Set<string>();
+  const stack = [...(incoming.get(nodeId) ?? [])];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (ancestors.has(cur)) continue;
+    ancestors.add(cur);
+    for (const prev of incoming.get(cur) ?? []) {
+      stack.push(prev);
+    }
+  }
+  return ancestors;
+}
+
+/** Return active (non-disabled, non-skipped) direct predecessor node IDs sorted deterministically (P1-5). */
+function getActiveDirectPredecessors(
+  def: WorkflowDefinition,
+  nodeId: string,
+  disabledEdges: ReadonlySet<string>,
+  skippedNodes: ReadonlySet<string>,
+): string[] {
+  const preds = new Set<string>();
+  for (const e of def.edges) {
+    if (e.target !== nodeId) continue;
+    if (disabledEdges.has(e.id) || skippedNodes.has(e.source)) continue;
+    preds.add(e.source);
+  }
+  return [...preds].sort();
+}
+
+/**
+ * Derive a node's deterministic input artifact strictly from its active direct predecessors
+ * (NEVER reading sibling branches or global `lastArtifact` — P1-5).
+ */
+function buildPredecessorArtifact(
+  def: WorkflowDefinition,
+  nodeId: string,
+  nodeOutputs: Record<string, unknown>,
+  triggerPayload: Record<string, unknown>,
+  workflowId: string,
+  disabledEdges: ReadonlySet<string>,
+  skippedNodes: ReadonlySet<string>,
+): Record<string, unknown> {
+  const preds = getActiveDirectPredecessors(def, nodeId, disabledEdges, skippedNodes);
+  if (preds.length === 0) {
+    return { workflowId, trigger: triggerPayload };
+  }
+  if (preds.length === 1) {
+    const out = nodeOutputs[preds[0]];
+    if (isPlainRecord(out)) return out;
+    return { predecessorId: preds[0], value: out ?? null };
+  }
+  const merged: Record<string, unknown> = {};
+  for (const p of preds) {
+    merged[p] = nodeOutputs[p] ?? null;
+  }
+  return { predecessors: merged };
+}
+
+/**
+ * Fixed-point propagation of `skippedNodeIds` from cumulative `disabledEdgeIds` (P1-3, P1-4).
+ * Immediately marks newly skipped traces as `'skipped'` so pauses never lose pending skips!
+ */
+function propagateSkipsFromDisabledEdges(
+  def: WorkflowDefinition,
+  disabledEdges: ReadonlySet<string>,
+  skippedNodes: Set<string>,
+  traces: WorkflowNodeTraceRecord[],
+): void {
+  const incomingByTarget = new Map<string, typeof def.edges>();
+  for (const e of def.edges) {
+    const list = incomingByTarget.get(e.target) ?? [];
+    list.push(e);
+    incomingByTarget.set(e.target, list);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [targetId, inEdges] of incomingByTarget.entries()) {
+      if (skippedNodes.has(targetId) || inEdges.length === 0) continue;
+      const allDead = inEdges.every((e) => disabledEdges.has(e.id) || skippedNodes.has(e.source));
+      if (allDead) {
+        skippedNodes.add(targetId);
+        changed = true;
+      }
+    }
+  }
+  for (let i = 0; i < traces.length; i += 1) {
+    if (skippedNodes.has(traces[i].nodeId) && traces[i].status === 'pending') {
+      traces[i] = { ...traces[i], status: 'skipped' };
+    }
+  }
+}
+
+function deriveOriginFromEndpointUrl(endpointUrl: string | undefined): string | null {
+  if (!endpointUrl || !endpointUrl.trim()) return null;
+  const parsed = new URL(endpointUrl.trim());
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('endpointUrl must be clean https: without credentials');
+  }
+  return parsed.origin.toLowerCase();
+}
+
+export class WorkflowEngine {
+  private readonly nowMs: () => number;
+  /** Per-run async mutex queue serializing run transitions & cancel calls (P2 #5). */
+  private readonly runLocks = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly deps: WorkflowEngineDeps) {
+    this.nowMs = deps.nowMs ?? Date.now;
+    ensureWorkflowEngineSchema(deps.db);
+  }
+
+  private async withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.runLocks.get(runId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate, () => gate);
+    this.runLocks.set(runId, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.runLocks.get(runId) === chained) {
+        this.runLocks.delete(runId);
+      }
+    }
+  }
+
+  private resolveOwnerPolicy(): OwnerRoutingPolicy {
+    if (!this.deps.ownerRoutingPolicy) {
+      return { customEnabled: false, allowSensitiveCustomEndpoint: false };
+    }
+    const raw =
+      typeof this.deps.ownerRoutingPolicy === 'function'
+        ? this.deps.ownerRoutingPolicy()
+        : this.deps.ownerRoutingPolicy;
+    return {
+      customEnabled: Boolean(raw?.customEnabled),
+      allowSensitiveCustomEndpoint: Boolean(raw?.allowSensitiveCustomEndpoint),
+    };
+  }
+
+  /** Return all 4 built-in One-Person Company templates with computed RFC 8785 graph digests. */
+  listTemplates(): Array<{ template: WorkflowDefinition; graphDigest: string }> {
+    return BUILT_IN_WORKFLOW_TEMPLATES.map((template) => ({
+      template,
+      graphDigest: computeWorkflowGraphDigest(template),
+    }));
+  }
+
+  /** Persist a validated workflow definition; atomically revokes all stale approvals when `graphDigest` changes. */
+  saveWorkflow(def: WorkflowDefinition): {
+    ok: true;
+    saved: SavedWorkflowRecord;
+    revokedGrantsCount: number;
+  } | { ok: false; errors: string[] } {
+    const check = validateWorkflowDefinition(def);
+    if (!check.ok) return { ok: false, errors: check.errors };
+
+    const graphDigest = computeWorkflowGraphDigest(def);
+    const nowIso = new Date(this.nowMs()).toISOString();
+
+    const { saved, revokedGrantsCount } = this.deps.db.transaction(() => {
+      const existing = this.deps.db.get<RawSavedWorkflowRow>(
+        'SELECT * FROM workflow_definitions WHERE id = ?',
+        def.id,
+      );
+      const createdAt = existing?.created_at ?? nowIso;
+      const nextVersion = existing && existing.graph_digest !== graphDigest
+        ? Math.max(def.version, existing.version + 1)
+        : def.version;
+      const storedDef: WorkflowDefinition = { ...def, version: nextVersion };
+      const finalDigest = computeWorkflowGraphDigest(storedDef);
+
+      this.deps.db.run(
+        `INSERT INTO workflow_definitions (
+          id, name, department, version, graph_digest, definition_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          department = excluded.department,
+          version = excluded.version,
+          graph_digest = excluded.graph_digest,
+          definition_json = excluded.definition_json,
+          updated_at = excluded.updated_at`,
+        storedDef.id,
+        storedDef.name.trim(),
+        storedDef.department.trim() || 'executive',
+        storedDef.version,
+        finalDigest,
+        JSON.stringify(storedDef),
+        createdAt,
+        nowIso,
+      );
+
+      const revoked = this.deps.actionGate.revokeStaleWorkflowGrants(storedDef.id, finalDigest);
+
+      const record: SavedWorkflowRecord = {
+        id: storedDef.id,
+        name: storedDef.name.trim(),
+        department: storedDef.department.trim() || 'executive',
+        version: storedDef.version,
+        graphDigest: finalDigest,
+        definition: storedDef,
+        createdAt,
+        updatedAt: nowIso,
+      };
+      return { saved: record, revokedGrantsCount: revoked };
+    });
+
+    return { ok: true, saved, revokedGrantsCount };
+  }
+
+  getWorkflow(workflowId: string): SavedWorkflowRecord | null {
+    const row = this.deps.db.get<RawSavedWorkflowRow>(
+      'SELECT * FROM workflow_definitions WHERE id = ?',
+      workflowId,
+    );
+    if (row) {
+      return {
+        id: row.id,
+        name: row.name,
+        department: row.department,
+        version: row.version,
+        graphDigest: row.graph_digest,
+        definition: JSON.parse(row.definition_json) as WorkflowDefinition,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    }
+    const tpl = BUILT_IN_WORKFLOW_TEMPLATES.find((t) => t.id === workflowId);
+    if (!tpl) return null;
+    const nowIso = new Date(this.nowMs()).toISOString();
+    return {
+      id: tpl.id,
+      name: tpl.name,
+      department: tpl.department,
+      version: tpl.version,
+      graphDigest: computeWorkflowGraphDigest(tpl),
+      definition: tpl,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
+
+  listSavedWorkflows(): SavedWorkflowRecord[] {
+    return this.deps.db
+      .all<RawSavedWorkflowRow>('SELECT * FROM workflow_definitions ORDER BY updated_at DESC')
+      .map((row) => ({
+        id: row.id,
+        name: row.name,
+        department: row.department,
+        version: row.version,
+        graphDigest: row.graph_digest,
+        definition: JSON.parse(row.definition_json) as WorkflowDefinition,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }));
+  }
+
+  /** Start a new workflow run on `WorkKernel` and execute until completion, pause, or failure. */
+  async runWorkflow(input: RunWorkflowInput): Promise<WorkflowExecutionResult> {
+    const record = this.getWorkflow(input.workflowId);
+    if (!record) {
+      throw new Error(`Workflow "${input.workflowId}" not found`);
+    }
+    const check = validateWorkflowDefinition(record.definition);
+    if (!check.ok) {
+      throw new Error(`Invalid workflow "${record.id}": ${check.errors.join('; ')}`);
+    }
+
+    const def = record.definition;
+    const graphDigest = computeWorkflowGraphDigest(def);
+    const ordered = topologicalOrder(def);
+    const runId = input.runId?.trim() || `wf-run-${randomUUID()}`;
+    const now = this.nowMs();
+
+    // R2B #3: Callers can NEVER downgrade taint below external-trigger / non-empty-payload baseline!
+    const hasExternalTriggerMode = def.nodes.some((n) => {
+      if (n.kind !== 'trigger') return false;
+      const mode = (n.config as TriggerNodeConfig).mode;
+      return mode === 'event' || mode === 'hmac_webhook';
+    });
+    const triggerPayload = isPlainRecord(input.triggerPayload) ? input.triggerPayload : {};
+    const hasNonEmptyTrigger = Object.keys(triggerPayload).length > 0;
+    const initiallyTainted =
+      Boolean(input.triggerTainted) || hasExternalTriggerMode || hasNonEmptyTrigger;
+
+    // Compile validated workflow graph directly onto `WorkKernel` (single execution substrate!).
+    const incomingByNode = new Map<string, string[]>();
+    for (const n of ordered) incomingByNode.set(n.id, []);
+    for (const e of def.edges) {
+      incomingByNode.get(e.target)?.push(e.source);
+    }
+
+    this.deps.kernel.createRun({
+      id: runId,
+      kind: 'workflow',
+      goal: `${def.name} (${def.id}@v${def.version})`,
+      department: def.department || 'executive',
+      initiallyTainted,
+      maxDepth: 2,
+      maxParallel: 1,
+      maxSteps: Math.min(WORKFLOW_MAX_STEPS, Math.max(ordered.length + 2, 10)),
+      steps: ordered.map((node) => ({
+        id: node.id,
+        roleId: canonicalRoleForWorkflowNode(node),
+        kind: node.kind,
+        dependsOn: incomingByNode.get(node.id) ?? [],
+        maxAttempts: 2,
+        input: { label: node.label, kind: node.kind },
+      })),
+      metadata: { workflowId: def.id, graphDigest },
+      nowMs: now,
+    });
+
+    const initialContext: Record<string, unknown> = {
+      trigger: triggerPayload,
+      nodes: {},
+    };
+    const initialTraces: WorkflowNodeTraceRecord[] = ordered.map((n) => ({
+      nodeId: n.id,
+      kind: n.kind,
+      label: n.label,
+      status: 'pending',
+      microUsd: 0,
+      tainted: initiallyTainted,
+      sensitivity: 'general',
+    }));
+
+    this.saveRunState({
+      runId,
+      workflowId: def.id,
+      graphDigest,
+      definition: def,
+      context: initialContext,
+      traces: initialTraces,
+      activeGrants: {},
+      budgetPolicy: input.budgetPolicy ?? {},
+      branchState: {
+        disabledEdgeIds: [],
+        skippedNodeIds: [],
+        runSensitivity: 'general',
+        businessKey: input.businessKey?.trim() || undefined,
+        nodeMeta: {},
+      },
+    });
+
+    return this.withRunLock(runId, () => this.advanceRunLocked(runId));
+  }
+
+  /**
+   * Resolve a paused `HumanApproval` or `SocratesGate` node cleanly inside per-run mutex:
+   *  - Re-validates live workflow `graphDigest` AND `expectedArtifactDigest` BEFORE minting any grants (P2 #4)!
+   *  - Disables `rejected` edges on approve (or `approved` edges on deny) and persists skipped branch state (P1-4).
+   *  - Issues main-process HMAC-signed grants bound to `destinationOrigin` + sticky `sensitivity` +
+   *    payload-verified limits, with full rollback revocation on any error.
+   */
+  async resolveHumanApproval(input: ApproveWorkflowPauseInput): Promise<WorkflowExecutionResult> {
+    return this.withRunLock(input.runId, async () => {
+      const state = this.loadRunState(input.runId);
+      if (!state) {
+        throw new Error(`Workflow run "${input.runId}" not found`);
+      }
+      const liveRun = this.deps.kernel.getRun(input.runId);
+      if (liveRun?.status === 'cancelled') {
+        return this.buildExecutionResult(state, 'cancelled');
+      }
+
+      const latestWorkflow = this.getWorkflow(state.workflowId);
+      if (!latestWorkflow) {
+        throw new Error(`Workflow "${state.workflowId}" was deleted after pause`);
+      }
+      const liveDigest = computeWorkflowGraphDigest(latestWorkflow.definition);
+      if (liveDigest !== state.graphDigest || input.expectedGraphDigest !== state.graphDigest) {
+        throw new Error('Workflow graphDigest changed after pause; approval invalidated');
+      }
+
+      const step = this.deps.kernel.getSteps(input.runId).find((s) => s.id === input.nodeId);
+      if (!step || step.status !== 'awaiting_approval') {
+        throw new Error(`Step "${input.nodeId}" is not awaiting approval`);
+      }
+
+      // P2 #4: Verify expectedArtifactDigest BEFORE prompting or minting ANY grant!
+      const payloadSnapshot = isPlainRecord(step.pausedOutput) ? step.pausedOutput : {};
+      const actualArtifactDigest = sha256CanonicalJson(payloadSnapshot);
+      if (actualArtifactDigest !== input.expectedArtifactDigest) {
+        throw new Error('Approval artifactDigest mismatch; refusing to mint action grants');
+      }
+
+      const disabledSet = new Set<string>(state.branchState.disabledEdgeIds);
+      const skippedSet = new Set<string>(state.branchState.skippedNodeIds);
+      const approvalNode = state.definition.nodes.find((n) => n.id === input.nodeId);
+
+      if (!input.approved) {
+        // P1-4: Disable approved/default edges when denied.
+        if (approvalNode?.kind === 'human_approval') {
+          for (const e of state.definition.edges) {
+            if (e.source === input.nodeId && e.sourceHandle !== 'rejected') {
+              disabledSet.add(e.id);
+            }
+          }
+          propagateSkipsFromDisabledEdges(state.definition, disabledSet, skippedSet, state.traces);
+          state.branchState.disabledEdgeIds = [...disabledSet];
+          state.branchState.skippedNodeIds = [...skippedSet];
+        }
+        this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
+          approved: false,
+          expectedArtifactDigest: input.expectedArtifactDigest,
+          reviewerNote: input.reviewerNote ?? 'owner_denied',
+          nowMs: this.nowMs(),
+        });
+        const idx = state.traces.findIndex((t) => t.nodeId === input.nodeId);
+        if (idx !== -1) {
+          state.traces[idx] = {
+            ...state.traces[idx],
+            status: 'failed',
+            error: input.reviewerNote || 'approval_denied_by_human',
+          };
+        }
+        this.saveRunState(state);
+        return this.buildExecutionResult(state, 'failed');
+      }
+
+      // P1-4: When approved, disable `rejected` outgoing edges immediately and propagate skips!
+      if (approvalNode?.kind === 'human_approval') {
+        for (const e of state.definition.edges) {
+          if (e.source === input.nodeId && e.sourceHandle === 'rejected') {
+            disabledSet.add(e.id);
+          }
+        }
+        propagateSkipsFromDisabledEdges(state.definition, disabledSet, skippedSet, state.traces);
+        state.branchState.disabledEdgeIds = [...disabledSet];
+        state.branchState.skippedNodeIds = [...skippedSet];
+      }
+
+      // Issue main-process signed consume-once grants ONLY for explicit `human_approval` nodes.
+      const approvalCfg = (approvalNode?.config ?? {}) as Partial<HumanApprovalNodeConfig>;
+      const downstreamConnectorNodes: WorkflowNodeDefinition[] = [];
+      if (approvalNode?.kind === 'human_approval') {
+        const nodeById = new Map(state.definition.nodes.map((n) => [n.id, n]));
+        const visited = new Set<string>([input.nodeId]);
+        const bfsQueue: string[] = [];
+        for (const e of state.definition.edges) {
+          if (
+            e.source === input.nodeId &&
+            !disabledSet.has(e.id) &&
+            (e.sourceHandle === undefined || e.sourceHandle === 'default' || e.sourceHandle === 'approved')
+          ) {
+            bfsQueue.push(e.target);
+          }
+        }
+        while (bfsQueue.length > 0) {
+          const targetId = bfsQueue.shift()!;
+          if (visited.has(targetId) || skippedSet.has(targetId)) continue;
+          visited.add(targetId);
+          const targetNode = nodeById.get(targetId);
+          if (!targetNode || targetNode.kind === 'human_approval') continue;
+          if (targetNode.kind === 'connector_action') {
+            downstreamConnectorNodes.push(targetNode);
+          }
+          for (const e of state.definition.edges) {
+            if (e.source === targetId && !disabledSet.has(e.id)) bfsQueue.push(e.target);
+          }
+        }
+      }
+
+      const newlyIssuedGrantIds: string[] = [];
+      const effectiveRunSensitivity = maxDataSensitivity(
+        state.branchState.runSensitivity,
+        this.deps.kernel.getRun(input.runId)?.sensitivity,
+      );
+
+      const rollbackNewlyIssued = (reason: string) => {
+        for (const issuedId of newlyIssuedGrantIds) {
+          this.deps.actionGate.revokeGrant(issuedId, reason);
+        }
+        for (const connNode of downstreamConnectorNodes) {
+          delete state.activeGrants[connNode.id];
+        }
+      };
+
+      // R2B #2 & #4: Wrap entire mint loop in try/catch (rolling back on ANY throw) and check cancel before each dialog!
+      try {
+        for (const connNode of downstreamConnectorNodes) {
+          if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
+            rollbackNewlyIssued('run_cancelled_during_approval');
+            const freshCancelled = this.loadRunState(input.runId) ?? state;
+            return this.buildExecutionResult(freshCancelled, 'cancelled');
+          }
+
+          const cfg = connNode.config as ConnectorActionNodeConfig;
+          const destinationOrigin: string | null =
+            cfg.connector === DEDICATED_WEBHOOK_CONNECTOR_ID && cfg.action === 'webhook_post'
+              ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
+              : cfg.endpointUrl
+                ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
+                : null;
+
+          // P1-7 & P2 #4: Derive idempotency key from stable business key when provided
+          // or unique approval instance + node digest.
+          const idempotencyBasis = state.branchState.businessKey
+            ? `biz:${state.workflowId}:${input.nodeId}:${connNode.id}:${state.branchState.businessKey}:${actualArtifactDigest}`
+            : `run:${state.runId}:${input.nodeId}:${connNode.id}:${actualArtifactDigest}:${randomUUID()}`;
+          const idempotencyKey = `uagk-${createHash('sha256').update(idempotencyBasis, 'utf8').digest('hex').slice(0, 32)}`;
+
+          // R2A N2: Use exact declared approval caps as CEILING (NEVER inflate with payload metrics!).
+          const maxSpendVnd = approvalCfg.maxSpendVnd ?? cfg.estimatedSpendVnd ?? 0;
+          const maxItems = approvalCfg.maxItems ?? cfg.estimatedItems ?? 1;
+          const maxRecipients = approvalCfg.maxRecipients ?? cfg.estimatedRecipients ?? 0;
+
+          const grantRes = await this.deps.actionGate.issueSignedGrant({
+            workflowId: state.workflowId,
+            runId: state.runId,
+            stepId: connNode.id,
+            connector: cfg.connector,
+            action: cfg.action,
+            destinationOrigin,
+            sensitivity: effectiveRunSensitivity,
+            idempotencyKey,
+            graphDigest: state.graphDigest,
+            payload: payloadSnapshot,
+            limits: { maxSpendVnd, maxItems, maxRecipients },
+            nowMs: this.nowMs(),
+          });
+          if (!grantRes.ok) {
+            rollbackNewlyIssued('partial_approval_denied_rollback');
+            if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
+              const freshCancelled = this.loadRunState(input.runId) ?? state;
+              return this.buildExecutionResult(freshCancelled, 'cancelled');
+            }
+            this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
+              approved: false,
+              expectedArtifactDigest: input.expectedArtifactDigest,
+              reviewerNote: `${grantRes.code}:${grantRes.reason}`,
+              nowMs: this.nowMs(),
+            });
+            const idx = state.traces.findIndex((t) => t.nodeId === input.nodeId);
+            if (idx !== -1) {
+              state.traces[idx] = { ...state.traces[idx], status: 'failed', error: `${grantRes.code}:${grantRes.reason}` };
+            }
+            this.saveRunState(state);
+            return this.buildExecutionResult(state, 'failed');
+          }
+          // Revoke any superseded unconsumed binding before replacing it.
+          const previousBinding = state.activeGrants[connNode.id];
+          if (previousBinding && previousBinding.grantId !== grantRes.grant.grantId) {
+            this.deps.actionGate.revokeGrant(previousBinding.grantId, 'superseded_by_new_approval');
+          }
+          newlyIssuedGrantIds.push(grantRes.grant.grantId);
+          state.activeGrants[connNode.id] = {
+            grantId: grantRes.grant.grantId,
+            destinationOrigin,
+          };
+        }
+      } catch (err) {
+        rollbackNewlyIssued('grant_mint_exception_rollback');
+        throw err;
+      }
+
+      // Guard against concurrent cancellation that arrived during the last native confirmation dialog.
+      if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
+        rollbackNewlyIssued('run_cancelled_during_approval');
+        const freshCancelled = this.loadRunState(input.runId) ?? state;
+        return this.buildExecutionResult(freshCancelled, 'cancelled');
+      }
+
+      // Complete the paused step cleanly in WorkKernel; revoke all newly issued grants on any throw (P2 #4)!
+      let completedApproval;
+      try {
+        completedApproval = this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
+          approved: true,
+          completeDirectly: true,
+          expectedArtifactDigest: input.expectedArtifactDigest,
+          approvalId: newlyIssuedGrantIds[0] ?? `appr-${randomUUID()}`,
+          reviewerNote: input.reviewerNote ?? 'approved',
+          nowMs: this.nowMs(),
+        });
+      } catch (err) {
+        rollbackNewlyIssued('resolve_approval_pause_failed_rollback');
+        throw err;
+      }
+
+      // Store the approved snapshot as this approval node's output so downstream connector_action reads it directly (P1-5)!
+      const nodeOutputs = isPlainRecord(state.context.nodes) ? (state.context.nodes as Record<string, unknown>) : {};
+      nodeOutputs[input.nodeId] = payloadSnapshot;
+      state.context.nodes = nodeOutputs;
+
+      const idx = state.traces.findIndex((t) => t.nodeId === input.nodeId);
+      if (idx !== -1) {
+        state.traces[idx] = {
+          ...state.traces[idx],
+          status: 'completed',
+          receiptDigest: completedApproval.receiptDigest,
+        };
+      }
+      this.saveRunState(state);
+      return this.advanceRunLocked(input.runId);
+    });
+  }
+
+  private hasRunInDoubtGrant(_workflowId: string, runId: string): boolean {
+    return this.deps.actionGate.hasInDoubtGrantForRun(runId);
+  }
+
+  /**
+   * Operator Kill Switch for a workflow run: immediately cancels in WorkKernel and revokes
+   * unconsumed `issued` grants, while NEVER erasing any `in_doubt` or committed receipt (R2B #4).
+   */
+  cancelWorkflowRun(runId: string, reason = 'cancelled_by_operator'): WorkflowExecutionResult {
+    this.deps.kernel.cancelRun(runId, reason, this.nowMs());
+    const state = this.loadRunState(runId);
+    if (!state) {
+      throw new Error(`Workflow run "${runId}" not found`);
+    }
+    for (const binding of Object.values(state.activeGrants)) {
+      this.deps.actionGate.revokeGrant(binding.grantId, `run_cancelled:${reason}`);
+    }
+    state.traces = state.traces.map((t) =>
+      t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
+        ? { ...t, status: 'cancelled', error: reason }
+        : t,
+    );
+    this.saveRunState(state);
+    const hasInDoubt =
+      state.traces.some((t) => t.status === 'in_doubt') ||
+      this.hasRunInDoubtGrant(state.workflowId, runId);
+    return this.buildExecutionResult(state, hasInDoubt ? 'in_doubt' : 'cancelled');
+  }
+
+  getRunResult(runId: string): WorkflowExecutionResult | null {
+    const state = this.loadRunState(runId);
+    if (!state) return null;
+    const run = this.deps.kernel.getRun(runId);
+    const hasInDoubt =
+      state.traces.some((t) => t.status === 'in_doubt') ||
+      this.hasRunInDoubtGrant(state.workflowId, runId);
+    const status: WorkflowExecutionResult['status'] = hasInDoubt
+      ? 'in_doubt'
+      : run?.status === 'completed'
+        ? 'completed'
+        : run?.status === 'awaiting_approval'
+          ? 'awaiting_approval'
+          : run?.status === 'cancelled'
+            ? 'cancelled'
+            : 'failed';
+    return this.buildExecutionResult(state, status);
+  }
+
+  private async advanceRunLocked(runId: string): Promise<WorkflowExecutionResult> {
+    const state = this.loadRunState(runId)!;
+    const nodeById = new Map(state.definition.nodes.map((n) => [n.id, n]));
+    const disabledEdges = new Set<string>(state.branchState.disabledEdgeIds);
+    const skippedNodes = new Set<string>(state.branchState.skippedNodeIds);
+    const startMs = this.nowMs();
+
+    while (true) {
+      const liveRun = this.deps.kernel.getRun(runId);
+      if (!liveRun) break;
+      if (liveRun.status === 'cancelled') {
+        const fresh = this.loadRunState(runId) ?? state;
+        return this.buildExecutionResult(fresh, 'cancelled');
+      }
+      if (liveRun.status === 'completed' || liveRun.status === 'failed' || liveRun.status === 'blocked') {
+        break;
+      }
+
+      const claimed = this.deps.kernel.claimNextStep(runId, {
+        workerId: 'wf-engine',
+        nowMs: this.nowMs(),
+      });
+      if (!claimed) break;
+
+      const node = nodeById.get(claimed.step.id);
+      if (!node) {
+        this.deps.kernel.failStep(runId, claimed.step.id, claimed.leaseToken, {
+          error: 'missing_workflow_node',
+          noRetry: true,
+          nowMs: this.nowMs(),
+        });
+        break;
+      }
+
+      const traceIdx = state.traces.findIndex((t) => t.nodeId === node.id);
+      const updateTrace = (patch: Partial<WorkflowNodeTraceRecord>) => {
+        if (traceIdx !== -1) {
+          state.traces[traceIdx] = { ...state.traces[traceIdx], ...patch };
+        }
+      };
+
+      // Skip nodes belonging to an untaken condition/approval branch cleanly (persisted across pauses!).
+      if (skippedNodes.has(node.id)) {
+        this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: { skipped: true },
+          taintedOutput: claimed.runTainted,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({ status: 'skipped' });
+        state.branchState.disabledEdgeIds = [...disabledEdges];
+        state.branchState.skippedNodeIds = [...skippedNodes];
+        if (this.deps.kernel.getRun(runId)?.status !== 'cancelled') {
+          this.saveRunState(state);
+        }
+        continue;
+      }
+
+      const effectiveSens = maxDataSensitivity(claimed.runSensitivity, state.branchState.runSensitivity);
+      updateTrace({ status: 'running', tainted: claimed.runTainted, sensitivity: effectiveSens });
+
+      try {
+        const outcome = await this.executeNode(
+          state,
+          node,
+          { ...claimed, runSensitivity: effectiveSens },
+          disabledEdges,
+          skippedNodes,
+          startMs,
+          updateTrace,
+        );
+        // R2B #4: If cancel landed while an external connector was in-flight, NEVER discard an `in_doubt`
+        // or committed connector trace! Merge that authoritative trace into the latest state first.
+        if (this.deps.kernel.getRun(runId)?.status === 'cancelled') {
+          const fresh = this.loadRunState(runId) ?? state;
+          const nodeTrace = traceIdx !== -1 ? state.traces[traceIdx] : undefined;
+          if (
+            nodeTrace &&
+            (outcome === 'in_doubt' || (node.kind === 'connector_action' && nodeTrace.status === 'completed'))
+          ) {
+            const fIdx = fresh.traces.findIndex((t) => t.nodeId === node.id);
+            if (fIdx !== -1) fresh.traces[fIdx] = nodeTrace;
+            this.saveRunState(fresh);
+          }
+          const hasInDoubt =
+            outcome === 'in_doubt' ||
+            fresh.traces.some((t) => t.status === 'in_doubt') ||
+            this.hasRunInDoubtGrant(fresh.workflowId, runId);
+          return this.buildExecutionResult(fresh, hasInDoubt ? 'in_doubt' : 'cancelled');
+        }
+        state.branchState.disabledEdgeIds = [...disabledEdges];
+        state.branchState.skippedNodeIds = [...skippedNodes];
+        this.saveRunState(state);
+        if (outcome === 'paused') {
+          return this.buildExecutionResult(state, 'awaiting_approval');
+        }
+        if (outcome === 'in_doubt') {
+          return this.buildExecutionResult(state, 'in_doubt');
+        }
+        if (outcome === 'failed') {
+          return this.buildExecutionResult(state, 'failed');
+        }
+      } catch (err) {
+        if (this.deps.kernel.getRun(runId)?.status === 'cancelled') {
+          const fresh = this.loadRunState(runId) ?? state;
+          const hasInDoubt =
+            fresh.traces.some((t) => t.status === 'in_doubt') ||
+            this.hasRunInDoubtGrant(fresh.workflowId, runId);
+          return this.buildExecutionResult(fresh, hasInDoubt ? 'in_doubt' : 'cancelled');
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        try {
+          this.deps.kernel.failStep(runId, node.id, claimed.leaseToken, {
+            error: msg,
+            noRetry: true,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          /* run may already be terminal */
+        }
+        updateTrace({ status: 'failed', error: msg });
+        state.branchState.disabledEdgeIds = [...disabledEdges];
+        state.branchState.skippedNodeIds = [...skippedNodes];
+        this.saveRunState(state);
+        return this.buildExecutionResult(state, 'failed');
+      }
+    }
+
+    const finalRun = this.deps.kernel.getRun(runId);
+    const hasInDoubt = state.traces.some((t) => t.status === 'in_doubt');
+    const finalStatus: WorkflowExecutionResult['status'] = hasInDoubt
+      ? 'in_doubt'
+      : finalRun?.status === 'completed'
+        ? 'completed'
+        : finalRun?.status === 'awaiting_approval'
+          ? 'awaiting_approval'
+          : finalRun?.status === 'cancelled'
+            ? 'cancelled'
+            : 'failed';
+    return this.buildExecutionResult(state, finalStatus);
+  }
+
+  private async executeNode(
+    state: PersistedWorkflowRunState,
+    node: WorkflowNodeDefinition,
+    claimed: { step: { id: string; attempts: number }; leaseToken: string; runTainted: boolean; runSensitivity: DataSensitivityClass },
+    disabledEdges: Set<string>,
+    skippedNodes: Set<string>,
+    startMs: number,
+    updateTrace: (patch: Partial<WorkflowNodeTraceRecord>) => void,
+  ): Promise<'continue' | 'paused' | 'failed' | 'in_doubt'> {
+    const runId = state.runId;
+    const nodeOutputs = isPlainRecord(state.context.nodes) ? (state.context.nodes as Record<string, unknown>) : {};
+    const triggerPayload = isPlainRecord(state.context.trigger) ? (state.context.trigger as Record<string, unknown>) : {};
+
+    switch (node.kind) {
+      case 'trigger': {
+        const out = { triggeredAt: new Date(this.nowMs()).toISOString(), payload: triggerPayload };
+        nodeOutputs[node.id] = out;
+        state.context.nodes = nodeOutputs;
+        const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: out,
+          taintedOutput: claimed.runTainted,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({ status: 'completed', receiptDigest: completed.receiptDigest });
+        return 'continue';
+      }
+
+      case 'mygraph_recall': {
+        const cfg = node.config as MyGraphRecallNodeConfig;
+        const sens = maxDataSensitivity(claimed.runSensitivity, cfg.sensitivity);
+        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, sens);
+        const recalled = this.deps.recallProvider
+          ? await this.deps.recallProvider.recall({ query: cfg.queryTemplate, limit: cfg.limit, sensitivity: sens })
+          : { items: [], tainted: false };
+        const tainted = Boolean(claimed.runTainted || recalled.tainted);
+        const out = { query: cfg.queryTemplate, items: recalled.items };
+        nodeOutputs[node.id] = out;
+        state.context.nodes = nodeOutputs;
+        this.deps.kernel.writeBlackboard(
+          {
+            runId,
+            stepId: node.id,
+            key: `${node.id}:recall`,
+            authorRole: 'orchestrator',
+            kind: 'evidence',
+            content: out,
+            tainted,
+            sensitivity: sens,
+            sourceLabel: 'mygraph_recall',
+          },
+          this.nowMs(),
+        );
+        const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: out,
+          taintedOutput: tainted,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({ status: 'completed', tainted, sensitivity: sens, receiptDigest: completed.receiptDigest });
+        return 'continue';
+      }
+
+      case 'agent_step': {
+        const cfg = node.config as AgentStepNodeConfig;
+        const ownerPolicy = this.resolveOwnerPolicy();
+        const sens = maxDataSensitivity(claimed.runSensitivity, cfg.sensitivity);
+        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, sens);
+        const estIn = cfg.estimatedInputTokens ?? 2_000;
+        const estOut = cfg.estimatedOutputTokens ?? 1_000;
+        const routeRes = routeHarnessStep({
+          roleId: cfg.roleId,
+          tier: cfg.tier,
+          sensitivity: sens,
+          customEnabled: ownerPolicy.customEnabled,
+          allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
+          estimatedInputTokens: estIn,
+          estimatedOutputTokens: estOut,
+          profiles: this.deps.trustedProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES,
+        });
+        if (!routeRes.ok) {
+          throw new Error(`${routeRes.code}:${routeRes.reason}`);
+        }
+
+        const role = getAgentRoleContract(cfg.roleId)!;
+        const now = this.nowMs();
+        const reserve = this.deps.ledger.reserve({
+          runId,
+          stepId: node.id,
+          agentId: role.id,
+          department: role.department,
+          provider: routeRes.route.provider,
+          model: routeRes.route.model,
+          estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
+          estimatedInputTokens: estIn,
+          estimatedOutputTokens: estOut,
+          currentRunSteps: Math.max(0, (this.deps.kernel.getRun(runId)?.stepCount ?? 1) - 1),
+          elapsedWallMs: Math.max(0, now - startMs),
+          currentLoops: 0,
+          policy: state.budgetPolicy,
+          nowMs: now,
+        });
+        if (!reserve.ok) {
+          throw new Error(`budget_denied:${reserve.reason}`);
+        }
+
+        // Scope agent context strictly to its DAG ancestors + trigger (no non-ancestor sibling bleed — P1-5).
+        const ancestorIds = getAncestorNodeIds(state.definition, node.id);
+        const ancestorNodes: Record<string, unknown> = {};
+        for (const ancId of ancestorIds) {
+          if (Object.prototype.hasOwnProperty.call(nodeOutputs, ancId)) {
+            ancestorNodes[ancId] = nodeOutputs[ancId];
+          }
+        }
+
+        let agentRes: WorkflowAgentExecutorResult;
+        try {
+          agentRes = await this.deps.executeAgentNode({
+            runId,
+            node,
+            config: cfg,
+            route: routeRes.route,
+            context: { trigger: triggerPayload, nodes: ancestorNodes },
+            tainted: claimed.runTainted,
+            sensitivity: sens,
+            maxOutputTokens: estOut,
+          });
+        } catch (e) {
+          this.deps.ledger.settle(reserve.reservationId, {
+            actualMicroUsd: routeRes.route.estimatedMicroUsd,
+            actualInputTokens: estIn,
+            actualOutputTokens: estOut,
+            expectedRunId: runId,
+            nowMs: this.nowMs(),
+          });
+          throw e;
+        }
+
+        this.deps.ledger.settle(reserve.reservationId, {
+          actualMicroUsd: agentRes.actualMicroUsd,
+          actualInputTokens: agentRes.actualInputTokens,
+          actualOutputTokens: agentRes.actualOutputTokens,
+          expectedRunId: runId,
+          nowMs: this.nowMs(),
+        });
+
+        const outTainted = Boolean(claimed.runTainted || agentRes.taintedOutput);
+        const outSens = maxDataSensitivity(sens, agentRes.outputSensitivity);
+        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, outSens);
+        nodeOutputs[node.id] = agentRes.output;
+        state.context.nodes = nodeOutputs;
+        state.branchState.nodeMeta[node.id] = {
+          roleId: role.id,
+          modelFamily: routeRes.route.family,
+        };
+
+        this.deps.kernel.writeBlackboard(
+          {
+            runId,
+            stepId: node.id,
+            key: `${node.id}:artifact`,
+            authorRole: role.id,
+            kind: 'artifact',
+            content: agentRes.output,
+            tainted: outTainted,
+            sensitivity: outSens,
+            sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
+          },
+          this.nowMs(),
+        );
+        const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: agentRes.output,
+          taintedOutput: outTainted,
+          provider: routeRes.route.provider,
+          model: routeRes.route.model,
+          modelSource: routeRes.route.source,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({
+          status: 'completed',
+          provider: routeRes.route.provider,
+          model: routeRes.route.model,
+          microUsd: agentRes.actualMicroUsd,
+          tainted: outTainted,
+          sensitivity: outSens,
+          artifactDigest: sha256CanonicalJson(agentRes.output),
+          receiptDigest: completed.receiptDigest,
+        });
+        return 'continue';
+      }
+
+      case 'condition_router': {
+        const cfg = node.config as ConditionRouterNodeConfig;
+        // P1-5: Strictly ancestor-only evaluation context! Direct predecessor output + `$.nodes.<ancestor>` + `$.trigger`.
+        // Untrusted trigger payload is NEVER spread into top-level keys (unless the direct predecessor IS a trigger node).
+        const ancestorIds = getAncestorNodeIds(state.definition, node.id);
+        const ancestorOutputs: Record<string, unknown> = {};
+        for (const ancId of ancestorIds) {
+          if (Object.prototype.hasOwnProperty.call(nodeOutputs, ancId)) {
+            ancestorOutputs[ancId] = nodeOutputs[ancId];
+          }
+        }
+        const activePreds = getActiveDirectPredecessors(state.definition, node.id, disabledEdges, skippedNodes);
+        const directData: Record<string, unknown> = {};
+        if (activePreds.length === 1) {
+          const predNode = state.definition.nodes.find((n) => n.id === activePreds[0]);
+          const predOut = nodeOutputs[activePreds[0]];
+          if (predNode?.kind === 'trigger' && isPlainRecord(predOut) && isPlainRecord(predOut.payload)) {
+            Object.assign(directData, predOut.payload);
+          } else if (isPlainRecord(predOut)) {
+            Object.assign(directData, predOut);
+          }
+        }
+        const evalContext: Record<string, unknown> = {
+          ...directData,
+          nodes: ancestorOutputs,
+          trigger: triggerPayload,
+        };
+        const matched = evaluateSafeCondition(evalContext, cfg);
+        const branchTaken: WorkflowEdgeBranch = matched ? 'true' : 'false';
+        const out = { jsonPath: cfg.jsonPath, operator: cfg.operator, matched, branchTaken };
+        nodeOutputs[node.id] = out;
+        state.context.nodes = nodeOutputs;
+
+        // P1-3 & P1-4: Accumulate disabled edges into run-level `disabledEdges` & immediately propagate skips to traces!
+        const untakenBranch: WorkflowEdgeBranch = matched ? 'false' : 'true';
+        for (const e of state.definition.edges) {
+          if (e.source === node.id && e.sourceHandle === untakenBranch) {
+            disabledEdges.add(e.id);
+          }
+        }
+        propagateSkipsFromDisabledEdges(state.definition, disabledEdges, skippedNodes, state.traces);
+
+        const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: out,
+          taintedOutput: claimed.runTainted,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({ status: 'completed', branchTaken, receiptDigest: completed.receiptDigest });
+        return 'continue';
+      }
+
+      case 'socrates_gate': {
+        const cfg = node.config as SocratesGateNodeConfig;
+        const ownerPolicy = this.resolveOwnerPolicy();
+        const sens = maxDataSensitivity(claimed.runSensitivity, cfg.sensitivity);
+        state.branchState.runSensitivity = maxDataSensitivity(state.branchState.runSensitivity, sens);
+
+        // P1-5: Review strictly the active direct predecessor artifact (not global `lastArtifact`!).
+        const activePreds = getActiveDirectPredecessors(state.definition, node.id, disabledEdges, skippedNodes);
+        const predMeta = activePreds.length === 1 ? state.branchState.nodeMeta[activePreds[0]] : undefined;
+        const artifact = buildPredecessorArtifact(
+          state.definition,
+          node.id,
+          nodeOutputs,
+          triggerPayload,
+          state.workflowId,
+          disabledEdges,
+          skippedNodes,
+        );
+
+        if (!this.deps.executeSocratesReview) {
+          this.deps.kernel.pauseStepForApproval(
+            runId,
+            node.id,
+            claimed.leaseToken,
+            'socrates_unavailable',
+            this.nowMs(),
+            artifact,
+          );
+          updateTrace({
+            status: 'awaiting_approval',
+            sensitivity: sens,
+            artifactDigest: sha256CanonicalJson(artifact),
+            error: 'socrates_unavailable',
+          });
+          return 'paused';
+        }
+
+        const socRes = await runSocratesVerificationGate(
+          async (socParams) => {
+            const callNow = this.nowMs();
+            const socReserve = this.deps.ledger.reserve({
+              runId,
+              stepId: node.id,
+              agentId: 'socrates',
+              department: 'governance',
+              provider: socParams.route.provider,
+              model: socParams.route.model,
+              estimatedMicroUsd: socParams.route.estimatedMicroUsd,
+              estimatedInputTokens: socParams.estimatedInputTokens,
+              estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
+              currentRunSteps: Math.max(0, (this.deps.kernel.getRun(runId)?.stepCount ?? 1) - 1),
+              elapsedWallMs: Math.max(0, callNow - startMs),
+              currentLoops: 0,
+              policy: state.budgetPolicy,
+              nowMs: callNow,
+            });
+            if (!socReserve.ok) throw new Error(`socrates_budget_denied:${socReserve.reason}`);
+            try {
+              const out = await this.deps.executeSocratesReview!(socParams);
+              this.deps.ledger.settle(socReserve.reservationId, {
+                actualMicroUsd: out.actualMicroUsd,
+                actualInputTokens: out.actualInputTokens,
+                actualOutputTokens: out.actualOutputTokens,
+                expectedRunId: runId,
+                nowMs: this.nowMs(),
+              });
+              return out;
+            } catch (e) {
+              this.deps.ledger.settle(socReserve.reservationId, {
+                actualMicroUsd: socParams.route.estimatedMicroUsd,
+                actualInputTokens: socParams.estimatedInputTokens,
+                actualOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
+                expectedRunId: runId,
+                nowMs: this.nowMs(),
+              });
+              throw e;
+            }
+          },
+          {
+            goal: state.definition.name,
+            tier: cfg.tier,
+            sensitivity: sens,
+            customEnabled: ownerPolicy.customEnabled,
+            allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
+            workerRole: predMeta?.roleId ?? 'orchestrator',
+            workerFamily: predMeta?.modelFamily ?? 'unknown',
+            workerOutput: artifact,
+            tainted: claimed.runTainted,
+            currentSendBackRound: 0,
+            downstreamRequiresHumanApproval: cfg.downstreamRequiresHumanApproval,
+            profiles: this.deps.trustedProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES,
+          },
+        );
+
+        const verdictOut = {
+          verdict: socRes.decision.effectiveVerdict,
+          nextAction: socRes.decision.nextAction,
+          blockers: socRes.decision.verdict.blockers,
+          evidenceChecked: socRes.decision.verdict.evidenceChecked,
+          artifactDigest: socRes.decision.verdict.artifactDigest ?? null,
+          reviewedArtifact: artifact,
+        };
+        nodeOutputs[node.id] = verdictOut;
+        state.context.nodes = nodeOutputs;
+
+        if (socRes.decision.effectiveVerdict !== 'APPROVE') {
+          const pausedArtifactDigest = sha256CanonicalJson(artifact);
+          this.deps.kernel.pauseStepForApproval(
+            runId,
+            node.id,
+            claimed.leaseToken,
+            socRes.decision.reason,
+            this.nowMs(),
+            artifact,
+          );
+          updateTrace({
+            status: 'awaiting_approval',
+            provider: socRes.route?.provider ?? null,
+            model: socRes.route?.model ?? null,
+            microUsd: socRes.usage.microUsd,
+            sensitivity: sens,
+            artifactDigest: pausedArtifactDigest,
+            error: socRes.decision.reason,
+          });
+          return 'paused';
+        }
+
+        const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+          output: verdictOut,
+          taintedOutput: claimed.runTainted,
+          provider: socRes.route?.provider,
+          model: socRes.route?.model,
+          nowMs: this.nowMs(),
+        });
+        updateTrace({
+          status: 'completed',
+          provider: socRes.route?.provider ?? null,
+          model: socRes.route?.model ?? null,
+          microUsd: socRes.usage.microUsd,
+          sensitivity: sens,
+          artifactDigest: socRes.decision.verdict.artifactDigest ?? null,
+          receiptDigest: completed.receiptDigest,
+        });
+        return 'continue';
+      }
+
+      case 'human_approval': {
+        const cfg = node.config as HumanApprovalNodeConfig;
+        // P1-5: Bind approval strictly to active direct predecessor output(s)!
+        const artifact = buildPredecessorArtifact(
+          state.definition,
+          node.id,
+          nodeOutputs,
+          triggerPayload,
+          state.workflowId,
+          disabledEdges,
+          skippedNodes,
+        );
+        const artifactDigest = sha256CanonicalJson(artifact);
+        this.deps.kernel.pauseStepForApproval(
+          runId,
+          node.id,
+          claimed.leaseToken,
+          cfg.title || 'human_approval_required',
+          this.nowMs(),
+          artifact,
+        );
+        updateTrace({
+          status: 'awaiting_approval',
+          artifactDigest,
+        });
+        return 'paused';
+      }
+
+      case 'connector_action': {
+        const cfg = node.config as ConnectorActionNodeConfig;
+        const grantBinding = state.activeGrants[node.id];
+        if (!grantBinding) {
+          throw new Error(`connector_action "${node.id}" missing main-process signed UnifiedActionGate grant`);
+        }
+
+        // Re-verify live workflow still exists and graph digest has NOT changed since approval!
+        const liveWf = this.getWorkflow(state.workflowId);
+        if (!liveWf) {
+          throw new Error(`workflow_deleted_after_approval:${state.workflowId}`);
+        }
+        const liveGraphDigest = computeWorkflowGraphDigest(liveWf.definition);
+
+        // P1-5: Live payload comes STRICTLY from this connector's active direct predecessor output!
+        // For `human_approval -> connector_action`, that is the exact approved snapshot;
+        // for `human_approval -> agent_step -> connector_action`, it is the unreviewed agent's output -> payload_digest_mismatch!
+        const livePayload = buildPredecessorArtifact(
+          state.definition,
+          node.id,
+          nodeOutputs,
+          triggerPayload,
+          state.workflowId,
+          disabledEdges,
+          skippedNodes,
+        );
+
+        const isDedicatedWebhook =
+          cfg.connector === DEDICATED_WEBHOOK_CONNECTOR_ID && cfg.action === 'webhook_post';
+        const liveDestinationOrigin = isDedicatedWebhook
+          ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
+          : cfg.endpointUrl
+            ? deriveOriginFromEndpointUrl(cfg.endpointUrl)
+            : null;
+        const effectiveSens = maxDataSensitivity(claimed.runSensitivity, state.branchState.runSensitivity);
+
+        const executor: ActionGateConnectorExecutor = async (ctx) => {
+          // P1-1: ONLY the dedicated `webhook_outbound` + `webhook_post` pair may perform outbound HTTPS!
+          if (isDedicatedWebhook) {
+            if (!cfg.endpointUrl) {
+              const e = new Error('webhook_post requires explicit HTTPS endpointUrl');
+              (e as { externalEffectUncertain?: boolean }).externalEffectUncertain = false;
+              throw e;
+            }
+            const ssrfRes = await executeSsrfGuardedHttpsRequest(cfg.endpointUrl, {
+              ...(this.deps.ssrfOptions ?? {}),
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'x-izzi-idempotency-key': ctx.idempotencyKey,
+              },
+              body: JSON.stringify(ctx.payload),
+            });
+            if (!ssrfRes.ok) {
+              const e = new Error(`ssrf_blocked:${ssrfRes.code}:${ssrfRes.reason}`);
+              (e as { externalEffectUncertain?: boolean }).externalEffectUncertain = ssrfRes.requestSent;
+              throw e;
+            }
+            const status = ssrfRes.response.statusCode;
+            if (status < 200 || status >= 300) {
+              const e = new Error(`webhook_http_error:status_${status}`);
+              const clearlyRejectedBeforeApply =
+                status === 400 || status === 401 || status === 403 || status === 404 || status === 405 || status === 422;
+              (e as { externalEffectUncertain?: boolean }).externalEffectUncertain = !clearlyRejectedBeforeApply;
+              throw e;
+            }
+            return {
+              ok: true,
+              externalRef: `webhook:${status}:${ssrfRes.response.pinnedIp}`,
+              details: { statusCode: status, hops: ssrfRes.response.hops },
+            };
+          }
+
+          if (cfg.action === 'webhook_post' || cfg.endpointUrl) {
+            const e = new Error(
+              `Sandbox connector "${cfg.connector}" is forbidden from performing outbound webhook egress`,
+            );
+            (e as { externalEffectUncertain?: boolean }).externalEffectUncertain = false;
+            throw e;
+          }
+
+          const customExec = this.deps.connectorExecutors?.[cfg.connector];
+          if (customExec) {
+            return customExec(ctx);
+          }
+
+          // Built-in proved safe local sandbox connectors (strictly paired connector === action).
+          if (
+            (cfg.connector === 'social_draft_sandbox' && cfg.action === 'social_draft_sandbox') ||
+            (cfg.connector === 'crm_draft' && cfg.action === 'crm_draft') ||
+            (cfg.connector === 'ads_draft' && cfg.action === 'ads_draft') ||
+            (cfg.connector === 'ledger_draft' && cfg.action === 'ledger_draft')
+          ) {
+            const outcome: ConnectorExecutionOutcome = {
+              ok: true,
+              externalRef: `sandbox:${cfg.connector}:${ctx.grant.grantId.slice(0, 12)}`,
+              details: { sandboxDraft: true, action: cfg.action },
+            };
+            return outcome;
+          }
+
+          const unsupportedErr = new Error(`Connector executor "${cfg.connector}:${cfg.action}" not registered`);
+          (unsupportedErr as { externalEffectUncertain?: boolean }).externalEffectUncertain = false;
+          throw unsupportedErr;
+        };
+
+        const gateRes = await this.deps.actionGate.executeWithGate(
+          {
+            grantId: grantBinding.grantId,
+            workflowId: state.workflowId,
+            runId,
+            stepId: node.id,
+            connector: cfg.connector,
+            action: cfg.action,
+            destinationOrigin: liveDestinationOrigin,
+            sensitivity: effectiveSens,
+            liveGraphDigest,
+            livePayload,
+            spendVnd: cfg.estimatedSpendVnd ?? 0,
+            items: cfg.estimatedItems ?? 1,
+            recipients: cfg.estimatedRecipients ?? 0,
+            nowMs: this.nowMs(),
+          },
+          executor,
+        );
+
+        if (!gateRes.ok) {
+          if (gateRes.status === 'in_doubt') {
+            // Update trace FIRST so even if cancelWorkflowRun already transitioned the kernel run,
+            // the authoritative `in_doubt` signal is NEVER lost (R2B #4)!
+            updateTrace({
+              status: 'in_doubt',
+              grantId: gateRes.grantId ?? grantBinding.grantId,
+              sensitivity: effectiveSens,
+              error: gateRes.reason,
+            });
+            try {
+              this.deps.kernel.failStep(runId, node.id, claimed.leaseToken, {
+                error: `in_doubt:${gateRes.reason}`,
+                noRetry: true,
+                nowMs: this.nowMs(),
+              });
+            } catch {
+              /* run may already be cancelled concurrently; in_doubt trace + grant remain authoritative */
+            }
+            return 'in_doubt';
+          }
+          throw new Error(`${gateRes.code}:${gateRes.reason}`);
+        }
+
+        // Optional sanitized capture back into MyGraph after confirmed commit (carries sticky runSensitivity!).
+        let capturedId: string | null = null;
+        if (cfg.captureToMyGraph && this.deps.recallProvider?.capture) {
+          const cap = await this.deps.recallProvider.capture({
+            workflowId: state.workflowId,
+            runId,
+            nodeId: node.id,
+            summary: `Committed ${cfg.connector}/${cfg.action} (${gateRes.externalRef})`,
+            tainted: claimed.runTainted,
+            sensitivity: effectiveSens,
+          });
+          capturedId = cap.capturedId;
+        }
+
+        const out = {
+          externalRef: gateRes.externalRef,
+          grantId: gateRes.grantId,
+          receiptDigest: gateRes.receiptDigest,
+          capturedId,
+        };
+        nodeOutputs[node.id] = out;
+        state.context.nodes = nodeOutputs;
+
+        updateTrace({
+          status: 'completed',
+          grantId: gateRes.grantId,
+          sensitivity: effectiveSens,
+          receiptDigest: gateRes.receiptDigest,
+        });
+        try {
+          this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
+            output: out,
+            taintedOutput: claimed.runTainted,
+            nowMs: this.nowMs(),
+          });
+        } catch {
+          /* run may have been cancelled while connector committed; receipt trace preserved */
+        }
+        return 'continue';
+      }
+    }
+  }
+
+  private saveRunState(state: PersistedWorkflowRunState): void {
+    const nowIso = new Date(this.nowMs()).toISOString();
+    this.deps.db.run(
+      `INSERT INTO workflow_run_state (
+        run_id, workflow_id, graph_digest, definition_json, context_json,
+        traces_json, active_grants_json, budget_policy_json, branch_state_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        context_json = excluded.context_json,
+        traces_json = excluded.traces_json,
+        active_grants_json = excluded.active_grants_json,
+        branch_state_json = excluded.branch_state_json,
+        updated_at = excluded.updated_at`,
+      state.runId,
+      state.workflowId,
+      state.graphDigest,
+      JSON.stringify(state.definition),
+      JSON.stringify(state.context),
+      JSON.stringify(state.traces),
+      JSON.stringify(state.activeGrants),
+      JSON.stringify(state.budgetPolicy),
+      JSON.stringify(state.branchState),
+      nowIso,
+    );
+  }
+
+  private loadRunState(runId: string): PersistedWorkflowRunState | null {
+    const row = this.deps.db.get<RawWorkflowRunStateRow>(
+      'SELECT * FROM workflow_run_state WHERE run_id = ?',
+      runId,
+    );
+    if (!row) return null;
+    let parsedBranch: Partial<PersistedBranchState> = {};
+    try {
+      parsedBranch = row.branch_state_json ? (JSON.parse(row.branch_state_json) as Partial<PersistedBranchState>) : {};
+    } catch {
+      parsedBranch = {};
+    }
+    return {
+      runId: row.run_id,
+      workflowId: row.workflow_id,
+      graphDigest: row.graph_digest,
+      definition: JSON.parse(row.definition_json) as WorkflowDefinition,
+      context: JSON.parse(row.context_json) as Record<string, unknown>,
+      traces: JSON.parse(row.traces_json) as WorkflowNodeTraceRecord[],
+      activeGrants: JSON.parse(row.active_grants_json) as Record<string, { grantId: string; destinationOrigin: string | null }>,
+      budgetPolicy: JSON.parse(row.budget_policy_json) as Partial<BudgetLimitsPolicy>,
+      branchState: {
+        disabledEdgeIds: Array.isArray(parsedBranch.disabledEdgeIds) ? parsedBranch.disabledEdgeIds : [],
+        skippedNodeIds: Array.isArray(parsedBranch.skippedNodeIds) ? parsedBranch.skippedNodeIds : [],
+        runSensitivity: parsedBranch.runSensitivity ?? 'general',
+        businessKey: parsedBranch.businessKey,
+        nodeMeta: parsedBranch.nodeMeta ?? {},
+      },
+    };
+  }
+
+  private buildExecutionResult(
+    state: PersistedWorkflowRunState,
+    status: WorkflowExecutionResult['status'],
+  ): WorkflowExecutionResult {
+    const run = this.deps.kernel.getRun(state.runId);
+    const budget = this.deps.ledger.getRunSnapshot(state.runId, this.nowMs());
+    const pausedTrace = state.traces.find((t) => t.status === 'awaiting_approval');
+    const pausedNode = pausedTrace
+      ? state.definition.nodes.find((n) => n.id === pausedTrace.nodeId)
+      : undefined;
+    const effectiveSens = maxDataSensitivity(
+      state.branchState.runSensitivity,
+      run?.sensitivity,
+    ) as WorkflowSensitivity;
+
+    return {
+      runId: state.runId,
+      workflowId: state.workflowId,
+      graphDigest: state.graphDigest,
+      status,
+      totalMicroUsd: budget.netMicroUsd,
+      tainted: run?.tainted ?? false,
+      sensitivity: effectiveSens,
+      nodeTraces: state.traces,
+      ...(pausedTrace
+        ? {
+            pendingApproval: {
+              nodeId: pausedTrace.nodeId,
+              stepId: pausedTrace.nodeId,
+              title:
+                pausedNode?.kind === 'human_approval'
+                  ? (pausedNode.config as HumanApprovalNodeConfig).title
+                  : pausedNode?.label ?? 'Xác nhận phê duyệt',
+              artifactDigest: pausedTrace.artifactDigest ?? '',
+              graphDigest: state.graphDigest,
+            },
+          }
+        : {}),
+    };
+  }
+}

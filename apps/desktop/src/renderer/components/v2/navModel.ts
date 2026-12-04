@@ -25,6 +25,7 @@ export type V2PageId =
   | 'connections'
   | 'autopost'
   | 'scheduled-sessions'
+  | 'workflow-studio'
   | 'marketing'
   | 'customer-marketing'
   | 'affiliate';
@@ -128,6 +129,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: 'Agents',
     items: [
       { page: 'agents', label: 'Agent hub' },
+      { page: 'workflow-studio', label: 'Workflow Studio', note: 'Harness' },
       { page: 'extensions', label: 'Workflow imports' },
     ],
   },

@@ -79,10 +79,85 @@ interface RunHandle {
   child: ReturnType<typeof spawn> | null;
 }
 
+export interface ScheduleSlotClaimer {
+  claimScheduleSlot(
+    sessionId: string,
+    scheduledSlot: string,
+    runId: string,
+    nowMs?: number,
+  ): { claimed: boolean; existingRunId?: string };
+  acquireActiveSessionLock?: (
+    sessionId: string,
+    runId: string,
+    staleAfterMs?: number,
+    nowMs?: number,
+  ) => { acquired: boolean; existingRunId?: string };
+  releaseActiveSessionLock?: (sessionId: string, runId: string) => void;
+}
+
+const JS_DAY_TO_WEEKDAY = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] as const;
+
+/**
+ * Pure deterministic calculation of the latest scheduled occurrence `<= now` (P1-8).
+ *
+ * Example: a daily `23:30` session missed on Day D whose OS catch-up fires at `00:10`
+ * on Day D+1 resolves to `D@23:30` (NOT `D+1@23:30`), so the real `D+1@23:30` run
+ * later that night is NEVER silently skipped as a duplicate!
+ */
+export function computeLatestScheduledSlot(
+  timeOfDay: string | null | undefined,
+  recurrence: ScheduleRecurrence | null | undefined,
+  now = new Date(),
+): string {
+  const normalized = typeof timeOfDay === 'string' ? normalizeTimeOfDay(timeOfDay) : null;
+  if (!normalized) {
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}@${hh}:${min}`;
+  }
+  const [targetHour, targetMin] = normalized.split(':').map((v) => Number.parseInt(v, 10));
+  const allowedDays =
+    recurrence && recurrence.kind === 'weekly' && Array.isArray(recurrence.days) && recurrence.days.length > 0
+      ? new Set(recurrence.days)
+      : null;
+
+  for (let offsetDays = 0; offsetDays <= 7; offsetDays += 1) {
+    const candidate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - offsetDays,
+      targetHour,
+      targetMin,
+      0,
+      0,
+    );
+    if (candidate.getTime() > now.getTime()) continue;
+    const weekday = JS_DAY_TO_WEEKDAY[candidate.getDay()];
+    if (allowedDays && !allowedDays.has(weekday)) continue;
+    const yyyy = candidate.getFullYear();
+    const mm = String(candidate.getMonth() + 1).padStart(2, '0');
+    const dd = String(candidate.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}@${normalized}`;
+  }
+
+  // Fallback if recurrence had an empty weekday list: yesterday at normalized time.
+  const fallback = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, targetHour, targetMin, 0, 0);
+  const yyyy = fallback.getFullYear();
+  const mm = String(fallback.getMonth() + 1).padStart(2, '0');
+  const dd = String(fallback.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}@${normalized}`;
+}
+
 export class ScheduleService {
   private active = new Map<string, RunHandle>();
+  private readonly slotClaimer?: ScheduleSlotClaimer;
 
-  constructor(private readonly db: DatabaseManager) {}
+  constructor(private readonly db: DatabaseManager, slotClaimer?: ScheduleSlotClaimer) {
+    this.slotClaimer = slotClaimer;
+  }
 
   listPlaybooks(): Playbook[] {
     return BUILTIN_PLAYBOOKS;
@@ -154,10 +229,29 @@ export class ScheduleService {
   }
 
   /**
+   * Compute the exact latest scheduled occurrence `<= now` (`YYYY-MM-DD@HH:MM`) for a session
+   * so midnight-crossing `catchUpMissed` wakeups claim the missed occurrence and never steal the next day's run (P1-8).
+   */
+  computeScheduledSlotForSession(sessionId: string, now = new Date()): string {
+    const row = this.db.getScheduledSession(sessionId);
+    if (!row) return computeLatestScheduledSlot(null, null, now);
+    let recurrence: ScheduleRecurrence | null = null;
+    try {
+      recurrence = row.recurrence ? (JSON.parse(row.recurrence) as ScheduleRecurrence) : { kind: 'daily' };
+    } catch {
+      recurrence = { kind: 'daily' };
+    }
+    return computeLatestScheduledSlot(row.time_of_day, recurrence, now);
+  }
+
+  /**
    * Runs a schedule's playbook now, step by step. Refuses to start when a run of the same schedule
    * is still active, so a slow run cannot overlap itself and publish twice (R2.5).
    */
-  async runNow(sessionId: string): Promise<{ ok: boolean; runId?: string; error?: string }> {
+  async runNow(
+    sessionId: string,
+    opts?: { scheduledSlot?: string },
+  ): Promise<{ ok: boolean; runId?: string; skippedDuplicateSlot?: boolean; error?: string }> {
     const row = this.db.getScheduledSession(sessionId);
     if (!row) return { ok: false, error: 'Không tìm thấy phiên' };
     if (this.active.has(sessionId) || this.db.hasRunningScheduledSessionRun(sessionId)) {
@@ -173,6 +267,33 @@ export class ScheduleService {
     const canonicalBaseDir = verifiedWorkingDir.realDir;
 
     const runId = randomUUID();
+
+    // Atomic cross-process active-run overlap lock (P2 #8): prevents manual & scheduled races!
+    if (this.slotClaimer?.acquireActiveSessionLock) {
+      const lock = this.slotClaimer.acquireActiveSessionLock(sessionId, runId);
+      if (!lock.acquired) {
+        return {
+          ok: false,
+          error: `Phiên này đang chạy đồng thời (run ${lock.existingRunId ?? 'khác'}) — không chạy chồng để tránh đăng trùng`,
+        };
+      }
+    }
+
+    // Atomic once-per-slot claim lock `(sessionId, scheduledSlot)` in WorkDb (Claude R2 P2 #3):
+    // prevents duplicate publish when OS scheduler triggers `catchUpMissed` or after app restart!
+    if (opts?.scheduledSlot && this.slotClaimer) {
+      const claim = this.slotClaimer.claimScheduleSlot(sessionId, opts.scheduledSlot, runId);
+      if (!claim.claimed) {
+        this.slotClaimer.releaseActiveSessionLock?.(sessionId, runId);
+        return {
+          ok: false,
+          skippedDuplicateSlot: true,
+          runId: claim.existingRunId,
+          error: `Khe giờ "${opts.scheduledSlot}" đã được thực thi (run ${claim.existingRunId ?? 'trước đó'}) — chặn chạy trùng`,
+        };
+      }
+    }
+
     const startedAt = new Date().toISOString();
     const runRow: ScheduledSessionRunRow = {
       id: runId,
@@ -184,7 +305,12 @@ export class ScheduleService {
       steps: '[]',
       diagnosis: null,
     };
-    this.db.insertScheduledSessionRun(runRow);
+    try {
+      this.db.insertScheduledSessionRun(runRow);
+    } catch (err) {
+      this.slotClaimer?.releaseActiveSessionLock?.(sessionId, runId);
+      throw err;
+    }
     this.active.set(sessionId, { runId, child: null });
 
     const steps: RunStepResult[] = [];
@@ -254,6 +380,7 @@ export class ScheduleService {
       });
     } finally {
       this.active.delete(sessionId);
+      this.slotClaimer?.releaseActiveSessionLock?.(sessionId, runId);
       const status: RunStatus = failedStepId || unexpectedError ? 'failed' : 'success';
       this.db.updateScheduledSessionRun({
         ...runRow,
@@ -594,9 +721,13 @@ export async function handleScheduledRunArgv(
   if (!flag) return false;
   const sessionId = flag.slice('--run-session='.length).trim();
   if (!sessionId) return false;
-  const result = await service.runNow(sessionId);
-  if (!result.ok) {
-    // Non-zero exit lets the OS scheduler's "last result" reflect the failure (R3.1/R3.2).
+  const slotFlag = argv.find((arg) => arg.startsWith('--scheduled-slot='));
+  const explicitSlot = slotFlag ? slotFlag.slice('--scheduled-slot='.length).trim() : '';
+  const scheduledSlot = explicitSlot || service.computeScheduledSlotForSession(sessionId);
+  const result = await service.runNow(sessionId, { scheduledSlot });
+  if (!result.ok && !result.skippedDuplicateSlot) {
+    // Non-zero exit lets the OS scheduler's "last result" reflect real failures (R3.1/R3.2);
+    // idempotent duplicate-slot skips exit cleanly without retrying.
     process.exitCode = 1;
   }
   return true;
