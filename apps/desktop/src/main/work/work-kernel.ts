@@ -343,7 +343,7 @@ function assertAcyclicDag(nodes: ReadonlyArray<{ id: string; dependsOn: readonly
 
 function ensureColumn(
   db: WorkDb,
-  table: 'work_runs' | 'work_steps' | 'work_blackboard',
+  table: 'work_kernel_runs' | 'work_kernel_steps' | 'work_kernel_blackboard',
   column: string,
   ddl: string,
 ): void {
@@ -356,7 +356,7 @@ function ensureColumn(
 /** Initialize WorkKernel tables and indexes on the shared `WorkDb`. Idempotent. */
 export function ensureWorkKernelSchema(db: WorkDb): void {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS work_runs (
+    CREATE TABLE IF NOT EXISTS work_kernel_runs (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       goal TEXT NOT NULL,
@@ -378,7 +378,7 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       ended_at TEXT
     );
 
-    CREATE TABLE IF NOT EXISTS work_steps (
+    CREATE TABLE IF NOT EXISTS work_kernel_steps (
       id TEXT NOT NULL,
       run_id TEXT NOT NULL,
       parent_step_id TEXT,
@@ -410,17 +410,17 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       updated_at TEXT NOT NULL,
       completed_at TEXT,
       PRIMARY KEY (run_id, id),
-      FOREIGN KEY (run_id) REFERENCES work_runs(id) ON DELETE CASCADE
+      FOREIGN KEY (run_id) REFERENCES work_kernel_runs(id) ON DELETE CASCADE
     );
 
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_work_steps_idempotency
-      ON work_steps(run_id, idempotency_key)
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_work_kernel_steps_idempotency
+      ON work_kernel_steps(run_id, idempotency_key)
       WHERE idempotency_key IS NOT NULL;
 
-    CREATE INDEX IF NOT EXISTS idx_work_steps_run_status
-      ON work_steps(run_id, status, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_work_kernel_steps_run_status
+      ON work_kernel_steps(run_id, status, created_at ASC);
 
-    CREATE TABLE IF NOT EXISTS work_events (
+    CREATE TABLE IF NOT EXISTS work_kernel_events (
       run_id TEXT NOT NULL,
       run_seq INTEGER NOT NULL,
       step_id TEXT,
@@ -429,10 +429,10 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       payload_json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL,
       PRIMARY KEY (run_id, run_seq),
-      FOREIGN KEY (run_id) REFERENCES work_runs(id) ON DELETE CASCADE
+      FOREIGN KEY (run_id) REFERENCES work_kernel_runs(id) ON DELETE CASCADE
     );
 
-    CREATE TABLE IF NOT EXISTS work_blackboard (
+    CREATE TABLE IF NOT EXISTS work_kernel_blackboard (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL,
       step_id TEXT,
@@ -445,19 +445,19 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       source_label TEXT NOT NULL DEFAULT '',
       digest_sha256 TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      FOREIGN KEY (run_id) REFERENCES work_runs(id) ON DELETE CASCADE
+      FOREIGN KEY (run_id) REFERENCES work_kernel_runs(id) ON DELETE CASCADE
     );
 
-    CREATE INDEX IF NOT EXISTS idx_work_blackboard_run
-      ON work_blackboard(run_id, created_at ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_work_kernel_blackboard_run
+      ON work_kernel_blackboard(run_id, created_at ASC, id ASC);
   `);
 
   // Safe idempotent migrations for databases created prior to sensitivity & pause-digest columns.
-  ensureColumn(db, 'work_runs', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
-  ensureColumn(db, 'work_blackboard', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
-  ensureColumn(db, 'work_steps', 'paused_output_json', `paused_output_json TEXT`);
-  ensureColumn(db, 'work_steps', 'paused_artifact_digest', `paused_artifact_digest TEXT`);
-  ensureColumn(db, 'work_steps', 'approval_granted', `approval_granted INTEGER NOT NULL DEFAULT 0`);
+  ensureColumn(db, 'work_kernel_runs', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
+  ensureColumn(db, 'work_kernel_blackboard', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
+  ensureColumn(db, 'work_kernel_steps', 'paused_output_json', `paused_output_json TEXT`);
+  ensureColumn(db, 'work_kernel_steps', 'paused_artifact_digest', `paused_artifact_digest TEXT`);
+  ensureColumn(db, 'work_kernel_steps', 'approval_granted', `approval_granted INTEGER NOT NULL DEFAULT 0`);
 }
 
 interface RawRunRow {
@@ -703,12 +703,12 @@ export class WorkKernel {
     );
 
     return this.db.transaction(() => {
-      const existing = this.db.get<{ id: string }>('SELECT id FROM work_runs WHERE id = ?', runId);
+      const existing = this.db.get<{ id: string }>('SELECT id FROM work_kernel_runs WHERE id = ?', runId);
       if (existing) {
         throw new WorkKernelConflictError(`Run "${runId}" already exists`);
       }
       this.db.run(
-        `INSERT INTO work_runs (
+        `INSERT INTO work_kernel_runs (
           id, kind, goal, department, status, tainted, sensitivity,
           max_depth, max_parallel, max_steps, max_wall_ms, max_loops,
           step_count, cancel_reason, metadata_json, created_at, updated_at, started_at, ended_at
@@ -731,7 +731,7 @@ export class WorkKernel {
 
       for (const s of normalizedSteps) {
         this.db.run(
-          `INSERT INTO work_steps (
+          `INSERT INTO work_kernel_steps (
             id, run_id, parent_step_id, depth, role_id, kind, depends_on_json, idempotency_key,
             status, attempts, max_attempts, next_attempt_at, lease_token, lease_worker_id, lease_expires_at,
             provider, model, model_source, tainted_input, tainted_output, input_json, output_json,
@@ -813,7 +813,7 @@ export class WorkKernel {
 
       const taintedInput = run.tainted || parent.taintedOutput || parent.taintedInput ? 1 : 0;
       this.db.run(
-        `INSERT INTO work_steps (
+        `INSERT INTO work_kernel_steps (
           id, run_id, parent_step_id, depth, role_id, kind, depends_on_json, idempotency_key,
           status, attempts, max_attempts, next_attempt_at, lease_token, lease_worker_id, lease_expires_at,
           provider, model, model_source, tainted_input, tainted_output, input_json, output_json,
@@ -888,7 +888,7 @@ export class WorkKernel {
 
       // Sticky taint & sensitivity propagation across run, dependencies, and blackboard (P1-3).
       const bbRows = this.db.all<{ tainted: number; sensitivity: string }>(
-        'SELECT tainted, sensitivity FROM work_blackboard WHERE run_id = ?',
+        'SELECT tainted, sensitivity FROM work_kernel_blackboard WHERE run_id = ?',
         cleanRunId,
       );
       const anyBbTainted = bbRows.some((r) => r.tainted === 1);
@@ -905,7 +905,7 @@ export class WorkKernel {
       const startedAt = run.startedAt ?? timestamp;
 
       this.db.run(
-        `UPDATE work_steps
+        `UPDATE work_kernel_steps
          SET status = 'running',
              attempts = attempts + 1,
              next_attempt_at = NULL,
@@ -925,7 +925,7 @@ export class WorkKernel {
       );
 
       this.db.run(
-        `UPDATE work_runs
+        `UPDATE work_kernel_runs
          SET status = 'running',
              tainted = CASE WHEN ? = 1 THEN 1 ELSE tainted END,
              sensitivity = ?,
@@ -990,7 +990,7 @@ export class WorkKernel {
       });
 
       this.db.run(
-        `UPDATE work_steps
+        `UPDATE work_kernel_steps
          SET status = 'completed',
              lease_token = NULL,
              lease_worker_id = NULL,
@@ -1018,7 +1018,7 @@ export class WorkKernel {
       );
 
       if (taintedOut) {
-        this.db.run('UPDATE work_runs SET tainted = 1, updated_at = ? WHERE id = ?', timestamp, cleanRunId);
+        this.db.run('UPDATE work_kernel_runs SET tainted = 1, updated_at = ? WHERE id = ?', timestamp, cleanRunId);
       }
 
       this.appendEventInTx(cleanRunId, cleanStepId, 'step.completed', step.roleId, {
@@ -1057,7 +1057,7 @@ export class WorkKernel {
       const exhausted = Boolean(input.noRetry) || step.attempts >= step.maxAttempts;
       if (exhausted) {
         this.db.run(
-          `UPDATE work_steps
+          `UPDATE work_kernel_steps
            SET status = 'failed',
                lease_token = NULL,
                lease_worker_id = NULL,
@@ -1078,7 +1078,7 @@ export class WorkKernel {
             : Math.min(DEFAULT_WORK_RETRY_BASE_MS * 2 ** (step.attempts - 1), MAX_WORK_RETRY_DELAY_MS);
         const nextAt = new Date(nowMs + delayMs).toISOString();
         this.db.run(
-          `UPDATE work_steps
+          `UPDATE work_kernel_steps
            SET status = 'retry_scheduled',
                next_attempt_at = ?,
                lease_token = NULL,
@@ -1127,7 +1127,7 @@ export class WorkKernel {
       this.assertActiveLease(step, leaseToken, nowMs);
 
       this.db.run(
-        `UPDATE work_steps SET lease_expires_at = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
+        `UPDATE work_kernel_steps SET lease_expires_at = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
         nextExpiry,
         timestamp,
         cleanRunId,
@@ -1167,7 +1167,7 @@ export class WorkKernel {
       this.assertActiveLease(step, leaseToken, tsMs);
 
       this.db.run(
-        `UPDATE work_steps
+        `UPDATE work_kernel_steps
          SET status = 'awaiting_approval',
              lease_token = NULL,
              lease_worker_id = NULL,
@@ -1255,7 +1255,7 @@ export class WorkKernel {
             approved: true,
           });
           this.db.run(
-            `UPDATE work_steps
+            `UPDATE work_kernel_steps
              SET status = 'completed',
                  approval_granted = 1,
                  output_json = ?,
@@ -1280,7 +1280,7 @@ export class WorkKernel {
           }
           const nextMaxAttempts = Math.min(10, Math.max(step.maxAttempts, step.attempts + 1));
           this.db.run(
-            `UPDATE work_steps
+            `UPDATE work_kernel_steps
              SET status = 'pending',
                  approval_granted = 1,
                  max_attempts = ?,
@@ -1296,7 +1296,7 @@ export class WorkKernel {
       } else {
         const reason = note || 'approval_denied_by_human';
         this.db.run(
-          `UPDATE work_steps SET status = 'failed', last_error = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
+          `UPDATE work_kernel_steps SET status = 'failed', last_error = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
           reason,
           timestamp,
           cleanRunId,
@@ -1326,10 +1326,10 @@ export class WorkKernel {
   private recoverStaleLeasesInTx(runId: string | undefined, nowMs: number, timestamp: string): number {
     const rows = runId
       ? this.db.all<RawStepRow>(
-          `SELECT * FROM work_steps WHERE run_id = ? AND status = 'running'`,
+          `SELECT * FROM work_kernel_steps WHERE run_id = ? AND status = 'running'`,
           runId,
         )
-      : this.db.all<RawStepRow>(`SELECT * FROM work_steps WHERE status = 'running'`);
+      : this.db.all<RawStepRow>(`SELECT * FROM work_kernel_steps WHERE status = 'running'`);
 
     let recovered = 0;
     const touchedRuns = new Set<string>();
@@ -1339,7 +1339,7 @@ export class WorkKernel {
       touchedRuns.add(raw.run_id);
       if (raw.attempts >= raw.max_attempts) {
         this.db.run(
-          `UPDATE work_steps
+          `UPDATE work_kernel_steps
            SET status = 'failed', lease_token = NULL, lease_worker_id = NULL, lease_expires_at = NULL,
                last_error = 'lease_expired', updated_at = ?
            WHERE run_id = ? AND id = ?`,
@@ -1351,7 +1351,7 @@ export class WorkKernel {
       } else {
         const delayMs = Math.min(DEFAULT_WORK_RETRY_BASE_MS * 2 ** Math.max(0, raw.attempts - 1), MAX_WORK_RETRY_DELAY_MS);
         this.db.run(
-          `UPDATE work_steps
+          `UPDATE work_kernel_steps
            SET status = 'retry_scheduled', next_attempt_at = ?, lease_token = NULL, lease_worker_id = NULL,
                lease_expires_at = NULL, last_error = 'lease_expired', updated_at = ?
            WHERE run_id = ? AND id = ?`,
@@ -1384,7 +1384,7 @@ export class WorkKernel {
         return run;
       }
       this.db.run(
-        `UPDATE work_steps
+        `UPDATE work_kernel_steps
          SET status = 'cancelled',
              lease_token = NULL,
              lease_worker_id = NULL,
@@ -1397,7 +1397,7 @@ export class WorkKernel {
         cleanRunId,
       );
       this.db.run(
-        `UPDATE work_runs
+        `UPDATE work_kernel_runs
          SET status = 'cancelled',
              cancel_reason = ?,
              updated_at = ?,
@@ -1437,7 +1437,7 @@ export class WorkKernel {
       const effectiveSensitivity = maxDataSensitivity(run.sensitivity, input.sensitivity);
 
       this.db.run(
-        `INSERT INTO work_blackboard (
+        `INSERT INTO work_kernel_blackboard (
           id, run_id, step_id, key, author_role, kind, content_json, tainted, sensitivity, source_label, digest_sha256, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         entryId,
@@ -1457,7 +1457,7 @@ export class WorkKernel {
       // Sticky taint & sensitivity propagation: writing ANY tainted/sensitive entry irrevocably upgrades the run (P1-3).
       if ((isTainted && !run.tainted) || effectiveSensitivity !== run.sensitivity) {
         this.db.run(
-          `UPDATE work_runs
+          `UPDATE work_kernel_runs
            SET tainted = CASE WHEN ? = 1 THEN 1 ELSE tainted END,
                sensitivity = ?,
                updated_at = ?
@@ -1477,7 +1477,7 @@ export class WorkKernel {
         digestSha256,
       }, timestamp);
 
-      const row = this.db.get<RawBlackboardRow>('SELECT * FROM work_blackboard WHERE id = ?', entryId);
+      const row = this.db.get<RawBlackboardRow>('SELECT * FROM work_kernel_blackboard WHERE id = ?', entryId);
       return mapBlackboard(row!);
     });
   }
@@ -1487,7 +1487,7 @@ export class WorkKernel {
     if (opts?.key) {
       return this.db
         .all<RawBlackboardRow>(
-          'SELECT * FROM work_blackboard WHERE run_id = ? AND key = ? ORDER BY created_at ASC, id ASC',
+          'SELECT * FROM work_kernel_blackboard WHERE run_id = ? AND key = ? ORDER BY created_at ASC, id ASC',
           cleanRunId,
           opts.key,
         )
@@ -1496,7 +1496,7 @@ export class WorkKernel {
     if (opts?.kind) {
       return this.db
         .all<RawBlackboardRow>(
-          'SELECT * FROM work_blackboard WHERE run_id = ? AND kind = ? ORDER BY created_at ASC, id ASC',
+          'SELECT * FROM work_kernel_blackboard WHERE run_id = ? AND kind = ? ORDER BY created_at ASC, id ASC',
           cleanRunId,
           opts.kind,
         )
@@ -1504,14 +1504,14 @@ export class WorkKernel {
     }
     return this.db
       .all<RawBlackboardRow>(
-        'SELECT * FROM work_blackboard WHERE run_id = ? ORDER BY created_at ASC, id ASC',
+        'SELECT * FROM work_kernel_blackboard WHERE run_id = ? ORDER BY created_at ASC, id ASC',
         cleanRunId,
       )
       .map(mapBlackboard);
   }
 
   getRun(runId: string): WorkRunRecord | null {
-    const row = this.db.get<RawRunRow>('SELECT * FROM work_runs WHERE id = ?', assertId(runId, 'Run id'));
+    const row = this.db.get<RawRunRow>('SELECT * FROM work_kernel_runs WHERE id = ?', assertId(runId, 'Run id'));
     return row ? mapRun(row) : null;
   }
 
@@ -1522,7 +1522,7 @@ export class WorkKernel {
   listEvents(runId: string): WorkEventRecord[] {
     return this.db
       .all<RawEventRow>(
-        'SELECT * FROM work_events WHERE run_id = ? ORDER BY run_seq ASC',
+        'SELECT * FROM work_kernel_events WHERE run_id = ? ORDER BY run_seq ASC',
         assertId(runId, 'Run id'),
       )
       .map(mapEvent);
@@ -1531,14 +1531,14 @@ export class WorkKernel {
   // ── Private transactional helpers ──
 
   private requireRunInTx(runId: string): WorkRunRecord {
-    const row = this.db.get<RawRunRow>('SELECT * FROM work_runs WHERE id = ?', runId);
+    const row = this.db.get<RawRunRow>('SELECT * FROM work_kernel_runs WHERE id = ?', runId);
     if (!row) throw new WorkKernelConflictError(`Run "${runId}" not found`);
     return mapRun(row);
   }
 
   private requireStepInTx(runId: string, stepId: string): WorkStepRecord {
     const row = this.db.get<RawStepRow>(
-      'SELECT * FROM work_steps WHERE run_id = ? AND id = ?',
+      'SELECT * FROM work_kernel_steps WHERE run_id = ? AND id = ?',
       runId,
       stepId,
     );
@@ -1549,7 +1549,7 @@ export class WorkKernel {
   private getStepsInTx(runId: string): WorkStepRecord[] {
     return this.db
       .all<RawStepRow>(
-        'SELECT * FROM work_steps WHERE run_id = ? ORDER BY created_at ASC, id ASC',
+        'SELECT * FROM work_kernel_steps WHERE run_id = ? ORDER BY created_at ASC, id ASC',
         runId,
       )
       .map(mapStep);
@@ -1573,12 +1573,12 @@ export class WorkKernel {
     timestamp: string,
   ): void {
     const maxRow = this.db.get<{ max_seq: number | null }>(
-      'SELECT MAX(run_seq) AS max_seq FROM work_events WHERE run_id = ?',
+      'SELECT MAX(run_seq) AS max_seq FROM work_kernel_events WHERE run_id = ?',
       runId,
     );
     const nextSeq = (maxRow?.max_seq ?? 0) + 1;
     this.db.run(
-      `INSERT INTO work_events (run_id, run_seq, step_id, event_type, actor_role, payload_json, created_at)
+      `INSERT INTO work_kernel_events (run_id, run_seq, step_id, event_type, actor_role, payload_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       runId,
       nextSeq,
@@ -1610,7 +1610,7 @@ export class WorkKernel {
           blockedIds.add(s.id);
           changed = true;
           this.db.run(
-            `UPDATE work_steps SET status = 'blocked', last_error = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
+            `UPDATE work_kernel_steps SET status = 'blocked', last_error = ?, updated_at = ? WHERE run_id = ? AND id = ?`,
             reason,
             timestamp,
             runId,
@@ -1637,7 +1637,7 @@ export class WorkKernel {
     timestamp: string,
   ): void {
     this.db.run(
-      `UPDATE work_steps
+      `UPDATE work_kernel_steps
        SET status = 'failed',
            lease_token = NULL,
            lease_worker_id = NULL,
@@ -1650,7 +1650,7 @@ export class WorkKernel {
       runId,
     );
     this.db.run(
-      `UPDATE work_runs SET status = 'failed', cancel_reason = ?, updated_at = ?, ended_at = ? WHERE id = ?`,
+      `UPDATE work_kernel_runs SET status = 'failed', cancel_reason = ?, updated_at = ?, ended_at = ? WHERE id = ?`,
       reason,
       timestamp,
       timestamp,
@@ -1690,7 +1690,7 @@ export class WorkKernel {
     }
 
     this.db.run(
-      `UPDATE work_runs SET status = ?, updated_at = ?, ended_at = COALESCE(?, ended_at) WHERE id = ?`,
+      `UPDATE work_kernel_runs SET status = ?, updated_at = ?, ended_at = COALESCE(?, ended_at) WHERE id = ?`,
       nextStatus,
       timestamp,
       endedAt,

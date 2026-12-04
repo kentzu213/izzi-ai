@@ -413,4 +413,81 @@ describe('BudgetLedger — Integer micro-USD Reserve/Settle & 5-Axis Circuit Bre
       close();
     }
   });
+
+  it('boots cleanly alongside pre-existing legacy work-v0 tables (work_runs/work_steps/work_events) without collision', () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      // Simulate real upgraded desktop user profile DB (beta.17..beta.157) with legacy work-v0 tables BEFORE WorkKernel boots!
+      workDb.exec(`
+        CREATE TABLE workspaces (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE work_runs (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          title TEXT NOT NULL,
+          brief TEXT NOT NULL,
+          state TEXT NOT NULL,
+          origin TEXT NOT NULL,
+          plan_hash TEXT NOT NULL,
+          root_run_id TEXT NOT NULL,
+          lineage_kind TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE work_steps (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES work_runs(id),
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          seq INTEGER NOT NULL,
+          key TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE work_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          run_id TEXT NOT NULL REFERENCES work_runs(id),
+          workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+          run_seq INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          payload_version INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO workspaces (id, name, kind, schema_version, created_at, updated_at)
+        VALUES ('ws-legacy', 'Legacy', 'personal', 1, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z');
+      `);
+
+      // Initializing WorkKernel on a DB containing legacy work_runs/work_steps/work_events MUST succeed!
+      const upgradedKernel = new WorkKernel(workDb);
+      const run = upgradedKernel.createRun({
+        kind: 'workflow',
+        goal: 'Upgrade regression check',
+        department: 'ops',
+        steps: [{ id: 's1', roleId: 'orchestrator', kind: 'agent_step', idempotencyKey: 'idem-1' }],
+      });
+      expect(run.id).toBeTruthy();
+      expect(upgradedKernel.getRun(run.id)?.goal).toBe('Upgrade regression check');
+
+      // Legacy workspaces row remains completely untouched
+      const legacyWs = workDb.get<{ id: string }>('SELECT id FROM workspaces WHERE id = ?', 'ws-legacy');
+      expect(legacyWs?.id).toBe('ws-legacy');
+    } finally {
+      close();
+    }
+  });
 });
