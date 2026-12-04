@@ -209,26 +209,30 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       rawChannelType && VALID_GOOGLE_CHANNEL_TYPES.has(rawChannelType)
         ? (rawChannelType as GoogleAdsChannelType)
         : undefined;
-    const biddingStrategyType = typeof item.biddingStrategyType === 'string' && item.biddingStrategyType.trim()
-      ? item.biddingStrategyType.trim().slice(0, 64)
+    const rawBidding = typeof item.biddingStrategyType === 'string' ? item.biddingStrategyType.trim().toUpperCase() : '';
+    const biddingStrategyType = rawBidding && /^[A-Z0-9_]{1,64}$/.test(rawBidding)
+      ? rawBidding
       : undefined;
     const optNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
     const optNullNum = (v: unknown): number | null | undefined => (
       v === null ? null : (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined)
     );
+    const optNullRatePct = (v: unknown): number | null | undefined => (
+      v === null ? null : (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100 ? v : undefined)
+    );
     const conversions = optNum(item.conversions);
     const conversionsValue = optNum(item.conversionsValue);
     const costPerConversion = optNullNum(item.costPerConversion);
     const videoTrueViewViews = optNum(item.videoTrueViewViews);
-    const videoTrueViewViewRate = optNullNum(item.videoTrueViewViewRate);
+    const videoTrueViewViewRate = optNullRatePct(item.videoTrueViewViewRate);
     const averageCpv = optNullNum(item.averageCpv);
-    const videoQuartileP25Rate = optNullNum(item.videoQuartileP25Rate);
-    const videoQuartileP50Rate = optNullNum(item.videoQuartileP50Rate);
-    const videoQuartileP75Rate = optNullNum(item.videoQuartileP75Rate);
-    const videoQuartileP100Rate = optNullNum(item.videoQuartileP100Rate);
-    const searchImpressionShare = optNullNum(item.searchImpressionShare);
-    const searchBudgetLostImpressionShare = optNullNum(item.searchBudgetLostImpressionShare);
-    const searchRankLostImpressionShare = optNullNum(item.searchRankLostImpressionShare);
+    const videoQuartileP25Rate = optNullRatePct(item.videoQuartileP25Rate);
+    const videoQuartileP50Rate = optNullRatePct(item.videoQuartileP50Rate);
+    const videoQuartileP75Rate = optNullRatePct(item.videoQuartileP75Rate);
+    const videoQuartileP100Rate = optNullRatePct(item.videoQuartileP100Rate);
+    const searchImpressionShare = optNullRatePct(item.searchImpressionShare);
+    const searchBudgetLostImpressionShare = optNullRatePct(item.searchBudgetLostImpressionShare);
+    const searchRankLostImpressionShare = optNullRatePct(item.searchRankLostImpressionShare);
     campaigns.push({
       id,
       adAccountId: clampStr(item.adAccountId, 64),
@@ -365,6 +369,12 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       if (!isPlainRecord(item)) continue;
       const date = clampStr(item.date, 16);
       if (!DATE_KEY_PATTERN.test(date)) continue;
+      const dailyConv = typeof item.conversions === 'number' && Number.isFinite(item.conversions) && item.conversions >= 0
+        ? item.conversions
+        : undefined;
+      const dailyViews = typeof item.videoTrueViewViews === 'number' && Number.isFinite(item.videoTrueViewViews) && item.videoTrueViewViews >= 0
+        ? item.videoTrueViewViews
+        : undefined;
       daily.push({
         date,
         spend: finiteNonNeg(item.spend),
@@ -372,6 +382,8 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
         clicks: finiteNonNeg(item.clicks),
         messagingConversations: finiteNonNeg(item.messagingConversations),
         crmPhoneLeads: finiteNonNeg(item.crmPhoneLeads),
+        ...(dailyConv !== undefined ? { conversions: dailyConv } : {}),
+        ...(dailyViews !== undefined ? { videoTrueViewViews: dailyViews } : {}),
       });
     }
   }

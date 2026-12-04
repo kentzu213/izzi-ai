@@ -78,17 +78,19 @@ export function AdsDailyTrendChart({
   const [showImpressions, setShowImpressions] = useState(false);
 
   useEffect(() => {
+    if (isMessengerMode) {
+      setShowViews(false);
+      setShowConversions(false);
+      setShowImpressions(false);
+      return;
+    }
     setShowViews(isYouTubeMode && hasDailyViews);
     setShowConversions(isGoogleSearchMode && hasDailyConversions);
     setShowClicks(
-      isPerformanceMode
-      && !(isYouTubeMode && hasDailyViews)
+      !(isYouTubeMode && hasDailyViews)
       && !(isGoogleSearchMode && hasDailyConversions),
     );
-    if (!isPerformanceMode) {
-      setShowImpressions(false);
-    }
-  }, [hasDailyConversions, hasDailyViews, isGoogleSearchMode, isPerformanceMode, isYouTubeMode]);
+  }, [hasDailyConversions, hasDailyViews, isGoogleSearchMode, isMessengerMode, isYouTubeMode]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [pinnedDate, setPinnedDate] = useState<string | null>(null);
   const [rovingIndex, setRovingIndex] = useState<number | null>(null);

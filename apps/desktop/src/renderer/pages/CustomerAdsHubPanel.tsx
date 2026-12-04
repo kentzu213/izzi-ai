@@ -1348,14 +1348,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     }
   }, [accountId, datePreset, isGoogleConnected, platform]);
 
-  // Clear stale drilldown payloads whenever datePreset or accountId changes.
+  // Clear stale drilldown payloads & spinner whenever datePreset, accountId, workspace, or Google connection changes (closes L1).
   useEffect(() => {
     drilldownSeqRef.current += 1;
     setGoogleSearchTerms(null);
     setGoogleKeywords(null);
     setGooglePlacements(null);
+    setDrilldownLoading(false);
     setDrilldownError(null);
-  }, [accountId, datePreset, workspaceId]);
+  }, [accountId, datePreset, isGoogleConnected, workspaceId]);
 
   // Lazy-load the active Google Phase 1 read-only drilldown tab on entry / filter change.
   useEffect(() => {
@@ -1363,14 +1364,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     void loadGoogleDrilldown(activeGoogleTelemetryTab, false);
   }, [activeGoogleTelemetryTab, loadGoogleDrilldown, workspaceId]);
 
-  const hasExactGoogleDailySplit = useMemo(
-    () => Boolean(
-      platform === 'youtube_ads'
-      && googleSubView !== 'all'
-      && Array.isArray(overview?.dailyByChannelType?.[googleSubView]),
-    ),
-    [googleSubView, overview?.dailyByChannelType, platform],
-  );
+  const hasExactGoogleDailySplit = useMemo(() => {
+    if (platform !== 'youtube_ads' || googleSubView === 'all') return false;
+    const splitDaily = overview?.dailyByChannelType?.[googleSubView];
+    return Array.isArray(splitDaily) && (splitDaily.length > 0 || (overview?.daily.length ?? 0) === 0);
+  }, [googleSubView, overview?.daily.length, overview?.dailyByChannelType, platform]);
 
   const effectiveOverview = useMemo<AdsOverviewPayload | null>(() => {
     if (!overview) return null;
@@ -1379,6 +1377,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       googleSubView === 'youtube_video' ? isYouTubeVideoCampaign(camp) : !isYouTubeVideoCampaign(camp)
     ));
     const splitDaily = overview.dailyByChannelType?.[googleSubView];
+    const useExactSplit = Array.isArray(splitDaily) && (splitDaily.length > 0 || overview.daily.length === 0);
     const spend = scopedCampaigns.reduce((s, c) => s + c.spend, 0);
     const impressions = scopedCampaigns.reduce((s, c) => s + c.impressions, 0);
     const clicks = scopedCampaigns.reduce((s, c) => s + c.clicks, 0);
@@ -1388,7 +1387,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     return {
       ...overview,
       campaigns: scopedCampaigns,
-      daily: Array.isArray(splitDaily) ? splitDaily : overview.daily,
+      daily: useExactSplit ? splitDaily : overview.daily,
       blended: {
         ...overview.blended,
         spend,

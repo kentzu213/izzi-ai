@@ -1124,5 +1124,32 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(prompt.userMessage).toContain('"quartilesPct":[21,11.5,6.2,3.1]');
     expect(prompt.userMessage).toContain('"searchIS":46.5,"budgetLostIS":12,"rankLostIS":41.5');
     expect(prompt.userMessage).toContain('"conversions":15');
+
+    // R2 H1: YouTube VIDEO with views & 0 clicks evaluates Layer 1 via View Rate/Quartiles (NEVER Search Terms zero-click fail!)
+    const ytZeroClickWithViews = {
+      ...strongYouTubeCamp,
+      id: 'gads_yt_zero_click_views',
+      clicks: 0,
+      ctr: 0,
+      cpc: 0,
+    };
+    const ytZeroClickDiag = diagnoseAdsSnapshot(mkOverview([ytZeroClickWithViews]), [], cfg);
+    const ytZeroL1 = ytZeroClickDiag.findings.find((f) => f.layer === 'creative_attention');
+    expect(ytZeroL1?.state).toBe('pass');
+    expect(ytZeroL1?.observation).toContain('9.600 lượt xem');
+    expect(ytZeroL1?.title).not.toContain('Search/Shopping');
+
+    // R2 M1: Search IS present (20%) with missing budgetLost/rankLost MUST remain honest 'unknown' (NEVER false-pass!)
+    const searchPartialIs = {
+      ...searchRankLostCamp,
+      id: 'gads_search_partial_is',
+      searchImpressionShare: 20.0,
+      searchBudgetLostImpressionShare: null,
+      searchRankLostImpressionShare: null,
+    };
+    const partialIsDiag = diagnoseAdsSnapshot(mkOverview([searchPartialIs]), [], cfg);
+    const partialIsL2 = partialIsDiag.findings.find((f) => f.layer === 'auction_targeting');
+    expect(partialIsL2?.state).toBe('unknown');
+    expect(partialIsL2?.title).toContain('chưa đủ tách biệt');
   });
 });

@@ -535,24 +535,31 @@ function parseCampaign(raw: unknown): UnifiedAdCampaign | null {
     rawChannelType && (GOOGLE_ADS_CHANNEL_TYPES as readonly string[]).includes(rawChannelType)
       ? (rawChannelType as GoogleAdsChannelType)
       : undefined;
-  const biddingStrategyType = sanitizeOptionalText(item.biddingStrategyType, 64);
+  const biddingStrategyType =
+    typeof item.biddingStrategyType === 'string' && /^[A-Z0-9_]{1,64}$/.test(item.biddingStrategyType.trim().toUpperCase())
+      ? item.biddingStrategyType.trim().toUpperCase()
+      : undefined;
   const optNonNeg = (v: unknown): number | undefined => (isFiniteNumber(v) && v >= 0 ? v : undefined);
   const optNullNonNeg = (v: unknown): number | null | undefined => (
     v === null ? null : (isFiniteNumber(v) && v >= 0 ? v : undefined)
+  );
+  // Enforce percentage unit contract [0, 100] on rates & impression shares (closes M3).
+  const optNullRatePct = (v: unknown): number | null | undefined => (
+    v === null ? null : (isFiniteNumber(v) && v >= 0 && v <= 100 ? v : undefined)
   );
   const conversions = optNonNeg(item.conversions);
   const conversionsValue = optNonNeg(item.conversionsValue);
   const costPerConversion = optNullNonNeg(item.costPerConversion);
   const videoTrueViewViews = optNonNeg(item.videoTrueViewViews);
-  const videoTrueViewViewRate = optNullNonNeg(item.videoTrueViewViewRate);
+  const videoTrueViewViewRate = optNullRatePct(item.videoTrueViewViewRate);
   const averageCpv = optNullNonNeg(item.averageCpv);
-  const videoQuartileP25Rate = optNullNonNeg(item.videoQuartileP25Rate);
-  const videoQuartileP50Rate = optNullNonNeg(item.videoQuartileP50Rate);
-  const videoQuartileP75Rate = optNullNonNeg(item.videoQuartileP75Rate);
-  const videoQuartileP100Rate = optNullNonNeg(item.videoQuartileP100Rate);
-  const searchImpressionShare = optNullNonNeg(item.searchImpressionShare);
-  const searchBudgetLostImpressionShare = optNullNonNeg(item.searchBudgetLostImpressionShare);
-  const searchRankLostImpressionShare = optNullNonNeg(item.searchRankLostImpressionShare);
+  const videoQuartileP25Rate = optNullRatePct(item.videoQuartileP25Rate);
+  const videoQuartileP50Rate = optNullRatePct(item.videoQuartileP50Rate);
+  const videoQuartileP75Rate = optNullRatePct(item.videoQuartileP75Rate);
+  const videoQuartileP100Rate = optNullRatePct(item.videoQuartileP100Rate);
+  const searchImpressionShare = optNullRatePct(item.searchImpressionShare);
+  const searchBudgetLostImpressionShare = optNullRatePct(item.searchBudgetLostImpressionShare);
+  const searchRankLostImpressionShare = optNullRatePct(item.searchRankLostImpressionShare);
   return {
     id,
     adAccountId,
@@ -747,12 +754,16 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
     const split: NonNullable<AdsOverviewPayload['dailyByChannelType']> = {};
     for (const key of ['search_pmax', 'youtube_video'] as const) {
       if (Array.isArray(rawDailySplit[key])) {
+        const rawArr = rawDailySplit[key] as unknown[];
         const pts: AdsDailyPoint[] = [];
-        for (const rawPt of (rawDailySplit[key] as unknown[]).slice(0, MAX_DAILY_POINTS)) {
+        for (const rawPt of rawArr.slice(0, MAX_DAILY_POINTS)) {
           const parsedPt = parseDailyPoint(rawPt);
           if (parsedPt) pts.push(parsedPt);
         }
-        split[key] = pts;
+        // Reject corrupted all-invalid split arrays so UI never claims an exact split over empty data (closes L3).
+        if (pts.length > 0 || rawArr.length === 0) {
+          split[key] = pts;
+        }
       }
     }
     if (split.search_pmax || split.youtube_video) {

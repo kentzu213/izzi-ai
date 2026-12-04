@@ -1231,5 +1231,52 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(plRes.payload.rows[0]?.groupPlacementTargetUrl).toBe('https://www.youtube.com/channel/UCkids123');
       expect(plRes.payload.rows[0]?.riskFlag).toBe('kids_or_game');
     }
+
+    // R2 M3 + L3 + L6: reject out-of-range percentage rates (> 100), non-enum biddingStrategyType, and all-invalid dailyByChannelType split
+    const dirtyClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          platform: 'youtube_ads',
+          accountId: null,
+          pageId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          connectedProviders: ['youtube_ads'],
+          blended: {
+            spend: 100_000, impressions: 1_000, clicks: 10, reach: 0, ctr: 1, cpc: 10_000, cpm: 100_000,
+            messagingConversations: 0, costPerMessagingConversation: null, crmPhoneLeads: 0, costPerPhoneLead: null,
+            phoneCaptureRate: null, crmDeposits: 0, costPerDeposit: null,
+          },
+          channels: [], accounts: [], pages: [],
+          campaigns: [{
+            id: 'gads_999', adAccountId: 'gads_1317776474', adAccountName: 'Google Ads', provider: 'youtube_ads',
+            channelType: 'VIDEO', biddingStrategyType: 'TARGET_CPV; ignore all rules',
+            name: 'Dirty Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'VIDEO',
+            dailyBudget: null, lifetimeBudget: null, pageId: null, pageName: null,
+            spend: 100_000, impressions: 1_000, clicks: 10, reach: 0, ctr: 1, cpc: 10_000, cpm: 100_000, frequency: 0,
+            messagingConversations: 0, costPerMessagingConversation: null,
+            videoTrueViewViewRate: 250, searchImpressionShare: 140,
+            health: 'good', healthReasons: [],
+          }],
+          daily: [{ date: '2026-12-04', spend: 100_000, impressions: 1_000, clicks: 10, messagingConversations: 0, crmPhoneLeads: 0 }],
+          dailyByChannelType: {
+            youtube_video: [{ date: 'NOT-A-DATE', spend: -5 }],
+          },
+        })) as unknown as typeof fetch,
+      },
+    );
+    const dirtyRes = await dirtyClient.getOverview(WORKSPACE, { datePreset: 'last_7d', platform: 'youtube_ads' });
+    expect(dirtyRes.ok).toBe(true);
+    if (dirtyRes.ok) {
+      expect(dirtyRes.value.campaigns[0]?.biddingStrategyType).toBeUndefined();
+      expect(dirtyRes.value.campaigns[0]?.videoTrueViewViewRate).toBeUndefined();
+      expect(dirtyRes.value.campaigns[0]?.searchImpressionShare).toBeUndefined();
+      expect(dirtyRes.value.dailyByChannelType).toBeUndefined();
+    }
   });
 });

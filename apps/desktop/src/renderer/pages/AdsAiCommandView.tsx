@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   ADS_KPI_STATUS_META,
+  computeGoogleV26Summary,
   diagnoseAdsSnapshot,
   filterAdsSkillSummariesForChannel,
   getAdsChannelProfileMeta,
@@ -141,113 +142,6 @@ export function formatChannelSharePct(spend: number, totalSpend: number): string
 function clampPct(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.min(100, Math.max(4, Math.round(value)));
-}
-
-interface GoogleV26Summary {
-  totalConversions: number;
-  totalConversionsValue: number;
-  cpa: number | null;
-  totalVideoViews: number;
-  videoViewRatePct: number | null;
-  averageCpv: number | null;
-  quartiles: {
-    p25: number | null;
-    p50: number | null;
-    p75: number | null;
-    p100: number | null;
-  };
-  searchIS: {
-    impressionShare: number | null;
-    budgetLost: number | null;
-    rankLost: number | null;
-  };
-  hasVideoTelemetry: boolean;
-  hasSearchTelemetry: boolean;
-  hasAnyV26Telemetry: boolean;
-}
-
-function weightedOptionalRate(
-  campaigns: readonly UnifiedAdCampaign[],
-  getter: (c: UnifiedAdCampaign) => number | null | undefined,
-): number | null {
-  let num = 0;
-  let den = 0;
-  for (const camp of campaigns) {
-    const val = getter(camp);
-    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
-    const weight = camp.impressions > 0 ? camp.impressions : (camp.spend > 0 ? camp.spend : 1);
-    num += val * weight;
-    den += weight;
-  }
-  return den > 0 ? Number((num / den).toFixed(1)) : null;
-}
-
-function computeGoogleV26Summary(campaigns: readonly UnifiedAdCampaign[]): GoogleV26Summary {
-  let totalSpend = 0;
-  let totalConversions = 0;
-  let totalConversionsValue = 0;
-  let videoSpend = 0;
-  let videoImpressions = 0;
-  let totalVideoViews = 0;
-  const videoCampaigns: UnifiedAdCampaign[] = [];
-  const searchCampaigns: UnifiedAdCampaign[] = [];
-
-  for (const camp of campaigns) {
-    totalSpend += camp.spend;
-    totalConversions += camp.conversions ?? 0;
-    totalConversionsValue += camp.conversionsValue ?? 0;
-    const channelType = resolveGoogleChannelType(camp);
-    if (channelType === 'VIDEO' || (camp.videoTrueViewViews ?? 0) > 0) {
-      videoCampaigns.push(camp);
-      videoSpend += camp.spend;
-      videoImpressions += camp.impressions;
-      totalVideoViews += camp.videoTrueViewViews ?? 0;
-    }
-    if (channelType === 'SEARCH') {
-      searchCampaigns.push(camp);
-    }
-  }
-
-  const cpa = totalConversions > 0 && totalSpend > 0 ? totalSpend / totalConversions : null;
-  const averageCpv = totalVideoViews > 0 && videoSpend > 0 ? videoSpend / totalVideoViews : null;
-  const weightedVr = weightedOptionalRate(videoCampaigns, (c) => c.videoTrueViewViewRate);
-  const videoViewRatePct = weightedVr
-    ?? (videoImpressions > 0 && totalVideoViews > 0 ? Number(((totalVideoViews / videoImpressions) * 100).toFixed(1)) : null);
-
-  const quartiles = {
-    p25: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP25Rate),
-    p50: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP50Rate),
-    p75: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP75Rate),
-    p100: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP100Rate),
-  };
-
-  const searchIS = {
-    impressionShare: weightedOptionalRate(searchCampaigns, (c) => c.searchImpressionShare),
-    budgetLost: weightedOptionalRate(searchCampaigns, (c) => c.searchBudgetLostImpressionShare),
-    rankLost: weightedOptionalRate(searchCampaigns, (c) => c.searchRankLostImpressionShare),
-  };
-
-  const hasVideoTelemetry =
-    totalVideoViews > 0
-    || videoViewRatePct !== null
-    || quartiles.p25 !== null;
-  const hasSearchTelemetry =
-    totalConversions > 0
-    || searchIS.impressionShare !== null;
-
-  return {
-    totalConversions: Number(totalConversions.toFixed(2)),
-    totalConversionsValue: Number(totalConversionsValue.toFixed(2)),
-    cpa,
-    totalVideoViews,
-    videoViewRatePct,
-    averageCpv,
-    quartiles,
-    searchIS,
-    hasVideoTelemetry,
-    hasSearchTelemetry,
-    hasAnyV26Telemetry: hasVideoTelemetry || hasSearchTelemetry,
-  };
 }
 
 function pickTopCampaigns(
@@ -1639,7 +1533,7 @@ export function AdsAiCommandView({
             </h3>
             <p className="v2-ads__panel-hint">
               {isGoogleAdsMutationLocked(platform)
-                ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 dành riêng cho Google & YouTube ở chế độ chỉ đọc an toàn (Pha 0, chưa bật chỉnh trực tiếp chiến dịch).`
+                ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 dành riêng cho Google & YouTube ở chế độ chỉ đọc an toàn (Pha 1, chưa bật chỉnh trực tiếp chiến dịch).`
                 : canManage
                   ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256${platform === 'all' ? ' (tự chọn đúng kênh khi phân tích)' : ''} và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
                   : `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 ở chế độ chỉ xem. Chỉ Chủ workspace hoặc Quản trị mới có quyền áp dụng thay đổi lên chiến dịch.`}

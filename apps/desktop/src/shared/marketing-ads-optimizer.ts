@@ -1959,6 +1959,136 @@ const TIKTOK_LAYER_LABELS: Readonly<Record<AdsDiagnosticLayerId, string>> = {
   sales_profit_poas: 'Tầng 4 - Hiệu quả Kinh doanh & Blended MER toàn shop',
 };
 
+export interface GoogleV26Summary {
+  totalSpend: number;
+  totalImpressions: number;
+  totalClicks: number;
+  totalConversions: number;
+  totalConversionsValue: number;
+  cpa: number | null;
+  totalVideoViews: number;
+  videoViewRatePct: number | null;
+  averageCpv: number | null;
+  quartiles: {
+    p25: number | null;
+    p50: number | null;
+    p75: number | null;
+    p100: number | null;
+  };
+  searchIS: {
+    impressionShare: number | null;
+    budgetLost: number | null;
+    rankLost: number | null;
+  };
+  hasVideoTelemetry: boolean;
+  hasSearchTelemetry: boolean;
+  hasAnyV26Telemetry: boolean;
+}
+
+function weightedOptionalMetricRate(
+  pool: readonly UnifiedAdCampaign[],
+  getter: (c: UnifiedAdCampaign) => number | null | undefined,
+): number | null {
+  let wSum = 0;
+  let totalW = 0;
+  for (const c of pool) {
+    const val = getter(c);
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100) {
+      const w = c.impressions > 0 ? c.impressions : 1;
+      wSum += val * w;
+      totalW += w;
+    }
+  }
+  return totalW > 0 ? Math.round((wSum / totalW) * 100) / 100 : null;
+}
+
+/**
+ * Shared single-source-of-truth Google Ads API v26 aggregator used by BOTH
+ * renderer Hero/Goals panels and deterministic 5-layer diagnostics so numbers
+ * never diverge across views (impression-weighted, SEARCH-only for Search IS,
+ * VIDEO-only for TrueView/Quartiles).
+ */
+export function computeGoogleV26Summary(campaigns: readonly UnifiedAdCampaign[]): GoogleV26Summary {
+  let totalSpend = 0;
+  let totalImpressions = 0;
+  let totalClicks = 0;
+  let totalConversions = 0;
+  let totalConversionsValue = 0;
+  let videoSpend = 0;
+  let videoImpressions = 0;
+  let totalVideoViews = 0;
+  let weightedCpvNum = 0;
+  let weightedCpvDen = 0;
+  const videoCamps: UnifiedAdCampaign[] = [];
+  const searchCamps: UnifiedAdCampaign[] = [];
+
+  for (const camp of campaigns) {
+    totalSpend += camp.spend;
+    totalImpressions += camp.impressions;
+    totalClicks += camp.clicks;
+    totalConversions += camp.conversions ?? 0;
+    totalConversionsValue += camp.conversionsValue ?? 0;
+    const channelType = resolveGoogleChannelType(camp);
+    if (isYouTubeVideoCampaign(camp)) {
+      videoCamps.push(camp);
+      videoSpend += camp.spend;
+      videoImpressions += camp.impressions;
+      const views = camp.videoTrueViewViews ?? 0;
+      totalVideoViews += views;
+      if (typeof camp.averageCpv === 'number' && Number.isFinite(camp.averageCpv) && camp.averageCpv > 0 && views > 0) {
+        weightedCpvNum += camp.averageCpv * views;
+        weightedCpvDen += views;
+      }
+    }
+    if (channelType === 'SEARCH') {
+      searchCamps.push(camp);
+    }
+  }
+
+  const roundedConv = Math.round(totalConversions * 100) / 100;
+  const roundedConvVal = Math.round(totalConversionsValue * 100) / 100;
+  const cpa = roundedConv > 0 && totalSpend > 0 ? totalSpend / roundedConv : null;
+  const averageCpv = weightedCpvDen > 0
+    ? weightedCpvNum / weightedCpvDen
+    : (totalVideoViews > 0 && videoSpend > 0 ? videoSpend / totalVideoViews : null);
+  const weightedVr = weightedOptionalMetricRate(videoCamps, (c) => c.videoTrueViewViewRate);
+  const videoViewRatePct = weightedVr
+    ?? (videoImpressions > 0 && totalVideoViews > 0 ? Math.min(100, Math.round((totalVideoViews / videoImpressions) * 10000) / 100) : null);
+
+  const quartiles = {
+    p25: weightedOptionalMetricRate(videoCamps, (c) => c.videoQuartileP25Rate),
+    p50: weightedOptionalMetricRate(videoCamps, (c) => c.videoQuartileP50Rate),
+    p75: weightedOptionalMetricRate(videoCamps, (c) => c.videoQuartileP75Rate),
+    p100: weightedOptionalMetricRate(videoCamps, (c) => c.videoQuartileP100Rate),
+  };
+
+  const searchIS = {
+    impressionShare: weightedOptionalMetricRate(searchCamps, (c) => c.searchImpressionShare),
+    budgetLost: weightedOptionalMetricRate(searchCamps, (c) => c.searchBudgetLostImpressionShare),
+    rankLost: weightedOptionalMetricRate(searchCamps, (c) => c.searchRankLostImpressionShare),
+  };
+
+  const hasVideoTelemetry = totalVideoViews > 0 || videoViewRatePct !== null || quartiles.p25 !== null;
+  const hasSearchTelemetry = roundedConv > 0 || searchIS.impressionShare !== null || searchIS.budgetLost !== null || searchIS.rankLost !== null;
+
+  return {
+    totalSpend,
+    totalImpressions,
+    totalClicks,
+    totalConversions: roundedConv,
+    totalConversionsValue: roundedConvVal,
+    cpa,
+    totalVideoViews,
+    videoViewRatePct,
+    averageCpv,
+    quartiles,
+    searchIS,
+    hasVideoTelemetry,
+    hasSearchTelemetry,
+    hasAnyV26Telemetry: hasVideoTelemetry || hasSearchTelemetry,
+  };
+}
+
 function diagnoseGoogleYouTubeSnapshot(
   overview: AdsOverviewPayload,
   targetCampaigns: readonly UnifiedAdCampaign[],
@@ -1979,49 +2109,37 @@ function diagnoseGoogleYouTubeSnapshot(
   const isPureVideo = targetCampaigns.length > 0 && videoCamps.length === targetCampaigns.length;
   const labels = isPureVideo ? YOUTUBE_VIDEO_LAYER_LABELS : GOOGLE_SEARCH_LAYER_LABELS;
 
-  const totalSpend = targetCampaigns.reduce((sum, c) => sum + c.spend, 0);
-  const totalImpressions = targetCampaigns.reduce((sum, c) => sum + c.impressions, 0);
-  const totalClicks = targetCampaigns.reduce((sum, c) => sum + c.clicks, 0);
-  const totalConversions = Math.round(targetCampaigns.reduce((sum, c) => sum + (c.conversions ?? 0), 0) * 100) / 100;
-  const totalVideoViews = targetCampaigns.reduce((sum, c) => sum + (c.videoTrueViewViews ?? 0), 0);
+  const v26 = computeGoogleV26Summary(targetCampaigns);
+  const totalSpend = v26.totalSpend;
+  const totalImpressions = v26.totalImpressions;
+  const totalClicks = v26.totalClicks;
+  const totalConversions = v26.totalConversions;
+  const totalConversionsText = totalConversions.toLocaleString('vi-VN', { maximumFractionDigits: 1 });
+  const totalVideoViews = v26.totalVideoViews;
   const blendedCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
   const spendVnd = vndMult !== null ? totalSpend * vndMult : null;
   const avgCpcVnd = spendVnd !== null && totalClicks > 0 ? Math.round(spendVnd / totalClicks) : null;
-  const avgCpaVnd = spendVnd !== null && totalConversions > 0 ? Math.round(spendVnd / totalConversions) : null;
-  const avgCpvVnd = spendVnd !== null && totalVideoViews > 0 ? Math.round(spendVnd / totalVideoViews) : null;
+  const avgCpaVnd = vndMult !== null && v26.cpa !== null ? Math.round(v26.cpa * vndMult) : null;
+  const avgCpvVnd = vndMult !== null && v26.averageCpv !== null ? Math.round(v26.averageCpv * vndMult) : null;
   const spendText = spendVnd !== null ? fmtVnd(spendVnd) : `${totalSpend.toFixed(2)} ${overview.reportingCurrency ?? 'VND'}`;
 
-  // Impression-weighted video view rate & quartiles when Phase 1 v26 telemetry is available
-  const weightedRate = (getter: (c: UnifiedAdCampaign) => number | null | undefined, pool: readonly UnifiedAdCampaign[]): number | null => {
-    let wSum = 0;
-    let totalW = 0;
-    for (const c of pool) {
-      const val = getter(c);
-      if (typeof val === 'number' && Number.isFinite(val)) {
-        const w = c.impressions > 0 ? c.impressions : 1;
-        wSum += val * w;
-        totalW += w;
-      }
-    }
-    return totalW > 0 ? Math.round((wSum / totalW) * 100) / 100 : null;
-  };
+  const videoViewRatePct = v26.videoViewRatePct;
+  const videoP25 = v26.quartiles.p25;
+  const videoP50 = v26.quartiles.p50;
+  const videoP75 = v26.quartiles.p75;
+  const videoP100 = v26.quartiles.p100;
+  const hasVideoV26 = v26.hasVideoTelemetry;
 
-  const videoViewRatePct = weightedRate((c) => c.videoTrueViewViewRate, videoCamps);
-  const videoP25 = weightedRate((c) => c.videoQuartileP25Rate, videoCamps);
-  const videoP50 = weightedRate((c) => c.videoQuartileP50Rate, videoCamps);
-  const videoP75 = weightedRate((c) => c.videoQuartileP75Rate, videoCamps);
-  const videoP100 = weightedRate((c) => c.videoQuartileP100Rate, videoCamps);
-  const hasVideoV26 = totalVideoViews > 0 || videoViewRatePct !== null || videoP25 !== null;
-
-  const searchIsPct = weightedRate((c) => c.searchImpressionShare, searchPmaxCamps);
-  const searchBudgetLostPct = weightedRate((c) => c.searchBudgetLostImpressionShare, searchPmaxCamps);
-  const searchRankLostPct = weightedRate((c) => c.searchRankLostImpressionShare, searchPmaxCamps);
+  const searchIsPct = v26.searchIS.impressionShare;
+  const searchBudgetLostPct = v26.searchIS.budgetLost;
+  const searchRankLostPct = v26.searchIS.rankLost;
   const hasSearchIsV26 = searchIsPct !== null || searchBudgetLostPct !== null || searchRankLostPct !== null;
 
   const zeroClickCamps = vndMult !== null
     ? targetCampaigns.filter(
       (c) =>
         isClickIntentGoogleCampaign(c)
+        && !isYouTubeVideoCampaign(c)
         && (c.spend * vndMult) >= config.kpi.minSpendSampleVnd
         && c.impressions >= config.kpi.minImpressionsSample
         && c.clicks === 0,
@@ -2039,14 +2157,14 @@ function diagnoseGoogleYouTubeSnapshot(
           ? `Đã đồng bộ TrueView v26 (${totalVideoViews.toLocaleString('vi-VN')} lượt xem${avgCpvVnd !== null ? ` · CPV ${fmtVnd(avgCpvVnd)}` : ''}) - cần xác minh mục tiêu chuyển đổi`
           : 'Chưa đồng bộ chỉ số Video v26 & mục tiêu chuyển đổi YouTube')
       : (totalConversions > 0
-          ? `Ghi nhận ${totalConversions} chuyển đổi Google (CPA ${avgCpaVnd !== null ? fmtVnd(avgCpaVnd) : 'N/A'}) - cần xác minh Primary Conversion sạch`
+          ? `Ghi nhận ${totalConversionsText} chuyển đổi Google (CPA ${avgCpaVnd !== null ? fmtVnd(avgCpaVnd) : 'N/A'}) - cần xác minh Primary Conversion sạch`
           : 'Chưa xác minh Primary Conversion thực (Hotline / Zalo / Form / OCI)'),
     observation: isPureVideo
       ? (hasVideoV26
           ? `Đang có ${targetCampaigns.length} chiến dịch YouTube Video: chi ${spendText}, ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalVideoViews.toLocaleString('vi-VN')} lượt xem TrueView${videoViewRatePct !== null ? ` (View Rate ${videoViewRatePct.toFixed(1)}%)` : ''}${avgCpvVnd !== null ? `, CPV ${fmtVnd(avgCpvVnd)}` : ''}.`
           : `Đang có ${targetCampaigns.length} chiến dịch YouTube Video (chi ${spendText}, ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalClicks.toLocaleString('vi-VN')} click). Chưa có số liệu video_trueview_views, CPV và tỷ lệ giữ chân 25-100%.`)
       : (totalConversions > 0
-          ? `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video): chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click, ${totalConversions} chuyển đổi (${avgCpaVnd !== null ? `CPA ${fmtVnd(avgCpaVnd)}` : 'chưa tính CPA'}).`
+          ? `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video): chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click, ${totalConversionsText} chuyển đổi (${avgCpaVnd !== null ? `CPA ${fmtVnd(avgCpaVnd)}` : 'chưa tính CPA'}).`
           : `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video; chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click). Chưa ghi nhận chuyển đổi Primary Conversion thực.`),
     diagnosis: isPureVideo
       ? 'Không được chấm YouTube Video bằng tiêu chí Tin nhắn Facebook hay SĐT Messenger. Cần tách mục tiêu Nhận diện (CPV, View Rate) khỏi mục tiêu Chuyển đổi (Video Action).'
@@ -2069,7 +2187,7 @@ function diagnoseGoogleYouTubeSnapshot(
     targetCampaignName: targetCampaigns[0]?.name ?? null,
     observation: isPureVideo && hasVideoV26
       ? `Chi ${spendText} | ${totalVideoViews.toLocaleString('vi-VN')} lượt xem TrueView${videoViewRatePct !== null ? ` | View Rate ${videoViewRatePct.toFixed(1)}%` : ''}${avgCpvVnd !== null ? ` | CPV ${fmtVnd(avgCpvVnd)}` : ''}.`
-      : `Chi ${spendText} | ${totalClicks.toLocaleString('vi-VN')} click | CTR ${blendedCtr.toFixed(2)}%${avgCpcVnd !== null ? ` | CPC ${fmtVnd(avgCpcVnd)}` : ''}${totalConversions > 0 ? ` | ${totalConversions} chuyển đổi` : ''}.`,
+      : `Chi ${spendText} | ${totalClicks.toLocaleString('vi-VN')} click | CTR ${blendedCtr.toFixed(2)}%${avgCpcVnd !== null ? ` | CPC ${fmtVnd(avgCpcVnd)}` : ''}${totalConversions > 0 ? ` | ${totalConversionsText} chuyển đổi` : ''}.`,
     diagnosis: 'Hệ thống giữ chế độ chỉ đọc an toàn (chưa mở chỉnh sửa tự động trên Google Ads) cho tới khi hoàn tất quy trình hoàn tác Pha 2.',
     proposedChange: isPureVideo
       ? 'Phân loại từng chiến dịch Video thành Nhận diện (tối ưu CPV & giữ chân 5s) hoặc Chuyển đổi (gắn GA4/Form/Hotline) và mở tab Kênh hiển thị YouTube để lọc kênh thiếu nhi/game.'
@@ -2082,7 +2200,7 @@ function diagnoseGoogleYouTubeSnapshot(
   });
 
   // Layer 1: Creative / Video 5s Hook & Quartile Funnel OR Search Term Waste (NEVER false-pass on frequency=0!)
-  if (zeroClickCamps.length > 0) {
+  if (!isPureVideo && zeroClickCamps.length > 0) {
     findings.push({
       layer: 'creative_attention',
       layerLabel: labels.creative_attention,
@@ -2150,25 +2268,38 @@ function diagnoseGoogleYouTubeSnapshot(
   if (!isPureVideo && !pmaxOnly && hasSearchIsV26) {
     const highRankLoss = searchRankLostPct !== null && searchRankLostPct >= 30;
     const highBudgetLoss = searchBudgetLostPct !== null && searchBudgetLostPct >= 25;
+    const hasBothLostSplits = searchBudgetLostPct !== null && searchRankLostPct !== null;
+    // Honest-unknown guard (closes M1): never stamp 'pass' when lost-IS breakdowns are missing.
+    const layer2State: AdsEvidenceCheckState = highRankLoss
+      ? 'fail'
+      : highBudgetLoss
+        ? 'unknown'
+        : hasBothLostSplits
+          ? 'pass'
+          : 'unknown';
     findings.push({
       layer: 'auction_targeting',
       layerLabel: labels.auction_targeting,
-      state: highRankLoss ? 'fail' : highBudgetLoss ? 'unknown' : 'pass',
+      state: layer2State,
       title: highRankLoss
         ? `Mất ${searchRankLostPct?.toFixed(1)}% hiển thị Search do Thứ hạng (Rank) - không nên tăng tiền vội`
         : highBudgetLoss
           ? `Mất ${searchBudgetLostPct?.toFixed(1)}% hiển thị Search do Ngân sách (IS hiện tại ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'})`
-          : `Tỷ lệ hiển thị Search ổn định (IS ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'})`,
+          : hasBothLostSplits
+            ? `Tỷ lệ hiển thị Search ổn định (IS ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'})`
+            : `Ghi nhận Search IS ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'} - chưa đủ tách biệt Mất do Ngân sách / Thứ hạng`,
       observation: `Search Impression Share: ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'} | Mất do Ngân sách: ${searchBudgetLostPct !== null ? `${searchBudgetLostPct.toFixed(1)}%` : 'N/A'} | Mất do Thứ hạng: ${searchRankLostPct !== null ? `${searchRankLostPct.toFixed(1)}%` : 'N/A'}.`,
       diagnosis: highRankLoss
         ? 'Mất hiển thị do Thứ hạng (Ad Rank) bắt nguồn từ Quality Score thấp, mẫu quảng cáo chưa sát từ khóa hoặc trang đích tải chậm.'
         : highBudgetLoss
           ? 'Chiến dịch còn dư địa lưu lượng tìm kiếm bị chặn bởi trần ngân sách ngày; chỉ nên cân nhắc tăng ngân sách sau khi lọc sạch Search Terms và xác minh CPA.'
-          : 'Phân phối đấu giá Search không bị nghẽn nặng bởi ngân sách hay thứ hạng.',
+          : hasBothLostSplits
+            ? 'Phân phối đấu giá Search không bị nghẽn nặng bởi ngân sách hay thứ hạng.'
+            : 'Chưa nhận đủ cả hai chỉ số Lost IS (Budget) và Lost IS (Rank) nên hệ thống chưa kết luận Đạt để tránh đánh giá lạc quan sai.',
       recommendation: highRankLoss
         ? 'Mở tab Chất lượng Từ khóa (QS) để xử lý các từ khóa điểm <= 4, tối ưu Ad Relevance và đo tốc độ Trang đích Mobile trước khi tăng bid/ngân sách.'
         : 'Theo dõi tab Từ khóa tìm kiếm (Search Terms) & Chất lượng Từ khóa (QS) để giữ CPA ổn định.',
-      confidence: 'high',
+      confidence: hasBothLostSplits || highRankLoss || highBudgetLoss ? 'high' : 'medium',
       affectedCampaignIds: highRankLoss ? searchPmaxCamps.map((c) => c.id) : [],
     });
   } else {

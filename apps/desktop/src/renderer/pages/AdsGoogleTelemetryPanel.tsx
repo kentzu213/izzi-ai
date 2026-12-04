@@ -79,16 +79,77 @@ const PLACEMENT_RISK_META: Readonly<Record<GooglePlacementRiskFlag, { label: str
   none: { label: 'Ổn định', tone: 'neutral' },
 };
 
+const TRUSTED_YOUTUBE_LINK_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+]);
+
+/**
+ * Defense-in-depth Electron link allowlist (closes L9):
+ * Only allow clickable external links for `https:` URLs on trusted YouTube domains
+ * with zero embedded credentials; all other untrusted third-party placement URLs render as plain text.
+ */
 export function isSafeExternalHttpUrl(raw: string | null | undefined): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512) return false;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    return TRUSTED_YOUTUBE_LINK_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
+}
+
+export function buildDrilldownAiPrompt(
+  view: AdsGoogleTelemetryTab,
+  dateLabel: string,
+  reportingCurrency: string,
+  formatCurrency: (amount: number, currency: string) => string,
+  payloads: {
+    searchTerms: GoogleSearchTermsPayload | null;
+    keywords: GoogleKeywordsPayload | null;
+    placements: GooglePlacementsPayload | null;
+  },
+): string {
+  if (view === 'search_terms') {
+    const rows = (payloads.searchTerms?.rows ?? []).slice(0, 12);
+    if (rows.length === 0) {
+      return `Chưa có dữ liệu cụm từ tìm kiếm Google Search kỳ ${dateLabel}. Hãy gợi ý checklist kiểm tra Negative Keywords theo nhóm ý định sai tại Việt Nam (chỉ đọc, bản nháp).`;
+    }
+    const lines = rows.map(
+      (r) => `- "${r.searchTerm.slice(0, 80)}" [${r.wasteFlag}] | chi ${formatCurrency(r.spend, reportingCurrency)} | ${r.clicks} click | ${r.conversions} CV`,
+    );
+    return `Dựa trên top ${rows.length} cụm từ tìm kiếm Google Search (đã lọc Zero-PII) kỳ ${dateLabel} dưới đây, hãy đề xuất bản nháp nhóm từ khóa phủ định (Negative Keywords) ưu tiên theo chi tiêu lãng phí (chỉ đọc, chưa ghi tự động):\n${lines.join('\n')}`.slice(0, 1500);
+  }
+  if (view === 'keywords') {
+    const rows = (payloads.keywords?.rows ?? [])
+      .slice()
+      .sort((a, b) => (a.qualityScore ?? 11) - (b.qualityScore ?? 11) || b.spend - a.spend)
+      .slice(0, 12);
+    if (rows.length === 0) {
+      return `Chưa có từ khóa Google Search có điểm Quality Score kỳ ${dateLabel} (Performance Max không áp dụng QS). Hãy gợi ý checklist tối ưu RSA và trang đích Mobile.`;
+    }
+    const lines = rows.map(
+      (r) => `- "${r.keywordText.slice(0, 80)}" (${r.matchType}) | QS ${r.qualityScore ?? 'N/A'}/10 | LP ${r.postClickQualityScore} | chi ${formatCurrency(r.spend, reportingCurrency)} | ${r.conversions} CV`,
+    );
+    return `Dựa trên top ${rows.length} từ khóa Google Search kỳ ${dateLabel} dưới đây, hãy đề xuất thứ tự sửa mẫu QC RSA và Trang đích cho nhóm QS <= 4 hoặc Trang đích Dưới TB:\n${lines.join('\n')}`.slice(0, 1500);
+  }
+  const rows = (payloads.placements?.rows ?? [])
+    .slice()
+    .sort((a, b) => (a.riskFlag !== 'none' ? -1 : 1) - (b.riskFlag !== 'none' ? -1 : 1) || b.spend - a.spend)
+    .slice(0, 12);
+  if (rows.length === 0) {
+    return `Chưa có dữ liệu vị trí hiển thị YouTube (Placements) kỳ ${dateLabel}. Hãy gợi ý checklist lọc kênh thiếu nhi, game và mobile app (chỉ đọc, bản nháp).`;
+  }
+  const lines = rows.map(
+    (r) => `- "${r.displayName.slice(0, 80)}" (${r.placementType}, ${r.riskFlag}) | chi ${formatCurrency(r.spend, reportingCurrency)} | ${r.videoTrueViewViews} view`,
+  );
+  return `Dựa trên top ${rows.length} vị trí hiển thị YouTube (Placements, đã lọc Zero-PII) kỳ ${dateLabel} dưới đây, hãy lập bản nháp danh sách kênh/ứng dụng cần loại trừ ưu tiên (chỉ đọc, chưa ghi tự động):\n${lines.join('\n')}`.slice(0, 1500);
 }
 
 function qualityScoreTone(score: number | null): 'good' | 'warn' | 'danger' | 'neutral' {
@@ -188,13 +249,21 @@ export function AdsGoogleTelemetryPanel({
         ? keywords?.cached
         : placements?.cached;
 
+  const aiPrompt = useMemo(
+    () => buildDrilldownAiPrompt(view, dateLabel, reportingCurrency, formatCurrency, {
+      searchTerms,
+      keywords,
+      placements,
+    }),
+    [dateLabel, formatCurrency, keywords, placements, reportingCurrency, searchTerms, view],
+  );
+
   const panelMeta =
     view === 'search_terms'
       ? {
         title: `Cụm từ tìm kiếm thực tế · Search Terms (${dateLabel})`,
         hint: 'Đọc trực tiếp từ Google Ads API v26 (search_term_view, đã lọc Zero-PII). Pha 1 chỉ đọc và lập bản nháp từ khóa phủ định, chưa ghi trực tiếp lên Google Ads cho tới Pha 2 có Hoàn tác.',
         aiLabel: 'AI lọc từ khóa rác (Bản nháp)',
-        aiPrompt: `Dựa trên báo cáo cụm từ tìm kiếm Google Search kỳ ${dateLabel}, hãy liệt kê bản nháp nhóm từ khóa phủ định (Negative Keywords) nên loại trừ ưu tiên theo mức lãng phí chi tiêu và ý định sai tại Việt Nam (chỉ đọc, chưa ghi tự động).`,
         searchPlaceholder: 'Tìm cụm từ tìm kiếm, chiến dịch...',
       }
       : view === 'keywords'
@@ -202,14 +271,12 @@ export function AdsGoogleTelemetryPanel({
           title: `Điểm chất lượng từ khóa Search · Quality Score (${dateLabel})`,
           hint: 'Đọc từ keyword_view (Google Ads API v26). Lưu ý: Quality Score chỉ áp dụng cho chiến dịch Search; Performance Max là không áp dụng (not_applicable).',
           aiLabel: 'AI tối ưu QS & Trang đích',
-          aiPrompt: `Phân tích các từ khóa Google Search có Điểm chất lượng (Quality Score <= 4) hoặc Trải nghiệm trang đích Dưới trung bình kỳ ${dateLabel}, đề xuất thứ tự sửa mẫu quảng cáo RSA và trang đích để giảm CPC.`,
           searchPlaceholder: 'Tìm từ khóa, chiến dịch Search...',
         }
         : {
           title: `Vị trí hiển thị YouTube · Where Ads Showed (${dateLabel})`,
           hint: 'Đọc từ detail_placement_view (Google Ads API v26). Giúp phát hiện kênh thiếu nhi, game, mobile app hoặc vị trí đốt tiền 0 lượt xem TrueView. Pha 1 chỉ đọc bản nháp, chưa loại trừ tự động.',
           aiLabel: 'AI rà soát kênh YouTube rác',
-          aiPrompt: `Rà soát danh sách vị trí hiển thị YouTube (Placements) kỳ ${dateLabel}, phân loại các kênh thiếu nhi, game, mobile app và vị trí 0 lượt xem TrueView đang tiêu ngân sách để lập bản nháp loại trừ an toàn.`,
           searchPlaceholder: 'Tìm tên kênh YouTube, video, chiến dịch...',
         };
 
@@ -252,7 +319,7 @@ export function AdsGoogleTelemetryPanel({
               type="button"
               className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
               disabled={analyzingAi || loading}
-              onClick={() => onAskAi(panelMeta.aiPrompt)}
+              onClick={() => onAskAi(aiPrompt)}
             >
               <SparkIcon className="v2-ads__btn-icon" />
               {panelMeta.aiLabel}
@@ -489,13 +556,13 @@ export function AdsGoogleTelemetryPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredKeywordRows.map((row) => {
+                  {filteredKeywordRows.map((row, idx) => {
                     const qsTone = qualityScoreTone(row.qualityScore);
                     const ctrMeta = QUALITY_RATING_META[row.searchPredictedCtr];
                     const adMeta = QUALITY_RATING_META[row.creativeQualityScore];
                     const lpMeta = QUALITY_RATING_META[row.postClickQualityScore];
                     return (
-                      <tr key={`${row.campaignId}-${row.criterionId}`}>
+                      <tr key={`${row.campaignId}-${row.adGroupId ?? 'na'}-${row.criterionId}-${idx}`}>
                         <td>
                           <strong className="v2-ads__cell-main">{row.keywordText}</strong>
                           <span className="v2-ads__cell-sub">

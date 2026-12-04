@@ -28,7 +28,7 @@ import {
 import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
-import { AdsGoogleTelemetryPanel, isSafeExternalHttpUrl } from './AdsGoogleTelemetryPanel';
+import { AdsGoogleTelemetryPanel, buildDrilldownAiPrompt, isSafeExternalHttpUrl } from './AdsGoogleTelemetryPanel';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
@@ -2165,8 +2165,11 @@ describe('CustomerAdsHubPanel', () => {
     expect(gsChartHtml).toContain('Chuyển đổi');
     expect(gsChartHtml).toContain('CPA:');
 
-    // 4. AdsGoogleTelemetryPanel renders all 3 read-only drilldown tabs & enforces safe https:// links
+    // 4. AdsGoogleTelemetryPanel renders all 3 read-only drilldown tabs, grounds AI prompts with actual redacted rows (M2), and enforces YouTube-only https links (L9)
     expect(isSafeExternalHttpUrl('https://www.youtube.com/channel/UC123')).toBe(true);
+    expect(isSafeExternalHttpUrl('https://youtu.be/dQw4w9WgXcQ')).toBe(true);
+    expect(isSafeExternalHttpUrl('http://www.youtube.com/channel/UC123')).toBe(false);
+    expect(isSafeExternalHttpUrl('https://evil.example.com/phish')).toBe(false);
     expect(isSafeExternalHttpUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeExternalHttpUrl('file:///C:/secret')).toBe(false);
 
@@ -2370,5 +2373,33 @@ describe('CustomerAdsHubPanel', () => {
     expect(plHtml).toContain('https://www.youtube.com/channel/UCcraft999');
     expect(plHtml).not.toContain('javascript:alert(1)');
     expect(plHtml).not.toContain('—');
+
+    // M2: buildDrilldownAiPrompt embeds actual redacted rows (no blind hallucination prompt)
+    const groundedPrompt = buildDrilldownAiPrompt('search_terms', '7 ngày', 'VND', formatAdsCurrency, {
+      searchTerms: {
+        workspaceId: ytOverview.workspaceId,
+        datePreset: 'last_7d',
+        accountId: null,
+        campaignId: null,
+        reportingCurrency: 'VND',
+        syncedAt: '2026-12-04T12:00:00.000Z',
+        cached: false,
+        summary: {
+          totalTermsCount: 1, zeroConversionTermsCount: 0, negativeIntentTermsCount: 1,
+          totalSpendVnd: 250_000, wastedSpendVnd: 250_000, wastedSpendPct: 100,
+        },
+        rows: [{
+          searchTerm: 'đồ đồng miễn phí', status: 'NONE', adAccountId: 'gads_1317776474', adAccountName: 'Google Ads',
+          campaignId: 'gads_search_v26', campaignName: 'Search Đồ Đồng v26', channelType: 'SEARCH',
+          adGroupId: null, adGroupName: null, impressions: 200, clicks: 15, ctr: 7.5, spend: 250_000, cpc: 16_667,
+          conversions: 0, conversionsValue: 0, costPerConversion: null, wasteFlag: 'negative_intent_vn',
+        }],
+      },
+      keywords: null,
+      placements: null,
+    });
+    expect(groundedPrompt).toContain('đồ đồng miễn phí');
+    expect(groundedPrompt).toContain('negative_intent_vn');
+    expect(groundedPrompt).not.toContain('—');
   });
 });
