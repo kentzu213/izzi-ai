@@ -1143,6 +1143,54 @@ const electronAPI = {
       ipcRenderer.invoke('workflow:reconcileInDoubt', input),
   },
 
+  // Phase 4: Internal Management Ledger, Zero-PII Event Bus & Founder Command Center.
+  // ZERO payment/transfer endpoints; reversing entries & reconciliation confirmations run native dialogs in main.
+  finance: {
+    getOverview: (input?: {
+      fromDate?: string;
+      toDate?: string;
+      fx?: { fxRateVndPerUsd: number; fxRateSource: string; fxRateDate: string };
+    }): Promise<{ ok: boolean; overview?: any; complianceNotice?: string; error?: string }> =>
+      ipcRenderer.invoke('finance:getOverview', input),
+    listEntries: (limit?: number): Promise<any[]> =>
+      ipcRenderer.invoke('finance:listEntries', limit),
+    postEntry: (input: unknown): Promise<{ ok: boolean; entry?: any; error?: string }> =>
+      ipcRenderer.invoke('finance:postEntry', input),
+    reverseEntry: (input: { entryId: string; reason: string; entryDate?: string }): Promise<{ ok: boolean; entry?: any; error?: string }> =>
+      ipcRenderer.invoke('finance:reverseEntry', input),
+    importBankCsv: (input: { bankAccount: string; rawCsv: string }): Promise<{
+      ok: boolean;
+      importedCount?: number;
+      duplicateCount?: number;
+      skippedRows?: number;
+      error?: string;
+    }> => ipcRenderer.invoke('finance:importBankCsv', input),
+    listBankTransactions: (limit?: number): Promise<any[]> =>
+      ipcRenderer.invoke('finance:listBankTransactions', limit),
+    listReconciliationDrafts: (status?: 'draft' | 'confirmed' | 'rejected'): Promise<any[]> =>
+      ipcRenderer.invoke('finance:listReconciliationDrafts', status),
+    proposeReconciliation: (
+      candidates: Array<{ orderRef: string; expectedAmountVnd: number; productSku?: string | null; cogsVnd?: number }>,
+    ): Promise<{ ok: boolean; drafts?: any[]; error?: string }> =>
+      ipcRenderer.invoke('finance:proposeReconciliation', candidates),
+    confirmReconciliation: (input: {
+      draftId: string;
+      approve: boolean;
+      productSku?: string | null;
+      cogsVnd?: number;
+    }): Promise<{ ok: boolean; draft?: any; entry?: any; error?: string }> =>
+      ipcRenderer.invoke('finance:confirmReconciliation', input),
+    verifyIntegrity: (): Promise<any> => ipcRenderer.invoke('finance:verifyIntegrity'),
+    listEvents: (input?: { limit?: number; topic?: string }): Promise<any[]> =>
+      ipcRenderer.invoke('finance:listEvents', input),
+    commandCenterSnapshot: (input?: {
+      fromDate?: string;
+      toDate?: string;
+      fx?: { fxRateVndPerUsd: number; fxRateSource: string; fxRateDate: string };
+    }): Promise<{ ok: boolean; snapshot?: any; error?: string }> =>
+      ipcRenderer.invoke('finance:commandCenterSnapshot', input),
+  },
+
   platform: {
     isElectron: true,
     os: process.platform,

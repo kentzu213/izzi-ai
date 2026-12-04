@@ -1,0 +1,78 @@
+/* Founder Command Center — Phase 4 CEO Single-Pane Cockpit on DashboardPage
+ * Uses CSS custom properties only (zero raw hex/rgb literals in TSX inline styles).
+ */
+
+.fcc-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.fcc-kpi {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
+  background: var(--surface-elevated, rgba(15, 23, 42, 0.65));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fcc-kpi--alert {
+  border-color: var(--status-warn, rgba(245, 158, 11, 0.55));
+}
+
+.fcc-kpi__label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.fcc-kpi__value {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
+}
+
+.fcc-kpi__meta {
+  font-size: 11.5px;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.fcc-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fcc-event-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
+  background: var(--surface-card, rgba(30, 41, 59, 0.55));
+  font-size: 12.5px;
+}
+
+.fcc-event-topic {
+  font-weight: 700;
+  color: var(--accent-primary, #38bdf8);
+}
+
+.fcc-compliance-note {
+  margin-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary, #94a3b8);
+}
+
+@media (max-width: 1023px) {
+  .fcc-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
