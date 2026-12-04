@@ -2113,4 +2113,101 @@ describe('CustomerMarketingWorkspaceClient', () => {
     })).resolves.toEqual({ status: 'unavailable', receipt: null, reconciliationRequired: false });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it('coalesces concurrent getCurrent() calls, serves 15s RAM cache hits, isolates token switches, and invalidates on mutations & 401/403', async () => {
+    let clock = 1_000;
+    let activeToken: string | null = 'token-user-a';
+    let workspacesCalls = 0;
+    let releaseFirst!: () => void;
+
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      if (target.endsWith('/api/marketing/workspaces') && (!init?.method || init.method === 'GET')) {
+        workspacesCalls += 1;
+        if (workspacesCalls === 1) {
+          await new Promise<void>((r) => { releaseFirst = r; });
+        }
+        return jsonResponse({
+          workspaces: [{
+            workspace: {
+              id: activeToken === 'token-user-b' ? OTHER_WORKSPACE_ID : WORKSPACE_ID,
+              name: activeToken === 'token-user-b' ? 'User B' : 'User A',
+              plan: 'pro',
+            },
+            membership: { role: 'owner', status: 'active' },
+            quota: { creditsLimit: 1000, creditsUsed: 10 },
+          }],
+        });
+      }
+      if (target.endsWith(`/api/marketing/workspaces/${WORKSPACE_ID}/members/${MEMBER_ID}`) && init?.method === 'PATCH') {
+        return jsonResponse({
+          workspaceId: WORKSPACE_ID,
+          member: {
+            user_id: MEMBER_ID,
+            email: 'saler@example.com',
+            role: 'editor',
+            status: 'active',
+            joined_at: '2026-07-01T00:00:00.000Z',
+            updated_at: '2026-07-02T00:00:00.000Z',
+          },
+        });
+      }
+      if (target.endsWith(`/api/marketing/workspaces/${WORKSPACE_ID}/capabilities`)) {
+        return jsonResponse({ error: { code: 'forbidden' } }, 403);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new CustomerMarketingWorkspaceClient(
+      { getAccessToken: vi.fn(async () => activeToken) },
+      { enabled: true, currentCacheMs: 15_000, fetchImpl, now: () => clock },
+    );
+
+    // 1. Concurrent calls coalesce onto 1 HTTP request and clone results against caller mutation.
+    const p1 = client.getCurrent();
+    const p2 = client.getCurrent();
+    const p3 = client.getCurrent();
+    await new Promise((r) => setTimeout(r, 5));
+    releaseFirst();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(workspacesCalls).toBe(1);
+    expect(r1.workspace?.id).toBe(WORKSPACE_ID);
+    expect(r2.workspace?.id).toBe(WORKSPACE_ID);
+    expect(r3.workspace?.id).toBe(WORKSPACE_ID);
+    if (r1.workspace) r1.workspace.name = 'MutatedByCaller';
+
+    // 2. Subsequent call within 15s hits RAM cache without mutating cached copy.
+    clock += 10_000;
+    const hit = await client.getCurrent();
+    expect(workspacesCalls).toBe(1);
+    expect(hit.workspace?.name).toBe('User A');
+
+    // 3. TTL expiry (>15s) re-fetches cleanly.
+    clock += 6_000;
+    await client.getCurrent();
+    expect(workspacesCalls).toBe(2);
+
+    // 4. Mutation (updateMemberRole) invalidates cache immediately.
+    await client.updateMemberRole({ workspaceId: WORKSPACE_ID, memberUserId: MEMBER_ID, role: 'editor' });
+    await client.getCurrent();
+    expect(workspacesCalls).toBe(3);
+
+    // 5. 403 on any route clears cache immediately.
+    expect((await client.getCapabilities(WORKSPACE_ID)).status).toBe('forbidden');
+    await client.getCurrent();
+    expect(workspacesCalls).toBe(4);
+
+    // 6. Account/token switch NEVER leaks User A's cached workspace to User B.
+    activeToken = 'token-user-b';
+    const userB = await client.getCurrent();
+    expect(workspacesCalls).toBe(5);
+    expect(userB.workspace?.id).toBe(OTHER_WORKSPACE_ID);
+
+    // 7. Signed-out (null token) is never cached and clears prior cache.
+    activeToken = null;
+    expect((await client.getCurrent()).status).toBe('unavailable');
+    activeToken = 'token-user-b';
+    await client.getCurrent();
+    expect(workspacesCalls).toBe(6);
+  });
 });

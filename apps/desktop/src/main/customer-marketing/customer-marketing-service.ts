@@ -6586,6 +6586,7 @@ export class CustomerMarketingService {
       }))
       : null;
 
+    const toolchainPromise = this.resolveMediaToolchain(mediaToolchainTimeoutMs);
     if (profileStatePromise && remoteWorkspace) {
       const profileState = await profileStatePromise;
       if (profileState.status === 'synced' && profileState.profile && profileState.profile.workspaceId === remoteWorkspace.id) {
@@ -6620,7 +6621,7 @@ export class CustomerMarketingService {
     if (draftsToReview > 0) {
       nextActions.push('Đọc ' + draftsToReview + ' bản nháp Content Agent đã soạn theo lịch.');
     }
-    const toolchain = await this.resolveMediaToolchain(mediaToolchainTimeoutMs);
+    const toolchain = await toolchainPromise;
 
     let capabilityCatalog: CustomerMarketingSnapshot['capabilityCatalog'] = { status: 'local' };
     let capabilities = buildCustomerCapabilities(this.getRuntimeExtensions());

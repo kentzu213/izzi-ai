@@ -150,7 +150,7 @@ export class CareCrmClient implements CareCrmGateway {
    */
   private pagesBackoff: { scope: string; until: number } | null = null;
   /**
-   * When an older backend rejects `limit=100` with `invalid_request`, skip sending `limit=100` for 5 minutes
+   * When an older backend rejects `limit=200` with `invalid_request`, skip sending `limit=200` for 5 minutes
    * (or until `retryIdentity` / scope change) so subsequent pages use the server's default page size cleanly.
    */
   private limitBackoff: { scope: string; until: number } | null = null;
@@ -176,7 +176,7 @@ export class CareCrmClient implements CareCrmGateway {
 
   /**
    * GET /crm — one page of rows, newest phone first; `cursor` is the previous page's opaque `nextCursor`.
-   * Asks for `include=identity,pages,salers` & `limit=100`, falling back gracefully on older servers.
+   * Asks for `include=identity,pages,salers` & `limit=200`, falling back gracefully on older servers.
    */
   async listCrm(workspaceId: string, cursor: string | null, options: CareCrmListOptions = {}): Promise<CareFacebookResult<CareCrmPage>> {
     if (!isCareFacebookChoiceId(workspaceId) || (cursor !== null && !isCareLeadsCursor(cursor))) return INVALID_REQUEST;

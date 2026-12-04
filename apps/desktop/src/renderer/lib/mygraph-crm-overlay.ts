@@ -18,6 +18,7 @@
  * @module renderer/lib/mygraph-crm-overlay
  */
 import type { GraphApi, SearchHit, UserLink, UserNode } from '@kentzu213/graph-view';
+import type { GraphLink, GraphNode } from '../../shared/graph-types';
 import {
   CUSTOMER_CARE_CRM_ROLES,
   type CustomerCareCrmListInput,
@@ -31,6 +32,7 @@ import {
 import { CRM_CARE_STEP_META, resolveEffectiveCareStep } from '../../shared/customer-crm-saler-routing';
 import { CRM_BACKFILL_UPDATED_EVENT } from '../pages/customer-care-page-flow';
 import { CRM_MAX_PAGES } from '../pages/customer-crm-flow';
+import { toUserLink, toUserNode } from './aibase-api';
 
 export const CRM_VIRTUAL_PREFIX = 'crm-virtual:';
 export const CRM_VIRTUAL_HUB_ID = 'crm-virtual:hub';
@@ -43,6 +45,7 @@ export const CRM_VIRTUAL_LINK_PREFIX = 'crm-virtual:link:';
 const CACHE_TTL_MS = 15_000;
 const BASE_GRAPH_CACHE_TTL_MS = 30_000;
 const DEFAULT_INITIAL_WAIT_MS = 200;
+const LOCAL_FIRST_INITIAL_WAIT_MS = 60;
 const DEFAULT_WARM_VERIFY_WAIT_MS = 3_000;
 const DEFAULT_MAX_LOAD_MS = 12_000;
 export const MAX_CANVAS_LEAD_NODES = 240;
@@ -73,6 +76,10 @@ export interface OverlayElectronApi {
   customerCare?: {
     listCrm?: (input: CustomerCareCrmListInput) => Promise<CustomerCareCrmListResult>;
     getSnapshot?: () => Promise<CustomerCareSnapshot>;
+  };
+  vault?: {
+    nodes?: () => Promise<GraphNode[]>;
+    links?: () => Promise<GraphLink[]>;
   };
 }
 
@@ -511,18 +518,46 @@ export function createMyGraphWithCrmApi(
   let deferredByTimeout = false;
   let cachedCloudNodes: { at: number; res: Awaited<ReturnType<GraphApi['fetchNodes']>> } | null = null;
   let cachedCloudLinks: { at: number; res: Awaited<ReturnType<GraphApi['fetchLinks']>> } | null = null;
+  let inFlightCloudNodes: Promise<Awaited<ReturnType<GraphApi['fetchNodes']>>> | null = null;
+  let inFlightCloudLinks: Promise<Awaited<ReturnType<GraphApi['fetchLinks']>>> | null = null;
+  let bypassLocalFirstNodes = false;
+  let bypassLocalFirstLinks = false;
+  let cloudGen = 0;
+  let pendingCloudRefreshNotify = false;
   const positions = new Map<string, { x?: number; y?: number }>();
   const overlayReadyListeners = new Set<() => void>();
 
-  const clearCloudCache = () => {
+  const nodesFingerprint = (nodes: UserNode[]): string =>
+    nodes
+      .map((n) => `${n.id}\u0000${n.updatedAt ?? ''}\u0000${n.title}\u0000${n.color}`)
+      .sort()
+      .join('\u0001');
+
+  const linksFingerprint = (links: UserLink[]): string =>
+    links
+      .map((l) => `${l.id}\u0000${l.sourceId}\u0000${l.targetId}\u0000${l.label ?? ''}`)
+      .sort()
+      .join('\u0001');
+
+  const clearCloudCache = (afterMutation = false) => {
     cachedCloudNodes = null;
     cachedCloudLinks = null;
+    cloudGen += 1;
+    pendingCloudRefreshNotify = false;
+    if (afterMutation) {
+      bypassLocalFirstNodes = true;
+      bypassLocalFirstLinks = true;
+    }
   };
 
-  const clearCache = () => {
+  const clearCrmCache = () => {
     cache = null;
     generation += 1;
     deferredByTimeout = false;
+  };
+
+  const clearCache = () => {
+    clearCrmCache();
     clearCloudCache();
   };
 
@@ -573,7 +608,7 @@ export function createMyGraphWithCrmApi(
     const api = getElectronApi();
     const listCrm = api?.customerCare?.listCrm;
     if (!listCrm) {
-      clearCache();
+      clearCrmCache();
       positions.clear();
       return null;
     }
@@ -589,7 +624,7 @@ export function createMyGraphWithCrmApi(
     const preSnapshot = cache ? await readPreSnapshot(api) : null;
     if (disposed) return null;
     if (cache && preSnapshot?.workspaceId && preSnapshot.workspaceId !== cache.workspaceId) {
-      clearCache();
+      clearCrmCache();
       positions.clear();
     }
 
@@ -624,15 +659,20 @@ export function createMyGraphWithCrmApi(
           const res = await listCrm({ cursor });
           if (disposed || loadGen !== generation) return null;
           if (!res.ok) {
-            if (res.error === 'forbidden' || res.error === 'auth' || res.error === 'access_changed') {
+            if (res.error === 'auth') {
               clearCache();
+              positions.clear();
+              return null;
+            }
+            if (res.error === 'forbidden' || res.error === 'access_changed') {
+              clearCrmCache();
               positions.clear();
               return null;
             }
             break;
           }
           if (!(CUSTOMER_CARE_CRM_ROLES as readonly string[]).includes(res.role)) {
-            clearCache();
+            clearCrmCache();
             positions.clear();
             return null;
           }
@@ -642,7 +682,7 @@ export function createMyGraphWithCrmApi(
               positions.clear();
             }
           } else if (res.workspaceId !== workspaceId) {
-            clearCache();
+            clearCrmCache();
             positions.clear();
             return null;
           }
@@ -680,7 +720,7 @@ export function createMyGraphWithCrmApi(
         }
 
         if (!workspaceId) {
-          clearCache();
+          clearCrmCache();
           return null;
         }
 
@@ -748,25 +788,68 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(parentId) || isVirtualCrmId(topicId)) {
         return Promise.resolve({ data: null, error: READONLY_ERROR, status: 403 });
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.createNode(data);
     },
 
     async fetchNodes() {
-      const fetchCloudNodes = async () => {
-        if (cachedCloudNodes && now() - cachedCloudNodes.at < BASE_GRAPH_CACHE_TTL_MS) {
-          return cachedCloudNodes.res;
-        }
-        const res = await baseApi.fetchNodes();
-        if (!res.error && res.data) {
-          cachedCloudNodes = { at: now(), res };
-        }
-        return res;
+      const startCloudNodes = (localFp: string | null) => {
+        if (inFlightCloudNodes) return inFlightCloudNodes;
+        const reqGen = cloudGen;
+        const run = baseApi.fetchNodes()
+          .then((res) => {
+            if (!disposed && reqGen === cloudGen && !res.error && res.data) {
+              cachedCloudNodes = { at: now(), res };
+              bypassLocalFirstNodes = false;
+              if (localFp !== null && nodesFingerprint(res.data.nodes) !== localFp) {
+                pendingCloudRefreshNotify = true;
+              }
+            }
+            return res;
+          })
+          .finally(() => {
+            if (inFlightCloudNodes === run) inFlightCloudNodes = null;
+            if (!disposed && reqGen === cloudGen && !inFlightCloudNodes && !inFlightCloudLinks && pendingCloudRefreshNotify) {
+              pendingCloudRefreshNotify = false;
+              notifyOverlayReady();
+            }
+          });
+        inFlightCloudNodes = run;
+        return run;
       };
-      const [cloudRes, dataset] = await Promise.all([
-        fetchCloudNodes(),
-        loadDatasetWithinBudget(initialWaitMs),
-      ]);
+
+      const fetchBaseNodes = async (): Promise<{
+        res: Awaited<ReturnType<GraphApi['fetchNodes']>>;
+        usedLocal: boolean;
+      }> => {
+        if (cachedCloudNodes && now() - cachedCloudNodes.at < BASE_GRAPH_CACHE_TTL_MS) {
+          return { res: cachedCloudNodes.res, usedLocal: false };
+        }
+        const api = getElectronApi();
+        if (!bypassLocalFirstNodes && api?.vault?.nodes) {
+          const identityId = await resolveIdentityId(api);
+          if (disposed) return { res: { data: null, error: 'disposed', status: 0 }, usedLocal: false };
+          if (identityId !== null) {
+            const localRows = await api.vault.nodes().catch(() => []);
+            if (Array.isArray(localRows) && localRows.length > 0) {
+              const localNodes = localRows.map(toUserNode);
+              const localFp = nodesFingerprint(localNodes);
+              // Kick off cloud refresh silently in the background; notify only if diff exists.
+              void startCloudNodes(localFp).catch(() => undefined);
+              return { res: { data: { nodes: localNodes }, error: null, status: 200 }, usedLocal: true };
+            }
+          }
+        }
+        const res = await startCloudNodes(null);
+        return { res, usedLocal: false };
+      };
+
+      const crmPreload = loadDataset().catch(() => null);
+      const baseOutcome = await fetchBaseNodes();
+      const waitBudget = baseOutcome.usedLocal ? Math.min(initialWaitMs, LOCAL_FIRST_INITIAL_WAIT_MS) : initialWaitMs;
+      void crmPreload;
+      const dataset = await loadDatasetWithinBudget(waitBudget);
+      const cloudRes = baseOutcome.res;
       if (cloudRes.error || !cloudRes.data) return cloudRes;
       const cloudNodes = cloudRes.data.nodes.map(annotateCareCloudNode);
       if (!dataset || dataset.nodes.length === 0) {
@@ -780,20 +863,62 @@ export function createMyGraphWithCrmApi(
     },
 
     async fetchLinks() {
-      const fetchCloudLinks = async () => {
-        if (cachedCloudLinks && now() - cachedCloudLinks.at < BASE_GRAPH_CACHE_TTL_MS) {
-          return cachedCloudLinks.res;
-        }
-        const res = await baseApi.fetchLinks();
-        if (!res.error && res.data) {
-          cachedCloudLinks = { at: now(), res };
-        }
-        return res;
+      const startCloudLinks = (localFp: string | null) => {
+        if (inFlightCloudLinks) return inFlightCloudLinks;
+        const reqGen = cloudGen;
+        const run = baseApi.fetchLinks()
+          .then((res) => {
+            if (!disposed && reqGen === cloudGen && !res.error && res.data) {
+              cachedCloudLinks = { at: now(), res };
+              bypassLocalFirstLinks = false;
+              if (localFp !== null && linksFingerprint(res.data.links) !== localFp) {
+                pendingCloudRefreshNotify = true;
+              }
+            }
+            return res;
+          })
+          .finally(() => {
+            if (inFlightCloudLinks === run) inFlightCloudLinks = null;
+            if (!disposed && reqGen === cloudGen && !inFlightCloudNodes && !inFlightCloudLinks && pendingCloudRefreshNotify) {
+              pendingCloudRefreshNotify = false;
+              notifyOverlayReady();
+            }
+          });
+        inFlightCloudLinks = run;
+        return run;
       };
-      const [cloudRes, dataset] = await Promise.all([
-        fetchCloudLinks(),
-        loadDatasetWithinBudget(initialWaitMs),
-      ]);
+
+      const fetchBaseLinks = async (): Promise<{
+        res: Awaited<ReturnType<GraphApi['fetchLinks']>>;
+        usedLocal: boolean;
+      }> => {
+        if (cachedCloudLinks && now() - cachedCloudLinks.at < BASE_GRAPH_CACHE_TTL_MS) {
+          return { res: cachedCloudLinks.res, usedLocal: false };
+        }
+        const api = getElectronApi();
+        if (!bypassLocalFirstLinks && api?.vault?.links) {
+          const identityId = await resolveIdentityId(api);
+          if (disposed) return { res: { data: null, error: 'disposed', status: 0 }, usedLocal: false };
+          if (identityId !== null) {
+            const localRows = await api.vault.links().catch(() => []);
+            if (Array.isArray(localRows) && localRows.length > 0) {
+              const localLinks = localRows.map(toUserLink);
+              const localFp = linksFingerprint(localLinks);
+              void startCloudLinks(localFp).catch(() => undefined);
+              return { res: { data: { links: localLinks }, error: null, status: 200 }, usedLocal: true };
+            }
+          }
+        }
+        const res = await startCloudLinks(null);
+        return { res, usedLocal: false };
+      };
+
+      const crmPreload = loadDataset().catch(() => null);
+      const baseOutcome = await fetchBaseLinks();
+      const waitBudget = baseOutcome.usedLocal ? Math.min(initialWaitMs, LOCAL_FIRST_INITIAL_WAIT_MS) : initialWaitMs;
+      void crmPreload;
+      const dataset = await loadDatasetWithinBudget(waitBudget);
+      const cloudRes = baseOutcome.res;
       if (cloudRes.error || !cloudRes.data) return cloudRes;
       if (!dataset || dataset.links.length === 0) return cloudRes;
       return {
@@ -883,7 +1008,7 @@ export function createMyGraphWithCrmApi(
         }
         return { data: { node: null }, error: null, status: 200 };
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.updateNode(id, data);
     },
 
@@ -891,7 +1016,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.removeNode(id);
     },
 
@@ -899,7 +1024,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(data.sourceId) || isVirtualCrmId(data.targetId)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.createLink(data);
     },
 
@@ -907,7 +1032,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.updateLink(id, data);
     },
 
@@ -915,7 +1040,7 @@ export function createMyGraphWithCrmApi(
       if (isVirtualCrmId(id)) {
         return { data: null, error: READONLY_ERROR, status: 403 };
       }
-      clearCloudCache();
+      clearCloudCache(true);
       return baseApi.removeLink(id);
     },
 

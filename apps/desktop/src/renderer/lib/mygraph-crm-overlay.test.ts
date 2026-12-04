@@ -545,4 +545,110 @@ describe('mygraph-crm-overlay', () => {
     expect(calls).toBe(2); // Page 1 (3000ms) + Page 2 (6000ms >= 5000ms budget) -> stops cleanly.
     expect(res.data!.nodes.some((n) => n.title.includes('Trang 2'))).toBe(true);
   });
+
+  it('paints immediately from local vault SQLite, skips remount when cloud matches, and notifies once when cloud differs', async () => {
+    const { baseApi, cloudNode, cloudLink } = makeBaseApi();
+    let resolveCloudNodes!: () => void;
+    let resolveCloudLinks!: () => void;
+    let cloudNodesToReturn: UserNode[] = [cloudNode];
+    let cloudLinksToReturn: UserLink[] = [cloudLink];
+
+    baseApi.fetchNodes = vi.fn(async () => {
+      await new Promise<void>((r) => { resolveCloudNodes = r; });
+      return { data: { nodes: cloudNodesToReturn }, error: null, status: 200 };
+    });
+    baseApi.fetchLinks = vi.fn(async () => {
+      await new Promise<void>((r) => { resolveCloudLinks = r; });
+      return { data: { links: cloudLinksToReturn }, error: null, status: 200 };
+    });
+
+    const localGraphNode = {
+      id: cloudNode.id,
+      title: cloudNode.title,
+      nodeType: 'note' as const,
+      color: cloudNode.color,
+      metadata: { tags: ['company'] },
+      createdAt: cloudNode.createdAt,
+      updatedAt: cloudNode.updatedAt,
+    };
+    const localGraphLink = {
+      id: cloudLink.id,
+      sourceId: cloudLink.sourceId,
+      targetId: cloudLink.targetId,
+      label: cloudLink.label ?? undefined,
+    };
+
+    const api = createMyGraphWithCrmApi(baseApi, {
+      getElectronApi: () => ({
+        auth: { getUser: async () => ({ id: 'user-1' }) },
+        vault: {
+          nodes: async () => [localGraphNode],
+          links: async () => [localGraphLink],
+        },
+      }),
+    });
+    const onReady = vi.fn();
+    api.onOverlayReady(onReady);
+
+    // 1. Resolves immediately from local SQLite while cloud promises are still pending.
+    const [nodesRes, linksRes] = await Promise.all([api.fetchNodes(), api.fetchLinks()]);
+    expect(nodesRes.data!.nodes.map((n) => n.id)).toEqual(['cloud-node-1']);
+    expect(linksRes.data!.links.map((l) => l.id)).toEqual(['cloud-link-1']);
+
+    // 2. Cloud returns identical data -> zero flicker (onOverlayReady NOT fired).
+    resolveCloudNodes();
+    resolveCloudLinks();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onReady).not.toHaveBeenCalled();
+
+    // 3. After mutation, bypasses local-first so fresh cloud truth is returned directly.
+    cloudNodesToReturn = [cloudNode, { ...cloudNode, id: 'cloud-node-2', title: 'Mới tạo' }];
+    await api.createNode({ title: 'Mới tạo', nodeType: 'note' });
+    const afterMutationPromise = api.fetchNodes();
+    await new Promise((r) => setTimeout(r, 5));
+    resolveCloudNodes();
+    const afterMutation = await afterMutationPromise;
+    expect(afterMutation.data!.nodes.map((n) => n.id)).toEqual(['cloud-node-1', 'cloud-node-2']);
+
+    // 4. Fresh cold instance where cloud differs from local SQLite fires onOverlayReady ONCE.
+    const api2 = createMyGraphWithCrmApi(baseApi, {
+      getElectronApi: () => ({
+        auth: { getUser: async () => ({ id: 'user-1' }) },
+        vault: {
+          nodes: async () => [localGraphNode],
+          links: async () => [localGraphLink],
+        },
+      }),
+    });
+    const onReady2 = vi.fn();
+    api2.onOverlayReady(onReady2);
+    cloudLinksToReturn = [cloudLink, { ...cloudLink, id: 'cloud-link-2' }];
+    await Promise.all([api2.fetchNodes(), api2.fetchLinks()]);
+    resolveCloudNodes();
+    resolveCloudLinks();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onReady2).toHaveBeenCalledTimes(1);
+  });
+
+  it('never serves local vault SQLite when signed out (auth.getUser returns null)', async () => {
+    const { baseApi } = makeBaseApi();
+    const vaultNodes = vi.fn(async () => [{
+      id: 'stale-local-node',
+      title: 'Stale',
+      nodeType: 'note' as const,
+      color: '#5ca7ff',
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    }]);
+    baseApi.fetchNodes = vi.fn(async () => ({ data: null, error: 'auth', status: 401 }));
+    const api = createMyGraphWithCrmApi(baseApi, {
+      getElectronApi: () => ({
+        auth: { getUser: async () => null },
+        vault: { nodes: vaultNodes },
+      }),
+    });
+    const res = await api.fetchNodes();
+    expect(res).toEqual({ data: null, error: 'auth', status: 401 });
+    expect(vaultNodes).not.toHaveBeenCalled();
+  });
 });

@@ -70,9 +70,15 @@ export function MarketplacePage({ onNavigateToChat }: { onNavigateToChat?: () =>
   const [sortBy, setSortBy] = useState<'popular' | 'rating' | 'newest' | 'name'>('popular');
   const searchRef = useRef<HTMLDivElement>(null);
 
+  const mountedRef = useRef(true);
+
   useEffect(() => {
+    mountedRef.current = true;
     checkApiAndLoad();
     loadInstalled();
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -83,21 +89,40 @@ export function MarketplacePage({ onNavigateToChat }: { onNavigateToChat?: () =>
     setIsLoading(true);
     setError(null);
 
-    // Try marketplace API (port 8788) first
+    if (window.electronAPI) {
+      // Desktop mode: render bundled/local IPC catalog immediately (<30 ms) instead of
+      // blocking ~2.75 s waiting on an optional local dev Marketplace server (:8788).
+      await loadFromElectron();
+      if (!mountedRef.current) return;
+      setApiStatus('offline');
+      setIsLoading(false);
+
+      // Probe optional local Marketplace dev API silently in the background.
+      void apiClient.checkMarketplaceHealth()
+        .then(async (isApiOnline) => {
+          if (!mountedRef.current || !isApiOnline) return;
+          setApiStatus('online');
+          await loadFromApi();
+        })
+        .catch(() => {
+          // Electron catalog already displayed.
+        });
+      return;
+    }
+
+    // Browser dev mode — check Marketplace API (port 8788), falling back to demo data.
     const isApiOnline = await apiClient.checkMarketplaceHealth();
+    if (!mountedRef.current) return;
     setApiStatus(isApiOnline ? 'online' : 'offline');
 
     if (isApiOnline) {
       await loadFromApi();
-    } else if (window.electronAPI) {
-      await loadFromElectron();
     } else {
-      // Browser dev mode — no API available, use demo data
       console.log('[Marketplace] Using demo data (API offline, no Electron)');
       setExtensions(DEMO_EXTENSIONS);
     }
 
-    setIsLoading(false);
+    if (mountedRef.current) setIsLoading(false);
   }
 
   async function loadFromApi(page = 1) {

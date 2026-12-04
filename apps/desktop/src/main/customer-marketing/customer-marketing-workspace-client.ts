@@ -420,8 +420,11 @@ interface ClientOptions {
   assetUploadTimeoutMs?: number;
   /** A deep-review answer can take about 2 minutes on the server; the default request timeout is 6 s. */
   deepReviewTimeoutMs?: number;
+  /** Optional RAM-only TTL (ms) & in-flight coalescing for workspace/profile/capability reads. Default 0 (off). */
+  currentCacheMs?: number;
   fetchImpl?: typeof fetch;
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -1737,8 +1740,17 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
   private readonly timeoutMs: number;
   private readonly assetUploadTimeoutMs: number;
   private readonly deepReviewTimeoutMs: number;
+  private readonly currentCacheMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
   private bridgeHealth: CustomerMarketingBridgeHealth;
+  private cachedTokenHash: string | null = null;
+  private readonly currentCache = new Map<string, { at: number; value: CustomerMarketingWorkspaceState }>();
+  private readonly inFlightCurrent = new Map<string, Promise<CustomerMarketingWorkspaceState>>();
+  private readonly capabilitiesCache = new Map<string, { at: number; value: CustomerMarketingCapabilityCatalogState }>();
+  private readonly inFlightCapabilities = new Map<string, Promise<CustomerMarketingCapabilityCatalogState>>();
+  private readonly profileCache = new Map<string, { at: number; value: CustomerMarketingProfileState }>();
+  private readonly inFlightProfile = new Map<string, Promise<CustomerMarketingProfileState>>();
 
   constructor(
     private readonly auth: AuthTokenProvider,
@@ -1759,7 +1771,11 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
     this.assetUploadTimeoutMs = options.assetUploadTimeoutMs ?? 120_000;
     // Above the server's worst case: gateway answer 120 s + gateway metadata 5 s + credit ledger.
     this.deepReviewTimeoutMs = options.deepReviewTimeoutMs ?? 180_000;
+    this.currentCacheMs = typeof options.currentCacheMs === 'number' && Number.isFinite(options.currentCacheMs) && options.currentCacheMs > 0
+      ? Math.floor(options.currentCacheMs)
+      : 0;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? (() => Date.now());
     this.bridgeHealth = !this.enabled
       ? 'disabled'
       : this.configurationValid
@@ -1771,10 +1787,96 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
     return this.bridgeHealth;
   }
 
+  invalidateReadCache(): void {
+    this.cachedTokenHash = null;
+    this.currentCache.clear();
+    this.inFlightCurrent.clear();
+    this.capabilitiesCache.clear();
+    this.inFlightCapabilities.clear();
+    this.profileCache.clear();
+    this.inFlightProfile.clear();
+  }
+
+  private resolveCacheToken(token: string): string {
+    const hash = createHash('sha256').update(token).digest('hex');
+    if (this.cachedTokenHash !== null && this.cachedTokenHash !== hash) {
+      this.invalidateReadCache();
+    }
+    this.cachedTokenHash = hash;
+    return hash;
+  }
+
+  private cloneWorkspaceState(state: CustomerMarketingWorkspaceState): CustomerMarketingWorkspaceState {
+    if (!state.workspace) return { ...state };
+    return {
+      ...state,
+      workspace: {
+        ...state.workspace,
+        quota: state.workspace.quota ? { ...state.workspace.quota } : null,
+      },
+    };
+  }
+
+  private cloneCapabilityState(state: CustomerMarketingCapabilityCatalogState): CustomerMarketingCapabilityCatalogState {
+    return {
+      ...state,
+      capabilities: state.capabilities.map((cap) => ({ ...cap })),
+    };
+  }
+
+  private cloneProfileState(state: CustomerMarketingProfileState): CustomerMarketingProfileState {
+    if (!state.profile) return { ...state };
+    return {
+      ...state,
+      profile: structuredClone(state.profile),
+    };
+  }
+
   async getCurrent(preferredWorkspaceId?: string): Promise<CustomerMarketingWorkspaceState> {
     if (!this.enabled) return { status: 'local', workspace: null };
     if (!this.configurationValid) return { status: 'unavailable', workspace: null };
-    const result = await this.request('/api/marketing/workspaces');
+    if (this.currentCacheMs <= 0) {
+      return this.fetchCurrentUncached(preferredWorkspaceId);
+    }
+
+    const token = await this.auth.getAccessToken();
+    if (!token) {
+      this.invalidateReadCache();
+      return this.fetchCurrentUncached(preferredWorkspaceId, null);
+    }
+    const tokenHash = this.resolveCacheToken(token);
+    const cacheKey = `${tokenHash}\u0000${preferredWorkspaceId ?? ''}`;
+    const cached = this.currentCache.get(cacheKey);
+    if (cached && this.now() - cached.at < this.currentCacheMs) {
+      return this.cloneWorkspaceState(cached.value);
+    }
+    const existing = this.inFlightCurrent.get(cacheKey);
+    if (existing) {
+      return this.cloneWorkspaceState(await existing);
+    }
+
+    const run = this.fetchCurrentUncached(preferredWorkspaceId, token)
+      .then((state) => {
+        if (state.status === 'synced' && this.cachedTokenHash === tokenHash) {
+          if (this.currentCache.size >= 16) this.currentCache.clear();
+          this.currentCache.set(cacheKey, { at: this.now(), value: this.cloneWorkspaceState(state) });
+        }
+        return state;
+      })
+      .finally(() => {
+        if (this.inFlightCurrent.get(cacheKey) === run) {
+          this.inFlightCurrent.delete(cacheKey);
+        }
+      });
+    this.inFlightCurrent.set(cacheKey, run);
+    return this.cloneWorkspaceState(await run);
+  }
+
+  private async fetchCurrentUncached(
+    preferredWorkspaceId?: string,
+    preResolvedToken?: string | null,
+  ): Promise<CustomerMarketingWorkspaceState> {
+    const result = await this.request('/api/marketing/workspaces', {}, preResolvedToken);
     if (!result.ok) {
       return result.transient
         ? { status: 'unavailable', workspace: null, transient: true }
@@ -1798,10 +1900,12 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
     const current = await this.getCurrent(input.preferredWorkspaceId);
     if (current.status !== 'synced' || current.workspace) return current;
 
+    this.invalidateReadCache();
     const result = await this.request('/api/marketing/workspaces', {
       method: 'POST',
       body: JSON.stringify({ name: input.name, operatingMode: input.operatingMode }),
     });
+    this.invalidateReadCache();
     if (!result.ok) return { status: 'unavailable', workspace: null };
 
     const envelope = ownObject(result.body, 'workspace');
@@ -1816,7 +1920,48 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
     if (!UUID_PATTERN.test(workspaceId)) {
       return { status: 'unavailable', revision: null, capabilities: [] };
     }
-    const result = await this.request(`/api/marketing/workspaces/${workspaceId}/capabilities`);
+    if (this.currentCacheMs <= 0) {
+      return this.fetchCapabilitiesUncached(workspaceId);
+    }
+
+    const token = await this.auth.getAccessToken();
+    if (!token) {
+      this.invalidateReadCache();
+      return this.fetchCapabilitiesUncached(workspaceId, null);
+    }
+    const tokenHash = this.resolveCacheToken(token);
+    const cacheKey = `${tokenHash}\u0000${workspaceId}`;
+    const cached = this.capabilitiesCache.get(cacheKey);
+    if (cached && this.now() - cached.at < this.currentCacheMs) {
+      return this.cloneCapabilityState(cached.value);
+    }
+    const existing = this.inFlightCapabilities.get(cacheKey);
+    if (existing) {
+      return this.cloneCapabilityState(await existing);
+    }
+
+    const run = this.fetchCapabilitiesUncached(workspaceId, token)
+      .then((state) => {
+        if (state.status === 'synced' && this.cachedTokenHash === tokenHash) {
+          if (this.capabilitiesCache.size >= 16) this.capabilitiesCache.clear();
+          this.capabilitiesCache.set(cacheKey, { at: this.now(), value: this.cloneCapabilityState(state) });
+        }
+        return state;
+      })
+      .finally(() => {
+        if (this.inFlightCapabilities.get(cacheKey) === run) {
+          this.inFlightCapabilities.delete(cacheKey);
+        }
+      });
+    this.inFlightCapabilities.set(cacheKey, run);
+    return this.cloneCapabilityState(await run);
+  }
+
+  private async fetchCapabilitiesUncached(
+    workspaceId: string,
+    preResolvedToken?: string | null,
+  ): Promise<CustomerMarketingCapabilityCatalogState> {
+    const result = await this.request(`/api/marketing/workspaces/${workspaceId}/capabilities`, {}, preResolvedToken);
     if (!result.ok) {
       if (result.status === 403) return { status: 'forbidden', revision: null, capabilities: [] };
       if (result.status === 404) return { status: 'not_found', revision: null, capabilities: [] };
@@ -1831,8 +1976,48 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
   async getProfile(workspaceId: string): Promise<CustomerMarketingProfileState> {
     if (!this.enabled) return { status: 'local', profile: null };
     if (!UUID_PATTERN.test(workspaceId)) return { status: 'unavailable', profile: null };
+    if (this.currentCacheMs <= 0) {
+      return this.fetchProfileUncached(workspaceId);
+    }
 
-    const result = await this.request(`/api/marketing/workspaces/${workspaceId}/profile`);
+    const token = await this.auth.getAccessToken();
+    if (!token) {
+      this.invalidateReadCache();
+      return this.fetchProfileUncached(workspaceId, null);
+    }
+    const tokenHash = this.resolveCacheToken(token);
+    const cacheKey = `${tokenHash}\u0000${workspaceId}`;
+    const cached = this.profileCache.get(cacheKey);
+    if (cached && this.now() - cached.at < this.currentCacheMs) {
+      return this.cloneProfileState(cached.value);
+    }
+    const existing = this.inFlightProfile.get(cacheKey);
+    if (existing) {
+      return this.cloneProfileState(await existing);
+    }
+
+    const run = this.fetchProfileUncached(workspaceId, token)
+      .then((state) => {
+        if (state.status === 'synced' && this.cachedTokenHash === tokenHash) {
+          if (this.profileCache.size >= 16) this.profileCache.clear();
+          this.profileCache.set(cacheKey, { at: this.now(), value: this.cloneProfileState(state) });
+        }
+        return state;
+      })
+      .finally(() => {
+        if (this.inFlightProfile.get(cacheKey) === run) {
+          this.inFlightProfile.delete(cacheKey);
+        }
+      });
+    this.inFlightProfile.set(cacheKey, run);
+    return this.cloneProfileState(await run);
+  }
+
+  private async fetchProfileUncached(
+    workspaceId: string,
+    preResolvedToken?: string | null,
+  ): Promise<CustomerMarketingProfileState> {
+    const result = await this.request(`/api/marketing/workspaces/${workspaceId}/profile`, {}, preResolvedToken);
     if (!result.ok) {
       if (result.status === 403) return { status: 'forbidden', profile: null };
       if (result.status === 404) return { status: 'not_found', profile: null };
@@ -1854,6 +2039,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       || input.expectedRevision < 0
     ) return { status: 'unavailable', profile: null };
 
+    this.invalidateReadCache();
     const profile = input.profile;
     const result = await this.request(
       `/api/marketing/workspaces/${input.workspaceId}/profile`,
@@ -1874,6 +2060,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
         }),
       },
     );
+    this.invalidateReadCache();
     if (!result.ok) {
       if (result.status === 409 && result.code === 'profile_conflict') {
         return { status: 'conflict', profile: null };
@@ -1918,6 +2105,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       || !ASSIGNABLE_ROLES.has(input.role)
     ) return { status: 'unavailable', member: null };
 
+    this.invalidateReadCache();
     const result = await this.request(
       `/api/marketing/workspaces/${input.workspaceId}/members/${input.memberUserId}`,
       {
@@ -1925,6 +2113,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
         body: JSON.stringify({ role: input.role }),
       },
     );
+    this.invalidateReadCache();
     if (!result.ok) {
       if (result.status === 403) return { status: 'forbidden', member: null };
       if (result.status === 404) return { status: 'not_found', member: null };
@@ -1956,6 +2145,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       || !INVITATION_TOKEN_PATTERN.test(input.idempotencyKey)
     ) return { status: 'unavailable', invitation: null, inviteToken: null };
 
+    this.invalidateReadCache();
     const result = await this.request(
       `/api/marketing/workspaces/${input.workspaceId}/invitations`,
       {
@@ -1964,6 +2154,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
         body: JSON.stringify({ email: input.email, role: input.role }),
       },
     );
+    this.invalidateReadCache();
     if (!result.ok) {
       if (result.status === 403) return { status: 'forbidden', invitation: null, inviteToken: null };
       if (result.status === 409) return { status: 'conflict', invitation: null, inviteToken: null };
@@ -1987,10 +2178,12 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       return { status: 'unavailable', workspaceId: null, role: null };
     }
 
+    this.invalidateReadCache();
     const result = await this.request('/api/marketing/workspaces/invitations/accept', {
       method: 'POST',
       body: JSON.stringify({ token: inviteToken }),
     });
+    this.invalidateReadCache();
     if (!result.ok) {
       if (result.status === 403) return { status: 'forbidden', workspaceId: null, role: null };
       if (result.status === 404) return { status: 'not_found', workspaceId: null, role: null };
@@ -2584,6 +2777,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       return { status: 'unavailable', quota: null };
     }
 
+    this.invalidateReadCache();
     const result = await this.request(
       `/api/marketing/workspaces/${input.workspaceId}/quota/reservations`,
       {
@@ -2597,6 +2791,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
         }),
       },
     );
+    this.invalidateReadCache();
     if (!result.ok) {
       if (result.status === 429 && result.code === 'quota_exceeded') {
         return { status: 'quota_exceeded', quota: null };
@@ -2634,6 +2829,7 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
       return { ok: false, reason: 'bad_request' };
     }
     if (!this.configurationValid) return { ok: false, reason: 'unavailable' };
+    this.invalidateReadCache();
 
     let token: string | null = null;
     try {
@@ -2705,10 +2901,12 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
   private async request(
     path: string,
     init: RequestInit = {},
+    preResolvedToken?: string | null,
   ): Promise<{ ok: true; body: unknown } | { ok: false; status?: number; code?: string; transient?: true }> {
     if (!this.configurationValid) return { ok: false };
-    const token = await this.auth.getAccessToken();
+    const token = preResolvedToken !== undefined ? preResolvedToken : await this.auth.getAccessToken();
     if (!token) {
+      this.invalidateReadCache();
       if (this.isAuthServerUnavailable()) {
         this.bridgeHealth = 'backend_unavailable';
         return { ok: false, transient: true };
@@ -2740,6 +2938,9 @@ export class CustomerMarketingWorkspaceClient implements CustomerMarketingWorksp
         // Invalid or empty responses fail closed below.
       }
       if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          this.invalidateReadCache();
+        }
         const error = ownObject(body, 'error');
         const code = error ? textValue(error, 'code') || undefined : undefined;
         const routeMissing = response.status === 404 && path === '/api/marketing/workspaces';

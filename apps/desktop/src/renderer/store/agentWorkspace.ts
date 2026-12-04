@@ -501,7 +501,10 @@ export const useAgentWorkspaceStore = create<AgentWorkspaceState>((set, get) => 
       set({ izziMemories: [], izziRecall: emptyRecall, izziMemoryState: 'signed-out' });
       return;
     }
-    set({ izziMemoryState: 'loading' });
+    const hadReady = get().izziMemoryState === 'ready';
+    if (!hadReady) {
+      set({ izziMemoryState: 'loading' });
+    }
     try {
       const authed = await api.auth.isAuthenticated();
       if (!authed) {
@@ -518,7 +521,9 @@ export const useAgentWorkspaceStore = create<AgentWorkspaceState>((set, get) => 
         izziMemoryState: 'ready',
       });
     } catch {
-      set({ izziMemoryState: 'error' });
+      if (!hadReady) {
+        set({ izziMemoryState: 'error' });
+      }
     }
   },
   deleteIzziSession: async (nodeId: string) => {

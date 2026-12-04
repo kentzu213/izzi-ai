@@ -1086,8 +1086,11 @@ function setupIPC() {
     ? new CustomerMarketingWorkspaceClient(authManager, {
         baseUrl: DESKTOP_RUNTIME_PROFILE.marketingApiBaseUrl,
         enabled: true,
+        currentCacheMs: 15_000,
       })
-    : new CustomerMarketingWorkspaceClient(authManager);
+    : new CustomerMarketingWorkspaceClient(authManager, {
+        currentCacheMs: 15_000,
+      });
   const customerMarketingCredentialVault = new CustomerMarketingCredentialVault(dbManager);
   const customerMarketingConnectorOperationStore = new CustomerMarketingConnectorOperationStore(dbManager);
   const customerMarketingAssetFiles = new CustomerMarketingAssetFileRegistry();

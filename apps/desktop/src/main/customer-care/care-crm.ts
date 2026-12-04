@@ -56,8 +56,8 @@ import {
 } from './care-crm-identity';
 
 export const CARE_CRM_PAGE_SIZE = 50;
-export const CARE_CRM_REQUEST_PAGE_SIZE = 100;
-export const CARE_CRM_MAX_PAGE_SIZE = 100;
+export const CARE_CRM_REQUEST_PAGE_SIZE = 200;
+export const CARE_CRM_MAX_PAGE_SIZE = 250;
 export const CARE_CRM_MAX_PRODUCTS = 8;
 export const CARE_CRM_MAX_NEXT_STEP = 200;
 export const CARE_CRM_MAX_NOTE = 1_000;

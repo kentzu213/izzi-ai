@@ -148,7 +148,7 @@ function fail<T>(error: string, status = 400): ApiResponse<T> {
  * (metadata is a JSON string), so the ported page's `JSON.parse(metadata)`
  * tag-extraction works unchanged.
  */
-function toUserNode(n: GraphNode): UserNode {
+export function toUserNode(n: GraphNode): UserNode {
   return {
     id: n.id,
     title: n.title,
@@ -166,7 +166,7 @@ function toUserNode(n: GraphNode): UserNode {
   };
 }
 
-function toUserLink(l: GraphLink): UserLink {
+export function toUserLink(l: GraphLink): UserLink {
   return {
     id: l.id,
     sourceId: l.sourceId,
