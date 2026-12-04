@@ -146,6 +146,10 @@ export class AgentSessionCapturer {
   constructor(private readonly graph: GraphWriter) {}
 
   async capture(input: AgentSessionInput): Promise<{ ok: boolean; nodeId?: string; reason?: string }> {
+    // Defense-in-depth (taint-across-memory): never upload tainted turns to cloud MyGraph nodes.
+    if (input.tainted === true) {
+      return { ok: false, reason: 'tainted-local-only' };
+    }
     try {
       const hubId = await this.ensureHub(input.agentId, input.agentName);
       const node = await this.graph.createNode(buildSessionNode(input));

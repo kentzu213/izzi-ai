@@ -26,6 +26,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { getAgentRoleContract } from '../../shared/agent-role-contracts';
+import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import {
   BUILT_IN_WORKFLOW_TEMPLATES,
   DEDICATED_WEBHOOK_CONNECTOR_ID,
@@ -81,6 +82,7 @@ import {
 } from './unified-action-gate';
 import { WorkKernel } from './work-kernel';
 import { tableColumns, type WorkDb } from './work-sqlite';
+import type { KnowledgeStore } from '../knowledge/knowledge-store';
 
 export interface SavedWorkflowRecord {
   id: string;
@@ -107,6 +109,50 @@ export interface WorkflowRecallProvider {
     tainted: boolean;
     sensitivity: DataSensitivityClass;
   }) => Promise<{ capturedId: string }>;
+}
+
+/**
+ * Shared production `WorkflowRecallProvider` wiring `KnowledgeStore` with workspace isolation,
+ * fail-closed cross-session taint propagation, secret redaction, and digit-free opaque source URIs.
+ */
+export function createWorkflowRecallProvider(
+  knowledgeStore: Pick<KnowledgeStore, 'search' | 'capture'>,
+  getActiveWorkspaceId: () => string | null | undefined,
+): WorkflowRecallProvider {
+  return {
+    recall: async ({ query, limit }) => {
+      const activeWsId = getActiveWorkspaceId() ?? 'default';
+      const hits = knowledgeStore.search(query, Math.min(Math.max(1, limit), 10), {
+        workspaceId: activeWsId,
+      });
+      return {
+        items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
+        // Fail-closed taint propagation across memory: ANY tainted or unreviewed candidate hit taints the run!
+        tainted: hits.some((h) => h.tainted || h.state !== 'active'),
+      };
+    },
+    capture: async ({ workflowId, runId, nodeId, summary, tainted }) => {
+      const activeWsId = getActiveWorkspaceId() ?? 'default';
+      const rec = knowledgeStore.capture({
+        scope: 'project',
+        workspaceId: activeWsId,
+        kind: 'procedure',
+        title: `Workflow ${workflowId} (${nodeId})`.slice(0, 160),
+        summary: redactSensitiveText(summary).text.slice(0, 1200),
+        topicKey: `workflow:${workflowId}`.slice(0, 120),
+        author: 'orchestrator',
+        source: {
+          type: 'inference',
+          uri: `workflow://${opaqueEventEntityId('wf', workflowId)}/${opaqueEventEntityId('run', runId)}/${opaqueEventEntityId('node', nodeId)}`,
+        },
+        evidence: 'derived',
+        confidence: 0.85,
+        sensitivity: 'local',
+        tainted: Boolean(tainted),
+      });
+      return { capturedId: rec.id };
+    },
+  };
 }
 
 export interface WorkflowAgentExecutorInput {
@@ -1052,6 +1098,7 @@ export class WorkflowEngine {
         state.branchState.skippedNodeIds = [...skippedNodes];
         this.saveRunState(state);
         if (outcome === 'paused') {
+          this.publishApprovalNeededEvent(state, node.id);
           return this.buildExecutionResult(state, 'awaiting_approval');
         }
         if (outcome === 'in_doubt') {
@@ -1511,22 +1558,6 @@ export class WorkflowEngine {
           status: 'awaiting_approval',
           artifactDigest,
         });
-        if (this.deps.eventBus) {
-          try {
-            const safeShortId = (raw: string, fallbackPrefix: string): string =>
-              /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(raw)
-                ? raw
-                : opaqueEventEntityId(fallbackPrefix, raw);
-            this.deps.eventBus.publish('workflow.approval_needed', {
-              runId: safeShortId(runId, 'run'),
-              workflowId: safeShortId(state.workflowId, 'wf'),
-              nodeId: safeShortId(node.id, 'node'),
-              department: safeShortId(state.definition.department || 'executive', 'dept'),
-            });
-          } catch {
-            // Event bus telemetry failure never blocks a committed approval pause.
-          }
-        }
         return 'paused';
       }
 
@@ -1778,6 +1809,35 @@ export class WorkflowEngine {
         nodeMeta: parsedBranch.nodeMeta ?? {},
       },
     };
+  }
+
+  private publishApprovalNeededEvent(state: PersistedWorkflowRunState, nodeId: string): void {
+    if (!this.deps.eventBus) return;
+    try {
+      const safeShortId = (raw: string, fallbackPrefix: string): string =>
+        /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(raw)
+          ? raw
+          : opaqueEventEntityId(fallbackPrefix, raw);
+      const basePayload = {
+        runId: safeShortId(state.runId, 'run'),
+        workflowId: safeShortId(state.workflowId, 'wf'),
+        nodeId: safeShortId(nodeId, 'node'),
+        department: safeShortId(state.definition.department || 'executive', 'dept'),
+      };
+      try {
+        this.deps.eventBus.publish('workflow.approval_needed', basePayload);
+      } catch {
+        // Fallback to fully digit-free opaque IDs if caller-supplied custom IDs tripped inline PII checks.
+        this.deps.eventBus.publish('workflow.approval_needed', {
+          runId: opaqueEventEntityId('run', state.runId),
+          workflowId: opaqueEventEntityId('wf', state.workflowId),
+          nodeId: opaqueEventEntityId('node', nodeId),
+          department: opaqueEventEntityId('dept', state.definition.department || 'executive'),
+        });
+      }
+    } catch {
+      // Event bus telemetry failure never blocks a committed approval pause.
+    }
   }
 
   private buildExecutionResult(

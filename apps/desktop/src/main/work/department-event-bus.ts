@@ -89,7 +89,7 @@ const FORBIDDEN_PII_KEYS_NORM = new Set([
 
 const SAFE_SHORT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const INTERNAL_SYSTEM_UUID_RE =
-  /^(?:btx|je|run|evt|wf)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  /^(?:btx|je|run|evt|wf|wf-run)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SYSTEM_UUID_KEYS = new Set(['bankTxId', 'entryId', 'runId']);
 const MAX_PAYLOAD_DEPTH = 6;
 const OPAQUE_ID_ALPHABET = 'bcdfghjkmnpqrstvwxyz';
@@ -268,8 +268,8 @@ export function validateZeroPiiDepartmentEvent<T extends DepartmentEventTopic>(
       if (typeof rec.metric !== 'string' || !SAFE_SHORT_ID_RE.test(rec.metric)) {
         throw new ZeroPiiEventValidationError('ads.anomaly_detected: metric không hợp lệ');
       }
-      if (!isNonNegativeSafeInt(rec.observedRatioBp)) {
-        throw new ZeroPiiEventValidationError('ads.anomaly_detected: observedRatioBp phải là số nguyên không âm');
+      if (!isNonNegativeSafeInt(rec.observedRatioBp) || rec.observedRatioBp > 10_000) {
+        throw new ZeroPiiEventValidationError('ads.anomaly_detected: observedRatioBp phải nằm trong 0..10000');
       }
       if (rec.severity !== 'warn' && rec.severity !== 'critical') {
         throw new ZeroPiiEventValidationError('ads.anomaly_detected: severity phải là warn|critical');

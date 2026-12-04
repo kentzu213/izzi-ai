@@ -48,6 +48,17 @@ export class AgentService extends EventEmitter {
   private activeRequestId: string | null = null;
   private recallProvider: AgentRecallContextProvider | null = null;
   private sessionRecorder: SessionRecorder | null = null;
+  private getActiveWorkspaceId: (() => string | null | undefined) | null = null;
+  private readonly taintedSessions = new Set<string>();
+
+  private markSessionTainted(sessionId: string): void {
+    this.taintedSessions.delete(sessionId);
+    if (this.taintedSessions.size >= 256) {
+      const oldest = this.taintedSessions.values().next().value;
+      if (oldest !== undefined) this.taintedSessions.delete(oldest);
+    }
+    this.taintedSessions.add(sessionId);
+  }
 
   constructor(options: { db: DatabaseManager; auth: AuthManager }) {
     super();
@@ -65,9 +76,11 @@ export class AgentService extends EventEmitter {
   setMemoryLoop(loop: {
     recallProvider?: AgentRecallContextProvider | null;
     sessionRecorder?: SessionRecorder | null;
+    getActiveWorkspaceId?: (() => string | null | undefined) | null;
   }): void {
     this.recallProvider = loop.recallProvider ?? null;
     this.sessionRecorder = loop.sessionRecorder ?? null;
+    this.getActiveWorkspaceId = loop.getActiveWorkspaceId ?? null;
   }
 
   async bootstrap(): Promise<AgentBootstrapPayload> {
@@ -356,8 +369,9 @@ export class AgentService extends EventEmitter {
           content: message.content,
         }));
 
+      const activeWorkspaceId = this.getActiveWorkspaceId?.() ?? undefined;
       let briefingHadExternalContext = history.length > 0;
-      let briefingHadTaintedLocal = false;
+      let briefingHadTaintedLocal = this.taintedSessions.has(input.sessionId);
       if (this.recallProvider) {
         try {
           const recallOpts = {
@@ -365,16 +379,20 @@ export class AgentService extends EventEmitter {
             queryText: input.message,
             agentId: 'izzi-main',
             sessionId: input.sessionId,
+            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           };
           const recallMeta = this.recallProvider.getBriefingWithMeta
             ? await this.recallProvider.getBriefingWithMeta(recallOpts)
             : {
                 briefing: await this.recallProvider.getBriefing(recallOpts),
                 hadExternalContext: true,
-                hadTaintedLocal: false,
+                hadTaintedLocal: true,
               };
           briefingHadExternalContext = briefingHadExternalContext || recallMeta.hadExternalContext;
-          briefingHadTaintedLocal = Boolean(recallMeta.hadTaintedLocal);
+          briefingHadTaintedLocal = briefingHadTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
+          if (briefingHadTaintedLocal) {
+            this.markSessionTainted(input.sessionId);
+          }
           if (recallMeta.briefing) {
             history.unshift({ role: 'system', content: recallMeta.briefing });
           }
@@ -494,6 +512,7 @@ export class AgentService extends EventEmitter {
               agentId: 'izzi-main',
               agentName: 'Izzi Assistant',
               sessionId: input.sessionId,
+              ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
               request: input.message,
               reply: assistantReplyText,
               briefingHadExternalContext,
@@ -531,6 +550,7 @@ export class AgentService extends EventEmitter {
             agentId: 'izzi-main',
             agentName: 'Izzi Assistant',
             sessionId: input.sessionId,
+            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
             request: input.message,
             reply: assistantReplyText,
             briefingHadExternalContext,

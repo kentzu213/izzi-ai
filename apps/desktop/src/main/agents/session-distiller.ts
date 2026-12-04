@@ -148,6 +148,7 @@ export class DistilledSessionCapturer {
             request: input.request,
             reply: input.reply,
             outcome: workBlock.outcome,
+            ...(input.tainted === true ? { tainted: true } : {}),
             steps: input.steps,
           });
         } catch {

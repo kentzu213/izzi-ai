@@ -86,6 +86,8 @@ export interface MemoryToolScope {
   workspaceId?: string;
   agentId?: string;
   sessionId?: string;
+  /** Optional callback fired whenever a memory tool returns a tainted knowledge or episodic record. */
+  onTaintedRead?: () => void;
 }
 
 type MemorySource = 'knowledge' | 'episodic' | 'graph' | 'agent_memory';
@@ -97,6 +99,7 @@ interface IndexItem {
   title: string;
   createdAt: string;
   estTokens: number;
+  tainted?: boolean;
 }
 
 export const MEMORY_TOOLS: OpenAiTool[] = [
@@ -325,6 +328,7 @@ function searchKnowledge(
     if (knowledgeRefusal(rec, scope) !== null) return [];
     const id = safeId(rec.id);
     if (!id) return [];
+    if (rec.tainted) scope.onTaintedRead?.();
     return [
       {
         id,
@@ -333,6 +337,7 @@ function searchKnowledge(
         title: clean(rec.title, INDEX_TITLE_CHARS),
         createdAt: clean(rec.createdAt, 32),
         estTokens: estTokens(rec.title, rec.summary),
+        ...(rec.tainted ? { tainted: true } : {}),
       },
     ];
   });
@@ -345,6 +350,7 @@ function searchEpisodic(deps: MemoryToolDeps, query: string, limit: number, scop
     .flatMap((obs) => {
       const id = safeId(obs.id);
       if (!id) return [];
+      if (obs.tainted) scope.onTaintedRead?.();
       return [
         {
           id,
@@ -353,6 +359,7 @@ function searchEpisodic(deps: MemoryToolDeps, query: string, limit: number, scop
           title: clean(obs.title, INDEX_TITLE_CHARS),
           createdAt: clean(obs.createdAt, 32),
           estTokens: estTokens(obs.title, obs.detail),
+          ...(obs.tainted ? { tainted: true } : {}),
         },
       ];
     });
@@ -508,6 +515,7 @@ function runTimeline(deps: MemoryToolDeps, args: Record<string, unknown>, scope:
     .flatMap((obs) => {
       const id = safeId(obs.id);
       if (!id) return [];
+      if (obs.tainted) scope.onTaintedRead?.();
       return [
         {
           id,
@@ -517,6 +525,7 @@ function runTimeline(deps: MemoryToolDeps, args: Record<string, unknown>, scope:
           title: clean(obs.title, INDEX_TITLE_CHARS),
           createdAt: clean(obs.createdAt, 32),
           ...(obs.id === anchor ? { anchor: true } : {}),
+          ...(obs.tainted ? { tainted: true } : {}),
         },
       ];
     });
@@ -533,12 +542,14 @@ interface GetItem {
   title: string;
   text: string;
   createdAt: string;
+  tainted?: boolean;
 }
 
 function resolveKnowledge(deps: MemoryToolDeps, id: string, scope: MemoryToolScope, textMax: number): GetItem | string {
   const rec = deps.knowledgeStore.get(id);
   const refusal = knowledgeRefusal(rec, scope);
   if (refusal !== null || !rec) return refusal ?? 'not_found';
+  if (rec.tainted) scope.onTaintedRead?.();
   return {
     id,
     source: 'knowledge',
@@ -546,12 +557,14 @@ function resolveKnowledge(deps: MemoryToolDeps, id: string, scope: MemoryToolSco
     title: clean(rec.title, 160),
     text: clean(rec.summary, textMax),
     createdAt: clean(rec.createdAt, 32),
+    ...(rec.tainted ? { tainted: true } : {}),
   };
 }
 
 function resolveObservation(obs: EpisodicObservation | undefined, scope: MemoryToolScope, textMax: number): GetItem | string {
   if (!obs) return 'not_found';
   if (!inWorkspace(obs, scope)) return 'out_of_scope';
+  if (obs.tainted) scope.onTaintedRead?.();
   return {
     id: obs.id,
     source: 'episodic',
@@ -559,6 +572,7 @@ function resolveObservation(obs: EpisodicObservation | undefined, scope: MemoryT
     title: clean(obs.title, 160),
     text: clean(obs.detail, textMax),
     createdAt: clean(obs.createdAt, 32),
+    ...(obs.tainted ? { tainted: true } : {}),
   };
 }
 

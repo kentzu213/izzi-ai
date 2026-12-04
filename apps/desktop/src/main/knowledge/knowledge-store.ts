@@ -862,7 +862,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       evidence: row.evidence,
       confidence: row.confidence,
       sensitivity: row.sensitivity,
-      tainted: row.tainted === 1,
+      tainted: (row.tainted ?? 0) !== 0,
       reviewAfter: effectiveReviewAfter,
       relations,
       state: row.state,
@@ -995,8 +995,8 @@ export class KnowledgeStore implements SessionCandidateHook {
       const existing = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE digest = ?', digest);
       if (existing) {
         // Sticky monotonic taint: if an unreviewed clean candidate is re-captured as tainted,
-        // escalate it in-place to tainted + local (never downgrade 1 -> 0!).
-        if (tainted && existing.tainted !== 1 && existing.state === 'candidate') {
+        // escalate it in-place to tainted + local (never downgrade <> 0 -> 0!).
+        if (tainted && (existing.tainted ?? 0) === 0 && existing.state === 'candidate') {
           const now = this.nowIso();
           this.db.run(
             `UPDATE knowledge_records SET tainted = 1, sensitivity = 'local', updated_at = ? WHERE id = ?`,
@@ -1101,7 +1101,7 @@ export class KnowledgeStore implements SessionCandidateHook {
 
       // Tainted knowledge derived from untrusted external inputs can NEVER be auto-promoted
       // by agents (`root`/`orchestrator`) — explicit human `user_approval` is strictly required.
-      if (row.tainted === 1 && !(input.reviewer === 'user' && input.basis === 'user_approval')) {
+      if ((row.tainted ?? 0) !== 0 && !(input.reviewer === 'user' && input.basis === 'user_approval')) {
         throw new KnowledgeAuthorityError('tainted knowledge record requires explicit user approval');
       }
 
@@ -1111,7 +1111,7 @@ export class KnowledgeStore implements SessionCandidateHook {
 
       let nextSensitivity: KnowledgeSensitivity = row.sensitivity;
       if (input.reviewer === 'user' && input.sensitivity && SENSITIVITY_SET.has(input.sensitivity)) {
-        if (input.sensitivity === 'shareable' && row.tainted === 1) {
+        if (input.sensitivity === 'shareable' && (row.tainted ?? 0) !== 0) {
           throw new KnowledgeValidationError('cannot mark tainted content as shareable');
         }
         if (input.sensitivity === 'shareable' && containsSensitiveMaterial({ t: row.title, s: row.summary })) {
@@ -1150,7 +1150,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     sensitivity: KnowledgeSensitivity,
     actor: string,
   ): KnowledgeRecord {
-    if (sensitivity === 'shareable' && row.tainted === 1) {
+    if (sensitivity === 'shareable' && (row.tainted ?? 0) !== 0) {
       throw new KnowledgeValidationError('cannot mark tainted content as shareable');
     }
     if (sensitivity === 'shareable' && containsSensitiveMaterial({ t: row.title, s: row.summary })) {

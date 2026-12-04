@@ -32,16 +32,13 @@ import { registerScheduleIpc } from './scheduler/schedule-ipc';
 import { WorkKernel } from './work/work-kernel';
 import { BudgetLedger } from './work/budget-ledger';
 import { UnifiedActionGate } from './work/unified-action-gate';
-import { WorkflowEngine } from './work/workflow-engine';
+import { WorkflowEngine, createWorkflowRecallProvider } from './work/workflow-engine';
 import {
   createElectronNativeConfirmationPresenter,
   createElectronReconcileConfirmer,
   registerWorkflowIpc,
 } from './work/workflow-ipc';
-import {
-  DepartmentEventBus,
-  opaqueEventEntityId,
-} from './work/department-event-bus';
+import { DepartmentEventBus } from './work/department-event-bus';
 import { ManagementLedger } from './finance/management-ledger';
 import {
   createElectronFinanceConfirmationPresenter,
@@ -794,7 +791,11 @@ function setupIPC() {
     captureToGraph: () => dbManager.getSetting(AGENT_SESSION_GRAPH_CAPTURE_SETTING) === 'on',
     distilledSink: distilledCapturer,
   });
-  agentService?.setMemoryLoop({ recallProvider, sessionRecorder });
+  agentService?.setMemoryLoop({
+    recallProvider,
+    sessionRecorder,
+    getActiveWorkspaceId: () => customerMarketingService?.getActiveWorkspaceId() ?? null,
+  });
 
   vaultSyncEngine = new VaultSyncEngine(dbManager.getWorkDb(), graphClient, knowledgeStore, {
     vaultDir: dbManager.getSetting('vault.dir') || undefined,
@@ -937,40 +938,10 @@ function setupIPC() {
       allowSensitiveCustomEndpoint: false,
     }),
     ssrfOptions: customProviderBlocklist,
-    recallProvider: {
-      recall: async ({ query, limit }) => {
-        const activeWsId = customerMarketingService.getActiveWorkspaceId() ?? 'default';
-        const hits = knowledgeStore.search(query, Math.min(Math.max(1, limit), 10), {
-          workspaceId: activeWsId,
-        });
-        return {
-          items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
-          // Fail-closed taint propagation across memory: ANY tainted or unreviewed candidate hit taints the run!
-          tainted: hits.some((h) => h.tainted || h.state !== 'active'),
-        };
-      },
-      capture: async ({ workflowId, runId, nodeId, summary, tainted }) => {
-        const activeWsId = customerMarketingService.getActiveWorkspaceId() ?? 'default';
-        const rec = knowledgeStore.capture({
-          scope: 'project',
-          workspaceId: activeWsId,
-          kind: 'procedure',
-          title: `Workflow ${workflowId} (${nodeId})`.slice(0, 160),
-          summary: redactSensitiveText(summary).text.slice(0, 1200),
-          topicKey: `workflow:${workflowId}`.slice(0, 120),
-          author: 'orchestrator',
-          source: {
-            type: 'inference',
-            uri: `workflow://${workflowId}/${opaqueEventEntityId('run', runId)}/${nodeId}`,
-          },
-          evidence: 'derived',
-          confidence: 0.85,
-          sensitivity: 'local',
-          tainted: Boolean(tainted),
-        });
-        return { capturedId: rec.id };
-      },
-    },
+    recallProvider: createWorkflowRecallProvider(
+      knowledgeStore,
+      () => customerMarketingService?.getActiveWorkspaceId() ?? 'default',
+    ),
     executeAgentNode: async (input) => {
       const prompt = [
         `Workflow node "${input.node.label}" (role=${input.config.roleId}, tier=${input.config.tier})`,
@@ -1910,6 +1881,17 @@ function setupIPC() {
     return dockerAgentService.status(payload);
   });
 
+  const taintedDockerScopes = new Set<string>();
+  const taintedHostScopes = new Set<string>();
+  const markBoundedTaintScope = (set: Set<string>, key: string): void => {
+    set.delete(key);
+    if (set.size >= 256) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(key);
+  };
+
   ipcMain.handle(
     'dockerAgent:chat',
     async (
@@ -1920,22 +1902,28 @@ function setupIPC() {
       const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
       const startedAt = new Date().toISOString();
       const dockerAgentId = (payload?.id ?? '').trim().toLowerCase();
+      const activeWorkspaceId = customerMarketingService?.getActiveWorkspaceId() ?? undefined;
+      const dockerScopeKey = `${dockerAgentId || 'docker-agent'}:${activeWorkspaceId ?? 'default'}`;
       // Strict opt-in isolation (AgentRoleRegistry): external Docker containers (e.g. Hermes)
       // and unregistered agents MUST NOT receive local knowledge, graph hints, or pinned memories.
       const allowDockerRecall = dockerAgentId.length > 0 && canAgentReadPersonaProfile(dockerAgentId);
       let memoryBriefing = '';
       let dockerBriefingExternal = false;
-      let dockerBriefingTaintedLocal = false;
+      let dockerBriefingTaintedLocal = taintedDockerScopes.has(dockerScopeKey);
       if (allowDockerRecall) {
         try {
           const meta = await recallProvider.getBriefingWithMeta({
             scopeKey: payload?.id || 'docker-agent',
             queryText: message,
             agentId: payload?.id,
+            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           });
           memoryBriefing = meta.briefing;
           dockerBriefingExternal = meta.hadExternalContext;
-          dockerBriefingTaintedLocal = meta.hadTaintedLocal;
+          if (meta.hadTaintedLocal) {
+            dockerBriefingTaintedLocal = true;
+            markBoundedTaintScope(taintedDockerScopes, dockerScopeKey);
+          }
         } catch {
           dockerBriefingExternal = true;
           // Best-effort recall; never block Docker agent chat.
@@ -1962,6 +1950,7 @@ function setupIPC() {
           agentName: payload.agentName || payload.id,
           model: 'hermes',
           reasoningEffort: payload.reasoningEffort,
+          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           request: message,
           reply: hasReply
             ? result.reply!
@@ -2480,19 +2469,25 @@ function setupIPC() {
       const hostCanUseTools =
         (permMode === 'agent' || permMode === 'agent-full') &&
         (!isOfficialIzziApiUrl(resolveChatCompletionsUrl(cfg.baseUrl)) || modelSupportsTools(cfg.selectedModel));
+      const activeWorkspaceId = customerMarketingService?.getActiveWorkspaceId() ?? undefined;
+      const hostScopeKey = `host-agent:${activeWorkspaceId ?? 'default'}`;
       let memoryBriefing = '';
       let hostBriefingExternal = history.length > 0;
-      let hostBriefingTaintedLocal = false;
+      let hostBriefingTaintedLocal = Boolean(history.length > 0 && taintedHostScopes.has(hostScopeKey));
       try {
         const meta = await recallProvider.getBriefingWithMeta({
           scopeKey: 'host-agent',
           queryText: message,
           agentId: 'host-agent',
+          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           hasMemoryTools: hostCanUseTools,
         });
         memoryBriefing = meta.briefing;
         hostBriefingExternal = hostBriefingExternal || meta.hadExternalContext;
-        hostBriefingTaintedLocal = meta.hadTaintedLocal;
+        if (meta.hadTaintedLocal) {
+          hostBriefingTaintedLocal = true;
+          markBoundedTaintScope(taintedHostScopes, hostScopeKey);
+        }
       } catch {
         hostBriefingExternal = true;
         // Best-effort recall; never block customProvider chat.
@@ -2525,10 +2520,18 @@ function setupIPC() {
           pollInjection: () => control.queue.shift(),
           redact: (t) => secrets.redact(t),
           memoryBriefing: memoryBriefing || undefined,
+          initiallyTainted: hostBriefingTaintedLocal || hostBriefingExternal,
           extraTools,
           executeExtra: async (name, args) => {
             if (isMemoryTool(name)) {
-              return executeMemoryTool(memoryToolDeps, name, args, { agentId: 'host-agent' });
+              return executeMemoryTool(memoryToolDeps, name, args, {
+                ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
+                agentId: 'host-agent',
+                onTaintedRead: () => {
+                  hostBriefingTaintedLocal = true;
+                  markBoundedTaintScope(taintedHostScopes, hostScopeKey);
+                },
+              });
             }
             if (autopostClient && isAutopostTool(name)) {
               return executeAutopostTool(autopostClient, name, args);
@@ -2602,6 +2605,7 @@ function setupIPC() {
             agentId: 'host-agent',
             agentName: 'Host Agent',
             model: cfg.selectedModel,
+            ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
             request: message,
             reply: hasReply
               ? result.reply
@@ -2638,6 +2642,7 @@ function setupIPC() {
           agentId: 'host-agent',
           agentName: 'Host Agent',
           model: cfg.selectedModel,
+          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           request: message,
           reply,
           briefingHadExternalContext: hostBriefingExternal,

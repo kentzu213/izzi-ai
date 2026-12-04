@@ -4,15 +4,33 @@
  *
  * @module main/work/slice5-live-events-taint-memory.test
  */
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
+
+const showMessageBoxMock = vi.hoisted(() => vi.fn(async () => ({ response: 1 })));
+const ipcHandlers = vi.hoisted(() => new Map<string, (...args: unknown[]) => unknown>());
+vi.mock('electron', () => ({
+  dialog: { showMessageBox: showMessageBoxMock },
+  ipcMain: {
+    handle: vi.fn((channel: string, handler: (...args: unknown[]) => unknown) => {
+      ipcHandlers.set(channel, handler);
+    }),
+  },
+  BrowserWindow: {},
+}));
+vi.mock('../marketing/marketing-ipc', () => ({
+  isTrustedMarketingSender: () => true,
+}));
+
 import { WorkDb } from './work-sqlite';
 import { WorkKernel } from './work-kernel';
 import { BudgetLedger } from './budget-ledger';
 import { UnifiedActionGate } from './unified-action-gate';
-import { WorkflowEngine } from './workflow-engine';
+import { WorkflowEngine, createWorkflowRecallProvider } from './workflow-engine';
 import {
   DepartmentEventBus,
+  ZeroPiiEventValidationError,
   opaqueEventEntityId,
 } from './department-event-bus';
 import {
@@ -21,10 +39,14 @@ import {
   KnowledgeValidationError,
   ensureKnowledgeSchema,
 } from '../knowledge/knowledge-store';
+import { EpisodicStore, ensureEpisodicSchema } from '../knowledge/episodic-store';
 import {
   AgentRecallContextProvider,
   DistilledSessionCapturer,
 } from '../agents/session-distiller';
+import { AgentSessionCapturer } from '../agents/agent-session-graph';
+import { executeMemoryTool } from '../agents/memory-tools';
+import { IzziAgent, registerIzziAgentIpc } from '../agents/izzi-agent';
 import { retrieveSalesPlaybookKnowledge } from '../agents/hybrid-context-assembler';
 import { AdsWatchdogService } from '../marketing/marketing-ads-watchdog';
 import { MarketingAdsOptimizerService } from '../marketing/marketing-ads-optimizer-service';
@@ -136,8 +158,16 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     const saveRes = engine.saveWorkflow(wf);
     expect(saveRes.ok, saveRes.ok ? '' : saveRes.errors.join('; ')).toBe(true);
 
+    // R2d P2-1: Synchronous subscriber MUST already see persisted `pendingApproval.artifactDigest`!
+    let syncObservedDigest = '';
+    const unsub = eventBus.subscribe('workflow.approval_needed', (evt) => {
+      syncObservedDigest = engine.getRunResult(evt.payload.runId)?.pendingApproval?.artifactDigest ?? '';
+    });
     const res = await engine.runWorkflow({ workflowId: wf.id });
+    unsub();
     expect(res.status).toBe('awaiting_approval');
+    expect(syncObservedDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(syncObservedDigest).toBe(res.pendingApproval?.artifactDigest);
 
     const events = eventBus.listRecent(10, 'workflow.approval_needed');
     expect(events).toHaveLength(1);
@@ -147,6 +177,80 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       nodeId: 'n_approve',
       department: 'growth',
     });
+
+    // R2d P2-1: Socrates gate pauses (unavailable AND non-APPROVE ESCALATE) MUST ALSO emit `workflow.approval_needed`!
+    const wfSocrates: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-slice5-socrates-pause',
+      name: 'Slice 5 Socrates Pause Emit Test',
+      description: 'Verifies Socrates pause emits workflow.approval_needed',
+      department: 'finance',
+      version: 1,
+      nodes: [
+        { id: 'n_trig', kind: 'trigger', label: 'Start', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+        {
+          id: 'n_agent',
+          kind: 'agent_step',
+          label: 'Draft Report',
+          position: { x: 200, y: 0 },
+          config: {
+            roleId: 'accountant',
+            tier: 'T3',
+            sensitivity: 'finance_confidential',
+            promptTemplate: 'Summarize ledger',
+            hostToolsEnabled: false,
+          },
+        },
+        {
+          id: 'n_soc',
+          kind: 'socrates_gate',
+          label: 'Socrates Review',
+          position: { x: 400, y: 0 },
+          config: {
+            tier: 'T3',
+            sensitivity: 'finance_confidential',
+            maxSendBackRounds: 2,
+            downstreamRequiresHumanApproval: true,
+          },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'n_trig', target: 'n_agent', sourceHandle: 'default' },
+        { id: 'e2', source: 'n_agent', target: 'n_soc', sourceHandle: 'default' },
+      ],
+    };
+    const socSave = engine.saveWorkflow(wfSocrates);
+    expect(socSave.ok, socSave.ok ? '' : socSave.errors.join('; ')).toBe(true);
+    const socUnavailRes = await engine.runWorkflow({ workflowId: wfSocrates.id });
+    expect(socUnavailRes.status).toBe('awaiting_approval');
+
+    const engineWithEscalatingSocrates = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate,
+      eventBus,
+      executeSocratesReview: async () => ({
+        rawText: 'NOT JSON -> ESCALATE',
+        actualInputTokens: 100,
+        actualOutputTokens: 20,
+        actualMicroUsd: 500,
+      }),
+      executeAgentNode: async () => ({
+        output: { ok: true },
+        actualMicroUsd: 0,
+        actualInputTokens: 0,
+        actualOutputTokens: 0,
+      }),
+    });
+    const socEscRes = await engineWithEscalatingSocrates.runWorkflow({ workflowId: wfSocrates.id });
+    expect(socEscRes.status).toBe('awaiting_approval');
+
+    const allApprovalEvts = eventBus.listRecent(10, 'workflow.approval_needed');
+    expect(allApprovalEvts).toHaveLength(3);
+    expect(allApprovalEvts.map((e) => e.payload.runId).sort()).toEqual(
+      [res.runId, socUnavailRes.runId, socEscRes.runId].sort(),
+    );
   });
 
   it('emits Zero-PII ads.spend_synced and ads.anomaly_detected from AdsWatchdogService (even with 18-digit Meta IDs) and blocks on tenant switch', async () => {
@@ -345,6 +449,69 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     const switchedRes = await switchingWatchdog.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
     expect(switchedRes.ok).toBe(false);
     expect(eventBus.listRecent(50).length).toBe(beforeCount);
+
+    // R2b F1: Cached older-date (D-1) alert MUST NOT clobber day D's watermark or cause re-emits on day D!
+    const spendCountBeforeStale = eventBus.listRecent(50, 'ads.spend_synced').length;
+    const anomalyCountBeforeStale = eventBus.listRecent(50, 'ads.anomaly_detected').length;
+    const wdOlderDay = new AdsWatchdogService({
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      settingsStore,
+      getOverview: async () => ({
+        ok: true,
+        overview: { ...redOverview, cached: true, syncedAt: '2026-12-03T08:55:00.000Z' },
+      }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
+      eventBus,
+      now: () => nowMs + 1500,
+    });
+    await wdOlderDay.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    // Re-run day D with same EUR spend (5.4M) -> MUST emit 0 duplicate spend & 0 duplicate anomalies!
+    await wdEur.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(eventBus.listRecent(50, 'ads.spend_synced')).toHaveLength(spendCountBeforeStale);
+    expect(eventBus.listRecent(50, 'ads.anomaly_detected')).toHaveLength(anomalyCountBeforeStale);
+
+    // R2b F2: Partial-publish failure (anomaly publish throws after spend publish succeeds) MUST NOT replay spend!
+    const partialSettings = makeMemorySettingsStore();
+    const partialBus = new DepartmentEventBus(makeWorkDb());
+    let failFirstAnomaly = true;
+    const flakyPublisher = {
+      publish: ((topic: 'ads.spend_synced' | 'ads.anomaly_detected', payload: never) => {
+        if (topic === 'ads.anomaly_detected' && failFirstAnomaly) {
+          failFirstAnomaly = false;
+          throw new Error('transient_anomaly_publish_error');
+        }
+        return partialBus.publish(topic, payload);
+      }) as typeof partialBus.publish,
+    };
+    const wdFlaky = new AdsWatchdogService({
+      resolveAuthority: async () => OWNER_AUTH,
+      currentIdentityId: () => OWNER_AUTH.identityId,
+      settingsStore: partialSettings,
+      getOverview: async () => ({ ok: true, overview: redOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig() }),
+      eventBus: flakyPublisher,
+      now: () => nowMs + 2000,
+    });
+    await wdFlaky.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(partialBus.listRecent(10, 'ads.spend_synced')).toHaveLength(1);
+    expect(partialBus.listRecent(10, 'ads.anomaly_detected')).toHaveLength(0);
+    // Retry run: spend watermark already persisted -> 0 duplicate spend, anomaly now publishes cleanly!
+    await wdFlaky.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(partialBus.listRecent(10, 'ads.spend_synced')).toHaveLength(1);
+    expect(partialBus.listRecent(10, 'ads.anomaly_detected').length).toBeGreaterThanOrEqual(1);
+
+    // R2b F4: DepartmentEventBus MUST reject observedRatioBp > 10_000 fail-closed!
+    expect(() =>
+      eventBus.publish('ads.anomaly_detected', {
+        campaignId: opaqueEventEntityId('camp', OWNER_AUTH.workspaceId, '1'),
+        platform: 'facebook_ads',
+        metric: 'budget_pacing',
+        observedRatioBp: 10_001,
+        severity: 'critical',
+        department: 'growth',
+      }),
+    ).toThrow(ZeroPiiEventValidationError);
   });
 
   it('emits non-double-counted incremental crm.deal_won on Pancake POS today sync deltas only', async () => {
@@ -395,8 +562,8 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       makePosSnap('today', '2026-12-04T15:00:00.000Z', 2, 10_000_000, 6_500_000),
       // Step 5: P1-2 recovery 10M -> 12M (watermark is 12M -> MUST emit 0, zero overcount!)
       makePosSnap('today', '2026-12-04T16:00:00.000Z', 3, 12_000_000, 8_000_000),
-      // Step 6: P1-2 out-of-order stale snapshot (older syncedAt 13:00Z) -> rejected without overwrite!
-      makePosSnap('today', '2026-12-04T13:00:00.000Z', 1, 5_000_000, 3_000_000),
+      // Step 6: R2c P2-C: out-of-order stale snapshot (older syncedAt 13:00Z, revenue 15M > 12M watermark!) -> MUST be rejected strictly by syncedAt!
+      makePosSnap('today', '2026-12-04T13:00:00.000Z', 4, 15_000_000, 9_500_000),
       // Step 7: P1-2 UTC rollover edge: 2026-12-04T23:30Z (06:30 VN Dec 5) -> new VN day +4M (partial COGS -> P2-3 omits cogsVnd!)
       { ...makePosSnap('today', '2026-12-04T23:30:00.000Z', 2, 4_000_000, 1_500_000), cogsCoveredOrders: 1 },
       // Step 8: 2026-12-05T01:00Z (08:00 VN Dec 5, SAME VN day across 00:00 UTC!) -> same 4M -> emits NOTHING!
@@ -432,8 +599,11 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     await optimizer.syncPancakePos({ datePreset: 'today' }); // step 3: +3M (watermark 12M)
     await optimizer.syncPancakePos({ datePreset: 'today' }); // step 4: dip 10M -> 0
     await optimizer.syncPancakePos({ datePreset: 'today' }); // step 5: recovery 12M -> 0 (no overcount!)
-    await optimizer.syncPancakePos({ datePreset: 'today' }); // step 6: stale syncedAt -> ignored
-    await optimizer.syncPancakePos({ datePreset: 'today' }); // step 7: VN Dec 5 +4M, partial COGS -> no cogsVnd
+    await optimizer.syncPancakePos({ datePreset: 'today' }); // step 6: stale syncedAt (15M > 12M) -> ignored!
+    expect(eventBus.listRecent(10, 'crm.deal_won')).toHaveLength(2);
+    await optimizer.syncPancakePos({ datePreset: 'today' }); // step 7: VN Dec 5 (23:30Z) +4M, partial COGS -> no cogsVnd
+    // R2c P2-D: Assert VN-day rollover emitted IMMEDIATELY at 23:30Z (06:30 VN Dec 5), BEFORE UTC midnight!
+    expect(eventBus.listRecent(10, 'crm.deal_won')).toHaveLength(3);
     await optimizer.syncPancakePos({ datePreset: 'today' }); // step 8: same VN Dec 5 across 00:00 UTC -> 0
     await optimizer.syncPancakePos({ datePreset: 'last_7d' }); // step 9: last_7d -> 0
 
@@ -587,8 +757,18 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(matched).toHaveLength(1);
     expect(matched[0]!.payload.matchedAmountVnd).toBe(2_500_000);
 
-    // P2-4: Finance owner confirmation presenter MUST fail closed if detailLines exceed cap or line > 320 chars!
+    // P2-4 + R2b F5 + R2c P2-E: Finance owner confirmation presenter positive control + fail-closed checks!
+    showMessageBoxMock.mockClear();
+    showMessageBoxMock.mockResolvedValueOnce({ response: 1 });
     const presenter = createElectronFinanceConfirmationPresenter(() => null, () => 'owner-1');
+    const validConfirm = await presenter({
+      kind: 'post_entry',
+      title: 'Valid manual entry',
+      detailLines: ['Nợ 112: 1.000.000 đ', 'Có 511: 1.000.000 đ'],
+    });
+    expect(validConfirm).toEqual({ approved: true, reviewerId: 'owner-1' });
+    expect(showMessageBoxMock).toHaveBeenCalledTimes(1);
+
     const tooManyLines = await presenter({
       kind: 'post_entry',
       title: 'Overflow test',
@@ -601,6 +781,14 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
       detailLines: ['x'.repeat(325)],
     });
     expect(overlongLine.approved).toBe(false);
+    // Raw whitespace-padded line > 320 chars BEFORE sanitization MUST also fail closed!
+    const rawWhitespaceOverlong = await presenter({
+      kind: 'post_entry',
+      title: 'Raw whitespace overlong test',
+      detailLines: [`${' '.repeat(300)}valid short text ${' '.repeat(40)}`],
+    });
+    expect(rawWhitespaceOverlong.approved).toBe(false);
+    expect(showMessageBoxMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -768,17 +956,51 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       tainted: true,
     });
 
+    // 2b. Clean-twin control (R2c P2-E): proves provisional recall, Sales Coach, and shareable list DO work for clean records!
+    const cleanTwin = store.capture({
+      scope: 'project',
+      workspaceId: 'ws-1',
+      kind: 'procedure',
+      title: 'Clean playbook beta',
+      summary: 'Verified sales playbook for closing repeat orders cleanly',
+      topicKey: 'sales-playbook:clean-beta',
+      author: 'user',
+      source: { type: 'user', uri: 'user://clean-beta' },
+      evidence: 'direct',
+      confidence: 0.95,
+      sensitivity: 'local',
+      tainted: false,
+    });
+    expect(store.recallProvisional({ workspaceId: 'ws-1', query: 'Clean playbook beta' })).toHaveLength(1);
+    const cleanActive = store.promote({
+      id: cleanTwin.id,
+      reviewer: 'user',
+      basis: 'user_approval',
+      sensitivity: 'shareable',
+    });
+    expect(cleanActive.state).toBe('active');
+    expect(store.listShareableActive().map((r) => r.id)).toEqual([cleanTwin.id]);
+    expect(
+      retrieveSalesPlaybookKnowledge(store, { workspaceId: 'ws-1', persona: 'Clean playbook beta' }),
+    ).toHaveLength(1);
+
     // 3. Provisional auto-recall MUST NOT inject tainted unreviewed candidate!
     expect(
       store.recallProvisional({ workspaceId: 'ws-1', query: 'Tainted procedure alpha' }),
     ).toHaveLength(0);
 
-    // 4. Full promote authority matrix: ONLY ('user', 'user_approval') is accepted!
+    // 4. Full promote authority matrix (R2c P2-F): ONLY ('user', 'user_approval') is accepted!
     expect(() =>
       store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'user_instruction' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
+      store.promote({ id: rec.id, reviewer: 'orchestrator', basis: 'user_approval' }),
+    ).toThrow(KnowledgeAuthorityError);
+    expect(() =>
       store.promote({ id: rec.id, reviewer: 'user', basis: 'user_instruction' }),
+    ).toThrow(KnowledgeAuthorityError);
+    expect(() =>
+      store.promote({ id: rec.id, reviewer: 'user', basis: 'verified_artifact' }),
     ).toThrow(KnowledgeAuthorityError);
     expect(() =>
       store.promote({ id: rec.id, reviewer: 'root', basis: 'user_approval' }),
@@ -802,20 +1024,21 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       store.promote({ id: rec.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'shareable' }),
     ).toThrow(KnowledgeValidationError);
 
-    // 8. P2-1: AI Sales Coach MUST exclude active tainted records!
+    // 8. P2-1: AI Sales Coach MUST exclude active tainted records (cleanTwin stays eligible, rec never returned)!
     const salesHits = retrieveSalesPlaybookKnowledge(store, {
       workspaceId: 'ws-1',
       persona: 'Tainted procedure alpha',
     });
-    expect(salesHits).toHaveLength(0);
+    expect(salesHits.some((h) => h.id === rec.id)).toBe(false);
+    expect(salesHits.map((h) => h.id)).toEqual([cleanTwin.id]);
 
     // 9. Section 3 #4: Tenant-scoped search isolates workspaces!
-    expect(store.search('Tainted procedure alpha', 10, { workspaceId: 'ws-1' })).toHaveLength(1);
+    expect(store.search('Tainted procedure alpha', 10, { workspaceId: 'ws-1' }).some((r) => r.id === rec.id)).toBe(true);
     expect(store.search('Tainted procedure alpha', 10, { workspaceId: 'ws-other' })).toHaveLength(0);
 
-    // 10. Force `sensitivity = 'shareable'` via raw SQL -> `listShareableActive()` MUST STILL exclude via `!r.tainted`!
+    // 10. Force `sensitivity = 'shareable'` via raw SQL -> `listShareableActive()` MUST STILL exclude tainted rec (only cleanTwin remains)!
     db.run(`UPDATE knowledge_records SET sensitivity = 'shareable' WHERE id = ?`, rec.id);
-    expect(store.listShareableActive()).toHaveLength(0);
+    expect(store.listShareableActive().map((r) => r.id)).toEqual([cleanTwin.id]);
 
     // 11. P1-3: DistilledSessionCapturer MUST NOT send tainted turns to cloud or fallback graph,
     //     and MUST tag derived local candidates as `tainted: true`!
@@ -874,47 +1097,9 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       confirmReconcileWithOwner: async () => true,
     });
 
-    const recallProvider = {
-      recall: async ({ query, limit }: { query: string; limit: number }) => {
-        const hits = knowledgeStore.search(query, limit);
-        return {
-          items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
-          tainted: hits.some((h) => h.tainted || h.state !== 'active'),
-        };
-      },
-      capture: async ({
-        workflowId,
-        runId,
-        nodeId,
-        summary,
-        tainted,
-      }: {
-        workflowId: string;
-        runId: string;
-        nodeId: string;
-        summary: string;
-        tainted: boolean;
-      }) => {
-        const rec = knowledgeStore.capture({
-          scope: 'project',
-          workspaceId: 'ws-1',
-          kind: 'procedure',
-          title: `Workflow ${workflowId} (${nodeId})`,
-          summary,
-          topicKey: `workflow:${workflowId}`,
-          author: 'orchestrator',
-          source: {
-            type: 'inference',
-            uri: `workflow://${workflowId}/${opaqueEventEntityId('run', runId)}/${nodeId}`,
-          },
-          evidence: 'derived',
-          confidence: 0.85,
-          sensitivity: 'local',
-          tainted,
-        });
-        return { capturedId: rec.id };
-      },
-    };
+    // R2c P2-B: Exercise the REAL production `createWorkflowRecallProvider` factory directly!
+    let activeWs = 'ws-1';
+    const recallProvider = createWorkflowRecallProvider(knowledgeStore, () => activeWs);
 
     const wfCapture: WorkflowDefinition = {
       schemaVersion: WORKFLOW_SCHEMA_VERSION,
@@ -1053,5 +1238,296 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     });
     expect(cachedMeta.hadTaintedLocal).toBe(true);
     expect(cachedMeta.hadExternalContext).toBe(true);
+
+    // R2c P2-E + P2-B: Workspace isolation & clean-twin positive control on production `createWorkflowRecallProvider`!
+    activeWs = 'ws-clean-control';
+    const foreignRecall = await recallProvider.recall({
+      query: 'wf-tainted-capture',
+      limit: 5,
+      sensitivity: 'internal_work',
+    });
+    expect(foreignRecall.items).toHaveLength(0);
+    expect(foreignRecall.tainted).toBe(false);
+
+    const cleanCap = await recallProvider.capture!({
+      workflowId: 'wf-clean-control-9988776655', // numeric workflowId must be opaque-hashed so PII regex never trips!
+      runId: randomUUID(),
+      nodeId: 'n1',
+      summary: 'Clean verified operational summary',
+      tainted: false,
+      sensitivity: 'internal_work',
+    });
+    knowledgeStore.promote({ id: cleanCap.capturedId, reviewer: 'user', basis: 'user_approval' });
+    const cleanRecalled = await recallProvider.recall({
+      query: 'wf-clean-control-9988776655',
+      limit: 5,
+      sensitivity: 'internal_work',
+    });
+    expect(cleanRecalled.items).toHaveLength(1);
+    expect(cleanRecalled.tainted).toBe(false);
+    // Fuzz 25 random UUIDv4 runs through `createWorkflowRecallProvider.capture` -> ZERO phone-regex false positives!
+    for (let i = 0; i < 25; i++) {
+      const fuzzRes = await recallProvider.capture!({
+        workflowId: `wf-fuzz-${randomUUID()}`,
+        runId: `wf-run-${randomUUID()}`,
+        nodeId: `n-${i}`,
+        summary: `Fuzz summary ${i}`,
+        tainted: false,
+        sensitivity: 'internal_work',
+      });
+      expect(fuzzRes.capturedId).toMatch(/^kn-/);
+    }
+  });
+
+  it('closes 2nd-hop taint escapes across EpisodicStore, memory-tools, AgentSessionCapturer, and IzziAgent (omitted turnId & sticky follow-up)', async () => {
+    // 1. Legacy EpisodicStore upgrade + tainted persistence + dedup 0->1 escalation
+    const legacySqlite = new DatabaseSync(':memory:');
+    legacySqlite.exec(`
+      CREATE TABLE agent_observations (
+        id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL,
+        turn_id TEXT,
+        session_id TEXT,
+        workspace_id TEXT,
+        agent_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE agent_observations_fts USING fts5(obs_id UNINDEXED, title, detail, agent_id, kind);
+      CREATE TABLE agent_observation_embeddings (obs_id TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL);
+    `);
+    const db = new WorkDb(legacySqlite);
+    ensureEpisodicSchema(db);
+    const episodicStore = new EpisodicStore(db);
+    const knowledgeStore = new KnowledgeStore(db);
+
+    const obsFirst = episodicStore.recordTurn({
+      turnId: 'ep-turn-1',
+      workspaceId: 'ws-ep',
+      agentId: 'socrates',
+      request: 'Kiểm tra lịch sử chiến dịch quảng cáo Tết năm nay',
+      reply: 'Đã đối chiếu dữ liệu chiến dịch Tết và ghi nhận chi phí quảng cáo tăng đột biến ở nhóm mục tiêu mở rộng.',
+      tainted: false,
+    });
+    expect(obsFirst[0]?.tainted).toBe(false);
+    // Re-recording identical turn as tainted escalates dedup hit 0 -> 1 in place:
+    const obsEscalated = episodicStore.recordTurn({
+      turnId: 'ep-turn-1',
+      workspaceId: 'ws-ep',
+      agentId: 'socrates',
+      request: 'Kiểm tra lịch sử chiến dịch quảng cáo Tết năm nay',
+      reply: 'Đã đối chiếu dữ liệu chiến dịch Tết và ghi nhận chi phí quảng cáo tăng đột biến ở nhóm mục tiêu mở rộng.',
+      tainted: true,
+    });
+    expect(obsEscalated[0]?.tainted).toBe(true);
+
+    // 2. memory_search & memory_get fire `onTaintedRead` and tag `tainted: true` on tainted episodic + knowledge records!
+    const taintedRec = knowledgeStore.capture({
+      scope: 'project',
+      workspaceId: 'ws-ep',
+      kind: 'lesson',
+      title: 'Tainted episodic bridge lesson',
+      summary: 'Lesson derived from external untrusted data source',
+      topicKey: 'ep:tainted-lesson',
+      author: 'orchestrator',
+      source: { type: 'user', uri: 'user://ep-tainted-1' },
+      evidence: 'direct',
+      confidence: 0.9,
+      sensitivity: 'local',
+      tainted: true,
+    });
+    knowledgeStore.promote({ id: taintedRec.id, reviewer: 'user', basis: 'user_approval' });
+
+    const cleanRec = knowledgeStore.capture({
+      scope: 'project',
+      workspaceId: 'ws-ep',
+      kind: 'lesson',
+      title: 'Clean architecture guideline',
+      summary: 'Always verify invariants before writing code',
+      topicKey: 'ep:clean-lesson',
+      author: 'user',
+      source: { type: 'user', uri: 'user://ep-clean-1' },
+      evidence: 'direct',
+      confidence: 0.9,
+      sensitivity: 'local',
+      tainted: false,
+    });
+    knowledgeStore.promote({ id: cleanRec.id, reviewer: 'user', basis: 'user_approval' });
+
+    let taintedHits = 0;
+    const cleanGet = await executeMemoryTool(
+      { knowledgeStore, episodicStore },
+      'memory_get',
+      { ids: [cleanRec.id] },
+      { workspaceId: 'ws-ep', onTaintedRead: () => { taintedHits += 1; } },
+    );
+    expect(taintedHits).toBe(0);
+    expect(cleanGet).not.toContain('"tainted":true');
+
+    const taintedSearch = await executeMemoryTool(
+      { knowledgeStore, episodicStore },
+      'memory_search',
+      { query: 'Tainted episodic bridge' },
+      { workspaceId: 'ws-ep', onTaintedRead: () => { taintedHits += 1; } },
+    );
+    expect(taintedHits).toBeGreaterThanOrEqual(1);
+    expect(taintedSearch).toContain('"tainted":true');
+
+    let episodicTaintHits = 0;
+    const epGet = await executeMemoryTool(
+      { knowledgeStore, episodicStore },
+      'memory_get',
+      { ids: [obsEscalated[0]!.id] },
+      { workspaceId: 'ws-ep', onTaintedRead: () => { episodicTaintHits += 1; } },
+    );
+    expect(episodicTaintHits).toBe(1);
+    expect(epGet).toContain('"tainted":true');
+
+    // 3. AgentSessionCapturer defense-in-depth blocks direct tainted cloud graph upload!
+    const createNodeSpy = vi.fn(async () => ({ id: 'should-not-write' }));
+    const rawCapturer = new AgentSessionCapturer({
+      listNodes: vi.fn(async () => []),
+      createNode: createNodeSpy,
+    });
+    const rawCapRes = await rawCapturer.capture({
+      agentId: 'socrates',
+      agentName: 'Socrates',
+      request: 'tainted turn',
+      reply: 'tainted reply',
+      steps: [],
+      startedAt: '2026-12-04T10:00:00.000Z',
+      finishedAt: '2026-12-04T10:01:00.000Z',
+      tainted: true,
+    });
+    expect(rawCapRes).toEqual({ ok: false, reason: 'tainted-local-only' });
+    expect(createNodeSpy).not.toHaveBeenCalled();
+
+    // 4. IzziAgent: fail-closed omitted turnId + mid-turn memory_get taint + sticky follow-up turn taint + fallback recall!
+    const origFetch = globalThis.fetch;
+    try {
+      let fetchCall = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          fetchCall += 1;
+          // Call 1 (turn 1): model calls memory_get on taintedRec
+          // Call 2 (turn 1): model produces final answer
+          // Call 3 (turn 2, follow-up with history, clean recall): model produces answer
+          const body =
+            fetchCall === 1
+              ? {
+                  choices: [
+                    {
+                      message: {
+                        content: '',
+                        tool_calls: [
+                          {
+                            id: 'tc-mem-1',
+                            function: { name: 'memory_get', arguments: JSON.stringify({ ids: [taintedRec.id] }) },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }
+              : {
+                  choices: [
+                    {
+                      message: {
+                        content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.',
+                      },
+                    },
+                  ],
+                };
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }),
+      );
+
+      const cleanRecall = {
+        getBriefing: vi.fn().mockResolvedValue(''),
+        getBriefingWithMeta: vi.fn().mockResolvedValue({
+          briefing: '',
+          hadExternalContext: false,
+          hadTaintedLocal: false,
+          injectedProcedureIds: [],
+          injectedProcedures: [],
+        }),
+      };
+      const agent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+        { knowledgeStore, episodicStore },
+      );
+
+      // Unknown / empty turnId fails closed to `true`!
+      expect(agent.consumeTurnBriefingTaintedLocal('')).toBe(true);
+      expect(agent.consumeTurnBriefingTaintedLocal('never-seen-turn')).toBe(true);
+
+      const recordedPayloads: Array<Record<string, unknown>> = [];
+      const mockRecorder = {
+        record: vi.fn((input: Record<string, unknown>) => {
+          recordedPayloads.push(input);
+        }),
+      };
+      registerIzziAgentIpc(agent, mockRecorder as never);
+      const handler = ipcHandlers.get('izziAgent:chat')!;
+      const fakeEvt = { sender: { send: vi.fn() } };
+
+      // Turn 1 WITHOUT turnId: calls `memory_get` on tainted record -> MUST record `tainted: true`!
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Đọc bài học bị taint qua memory_get',
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        enableTools: true,
+        // turnId intentionally omitted (R2a P2-A)
+      });
+      expect(recordedPayloads).toHaveLength(1);
+      expect(recordedPayloads[0]?.tainted).toBe(true);
+
+      // Turn 2 WITH history & clean recall, NO memory tools: MUST inherit session-sticky `tainted: true` (R2a P1-A)!
+      await handler(fakeEvt, {
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Viết lại quy trình trên thành tài liệu chuẩn',
+        history: [
+          { role: 'user', content: 'Đọc bài học bị taint qua memory_get' },
+          { role: 'assistant', content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.' },
+        ],
+        agentId: 'socrates',
+        agentName: 'Socrates',
+        workspaceId: 'ws-ep',
+        model: 'gpt-4o',
+        enableTools: false,
+        turnId: 'turn-followup-2',
+      });
+      expect(recordedPayloads).toHaveLength(2);
+      expect(recordedPayloads[1]?.tainted).toBe(true);
+
+      // Legacy fallback recallProvider without `getBriefingWithMeta` MUST fail closed (`hadTaintedLocal: true`)!
+      const fallbackAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        { getBriefing: vi.fn().mockResolvedValue('legacy briefing') } as never,
+      );
+      await fallbackAgent.chat({
+        systemPrompt: 'Bạn là Socrates.',
+        message: 'Test legacy fallback recall',
+        agentId: 'socrates',
+        model: 'gpt-4o',
+        turnId: 'turn-fallback-1',
+      });
+      expect(fallbackAgent.consumeTurnBriefingTaintedLocal('turn-fallback-1')).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

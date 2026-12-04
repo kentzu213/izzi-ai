@@ -63,8 +63,16 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(fccCss).toContain('var(--');
 
     const flTsx = readFileSync(fileURLToPath(new URL('./FinanceLedger.tsx', import.meta.url)), 'utf8');
+    const wfTsx = readFileSync(fileURLToPath(new URL('./WorkflowStudio.tsx', import.meta.url)), 'utf8');
     const dashTsx = readFileSync(fileURLToPath(new URL('./Dashboard.tsx', import.meta.url)), 'utf8');
     expect(flTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
     expect(dashTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
+    // WCAG 2.1 landmark & accessible-name invariants across FinanceLedger & WorkflowStudio:
+    expect(wfTsx).not.toContain('<main');
+    expect(flTsx).toContain('role="group"');
+    expect(flTsx).toContain('aria-labelledby="fl-expected-order-group"');
+    expect(flTsx).toContain('id="fl-expected-order-group"');
+    expect(flTsx).toContain('aria-label="Lý do đảo bút toán"');
+    expect(flTsx).toContain('id="fl-reversal-reason-label"');
   });
 });

@@ -563,10 +563,12 @@ export function FinanceLedgerPage() {
         {reversingEntryId && (
           <div className="fl-status-banner">
             <div className="fl-row-actions">
-              <span>Đảo bút toán {reversingEntryId}:</span>
+              <span id="fl-reversal-reason-label">Đảo bút toán {reversingEntryId}:</span>
               <input
                 className="fl-input"
                 type="text"
+                aria-label="Lý do đảo bút toán"
+                aria-describedby="fl-reversal-reason-label"
                 placeholder="Nhập lý do đảo bút toán..."
                 value={reversalReason}
                 onChange={(e) => setReversalReason(e.target.value)}

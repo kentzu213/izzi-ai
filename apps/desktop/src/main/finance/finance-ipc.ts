@@ -126,6 +126,9 @@ export function createElectronFinanceConfirmationPresenter(
     }
     const safeLines: string[] = [];
     for (const rawLine of request.detailLines) {
+      if (rawLine.length > FINANCE_DIALOG_MAX_LINE_CHARS) {
+        return { approved: false, reviewerId: '' };
+      }
       const normalized = sanitizeSingleLineForDialog(rawLine, FINANCE_DIALOG_MAX_LINE_CHARS + 1);
       if (normalized.length > FINANCE_DIALOG_MAX_LINE_CHARS) {
         return { approved: false, reviewerId: '' };

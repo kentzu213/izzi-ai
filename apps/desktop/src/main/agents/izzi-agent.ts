@@ -402,6 +402,10 @@ export class IzziAgent {
     // provenance and may carry restated web/CRM/cloud text from an earlier turn, so any turn
     // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
     const hasPriorHistory = history.length > 0;
+    const taintScopeKey = `${payload.agentId?.trim() || 'izzi-agent'}:${payload.workspaceId?.trim() || 'default'}`;
+    // Session-sticky local taint: if an earlier turn in this agent/workspace scope read tainted local
+    // knowledge (via briefing or memory tools), any follow-up turn carrying history inherits taint.
+    let turnTaintedLocal = Boolean(hasPriorHistory && this.taintedScopes.has(taintScopeKey));
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
     // Strict opt-in allowlist (AgentRoleRegistry): only registered interactive personas
     // with `readsProfile: true` receive MyGraph recall (unknown roles, external containers,
@@ -424,13 +428,17 @@ export class IzziAgent {
           : {
               briefing: await this.recallProvider.getBriefing(recallOpts),
               hadExternalContext: true,
-              hadTaintedLocal: false,
+              hadTaintedLocal: true,
               injectedProcedureIds: [],
               injectedProcedures: [],
             };
+        turnTaintedLocal = turnTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
+        if (turnTaintedLocal) {
+          this.markScopeTainted(taintScopeKey);
+        }
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, recallMeta.hadExternalContext || hasPriorHistory);
-          this.rememberTurnTaintedLocal(turnId, Boolean(recallMeta.hadTaintedLocal));
+          this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
           this.rememberTurnInjectedProcedures(
             turnId,
             recallMeta.injectedProcedures ??
@@ -444,13 +452,13 @@ export class IzziAgent {
         // Recall is strictly best-effort and must never fail a chat turn.
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, true);
-          this.rememberTurnTaintedLocal(turnId, false);
+          this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
           this.rememberTurnInjectedProcedures(turnId, []);
         }
       }
     } else if (turnId) {
       this.rememberTurnExternalTaint(turnId, hasPriorHistory);
-      this.rememberTurnTaintedLocal(turnId, false);
+      this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
       this.rememberTurnInjectedProcedures(turnId, []);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
@@ -549,6 +557,11 @@ export class IzziAgent {
               resultStr = await executeMemoryTool(this.memoryToolDeps, toolName, objArgs, {
                 workspaceId: payload.workspaceId,
                 agentId: payload.agentId,
+                onTaintedRead: () => {
+                  turnTaintedLocal = true;
+                  this.markScopeTainted(taintScopeKey);
+                  if (turnId) this.rememberTurnTaintedLocal(turnId, true);
+                },
               });
             } else if (toolIndex && this.toolHost) {
               const result = await executeExtensionTool(this.toolHost, toolIndex, toolName, args);
@@ -623,7 +636,17 @@ export class IzziAgent {
 
   private turnExternalTaint = new Map<string, boolean>();
   private turnTaintedLocal = new Map<string, boolean>();
+  private taintedScopes = new Set<string>();
   private turnInjectedProcedures = new Map<string, InjectedProcedureRef[]>();
+
+  private markScopeTainted(scopeKey: string): void {
+    this.taintedScopes.delete(scopeKey);
+    if (this.taintedScopes.size >= 256) {
+      const oldest = this.taintedScopes.values().next().value;
+      if (oldest !== undefined) this.taintedScopes.delete(oldest);
+    }
+    this.taintedScopes.add(scopeKey);
+  }
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
     this.turnExternalTaint.delete(turnId);
@@ -676,9 +699,12 @@ export class IzziAgent {
     return val;
   }
 
-  /** Race-free per-turn lookup of whether `turnId`'s briefing recalled tainted local knowledge. */
+  /**
+   * Race-free per-turn lookup of whether `turnId`'s briefing or memory-tool reads carried tainted
+   * local knowledge. Defaults fail-closed (`true`) if `turnId` is omitted or unknown.
+   */
   consumeTurnBriefingTaintedLocal(turnId: string): boolean {
-    if (!turnId || !this.turnTaintedLocal.has(turnId)) return false;
+    if (!turnId || !this.turnTaintedLocal.has(turnId)) return true;
     const val = this.turnTaintedLocal.get(turnId)!;
     this.turnTaintedLocal.delete(turnId);
     return val;
@@ -718,11 +744,14 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
   ipcMain.handle('izziAgent:chat', async (event, payload: IzziAgentChatPayload) => {
     if (!isTrustedMarketingSender(event)) return { reply: '', error: 'untrusted-sender' };
     const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+    const effectiveTurnId = turnId || `internal-${randomUUID()}`;
     const startedAt = new Date().toISOString();
     // Forward live process events to the renderer; collect steps for the record.
     const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
     // The record keeps the owner's own request; main's additions only go to the model.
-    const result = await agent.chat(withMainContext(payload, options), turnId ? collector.onEvent : undefined);
+    const augmentedPayload = withMainContext(payload, options);
+    const chatPayload = turnId ? augmentedPayload : { ...augmentedPayload, turnId: effectiveTurnId };
+    const result = await agent.chat(chatPayload, turnId ? collector.onEvent : undefined);
 
     // Record the finished turn into the unified surfaces (my-graph + Replay tasks).
     const steps = collector.steps();
@@ -730,15 +759,15 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
     // Consume per-turn recall metadata unconditionally so early-error turns never leak map entries.
     const briefingHadExternalContext =
       typeof agent.consumeTurnBriefingExternalTaint === 'function'
-        ? agent.consumeTurnBriefingExternalTaint(turnId)
+        ? agent.consumeTurnBriefingExternalTaint(effectiveTurnId)
         : undefined;
     const briefingHadTaintedLocal =
       typeof agent.consumeTurnBriefingTaintedLocal === 'function'
-        ? agent.consumeTurnBriefingTaintedLocal(turnId)
+        ? agent.consumeTurnBriefingTaintedLocal(effectiveTurnId)
         : false;
     const usedProcedures =
       typeof agent.consumeTurnInjectedProcedures === 'function'
-        ? agent.consumeTurnInjectedProcedures(turnId)
+        ? agent.consumeTurnInjectedProcedures(effectiveTurnId)
         : [];
     const usedProcedureIds = usedProcedures.map((p) => p.id);
     // A turn that ran tools but then failed is still worth remembering (L1/L2), with a redacted summary.

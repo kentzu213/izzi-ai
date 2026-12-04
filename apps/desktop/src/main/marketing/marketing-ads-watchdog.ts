@@ -212,30 +212,44 @@ export class AdsWatchdogService {
     return normalized;
   }
 
-  private readEventWatermark(workspaceId: string, businessDate: string): AdsEventWatermarkState {
+  private readEventWatermark(
+    workspaceId: string,
+    businessDate: string,
+  ): { state: AdsEventWatermarkState; isOlderDate: boolean } {
     const raw = this.options.settingsStore.getSetting(eventWatermarkKey(workspaceId));
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as unknown;
         if (
           isPlainRecord(parsed)
-          && parsed.date === businessDate
+          && typeof parsed.date === 'string'
+          && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
           && typeof parsed.emittedSpendVnd === 'number'
           && Number.isSafeInteger(parsed.emittedSpendVnd)
           && parsed.emittedSpendVnd >= 0
           && Array.isArray(parsed.emittedAnomalyKeys)
         ) {
-          return {
-            date: businessDate,
+          const persisted: AdsEventWatermarkState = {
+            date: parsed.date,
             emittedSpendVnd: parsed.emittedSpendVnd,
             emittedAnomalyKeys: parsed.emittedAnomalyKeys.filter((k): k is string => typeof k === 'string').slice(-100),
           };
+          // Date-monotonic guard: NEVER let an older/cached D-1 snapshot overwrite day D's watermark!
+          if (parsed.date > businessDate) {
+            return { state: persisted, isOlderDate: true };
+          }
+          if (parsed.date === businessDate) {
+            return { state: persisted, isOlderDate: false };
+          }
         }
       } catch {
         // Corrupt watermark falls back cleanly to fresh state for this date.
       }
     }
-    return { date: businessDate, emittedSpendVnd: 0, emittedAnomalyKeys: [] };
+    return {
+      state: { date: businessDate, emittedSpendVnd: 0, emittedAnomalyKeys: [] },
+      isOlderDate: false,
+    };
   }
 
   private writeEventWatermark(workspaceId: string, state: AdsEventWatermarkState): void {
@@ -697,42 +711,40 @@ export class AdsWatchdogService {
     if (this.options.eventBus && (run.status === 'ok' || run.status === 'alert')) {
       try {
         const wmDate = pendingSpendCandidate?.businessDate ?? pendingAnomalyBusinessDate;
-        const wm = this.readEventWatermark(authority.workspaceId, wmDate);
-        let wmDirty = false;
-
-        if (pendingSpendCandidate) {
-          const deltaSpendVnd = Math.max(0, pendingSpendCandidate.cumulativeSpendVnd - wm.emittedSpendVnd);
-          if (deltaSpendVnd > 0) {
-            this.options.eventBus.publish('ads.spend_synced', {
-              campaignId: opaqueEventEntityId('acct', authority.workspaceId),
-              platform: pendingSpendCandidate.platform,
-              spendVnd: deltaSpendVnd,
-              periodDate: pendingSpendCandidate.businessDate,
-              ...(pendingSpendCandidate.fxRateVndPerUsd !== undefined
-                ? {
-                  fxRateVndPerUsd: pendingSpendCandidate.fxRateVndPerUsd,
-                  fxRateSource: pendingSpendCandidate.fxRateSource,
-                }
-                : {}),
-              department: 'growth',
-            });
-            wm.emittedSpendVnd = pendingSpendCandidate.cumulativeSpendVnd;
-            wmDirty = true;
+        const { state: wm, isOlderDate } = this.readEventWatermark(authority.workspaceId, wmDate);
+        if (!isOlderDate) {
+          if (pendingSpendCandidate) {
+            const deltaSpendVnd = Math.max(0, pendingSpendCandidate.cumulativeSpendVnd - wm.emittedSpendVnd);
+            if (deltaSpendVnd > 0) {
+              this.options.eventBus.publish('ads.spend_synced', {
+                campaignId: opaqueEventEntityId('acct', authority.workspaceId),
+                platform: pendingSpendCandidate.platform,
+                spendVnd: deltaSpendVnd,
+                periodDate: pendingSpendCandidate.businessDate,
+                ...(pendingSpendCandidate.fxRateVndPerUsd !== undefined
+                  ? {
+                    fxRateVndPerUsd: pendingSpendCandidate.fxRateVndPerUsd,
+                    fxRateSource: pendingSpendCandidate.fxRateSource,
+                  }
+                  : {}),
+                department: 'growth',
+              });
+              wm.emittedSpendVnd = pendingSpendCandidate.cumulativeSpendVnd;
+              // Persist watermark immediately after each successful publish so a later anomaly
+              // throw can NEVER cause the next run to double-emit spend or earlier anomalies!
+              this.writeEventWatermark(authority.workspaceId, wm);
+            }
           }
-        }
 
-        const seenAnomalies = new Set(wm.emittedAnomalyKeys);
-        for (const anomaly of pendingAnomalyEvents) {
-          const dedupKey = `${anomaly.campaignId}:${anomaly.metric}:${anomaly.severity}`;
-          if (seenAnomalies.has(dedupKey)) continue;
-          this.options.eventBus.publish('ads.anomaly_detected', anomaly);
-          seenAnomalies.add(dedupKey);
-          wm.emittedAnomalyKeys.push(dedupKey);
-          wmDirty = true;
-        }
-
-        if (wmDirty) {
-          this.writeEventWatermark(authority.workspaceId, wm);
+          const seenAnomalies = new Set(wm.emittedAnomalyKeys);
+          for (const anomaly of pendingAnomalyEvents) {
+            const dedupKey = `${anomaly.campaignId}:${anomaly.metric}:${anomaly.severity}`;
+            if (seenAnomalies.has(dedupKey)) continue;
+            this.options.eventBus.publish('ads.anomaly_detected', anomaly);
+            seenAnomalies.add(dedupKey);
+            wm.emittedAnomalyKeys.push(dedupKey);
+            this.writeEventWatermark(authority.workspaceId, wm);
+          }
         }
       } catch {
         // Zero-PII telemetry errors never crash watchdog.
