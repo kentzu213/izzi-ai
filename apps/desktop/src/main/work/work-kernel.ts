@@ -22,8 +22,20 @@
  */
 import { randomUUID } from 'node:crypto';
 import { getAgentRoleContract, normalizeAgentRoleId } from '../../shared/agent-role-contracts';
+import {
+  maxDataSensitivity,
+  normalizeDataSensitivity,
+  type DataSensitivityClass,
+} from '../agent/provider-resolver';
 import { sha256CanonicalJson } from '../security/canonical-hash';
 import type { WorkDb } from './work-sqlite';
+
+export const TERMINAL_WORK_RUN_STATUSES: ReadonlySet<WorkRunStatus> = new Set<WorkRunStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+  'blocked',
+]);
 
 export type WorkRunKind = 'orchestrator' | 'workflow' | 'marketing' | 'playbook';
 export type WorkRunStatus =
@@ -75,6 +87,8 @@ export interface WorkRunRecord {
   department: string;
   status: WorkRunStatus;
   tainted: boolean;
+  /** Sticky maximum data sensitivity across the run and all blackboard entries (P1-3). */
+  sensitivity: DataSensitivityClass;
   maxDepth: number;
   maxParallel: number;
   maxSteps: number;
@@ -112,6 +126,8 @@ export interface WorkStepRecord {
   taintedOutput: boolean;
   input: Record<string, unknown>;
   output: Record<string, unknown> | null;
+  pausedOutput: Record<string, unknown> | null;
+  pausedArtifactDigest: string | null;
   receiptDigest: string | null;
   lastError: string | null;
   createdAt: string;
@@ -138,6 +154,7 @@ export interface WorkBlackboardEntry {
   kind: WorkBlackboardKind;
   content: Record<string, unknown>;
   tainted: boolean;
+  sensitivity: DataSensitivityClass;
   sourceLabel: string;
   digestSha256: string;
   createdAt: string;
@@ -159,6 +176,7 @@ export interface CreateWorkRunInput {
   goal: string;
   department?: string;
   initiallyTainted?: boolean;
+  initialSensitivity?: DataSensitivityClass;
   maxDepth?: number;
   maxParallel?: number;
   maxSteps?: number;
@@ -179,6 +197,7 @@ export interface ClaimedWorkStep {
   step: WorkStepRecord;
   leaseToken: string;
   runTainted: boolean;
+  runSensitivity: DataSensitivityClass;
 }
 
 export interface CompleteWorkStepInput {
@@ -205,6 +224,7 @@ export interface WriteBlackboardInput {
   kind: WorkBlackboardKind;
   content: Record<string, unknown>;
   tainted?: boolean;
+  sensitivity?: DataSensitivityClass;
   sourceLabel?: string;
   nowMs?: number;
 }
@@ -311,6 +331,18 @@ function assertAcyclicDag(nodes: ReadonlyArray<{ id: string; dependsOn: readonly
   }
 }
 
+function ensureColumn(
+  db: WorkDb,
+  table: 'work_runs' | 'work_steps' | 'work_blackboard',
+  column: string,
+  ddl: string,
+): void {
+  const rows = db.all<{ name: string }>('SELECT name FROM pragma_table_info(?)', table);
+  if (!rows.some((r) => r.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  }
+}
+
 /** Initialize WorkKernel tables and indexes on the shared `WorkDb`. Idempotent. */
 export function ensureWorkKernelSchema(db: WorkDb): void {
   db.exec(`
@@ -321,6 +353,7 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       department TEXT NOT NULL DEFAULT 'executive',
       status TEXT NOT NULL,
       tainted INTEGER NOT NULL DEFAULT 0,
+      sensitivity TEXT NOT NULL DEFAULT 'general',
       max_depth INTEGER NOT NULL,
       max_parallel INTEGER NOT NULL,
       max_steps INTEGER NOT NULL,
@@ -358,6 +391,8 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       tainted_output INTEGER NOT NULL DEFAULT 0,
       input_json TEXT NOT NULL DEFAULT '{}',
       output_json TEXT,
+      paused_output_json TEXT,
+      paused_artifact_digest TEXT,
       receipt_digest TEXT,
       last_error TEXT,
       created_at TEXT NOT NULL,
@@ -395,6 +430,7 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
       kind TEXT NOT NULL,
       content_json TEXT NOT NULL,
       tainted INTEGER NOT NULL DEFAULT 0,
+      sensitivity TEXT NOT NULL DEFAULT 'general',
       source_label TEXT NOT NULL DEFAULT '',
       digest_sha256 TEXT NOT NULL,
       created_at TEXT NOT NULL,
@@ -404,6 +440,12 @@ export function ensureWorkKernelSchema(db: WorkDb): void {
     CREATE INDEX IF NOT EXISTS idx_work_blackboard_run
       ON work_blackboard(run_id, created_at ASC, id ASC);
   `);
+
+  // Safe idempotent migrations for databases created prior to sensitivity & pause-digest columns.
+  ensureColumn(db, 'work_runs', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
+  ensureColumn(db, 'work_blackboard', 'sensitivity', `sensitivity TEXT NOT NULL DEFAULT 'general'`);
+  ensureColumn(db, 'work_steps', 'paused_output_json', `paused_output_json TEXT`);
+  ensureColumn(db, 'work_steps', 'paused_artifact_digest', `paused_artifact_digest TEXT`);
 }
 
 interface RawRunRow {
@@ -413,6 +455,7 @@ interface RawRunRow {
   department: string;
   status: string;
   tainted: number;
+  sensitivity?: string;
   max_depth: number;
   max_parallel: number;
   max_steps: number;
@@ -450,6 +493,8 @@ interface RawStepRow {
   tainted_output: number;
   input_json: string;
   output_json: string | null;
+  paused_output_json?: string | null;
+  paused_artifact_digest?: string | null;
   receipt_digest: string | null;
   last_error: string | null;
   created_at: string;
@@ -476,6 +521,7 @@ interface RawBlackboardRow {
   kind: string;
   content_json: string;
   tainted: number;
+  sensitivity?: string;
   source_label: string;
   digest_sha256: string;
   created_at: string;
@@ -489,6 +535,7 @@ function mapRun(row: RawRunRow): WorkRunRecord {
     department: row.department,
     status: row.status as WorkRunStatus,
     tainted: row.tainted === 1,
+    sensitivity: normalizeDataSensitivity(row.sensitivity),
     maxDepth: row.max_depth,
     maxParallel: row.max_parallel,
     maxSteps: row.max_steps,
@@ -528,6 +575,8 @@ function mapStep(row: RawStepRow): WorkStepRecord {
     taintedOutput: row.tainted_output === 1,
     input: parseJsonObject(row.input_json),
     output: row.output_json ? parseJsonObject(row.output_json) : null,
+    pausedOutput: row.paused_output_json ? parseJsonObject(row.paused_output_json) : null,
+    pausedArtifactDigest: row.paused_artifact_digest ?? null,
     receiptDigest: row.receipt_digest,
     lastError: row.last_error,
     createdAt: row.created_at,
@@ -558,6 +607,7 @@ function mapBlackboard(row: RawBlackboardRow): WorkBlackboardEntry {
     kind: row.kind as WorkBlackboardKind,
     content: parseJsonObject(row.content_json),
     tainted: row.tainted === 1,
+    sensitivity: normalizeDataSensitivity(row.sensitivity),
     sourceLabel: row.source_label,
     digestSha256: row.digest_sha256,
     createdAt: row.created_at,
@@ -631,6 +681,7 @@ export class WorkKernel {
         ? input.department.trim().slice(0, 64)
         : 'executive';
     const tainted = input.initiallyTainted ? 1 : 0;
+    const initialSensitivity = normalizeDataSensitivity(input.initialSensitivity);
     const metadataJson = JSON.stringify(
       input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
         ? input.metadata
@@ -644,15 +695,16 @@ export class WorkKernel {
       }
       this.db.run(
         `INSERT INTO work_runs (
-          id, kind, goal, department, status, tainted,
+          id, kind, goal, department, status, tainted, sensitivity,
           max_depth, max_parallel, max_steps, max_wall_ms, max_loops,
           step_count, cancel_reason, metadata_json, created_at, updated_at, started_at, ended_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, NULL, NULL)`,
+        ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, NULL, NULL)`,
         runId,
         input.kind,
         goal.slice(0, 500),
         department,
         tainted,
+        initialSensitivity,
         maxDepth,
         maxParallel,
         maxSteps,
@@ -669,8 +721,8 @@ export class WorkKernel {
             id, run_id, parent_step_id, depth, role_id, kind, depends_on_json, idempotency_key,
             status, attempts, max_attempts, next_attempt_at, lease_token, lease_worker_id, lease_expires_at,
             provider, model, model_source, tainted_input, tainted_output, input_json, output_json,
-            receipt_digest, last_error, created_at, updated_at, completed_at
-          ) VALUES (?, ?, NULL, 0, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, ?, NULL, NULL, NULL, ?, ?, NULL)`,
+            paused_output_json, paused_artifact_digest, receipt_digest, last_error, created_at, updated_at, completed_at
+          ) VALUES (?, ?, NULL, 0, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
           s.id,
           runId,
           s.roleId,
@@ -689,6 +741,7 @@ export class WorkKernel {
         kind: input.kind,
         stepCount: normalizedSteps.length,
         tainted: tainted === 1,
+        sensitivity: initialSensitivity,
       }, timestamp);
 
       return this.requireRunInTx(runId);
@@ -718,9 +771,7 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled' || run.status === 'completed' || run.status === 'failed') {
-        throw new WorkKernelConflictError(`Cannot add child step to ${run.status} run "${cleanRunId}"`);
-      }
+      this.assertNonTerminalRun(run, 'addChildStep');
       const parent = this.requireStepInTx(cleanRunId, cleanParentId);
       const childDepth = parent.depth + 1;
       if (childDepth > run.maxDepth) {
@@ -752,8 +803,8 @@ export class WorkKernel {
           id, run_id, parent_step_id, depth, role_id, kind, depends_on_json, idempotency_key,
           status, attempts, max_attempts, next_attempt_at, lease_token, lease_worker_id, lease_expires_at,
           provider, model, model_source, tainted_input, tainted_output, input_json, output_json,
-          receipt_digest, last_error, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, ?, NULL, NULL, NULL, ?, ?, NULL)`,
+          paused_output_json, paused_artifact_digest, receipt_digest, last_error, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
         stepId,
         cleanRunId,
         cleanParentId,
@@ -787,48 +838,28 @@ export class WorkKernel {
     const timestamp = isoNow(nowMs);
 
     return this.db.transaction(() => {
+      // Reap expired leases on this run first so maxParallel stays exact (P1-1).
+      this.recoverStaleLeasesInTx(cleanRunId, nowMs, timestamp);
+
       const run = this.requireRunInTx(cleanRunId);
-      if (
-        run.status === 'cancelled' ||
-        run.status === 'completed' ||
-        run.status === 'failed' ||
-        run.status === 'blocked'
-      ) {
+      if (TERMINAL_WORK_RUN_STATUSES.has(run.status)) {
         return null;
       }
 
       if (run.startedAt && nowMs - Date.parse(run.startedAt) > run.maxWallMs) {
-        this.db.run(
-          `UPDATE work_runs SET status = 'failed', cancel_reason = 'wall_clock_exceeded', updated_at = ?, ended_at = ? WHERE id = ?`,
-          timestamp,
-          timestamp,
-          cleanRunId,
-        );
-        this.appendEventInTx(cleanRunId, null, 'run.wall_clock_exceeded', 'orchestrator', {
-          maxWallMs: run.maxWallMs,
-        }, timestamp);
+        this.terminateRunBreakerInTx(cleanRunId, 'wall_clock_exceeded', { maxWallMs: run.maxWallMs }, timestamp);
         return null;
       }
 
       if (run.stepCount >= run.maxSteps) {
-        this.db.run(
-          `UPDATE work_runs SET status = 'failed', cancel_reason = 'max_steps_exceeded', updated_at = ?, ended_at = ? WHERE id = ?`,
-          timestamp,
-          timestamp,
-          cleanRunId,
-        );
-        this.appendEventInTx(cleanRunId, null, 'run.max_steps_exceeded', 'orchestrator', {
-          maxSteps: run.maxSteps,
-        }, timestamp);
+        this.terminateRunBreakerInTx(cleanRunId, 'max_steps_exceeded', { maxSteps: run.maxSteps }, timestamp);
         return null;
       }
 
       const steps = this.getStepsInTx(cleanRunId);
       const stepById = new Map(steps.map((s) => [s.id, s]));
 
-      const activeRunning = steps.filter(
-        (s) => s.status === 'running' && s.leaseExpiresAt !== null && Date.parse(s.leaseExpiresAt) > nowMs,
-      ).length;
+      const activeRunning = steps.filter((s) => s.status === 'running').length;
       if (activeRunning >= run.maxParallel) {
         return null;
       }
@@ -841,13 +872,19 @@ export class WorkKernel {
       });
       if (!candidate) return null;
 
-      // Sticky taint propagation: run taint OR any tainted dependency OR any tainted blackboard entry.
-      const taintedBb = this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) AS cnt FROM work_blackboard WHERE run_id = ? AND tainted = 1',
+      // Sticky taint & sensitivity propagation across run, dependencies, and blackboard (P1-3).
+      const bbRows = this.db.all<{ tainted: number; sensitivity: string }>(
+        'SELECT tainted, sensitivity FROM work_blackboard WHERE run_id = ?',
         cleanRunId,
       );
+      const anyBbTainted = bbRows.some((r) => r.tainted === 1);
+      const maxBbSens = bbRows.reduce<DataSensitivityClass>(
+        (acc, r) => maxDataSensitivity(acc, normalizeDataSensitivity(r.sensitivity)),
+        'general',
+      );
+      const runSensitivity = maxDataSensitivity(run.sensitivity, maxBbSens);
       const depTainted = candidate.dependsOn.some((depId) => stepById.get(depId)?.taintedOutput === true);
-      const stepTaintedInput = run.tainted || candidate.taintedInput || depTainted || (taintedBb?.cnt ?? 0) > 0;
+      const stepTaintedInput = run.tainted || candidate.taintedInput || depTainted || anyBbTainted;
 
       const leaseToken = randomUUID();
       const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
@@ -877,11 +914,13 @@ export class WorkKernel {
         `UPDATE work_runs
          SET status = 'running',
              tainted = CASE WHEN ? = 1 THEN 1 ELSE tainted END,
+             sensitivity = ?,
              step_count = step_count + 1,
              started_at = ?,
              updated_at = ?
          WHERE id = ?`,
         stepTaintedInput ? 1 : 0,
+        runSensitivity,
         startedAt,
         timestamp,
         cleanRunId,
@@ -891,6 +930,7 @@ export class WorkKernel {
         workerId,
         attempt: candidate.attempts + 1,
         taintedInput: stepTaintedInput,
+        sensitivity: runSensitivity,
       }, timestamp);
 
       const claimed = this.requireStepInTx(cleanRunId, candidate.id);
@@ -898,6 +938,7 @@ export class WorkKernel {
         step: claimed,
         leaseToken,
         runTainted: stepTaintedInput,
+        runSensitivity,
       };
     });
   }
@@ -918,9 +959,7 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled') {
-        throw new WorkKernelConflictError(`Run "${cleanRunId}" was cancelled; rejecting step completion`);
-      }
+      this.assertNonTerminalRun(run, 'completeStep');
       const step = this.requireStepInTx(cleanRunId, cleanStepId);
       this.assertActiveLease(step, leaseToken, nowMs);
 
@@ -997,9 +1036,7 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled') {
-        throw new WorkKernelConflictError(`Run "${cleanRunId}" was cancelled`);
-      }
+      this.assertNonTerminalRun(run, 'failStep');
       const step = this.requireStepInTx(cleanRunId, cleanStepId);
       this.assertActiveLease(step, leaseToken, nowMs);
 
@@ -1055,7 +1092,7 @@ export class WorkKernel {
     });
   }
 
-  /** Extend an active step lease (e.g. across bounded Socrates send-back rounds). */
+  /** Extend an active step lease (e.g. heartbeat during long execution or across Socrates send-back rounds). */
   renewLease(
     runId: string,
     stepId: string,
@@ -1071,9 +1108,7 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled') {
-        throw new WorkKernelConflictError(`Run "${cleanRunId}" was cancelled`);
-      }
+      this.assertNonTerminalRun(run, 'renewLease');
       const step = this.requireStepInTx(cleanRunId, cleanStepId);
       this.assertActiveLease(step, leaseToken, nowMs);
 
@@ -1088,24 +1123,32 @@ export class WorkKernel {
     });
   }
 
-  /** Pause a claimed step to await human approval without releasing completion authority. */
+  /**
+   * Pause a claimed step to await human approval without releasing completion authority.
+   * Persists the reviewed `pendingOutput` and its RFC 8785 canonical digest so human approval
+   * is cryptographically bound to the exact artifact (P2-6).
+   */
   pauseStepForApproval(
     runId: string,
     stepId: string,
     leaseToken: string,
     reason: string,
     nowMs?: number,
+    pendingOutput?: Record<string, unknown>,
   ): WorkStepRecord {
     const cleanRunId = assertId(runId, 'Run id');
     const cleanStepId = assertId(stepId, 'Step id');
     const tsMs = nowMs ?? Date.now();
     const timestamp = isoNow(tsMs);
+    const hasPending = Boolean(
+      pendingOutput && typeof pendingOutput === 'object' && !Array.isArray(pendingOutput),
+    );
+    const pausedOutputJson = hasPending ? JSON.stringify(pendingOutput) : null;
+    const pausedDigest = hasPending ? sha256CanonicalJson(pendingOutput) : null;
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled') {
-        throw new WorkKernelConflictError(`Run "${cleanRunId}" was cancelled`);
-      }
+      this.assertNonTerminalRun(run, 'pauseStepForApproval');
       const step = this.requireStepInTx(cleanRunId, cleanStepId);
       this.assertActiveLease(step, leaseToken, tsMs);
 
@@ -1115,9 +1158,13 @@ export class WorkKernel {
              lease_token = NULL,
              lease_worker_id = NULL,
              lease_expires_at = NULL,
+             paused_output_json = COALESCE(?, paused_output_json),
+             paused_artifact_digest = COALESCE(?, paused_artifact_digest),
              last_error = ?,
              updated_at = ?
          WHERE run_id = ? AND id = ?`,
+        pausedOutputJson,
+        pausedDigest,
         reason.slice(0, 300),
         timestamp,
         cleanRunId,
@@ -1125,6 +1172,7 @@ export class WorkKernel {
       );
       this.appendEventInTx(cleanRunId, cleanStepId, 'step.awaiting_approval', step.roleId, {
         reason: reason.slice(0, 300),
+        pausedArtifactDigest: pausedDigest,
       }, timestamp);
       this.recomputeRunStatusInTx(cleanRunId, timestamp);
       return this.requireStepInTx(cleanRunId, cleanStepId);
@@ -1132,14 +1180,25 @@ export class WorkKernel {
   }
 
   /**
-   * Resolve a step paused in `awaiting_approval` after an explicit human decision.
-   * Approved -> requeues as `pending` (or marks `completed` if `completeDirectly` is true).
-   * Denied -> marks step `failed` and cascades `blocked` to downstream dependents.
+   * Resolve a step paused in `awaiting_approval` after an explicit human decision (P2-6).
+   * - Validates `expectedArtifactDigest` against the persisted `pausedArtifactDigest` when supplied.
+   * - Approved (`completeDirectly: true`): promotes `pausedOutput` into `output_json` with a real
+   *   RFC 8785 `receipt_digest` bound to the approved digest and `approvalId`.
+   * - Approved (`completeDirectly: false`): requeues as `pending` and ensures `max_attempts`
+   *   permits claiming the approved retry even when initial `maxAttempts === 1`.
+   * - Denied -> marks step `failed` and cascades `blocked` to downstream dependents.
    */
   resolveApprovalPause(
     runId: string,
     stepId: string,
-    input: { approved: boolean; completeDirectly?: boolean; reviewerNote?: string; nowMs?: number },
+    input: {
+      approved: boolean;
+      completeDirectly?: boolean;
+      expectedArtifactDigest?: string;
+      approvalId?: string;
+      reviewerNote?: string;
+      nowMs?: number;
+    },
   ): WorkStepRecord {
     const cleanRunId = assertId(runId, 'Run id');
     const cleanStepId = assertId(stepId, 'Step id');
@@ -1148,26 +1207,64 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
-      if (run.status === 'cancelled') {
-        throw new WorkKernelConflictError(`Run "${cleanRunId}" was cancelled`);
-      }
+      this.assertNonTerminalRun(run, 'resolveApprovalPause');
       const step = this.requireStepInTx(cleanRunId, cleanStepId);
       if (step.status !== 'awaiting_approval') {
         throw new WorkKernelConflictError(`Step "${cleanStepId}" is not awaiting approval`);
       }
-      if (input.approved) {
-        const nextStatus: WorkStepStatus = input.completeDirectly ? 'completed' : 'pending';
-        this.db.run(
-          `UPDATE work_steps
-           SET status = ?, last_error = NULL, updated_at = ?, completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END
-           WHERE run_id = ? AND id = ?`,
-          nextStatus,
-          timestamp,
-          nextStatus,
-          timestamp,
-          cleanRunId,
-          cleanStepId,
+      if (
+        input.expectedArtifactDigest !== undefined &&
+        step.pausedArtifactDigest !== input.expectedArtifactDigest
+      ) {
+        throw new WorkKernelConflictError(
+          `Approval artifact digest mismatch for step "${cleanStepId}"`,
         );
+      }
+      if (input.approved) {
+        if (input.completeDirectly) {
+          const committedOutput = step.pausedOutput ?? step.output ?? {};
+          const receiptDigest = sha256CanonicalJson({
+            runId: cleanRunId,
+            stepId: cleanStepId,
+            attempts: step.attempts,
+            output: committedOutput,
+            pausedArtifactDigest: step.pausedArtifactDigest ?? '',
+            approvalId: input.approvalId ?? '',
+            reviewerNote: note,
+            approved: true,
+          });
+          this.db.run(
+            `UPDATE work_steps
+             SET status = 'completed',
+                 output_json = ?,
+                 receipt_digest = ?,
+                 last_error = NULL,
+                 updated_at = ?,
+                 completed_at = ?
+             WHERE run_id = ? AND id = ?`,
+            JSON.stringify(committedOutput),
+            receiptDigest,
+            timestamp,
+            timestamp,
+            cleanRunId,
+            cleanStepId,
+          );
+        } else {
+          // Ensure resumed step is claimable even when initial maxAttempts === 1 (P2-6).
+          const nextMaxAttempts = Math.min(10, Math.max(step.maxAttempts, step.attempts + 1));
+          this.db.run(
+            `UPDATE work_steps
+             SET status = 'pending',
+                 max_attempts = ?,
+                 last_error = NULL,
+                 updated_at = ?
+             WHERE run_id = ? AND id = ?`,
+            nextMaxAttempts,
+            timestamp,
+            cleanRunId,
+            cleanStepId,
+          );
+        }
       } else {
         const reason = note || 'approval_denied_by_human';
         this.db.run(
@@ -1181,6 +1278,9 @@ export class WorkKernel {
       }
       this.appendEventInTx(cleanRunId, cleanStepId, 'step.approval_resolved', 'human', {
         approved: input.approved,
+        completeDirectly: Boolean(input.completeDirectly),
+        approvalId: input.approvalId ?? null,
+        artifactDigest: step.pausedArtifactDigest ?? null,
         note,
       }, timestamp);
       this.recomputeRunStatusInTx(cleanRunId, timestamp);
@@ -1190,55 +1290,58 @@ export class WorkKernel {
 
   /** Reclaim expired leases on running steps (crash recovery). */
   recoverStaleLeases(runId?: string, nowMs = Date.now()): number {
+    const cleanRunId = runId ? assertId(runId, 'Run id') : undefined;
     const timestamp = isoNow(nowMs);
-    return this.db.transaction(() => {
-      const rows = runId
-        ? this.db.all<RawStepRow>(
-            `SELECT * FROM work_steps WHERE run_id = ? AND status = 'running'`,
-            assertId(runId, 'Run id'),
-          )
-        : this.db.all<RawStepRow>(`SELECT * FROM work_steps WHERE status = 'running'`);
+    return this.db.transaction(() => this.recoverStaleLeasesInTx(cleanRunId, nowMs, timestamp));
+  }
 
-      let recovered = 0;
-      const touchedRuns = new Set<string>();
-      for (const raw of rows) {
-        if (!raw.lease_expires_at || Date.parse(raw.lease_expires_at) > nowMs) continue;
-        recovered += 1;
-        touchedRuns.add(raw.run_id);
-        if (raw.attempts >= raw.max_attempts) {
-          this.db.run(
-            `UPDATE work_steps
-             SET status = 'failed', lease_token = NULL, lease_worker_id = NULL, lease_expires_at = NULL,
-                 last_error = 'lease_expired', updated_at = ?
-             WHERE run_id = ? AND id = ?`,
-            timestamp,
-            raw.run_id,
-            raw.id,
-          );
-          this.cascadeBlockDependentsInTx(raw.run_id, raw.id, `Blocked by expired step "${raw.id}"`, timestamp);
-        } else {
-          const delayMs = Math.min(DEFAULT_WORK_RETRY_BASE_MS * 2 ** Math.max(0, raw.attempts - 1), MAX_WORK_RETRY_DELAY_MS);
-          this.db.run(
-            `UPDATE work_steps
-             SET status = 'retry_scheduled', next_attempt_at = ?, lease_token = NULL, lease_worker_id = NULL,
-                 lease_expires_at = NULL, last_error = 'lease_expired', updated_at = ?
-             WHERE run_id = ? AND id = ?`,
-            new Date(nowMs + delayMs).toISOString(),
-            timestamp,
-            raw.run_id,
-            raw.id,
-          );
-        }
-        this.appendEventInTx(raw.run_id, raw.id, 'step.lease_recovered', 'orchestrator', {
-          attempts: raw.attempts,
-        }, timestamp);
-      }
+  private recoverStaleLeasesInTx(runId: string | undefined, nowMs: number, timestamp: string): number {
+    const rows = runId
+      ? this.db.all<RawStepRow>(
+          `SELECT * FROM work_steps WHERE run_id = ? AND status = 'running'`,
+          runId,
+        )
+      : this.db.all<RawStepRow>(`SELECT * FROM work_steps WHERE status = 'running'`);
 
-      for (const rId of touchedRuns) {
-        this.recomputeRunStatusInTx(rId, timestamp);
+    let recovered = 0;
+    const touchedRuns = new Set<string>();
+    for (const raw of rows) {
+      if (!raw.lease_expires_at || Date.parse(raw.lease_expires_at) > nowMs) continue;
+      recovered += 1;
+      touchedRuns.add(raw.run_id);
+      if (raw.attempts >= raw.max_attempts) {
+        this.db.run(
+          `UPDATE work_steps
+           SET status = 'failed', lease_token = NULL, lease_worker_id = NULL, lease_expires_at = NULL,
+               last_error = 'lease_expired', updated_at = ?
+           WHERE run_id = ? AND id = ?`,
+          timestamp,
+          raw.run_id,
+          raw.id,
+        );
+        this.cascadeBlockDependentsInTx(raw.run_id, raw.id, `Blocked by expired step "${raw.id}"`, timestamp);
+      } else {
+        const delayMs = Math.min(DEFAULT_WORK_RETRY_BASE_MS * 2 ** Math.max(0, raw.attempts - 1), MAX_WORK_RETRY_DELAY_MS);
+        this.db.run(
+          `UPDATE work_steps
+           SET status = 'retry_scheduled', next_attempt_at = ?, lease_token = NULL, lease_worker_id = NULL,
+               lease_expires_at = NULL, last_error = 'lease_expired', updated_at = ?
+           WHERE run_id = ? AND id = ?`,
+          new Date(nowMs + delayMs).toISOString(),
+          timestamp,
+          raw.run_id,
+          raw.id,
+        );
       }
-      return recovered;
-    });
+      this.appendEventInTx(raw.run_id, raw.id, 'step.lease_recovered', 'orchestrator', {
+        attempts: raw.attempts,
+      }, timestamp);
+    }
+
+    for (const rId of touchedRuns) {
+      this.recomputeRunStatusInTx(rId, timestamp);
+    }
+    return recovered;
   }
 
   /** Run Cancel / Kill Switch: atomically cancels the run & clears all active leases. */
@@ -1301,12 +1404,14 @@ export class WorkKernel {
 
     return this.db.transaction(() => {
       const run = this.requireRunInTx(cleanRunId);
+      this.assertNonTerminalRun(run, 'writeBlackboard');
       const isTainted = Boolean(input.tainted || run.tainted);
+      const effectiveSensitivity = maxDataSensitivity(run.sensitivity, input.sensitivity);
 
       this.db.run(
         `INSERT INTO work_blackboard (
-          id, run_id, step_id, key, author_role, kind, content_json, tainted, source_label, digest_sha256, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, run_id, step_id, key, author_role, kind, content_json, tainted, sensitivity, source_label, digest_sha256, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         entryId,
         cleanRunId,
         input.stepId ?? null,
@@ -1315,20 +1420,32 @@ export class WorkKernel {
         input.kind,
         JSON.stringify(content),
         isTainted ? 1 : 0,
+        effectiveSensitivity,
         sourceLabel,
         digestSha256,
         timestamp,
       );
 
-      // Sticky taint propagation: writing ANY tainted entry immediately taints the run.
-      if (isTainted && !run.tainted) {
-        this.db.run('UPDATE work_runs SET tainted = 1, updated_at = ? WHERE id = ?', timestamp, cleanRunId);
+      // Sticky taint & sensitivity propagation: writing ANY tainted/sensitive entry irrevocably upgrades the run (P1-3).
+      if ((isTainted && !run.tainted) || effectiveSensitivity !== run.sensitivity) {
+        this.db.run(
+          `UPDATE work_runs
+           SET tainted = CASE WHEN ? = 1 THEN 1 ELSE tainted END,
+               sensitivity = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          isTainted ? 1 : 0,
+          effectiveSensitivity,
+          timestamp,
+          cleanRunId,
+        );
       }
 
       this.appendEventInTx(cleanRunId, input.stepId ?? null, 'blackboard.written', roleContract.id, {
         key,
         kind: input.kind,
         tainted: isTainted,
+        sensitivity: effectiveSensitivity,
         digestSha256,
       }, timestamp);
 
@@ -1476,9 +1593,47 @@ export class WorkKernel {
     }
   }
 
+  private assertNonTerminalRun(run: WorkRunRecord, operation: string): void {
+    if (TERMINAL_WORK_RUN_STATUSES.has(run.status)) {
+      throw new WorkKernelConflictError(
+        `Run "${run.id}" is terminal (${run.status}); rejecting ${operation}`,
+      );
+    }
+  }
+
+  /** Atomically fail a run on circuit breaker breach and clear all active leases (P2-4). */
+  private terminateRunBreakerInTx(
+    runId: string,
+    reason: 'wall_clock_exceeded' | 'max_steps_exceeded',
+    payload: Record<string, unknown>,
+    timestamp: string,
+  ): void {
+    this.db.run(
+      `UPDATE work_steps
+       SET status = 'failed',
+           lease_token = NULL,
+           lease_worker_id = NULL,
+           lease_expires_at = NULL,
+           last_error = ?,
+           updated_at = ?
+       WHERE run_id = ? AND status IN ('pending', 'running', 'retry_scheduled', 'awaiting_approval')`,
+      reason,
+      timestamp,
+      runId,
+    );
+    this.db.run(
+      `UPDATE work_runs SET status = 'failed', cancel_reason = ?, updated_at = ?, ended_at = ? WHERE id = ?`,
+      reason,
+      timestamp,
+      timestamp,
+      runId,
+    );
+    this.appendEventInTx(runId, null, `run.${reason}`, 'orchestrator', payload, timestamp);
+  }
+
   private recomputeRunStatusInTx(runId: string, timestamp: string): void {
     const run = this.requireRunInTx(runId);
-    if (run.status === 'cancelled') return;
+    if (TERMINAL_WORK_RUN_STATUSES.has(run.status)) return;
     const steps = this.getStepsInTx(runId);
 
     const allCompleted = steps.every((s) => s.status === 'completed');

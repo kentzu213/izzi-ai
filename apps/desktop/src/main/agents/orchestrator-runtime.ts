@@ -1,27 +1,36 @@
 /**
  * OrchestratorRuntime — Native Multi-Agent Harness executing directly on
- * `WorkKernel` + Integer `BudgetLedger` + Tainted `WorkBlackboard` +
+ * `WorkKernel` + Integer `BudgetLedger` + Tainted/Sensitivity-Tracked `WorkBlackboard` +
  * Downgrade-Only `SocratesVerificationGate` + Transparent `HarnessRouter` (Phase 2).
  *
  * Security & operational invariants (fail-closed):
  *  - Conservative Phase 2 bounds: `maxDepth <= 2`, `maxParallel <= 2`,
  *    `maxLoops <= 2` (max Socrates send-backs = 2).
- *  - Every step validates its `roleId` via canonical `AgentRoleRegistry`.
+ *  - Active step leases are renewed on a background heartbeat around BOTH worker
+ *    and Socrates awaits (P1-1), stale leases are reaped before each claim pass,
+ *    and `WorkKernelConflictError` returns a clean trace instead of crashing the batch.
+ *  - Sticky data sensitivity propagates across run & `WorkBlackboard` (P1-3);
+ *    every worker AND Socrates call routes at `max(step, run, blackboard)` sensitivity
+ *    and honors `customEnabled` / `allowSensitiveCustomEndpoint` fail-closed (P1-2).
+ *  - Every step marked `requiresSocratesGate` fails closed to `awaiting_approval`
+ *    (`socrates_unavailable`) if no Socrates reviewer is wired (P1-5).
  *  - Every step reserves budget atomically via `BudgetLedger.reserve()` across
- *    all 5 axes (micro-USD, tokens, steps, wall-clock, loops) BEFORE model I/O
- *    and settles exact integer spend (or releases on error/cancel).
- *  - Blackboard content passed to downstream agents is sanitized and wrapped in
- *    a fresh per-step nonce-delimited data block (`buildDelimitedBlackboardBlock`);
- *    any tainted blackboard entry or step output stickily taints the entire run.
- *  - `SocratesVerificationGate` is strictly downgrade-only and NEVER waives
- *    `downstreamRequiresHumanApproval`.
- *  - `WorkKernel.cancelRun()` halts scheduling and blocks late commits.
+ *    all 5 axes (clamped by persisted owner ceilings) BEFORE model I/O, passes
+ *    `maxOutputTokens` derived from the reservation (P2-3), and on executor error
+ *    settles actual or conservative reserved spend unless `requestSent === false` (P2-2).
+ *  - Kill Switch threads an `AbortSignal` into both executors and re-checks run
+ *    status after every await (P2-5).
+ *  - Approval pauses persist `pausedOutput` + RFC 8785 digest (P2-6) and expose
+ *    `resumeRun()` to continue after human approval.
  *
  * @module main/agents/orchestrator-runtime
  */
 import { randomBytes } from 'node:crypto';
 import { getAgentRoleContract, type AgentRoleContract } from '../../shared/agent-role-contracts';
-import type { DataSensitivityClass } from '../agent/provider-resolver';
+import {
+  maxDataSensitivity,
+  type DataSensitivityClass,
+} from '../agent/provider-resolver';
 import {
   BudgetLedger,
   type BudgetDenialReason,
@@ -29,10 +38,13 @@ import {
   type RunBudgetSnapshot,
 } from '../work/budget-ledger';
 import {
+  DEFAULT_WORK_LEASE_MS,
   DEFAULT_WORK_MAX_DEPTH,
   DEFAULT_WORK_MAX_LOOPS,
   DEFAULT_WORK_MAX_PARALLEL,
+  TERMINAL_WORK_RUN_STATUSES,
   WorkKernel,
+  WorkKernelConflictError,
   type CreateWorkStepInput,
   type WorkBlackboardEntry,
   type WorkRunRecord,
@@ -46,6 +58,8 @@ import {
 } from './harness-router';
 import {
   runSocratesVerificationGate,
+  SOCRATES_ESTIMATED_INPUT_TOKENS,
+  SOCRATES_ESTIMATED_OUTPUT_TOKENS,
   type SocratesGateDecision,
   type SocratesModelExecutor,
 } from './socrates-gate';
@@ -64,6 +78,7 @@ function sanitizeBlackboardText(raw: string): string {
     .replace(/\p{Cf}/gu, '')
     .replace(BB_LINE_BREAKS_RE, '\n')
     .replace(BB_ANGLE_BRACKETS_RE, ' ')
+    .replace(/[\[\]]/g, ' ')
     .replace(/```|###/g, ' ')
     .replace(BB_ROLE_LINE_RE, '')
     .replace(BB_ESCAPED_ROLE_RE, '')
@@ -82,10 +97,16 @@ function sanitizeBlackboardValue(val: unknown, depth = 0, seen = new WeakSet<obj
   if (Array.isArray(val)) {
     return val.slice(0, 40).map((item) => sanitizeBlackboardValue(item, depth + 1, seen));
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(val as Record<string, unknown>).slice(0, 40)) {
+  // Use null-prototype object + defineProperty so `__proto__` is never silently hidden (P2-1).
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(val as Record<string, unknown>).slice(0, 40)) {
     const cleanKey = sanitizeBlackboardText(k).slice(0, 60) || 'field';
-    out[cleanKey] = sanitizeBlackboardValue(v, depth + 1, seen);
+    Object.defineProperty(out, cleanKey, {
+      value: sanitizeBlackboardValue((val as Record<string, unknown>)[k], depth + 1, seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -93,17 +114,22 @@ function sanitizeBlackboardValue(val: unknown, depth = 0, seen = new WeakSet<obj
 /**
  * Render durable Blackboard entries as a fresh nonce-delimited data block so
  * untrusted content written by one step can never act as instructions in another.
+ * Also reports aggregate `anyTainted` and sticky `maxSensitivity` (P1-3).
  */
 export function buildDelimitedBlackboardBlock(
   entries: readonly WorkBlackboardEntry[],
   nonce: string = randomBytes(6).toString('hex'),
-): { text: string; anyTainted: boolean } {
-  if (entries.length === 0) return { text: '', anyTainted: false };
+): { text: string; anyTainted: boolean; maxSensitivity: DataSensitivityClass } {
+  if (entries.length === 0) return { text: '', anyTainted: false, maxSensitivity: 'general' };
   const anyTainted = entries.some((e) => e.tainted);
+  const maxSensitivity = entries.reduce<DataSensitivityClass>(
+    (acc, e) => maxDataSensitivity(acc, e.sensitivity),
+    'general',
+  );
   const lines = entries.map((e) => {
     const safePayload = sanitizeBlackboardText(JSON.stringify(sanitizeBlackboardValue(e.content))).slice(0, 600);
     const taintTag = e.tainted ? 'TAINTED' : 'CLEAN';
-    return `- [${e.kind}/${e.authorRole}/${taintTag}] ${sanitizeBlackboardText(e.key).slice(0, 80)}: ${safePayload}`;
+    return `- [${e.kind}/${e.authorRole}/${taintTag}/${e.sensitivity}] ${sanitizeBlackboardText(e.key).slice(0, 80)}: ${safePayload}`;
   });
   const body = lines.join('\n').slice(0, BB_MAX_CHARS);
   const text = [
@@ -112,12 +138,23 @@ export function buildDelimitedBlackboardBlock(
     body,
     `<<<END_WORK_BLACKBOARD_${nonce}>>>`,
   ].join('\n');
-  return { text, anyTainted };
+  return { text, anyTainted, maxSensitivity };
+}
+
+/** Optional usage/transport metadata attached to executor errors for conservative settlement (P2-2). */
+export interface OrchestratorExecutionErrorUsage {
+  /** Explicitly set to `false` ONLY when no remote API call was dispatched. */
+  requestSent?: boolean;
+  actualMicroUsd?: number;
+  actualInputTokens?: number;
+  actualOutputTokens?: number;
 }
 
 export interface OrchestratorStepSpec extends CreateWorkStepInput {
   tier?: TaskComplexityTier;
   sensitivity?: DataSensitivityClass;
+  customEnabled?: boolean;
+  preferCustom?: boolean;
   allowSensitiveCustomEndpoint?: boolean;
   requiresSocratesGate?: boolean;
   downstreamRequiresHumanApproval?: boolean;
@@ -131,6 +168,8 @@ export interface OrchestratorRunRequest {
   department?: string;
   tier?: TaskComplexityTier;
   sensitivity?: DataSensitivityClass;
+  customEnabled?: boolean;
+  preferCustom?: boolean;
   allowSensitiveCustomEndpoint?: boolean;
   initiallyTainted?: boolean;
   maxDepth?: number;
@@ -138,6 +177,8 @@ export interface OrchestratorRunRequest {
   maxSteps?: number;
   maxWallMs?: number;
   maxLoops?: number;
+  /** Optional per-step lease duration (ms) for heartbeat renewal; bounded [100ms, 10m]. */
+  stepLeaseMs?: number;
   budgetPolicy?: Partial<BudgetLimitsPolicy>;
   profiles?: readonly HarnessModelProfile[];
   steps: readonly OrchestratorStepSpec[];
@@ -149,14 +190,20 @@ export interface RoleStepExecutionInput {
   role: AgentRoleContract;
   route: HarnessRouteDecision;
   tainted: boolean;
+  sensitivity: DataSensitivityClass;
   blackboardBlock: string;
   fixBrief?: string;
   round: number;
+  /** Output token ceiling derived directly from the budget reservation (P2-3). */
+  maxOutputTokens: number;
+  /** AbortSignal tripped immediately on Run Cancel / Kill Switch or lease loss (P2-5). */
+  signal: AbortSignal;
 }
 
 export interface RoleStepExecutionResult {
   output: Record<string, unknown>;
   taintedOutput?: boolean;
+  outputSensitivity?: DataSensitivityClass;
   actualMicroUsd: number;
   actualInputTokens: number;
   actualOutputTokens: number;
@@ -169,6 +216,8 @@ export interface OrchestratorRuntimeDeps {
   ledger: BudgetLedger;
   executeRoleStep: RoleStepExecutor;
   executeSocratesReview?: SocratesModelExecutor;
+  /** Trusted model profiles configured in main process (takes precedence over untrusted request profiles). */
+  trustedProfiles?: readonly HarnessModelProfile[];
   nowMs?: () => number;
 }
 
@@ -188,23 +237,62 @@ export interface OrchestratorRunResult {
   budget: RunBudgetSnapshot;
 }
 
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+
+function settleOrReleaseOnError(
+  ledger: BudgetLedger,
+  reservationId: string,
+  runId: string,
+  fallback: { estimatedMicroUsd: number; estimatedInputTokens: number; estimatedOutputTokens: number },
+  err: unknown,
+  nowMs: number,
+): void {
+  const usage = (err && typeof err === 'object' ? err : {}) as Partial<OrchestratorExecutionErrorUsage>;
+  // Release ONLY when caller explicitly guarantees zero network request was sent (P2-2).
+  if (usage.requestSent === false) {
+    ledger.release(reservationId, nowMs, runId);
+    return;
+  }
+  ledger.settle(reservationId, {
+    actualMicroUsd: isNonNegativeInt(usage.actualMicroUsd) ? usage.actualMicroUsd : fallback.estimatedMicroUsd,
+    actualInputTokens: isNonNegativeInt(usage.actualInputTokens) ? usage.actualInputTokens : fallback.estimatedInputTokens,
+    actualOutputTokens: isNonNegativeInt(usage.actualOutputTokens) ? usage.actualOutputTokens : fallback.estimatedOutputTokens,
+    expectedRunId: runId,
+    nowMs,
+  });
+}
+
 export class OrchestratorRuntime {
   private readonly nowMs: () => number;
+  private readonly runControllers = new Map<string, AbortController>();
 
   constructor(private readonly deps: OrchestratorRuntimeDeps) {
     this.nowMs = deps.nowMs ?? Date.now;
   }
 
+  /**
+   * Operator Kill Switch: atomically cancels the run in `WorkKernel` AND aborts
+   * all in-flight worker / Socrates `AbortSignal`s immediately (P2-5).
+   */
+  cancelRun(runId: string, reason = 'cancelled_by_operator'): WorkRunRecord {
+    const controller = this.runControllers.get(runId);
+    if (controller && !controller.signal.aborted) {
+      controller.abort(reason);
+    }
+    return this.deps.kernel.cancelRun(runId, reason, this.nowMs());
+  }
+
   async executeRun(request: OrchestratorRunRequest): Promise<OrchestratorRunResult> {
     const startMs = this.nowMs();
-    const specById = new Map<string, OrchestratorStepSpec>(request.steps.map((s) => [s.id, s]));
-
     const run = this.deps.kernel.createRun({
       id: request.runId,
       kind: 'orchestrator',
       goal: request.goal,
       department: request.department ?? 'executive',
       initiallyTainted: request.initiallyTainted,
+      initialSensitivity: request.sensitivity,
       maxDepth: request.maxDepth ?? DEFAULT_WORK_MAX_DEPTH,
       maxParallel: request.maxParallel ?? DEFAULT_WORK_MAX_PARALLEL,
       maxSteps: request.maxSteps,
@@ -222,70 +310,132 @@ export class OrchestratorRuntime {
       nowMs: startMs,
     });
 
+    return this.driveRunLoop(run.id, request, startMs);
+  }
+
+  /**
+   * Resume an existing run after a human resolves `awaiting_approval` via
+   * `WorkKernel.resolveApprovalPause()` (P2-6).
+   */
+  async resumeRun(runId: string, request: OrchestratorRunRequest): Promise<OrchestratorRunResult> {
+    const existing = this.deps.kernel.getRun(runId);
+    if (!existing) {
+      throw new WorkKernelConflictError(`Run "${runId}" not found for resume`);
+    }
+    const startMs = existing.startedAt ? Date.parse(existing.startedAt) : this.nowMs();
+    return this.driveRunLoop(existing.id, request, Number.isFinite(startMs) ? startMs : this.nowMs());
+  }
+
+  private async driveRunLoop(
+    runId: string,
+    request: OrchestratorRunRequest,
+    startMs: number,
+  ): Promise<OrchestratorRunResult> {
+    // Normalize step IDs when building lookup map (P3).
+    const specById = new Map<string, OrchestratorStepSpec>(
+      request.steps.map((s) => [s.id.trim(), s]),
+    );
+    const controller = new AbortController();
+    this.runControllers.set(runId, controller);
     const traces: OrchestratorStepTrace[] = [];
     let totalLoops = 0;
 
-    while (true) {
-      const currentRun = this.deps.kernel.getRun(run.id)!;
-      if (
-        currentRun.status === 'completed' ||
-        currentRun.status === 'failed' ||
-        currentRun.status === 'cancelled' ||
-        currentRun.status === 'blocked' ||
-        currentRun.status === 'awaiting_approval'
-      ) {
-        break;
-      }
+    try {
+      while (true) {
+        // Reap stale leases before each claim cycle so stuck workers never deadlock the run (P1-1).
+        this.deps.kernel.recoverStaleLeases(runId, this.nowMs());
 
-      // Claim up to `maxParallel` runnable steps transactionally.
-      const batch: Array<{ step: WorkStepRecord; leaseToken: string; runTainted: boolean }> = [];
-      for (let slot = 0; slot < currentRun.maxParallel; slot += 1) {
-        const claimed = this.deps.kernel.claimNextStep(run.id, {
-          workerId: `orch-slot-${slot}`,
-          nowMs: this.nowMs(),
-        });
-        if (!claimed) break;
-        batch.push(claimed);
-      }
+        const currentRun = this.deps.kernel.getRun(runId);
+        if (
+          !currentRun ||
+          TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) ||
+          currentRun.status === 'awaiting_approval'
+        ) {
+          if (currentRun && TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) && !controller.signal.aborted) {
+            controller.abort(currentRun.cancelReason ?? currentRun.status);
+          }
+          break;
+        }
 
-      if (batch.length === 0) break;
+        const stepLeaseMs =
+          typeof request.stepLeaseMs === 'number' && Number.isSafeInteger(request.stepLeaseMs) && request.stepLeaseMs >= 100
+            ? Math.min(request.stepLeaseMs, 10 * 60_000)
+            : Math.max(DEFAULT_WORK_LEASE_MS, Math.min(currentRun.maxWallMs, 2 * 60_000));
 
-      const batchTraces = await Promise.all(
-        batch.map(async (claimed) => {
-          const spec = specById.get(claimed.step.id)!;
-          return this.runClaimedStep({
-            run: this.deps.kernel.getRun(run.id)!,
-            claimed,
-            spec,
-            request,
-            runStartMs: startMs,
-            getLoops: () => totalLoops,
-            incrementLoops: () => {
-              totalLoops += 1;
-              return totalLoops;
-            },
+        // Claim up to `maxParallel` runnable steps transactionally.
+        const batch: Array<{
+          step: WorkStepRecord;
+          leaseToken: string;
+          runTainted: boolean;
+          runSensitivity: DataSensitivityClass;
+        }> = [];
+        for (let slot = 0; slot < currentRun.maxParallel; slot += 1) {
+          const claimed = this.deps.kernel.claimNextStep(runId, {
+            workerId: `orch-slot-${slot}`,
+            leaseMs: stepLeaseMs,
+            nowMs: this.nowMs(),
           });
-        }),
-      );
-      traces.push(...batchTraces);
+          if (!claimed) break;
+          batch.push(claimed);
+        }
+
+        if (batch.length === 0) {
+          // If only future-scheduled retries remain, exit cleanly without spinning.
+          break;
+        }
+
+        const batchTraces = await Promise.all(
+          batch.map(async (claimed) => {
+            const spec: OrchestratorStepSpec = specById.get(claimed.step.id) ?? {
+              id: claimed.step.id,
+              roleId: claimed.step.roleId,
+              kind: claimed.step.kind,
+            };
+            return this.runClaimedStep({
+              run: this.deps.kernel.getRun(runId)!,
+              claimed,
+              spec,
+              request,
+              runStartMs: startMs,
+              stepLeaseMs,
+              controller,
+              getLoops: () => totalLoops,
+              incrementLoops: () => {
+                totalLoops += 1;
+                return totalLoops;
+              },
+            });
+          }),
+        );
+        traces.push(...batchTraces);
+      }
+    } finally {
+      this.runControllers.delete(runId);
     }
 
-    const finalRun = this.deps.kernel.getRun(run.id)!;
-    const finalSteps = this.deps.kernel.getSteps(run.id);
-    const budget = this.deps.ledger.getRunSnapshot(run.id, this.nowMs());
+    const finalRun = this.deps.kernel.getRun(runId)!;
+    const finalSteps = this.deps.kernel.getSteps(runId);
+    const budget = this.deps.ledger.getRunSnapshot(runId, this.nowMs());
     return { run: finalRun, steps: finalSteps, traces, budget };
   }
 
   private async runClaimedStep(ctx: {
     run: WorkRunRecord;
-    claimed: { step: WorkStepRecord; leaseToken: string; runTainted: boolean };
+    claimed: {
+      step: WorkStepRecord;
+      leaseToken: string;
+      runTainted: boolean;
+      runSensitivity: DataSensitivityClass;
+    };
     spec: OrchestratorStepSpec;
     request: OrchestratorRunRequest;
     runStartMs: number;
+    stepLeaseMs: number;
+    controller: AbortController;
     getLoops: () => number;
     incrementLoops: () => number;
   }): Promise<OrchestratorStepTrace> {
-    const { run, claimed, spec, request } = ctx;
+    const { run, claimed, spec, request, stepLeaseMs, controller } = ctx;
     const step = claimed.step;
     const role = getAgentRoleContract(step.roleId);
     if (!role) {
@@ -294,254 +444,383 @@ export class OrchestratorRuntime {
     }
 
     const tier = spec.tier ?? request.tier ?? 'T1';
-    const sensitivity = spec.sensitivity ?? request.sensitivity ?? 'general';
+    const customEnabled = spec.customEnabled ?? request.customEnabled ?? false;
+    const preferCustom = spec.preferCustom ?? request.preferCustom ?? false;
     const allowSensitiveCustomEndpoint =
       spec.allowSensitiveCustomEndpoint ?? request.allowSensitiveCustomEndpoint ?? false;
     const estIn = spec.estimatedInputTokens ?? 2_000;
     const estOut = spec.estimatedOutputTokens ?? 1_000;
-
-    const routeRes = routeHarnessStep({
-      roleId: role.id,
-      tier,
-      sensitivity,
-      allowSensitiveCustomEndpoint,
-      estimatedInputTokens: estIn,
-      estimatedOutputTokens: estOut,
-      profiles: request.profiles,
-    });
-    if (!routeRes.ok) {
-      this.safeFailStep(run.id, step.id, claimed.leaseToken, `${routeRes.code}:${routeRes.reason}`, true);
-      return { stepId: step.id, roleId: role.id, status: 'failed', route: null };
-    }
+    const profiles = this.deps.trustedProfiles ?? request.profiles;
 
     let sendBackRound = 0;
     let fixBrief: string | undefined;
     let lastSocratesDecision: SocratesGateDecision | undefined;
+    let lastRoute: HarnessRouteDecision | null = null;
 
-    while (true) {
-      // Check run cancellation before every execution / send-back round.
-      const liveRun = this.deps.kernel.getRun(run.id);
-      if (!liveRun || liveRun.status === 'cancelled') {
-        return { stepId: step.id, roleId: role.id, status: 'cancelled', route: routeRes.route };
-      }
-
-      const now = this.nowMs();
-      const reservation = this.deps.ledger.reserve({
-        runId: run.id,
-        stepId: step.id,
-        agentId: role.id,
-        department: role.department,
-        provider: routeRes.route.provider,
-        model: routeRes.route.model,
-        estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
-        estimatedInputTokens: estIn,
-        estimatedOutputTokens: estOut,
-        currentRunSteps: Math.max(0, liveRun.stepCount - 1),
-        elapsedWallMs: Math.max(0, now - ctx.runStartMs),
-        currentLoops: ctx.getLoops(),
-        policy: request.budgetPolicy,
-        nowMs: now,
-      });
-
-      if (!reservation.ok) {
-        this.safeFailStep(run.id, step.id, claimed.leaseToken, reservation.reason, true);
-        return {
-          stepId: step.id,
-          roleId: role.id,
-          status: 'failed',
-          route: routeRes.route,
-          budgetDenied: reservation.reason,
-        };
-      }
-
-      const bbEntries = this.deps.kernel.readBlackboard(run.id);
-      const bbBlock = buildDelimitedBlackboardBlock(bbEntries);
-      const stepTainted = claimed.runTainted || liveRun.tainted || bbBlock.anyTainted;
-
-      let execResult: RoleStepExecutionResult;
+    // Periodic lease-renewal heartbeat around long worker & Socrates awaits (P1-1 + P2-5).
+    const heartbeatIntervalMs = Math.max(15, Math.floor(stepLeaseMs / 3));
+    const heartbeat = setInterval(() => {
       try {
-        execResult = await this.deps.executeRoleStep({
-          runId: run.id,
-          step,
-          role,
-          route: routeRes.route,
-          tainted: stepTainted,
-          blackboardBlock: bbBlock.text,
-          fixBrief,
-          round: sendBackRound,
-        });
-      } catch (err) {
-        this.deps.ledger.release(reservation.reservationId, this.nowMs());
-        const msg = err instanceof Error ? err.message : String(err);
-        this.safeFailStep(run.id, step.id, claimed.leaseToken, msg, false);
-        return { stepId: step.id, roleId: role.id, status: 'failed', route: routeRes.route };
+        const live = this.deps.kernel.getRun(run.id);
+        if (!live || TERMINAL_WORK_RUN_STATUSES.has(live.status)) {
+          if (!controller.signal.aborted) {
+            controller.abort(live?.cancelReason ?? 'run_terminated');
+          }
+          return;
+        }
+        this.deps.kernel.renewLease(run.id, step.id, claimed.leaseToken, stepLeaseMs, this.nowMs());
+      } catch {
+        // Lease was lost or run cancelled; trip signal so executors stop side effects.
+        if (!controller.signal.aborted) {
+          controller.abort('lease_lost');
+        }
       }
+    }, heartbeatIntervalMs);
+    heartbeat.unref?.();
 
-      this.deps.ledger.settle(reservation.reservationId, {
-        actualMicroUsd: execResult.actualMicroUsd,
-        actualInputTokens: execResult.actualInputTokens,
-        actualOutputTokens: execResult.actualOutputTokens,
-        nowMs: this.nowMs(),
-      });
+    try {
+      while (true) {
+        const liveRun = this.deps.kernel.getRun(run.id);
+        if (!liveRun || TERMINAL_WORK_RUN_STATUSES.has(liveRun.status) || controller.signal.aborted) {
+          return {
+            stepId: step.id,
+            roleId: role.id,
+            status: liveRun?.status === 'cancelled' ? 'cancelled' : 'failed',
+            route: lastRoute,
+          };
+        }
 
-      // Verify run was not cancelled while the model call was in flight.
-      const postRun = this.deps.kernel.getRun(run.id);
-      if (!postRun || postRun.status === 'cancelled') {
-        return { stepId: step.id, roleId: role.id, status: 'cancelled', route: routeRes.route };
-      }
-
-      const outputTainted = Boolean(stepTainted || execResult.taintedOutput);
-      this.deps.kernel.writeBlackboard(
-        {
-          runId: run.id,
-          stepId: step.id,
-          key: `${step.id}:r${sendBackRound}`,
-          authorRole: role.id,
-          kind: 'artifact',
-          content: execResult.output,
-          tainted: outputTainted,
-          sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
-        },
-        this.nowMs(),
-      );
-
-      // Optional read-only, downgrade-only Socrates verification gate.
-      if (spec.requiresSocratesGate && this.deps.executeSocratesReview) {
-        const socNow = this.nowMs();
-        const socRes = await runSocratesVerificationGate(
-          async (socParams) => {
-            const socReserve = this.deps.ledger.reserve({
-              runId: run.id,
-              stepId: step.id,
-              agentId: 'socrates',
-              department: 'governance',
-              provider: socParams.route.provider,
-              model: socParams.route.model,
-              estimatedMicroUsd: socParams.route.estimatedMicroUsd,
-              estimatedInputTokens: 2_000,
-              estimatedOutputTokens: 600,
-              currentRunSteps: Math.max(0, postRun.stepCount - 1),
-              elapsedWallMs: Math.max(0, socNow - ctx.runStartMs),
-              currentLoops: ctx.getLoops(),
-              policy: request.budgetPolicy,
-              nowMs: socNow,
-            });
-            if (!socReserve.ok) {
-              throw new Error(`socrates_budget_denied:${socReserve.reason}`);
-            }
-            try {
-              const out = await this.deps.executeSocratesReview!(socParams);
-              this.deps.ledger.settle(socReserve.reservationId, {
-                actualMicroUsd: out.actualMicroUsd,
-                actualInputTokens: out.actualInputTokens,
-                actualOutputTokens: out.actualOutputTokens,
-                nowMs: this.nowMs(),
-              });
-              return out;
-            } catch (e) {
-              this.deps.ledger.release(socReserve.reservationId, this.nowMs());
-              throw e;
-            }
-          },
-          {
-            goal: request.goal,
-            tier,
-            sensitivity,
-            allowSensitiveCustomEndpoint,
-            workerRole: role.id,
-            workerFamily: routeRes.route.family,
-            workerOutput: execResult.output,
-            tainted: outputTainted,
-            blackboardSummary: bbBlock.text,
-            currentSendBackRound: sendBackRound,
-            downstreamRequiresHumanApproval: Boolean(spec.downstreamRequiresHumanApproval),
-            profiles: request.profiles,
-          },
+        // Compute sticky sensitivity across step spec, run, AND blackboard BEFORE routing (P1-3).
+        const bbEntries = this.deps.kernel.readBlackboard(run.id);
+        const bbBlock = buildDelimitedBlackboardBlock(bbEntries);
+        const effectiveSensitivity = maxDataSensitivity(
+          spec.sensitivity,
+          request.sensitivity,
+          claimed.runSensitivity,
+          liveRun.sensitivity,
+          bbBlock.maxSensitivity,
         );
 
-        lastSocratesDecision = socRes.decision;
+        const routeRes = routeHarnessStep({
+          roleId: role.id,
+          tier,
+          sensitivity: effectiveSensitivity,
+          customEnabled,
+          preferCustom,
+          allowSensitiveCustomEndpoint,
+          estimatedInputTokens: estIn,
+          estimatedOutputTokens: estOut,
+          profiles,
+        });
+        if (!routeRes.ok) {
+          this.safeFailStep(run.id, step.id, claimed.leaseToken, `${routeRes.code}:${routeRes.reason}`, true);
+          return { stepId: step.id, roleId: role.id, status: 'failed', route: null };
+        }
+        lastRoute = routeRes.route;
+
+        const now = this.nowMs();
+        const reservation = this.deps.ledger.reserve({
+          runId: run.id,
+          stepId: step.id,
+          agentId: role.id,
+          department: role.department,
+          provider: routeRes.route.provider,
+          model: routeRes.route.model,
+          estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
+          estimatedInputTokens: estIn,
+          estimatedOutputTokens: estOut,
+          currentRunSteps: Math.max(0, liveRun.stepCount - 1),
+          elapsedWallMs: Math.max(0, now - ctx.runStartMs),
+          currentLoops: ctx.getLoops(),
+          policy: request.budgetPolicy,
+          nowMs: now,
+        });
+
+        if (!reservation.ok) {
+          this.safeFailStep(run.id, step.id, claimed.leaseToken, reservation.reason, true);
+          return {
+            stepId: step.id,
+            roleId: role.id,
+            status: 'failed',
+            route: routeRes.route,
+            budgetDenied: reservation.reason,
+          };
+        }
+
+        const stepTainted = claimed.runTainted || liveRun.tainted || bbBlock.anyTainted;
+
+        let execResult: RoleStepExecutionResult;
+        try {
+          execResult = await this.deps.executeRoleStep({
+            runId: run.id,
+            step,
+            role,
+            route: routeRes.route,
+            tainted: stepTainted,
+            sensitivity: effectiveSensitivity,
+            blackboardBlock: bbBlock.text,
+            fixBrief,
+            round: sendBackRound,
+            maxOutputTokens: estOut,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          settleOrReleaseOnError(
+            this.deps.ledger,
+            reservation.reservationId,
+            run.id,
+            {
+              estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
+              estimatedInputTokens: estIn,
+              estimatedOutputTokens: estOut,
+            },
+            err,
+            this.nowMs(),
+          );
+          const msg = err instanceof Error ? err.message : String(err);
+          this.safeFailStep(run.id, step.id, claimed.leaseToken, msg, false);
+          return { stepId: step.id, roleId: role.id, status: 'failed', route: routeRes.route };
+        }
+
+        this.deps.ledger.settle(reservation.reservationId, {
+          actualMicroUsd: execResult.actualMicroUsd,
+          actualInputTokens: execResult.actualInputTokens,
+          actualOutputTokens: execResult.actualOutputTokens,
+          expectedRunId: run.id,
+          nowMs: this.nowMs(),
+        });
+
+        // Re-check run status after worker await (P2-5).
+        const postRun = this.deps.kernel.getRun(run.id);
+        if (!postRun || TERMINAL_WORK_RUN_STATUSES.has(postRun.status) || controller.signal.aborted) {
+          return {
+            stepId: step.id,
+            roleId: role.id,
+            status: postRun?.status === 'cancelled' ? 'cancelled' : 'failed',
+            route: routeRes.route,
+          };
+        }
+
+        const outputTainted = Boolean(stepTainted || execResult.taintedOutput);
+        const outputSensitivity = maxDataSensitivity(effectiveSensitivity, execResult.outputSensitivity);
+
         this.deps.kernel.writeBlackboard(
           {
             runId: run.id,
             stepId: step.id,
-            key: `${step.id}:socrates:r${sendBackRound}`,
-            authorRole: 'socrates',
-            kind: 'verdict',
-            content: {
-              verdict: socRes.decision.effectiveVerdict,
-              nextAction: socRes.decision.nextAction,
-              blockers: socRes.decision.verdict.blockers,
-              evidenceChecked: socRes.decision.verdict.evidenceChecked,
-              reviewerModel: socRes.decision.verdict.reviewerModel,
-              distinctFamilyFromWorker: socRes.decision.verdict.distinctFamilyFromWorker,
-            },
+            key: `${step.id}:r${sendBackRound}`,
+            authorRole: role.id,
+            kind: 'artifact',
+            content: execResult.output,
             tainted: outputTainted,
-            sourceLabel: socRes.route ? `${socRes.route.provider}:${socRes.route.model}` : 'socrates-fail-closed',
+            sensitivity: outputSensitivity,
+            sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
           },
           this.nowMs(),
         );
 
-        if (socRes.decision.nextAction === 'send_back') {
-          sendBackRound = socRes.decision.nextSendBackRound;
-          fixBrief = socRes.decision.verdict.fixBrief;
-          ctx.incrementLoops();
-          // Renew active step lease before entering the next send-back round.
-          this.deps.kernel.renewLease(run.id, step.id, claimed.leaseToken, undefined, this.nowMs());
-          continue;
-        }
+        // Mandatory Socrates verification gate (fail-closed if reviewer is missing: P1-5).
+        if (spec.requiresSocratesGate) {
+          if (!this.deps.executeSocratesReview) {
+            this.deps.kernel.pauseStepForApproval(
+              run.id,
+              step.id,
+              claimed.leaseToken,
+              'socrates_unavailable',
+              this.nowMs(),
+              execResult.output,
+            );
+            return {
+              stepId: step.id,
+              roleId: role.id,
+              status: 'awaiting_approval',
+              route: routeRes.route,
+            };
+          }
 
-        if (
-          socRes.decision.nextAction === 'await_human_approval' ||
-          socRes.decision.nextAction === 'escalate_to_founder'
-        ) {
+          const socRes = await runSocratesVerificationGate(
+            async (socParams) => {
+              const callNow = this.nowMs();
+              const socReserve = this.deps.ledger.reserve({
+                runId: run.id,
+                stepId: step.id,
+                agentId: 'socrates',
+                department: 'governance',
+                provider: socParams.route.provider,
+                model: socParams.route.model,
+                estimatedMicroUsd: socParams.route.estimatedMicroUsd,
+                estimatedInputTokens: SOCRATES_ESTIMATED_INPUT_TOKENS,
+                estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
+                currentRunSteps: Math.max(0, postRun.stepCount - 1),
+                elapsedWallMs: Math.max(0, callNow - ctx.runStartMs),
+                currentLoops: ctx.getLoops(),
+                policy: request.budgetPolicy,
+                nowMs: callNow,
+              });
+              if (!socReserve.ok) {
+                const deniedErr = new Error(`socrates_budget_denied:${socReserve.reason}`);
+                (deniedErr as unknown as OrchestratorExecutionErrorUsage).requestSent = false;
+                throw deniedErr;
+              }
+              try {
+                const out = await this.deps.executeSocratesReview!(socParams);
+                this.deps.ledger.settle(socReserve.reservationId, {
+                  actualMicroUsd: out.actualMicroUsd,
+                  actualInputTokens: out.actualInputTokens,
+                  actualOutputTokens: out.actualOutputTokens,
+                  expectedRunId: run.id,
+                  nowMs: this.nowMs(),
+                });
+                return out;
+              } catch (e) {
+                settleOrReleaseOnError(
+                  this.deps.ledger,
+                  socReserve.reservationId,
+                  run.id,
+                  {
+                    estimatedMicroUsd: socParams.route.estimatedMicroUsd,
+                    estimatedInputTokens: SOCRATES_ESTIMATED_INPUT_TOKENS,
+                    estimatedOutputTokens: SOCRATES_ESTIMATED_OUTPUT_TOKENS,
+                  },
+                  e,
+                  this.nowMs(),
+                );
+                throw e;
+              }
+            },
+            {
+              goal: request.goal,
+              tier,
+              sensitivity: outputSensitivity,
+              customEnabled,
+              preferCustom,
+              allowSensitiveCustomEndpoint,
+              workerRole: role.id,
+              workerFamily: routeRes.route.family,
+              workerOutput: execResult.output,
+              tainted: outputTainted,
+              blackboardSummary: bbBlock.text,
+              currentSendBackRound: sendBackRound,
+              downstreamRequiresHumanApproval: Boolean(spec.downstreamRequiresHumanApproval),
+              profiles,
+              signal: controller.signal,
+            },
+          );
+
+          // Re-check run cancellation/termination right after Socrates await (P2-5).
+          const postSocRun = this.deps.kernel.getRun(run.id);
+          if (!postSocRun || TERMINAL_WORK_RUN_STATUSES.has(postSocRun.status) || controller.signal.aborted) {
+            return {
+              stepId: step.id,
+              roleId: role.id,
+              status: postSocRun?.status === 'cancelled' ? 'cancelled' : 'failed',
+              route: routeRes.route,
+              socratesDecision: socRes.decision,
+            };
+          }
+
+          lastSocratesDecision = socRes.decision;
+          this.deps.kernel.writeBlackboard(
+            {
+              runId: run.id,
+              stepId: step.id,
+              key: `${step.id}:socrates:r${sendBackRound}`,
+              authorRole: 'socrates',
+              kind: 'verdict',
+              content: {
+                verdict: socRes.decision.effectiveVerdict,
+                nextAction: socRes.decision.nextAction,
+                blockers: socRes.decision.verdict.blockers,
+                evidenceChecked: socRes.decision.verdict.evidenceChecked,
+                artifactDigest: socRes.decision.verdict.artifactDigest ?? null,
+                reviewerModel: socRes.decision.verdict.reviewerModel,
+                distinctFamilyFromWorker: socRes.decision.verdict.distinctFamilyFromWorker,
+              },
+              tainted: outputTainted,
+              sensitivity: outputSensitivity,
+              sourceLabel: socRes.route ? `${socRes.route.provider}:${socRes.route.model}` : 'socrates-fail-closed',
+            },
+            this.nowMs(),
+          );
+
+          if (socRes.decision.nextAction === 'send_back') {
+            sendBackRound = socRes.decision.nextSendBackRound;
+            fixBrief = socRes.decision.verdict.fixBrief;
+            ctx.incrementLoops();
+            this.deps.kernel.renewLease(run.id, step.id, claimed.leaseToken, stepLeaseMs, this.nowMs());
+            continue;
+          }
+
+          if (
+            socRes.decision.nextAction === 'await_human_approval' ||
+            socRes.decision.nextAction === 'escalate_to_founder'
+          ) {
+            this.deps.kernel.pauseStepForApproval(
+              run.id,
+              step.id,
+              claimed.leaseToken,
+              socRes.decision.reason,
+              this.nowMs(),
+              execResult.output,
+            );
+            return {
+              stepId: step.id,
+              roleId: role.id,
+              status: 'awaiting_approval',
+              route: routeRes.route,
+              socratesDecision: lastSocratesDecision,
+            };
+          }
+        } else if (spec.downstreamRequiresHumanApproval) {
+          // Even without Socrates gate, a step marked for human approval NEVER auto-completes (P2-6).
           this.deps.kernel.pauseStepForApproval(
             run.id,
             step.id,
             claimed.leaseToken,
-            socRes.decision.reason,
+            'human_approval_required',
             this.nowMs(),
+            execResult.output,
           );
           return {
             stepId: step.id,
             roleId: role.id,
             status: 'awaiting_approval',
             route: routeRes.route,
-            socratesDecision: lastSocratesDecision,
           };
         }
-      } else if (spec.downstreamRequiresHumanApproval) {
-        // Even without Socrates gate, a step marked for human approval NEVER auto-completes.
-        this.deps.kernel.pauseStepForApproval(
-          run.id,
-          step.id,
-          claimed.leaseToken,
-          'human_approval_required',
-          this.nowMs(),
-        );
+
+        const completed = this.deps.kernel.completeStep(run.id, step.id, claimed.leaseToken, {
+          output: execResult.output,
+          taintedOutput: outputTainted,
+          provider: routeRes.route.provider,
+          model: routeRes.route.model,
+          modelSource: routeRes.route.source,
+          nowMs: this.nowMs(),
+        });
+
         return {
           stepId: step.id,
           roleId: role.id,
-          status: 'awaiting_approval',
+          status: completed.status,
           route: routeRes.route,
+          socratesDecision: lastSocratesDecision,
         };
       }
-
-      const completed = this.deps.kernel.completeStep(run.id, step.id, claimed.leaseToken, {
-        output: execResult.output,
-        taintedOutput: outputTainted,
-        provider: routeRes.route.provider,
-        model: routeRes.route.model,
-        modelSource: routeRes.route.source,
-        nowMs: this.nowMs(),
-      });
-
-      return {
-        stepId: step.id,
-        roleId: role.id,
-        status: completed.status,
-        route: routeRes.route,
-        socratesDecision: lastSocratesDecision,
-      };
+    } catch (err) {
+      // Catch lease-expiry / concurrent-cancel WorkKernelConflictError without crashing the batch (P1-1).
+      if (err instanceof WorkKernelConflictError) {
+        const live = this.deps.kernel.getRun(run.id);
+        return {
+          stepId: step.id,
+          roleId: role.id,
+          status: live?.status === 'cancelled' ? 'cancelled' : 'failed',
+          route: lastRoute,
+          socratesDecision: lastSocratesDecision,
+        };
+      }
+      throw err;
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 
@@ -559,7 +838,7 @@ export class OrchestratorRuntime {
         nowMs: this.nowMs(),
       });
     } catch {
-      /* run may already have been cancelled concurrently */
+      /* run may already be terminal or lease reclaimed concurrently */
     }
   }
 }

@@ -8,6 +8,40 @@ export type ModelFamily = 'openai' | 'anthropic' | 'google' | 'xai' | 'local' | 
 
 export type DataSensitivityClass = 'general' | 'internal' | 'crm_pii' | 'finance_confidential';
 
+const SENSITIVITY_RANK: Readonly<Record<DataSensitivityClass, number>> = Object.freeze({
+  general: 0,
+  internal: 1,
+  crm_pii: 2,
+  finance_confidential: 3,
+});
+
+export function normalizeDataSensitivity(value: unknown): DataSensitivityClass {
+  if (
+    value === 'general' ||
+    value === 'internal' ||
+    value === 'crm_pii' ||
+    value === 'finance_confidential'
+  ) {
+    return value;
+  }
+  return 'general';
+}
+
+/** Sticky upward lattice join for data sensitivity (general < internal < crm_pii < finance_confidential). */
+export function maxDataSensitivity(
+  ...levels: ReadonlyArray<DataSensitivityClass | undefined | null>
+): DataSensitivityClass {
+  let highest: DataSensitivityClass = 'general';
+  for (const level of levels) {
+    if (!level) continue;
+    const normalized = normalizeDataSensitivity(level);
+    if (SENSITIVITY_RANK[normalized] > SENSITIVITY_RANK[highest]) {
+      highest = normalized;
+    }
+  }
+  return highest;
+}
+
 export interface ResolveProviderOptions {
   /** Data sensitivity of the payload. `crm_pii` and `finance_confidential` fail closed without explicit opt-in. */
   sensitivity?: DataSensitivityClass;

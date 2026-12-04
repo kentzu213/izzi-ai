@@ -376,8 +376,7 @@ export class AgentService extends EventEmitter {
 
       const resolution = this.resolver.resolveWithTrace({ sensitivity: 'general' });
       if (!resolution.ok) {
-        this.emitStatus(input.requestId, input.sessionId, 'error', resolution.reason);
-        return;
+        throw new Error(resolution.reason);
       }
       if (resolution.fellBackToManaged) {
         this.db.appendDiagnosticEvent({

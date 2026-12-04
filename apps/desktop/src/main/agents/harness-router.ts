@@ -125,6 +125,8 @@ export interface HarnessRouteInput {
   roleId: string;
   tier: TaskComplexityTier;
   sensitivity: DataSensitivityClass;
+  /** Whether the owner has enabled a custom endpoint in settings (P1-2). */
+  customEnabled?: boolean;
   allowSensitiveCustomEndpoint?: boolean;
   /** Prefer a model from this family if available. */
   preferredFamily?: ModelFamily;
@@ -171,6 +173,32 @@ const DEFAULT_ROLE_FAMILY_PREFERENCE: Readonly<Record<string, ModelFamily>> = Ob
   'host-agent': 'openai',
 });
 
+const DEFAULT_MANAGED_BY_MODEL = new Map<string, HarnessModelProfile>(
+  DEFAULT_HARNESS_MODEL_PROFILES.map((p) => [p.model.toLowerCase(), p]),
+);
+
+/**
+ * Prevent untrusted caller-supplied profiles from understating rates for built-in
+ * managed models (P2-3). Local/custom profiles retain their configured rates.
+ */
+function sanitizeProfiles(rawProfiles: readonly HarnessModelProfile[] | undefined): HarnessModelProfile[] {
+  return (rawProfiles ?? DEFAULT_HARNESS_MODEL_PROFILES).map((p) => {
+    const family = p.family || classifyModelFamily(p.model);
+    if (p.source === 'managed') {
+      const canonical = DEFAULT_MANAGED_BY_MODEL.get(p.model.toLowerCase());
+      if (canonical) {
+        return {
+          ...p,
+          family,
+          inputMicroUsdPerMillion: Math.max(p.inputMicroUsdPerMillion, canonical.inputMicroUsdPerMillion),
+          outputMicroUsdPerMillion: Math.max(p.outputMicroUsdPerMillion, canonical.outputMicroUsdPerMillion),
+        };
+      }
+    }
+    return { ...p, family };
+  });
+}
+
 export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
   const role = getAgentRoleContract(input.roleId);
   if (!role) {
@@ -182,12 +210,12 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
   }
 
   const sensitive = isSensitiveDataClass(input.sensitivity);
-  const profiles = (input.profiles ?? DEFAULT_HARNESS_MODEL_PROFILES).map((p) => ({
-    ...p,
-    family: p.family || classifyModelFamily(p.model),
-  }));
+  const profiles = sanitizeProfiles(input.profiles);
+  // Treat explicit sensitive custom opt-in OR customEnabled + sensitive as custom-required (P1-2).
+  const customRequiredForSensitive =
+    sensitive && Boolean(input.customEnabled || input.preferCustom || input.allowSensitiveCustomEndpoint === true);
 
-  if (input.preferCustom && sensitive && input.allowSensitiveCustomEndpoint !== true) {
+  if (customRequiredForSensitive && input.allowSensitiveCustomEndpoint !== true) {
     return {
       ok: false,
       code: 'sensitive_custom_opt_in_required',
@@ -204,15 +232,15 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
     return true;
   });
 
-  // If caller explicitly required custom for sensitive data and no custom endpoint is available,
-  // fail closed instead of silently falling back to managed.
-  if (input.preferCustom && sensitive) {
-    const customEligible = eligible.filter((p) => p.source === 'custom');
+  // Fail closed when sensitive data expects a custom lane and no custom/local model is available (P1-2):
+  // NEVER silently fall back to managed!
+  if (customRequiredForSensitive) {
+    const customEligible = eligible.filter((p) => p.source === 'custom' || p.source === 'local');
     if (customEligible.length === 0) {
       return {
         ok: false,
         code: 'no_eligible_model_available',
-        reason: `Sensitive custom-routed payload (${input.sensitivity}) has no available custom model (fail-closed, no silent fallback).`,
+        reason: `Sensitive custom-routed payload (${input.sensitivity}) has no available custom/local model (fail-closed, no silent fallback to managed).`,
       };
     }
   }
@@ -236,7 +264,10 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
   let pool = eligible;
   const reasons: string[] = [`tier=${targetTier}`];
 
-  if (input.preferCustom) {
+  if (customRequiredForSensitive) {
+    pool = pool.filter((p) => p.source === 'custom' || p.source === 'local');
+    reasons.push('source=sensitive_custom_strict');
+  } else if (input.preferCustom || input.customEnabled) {
     const customPool = pool.filter((p) => p.source === 'custom');
     if (customPool.length > 0) {
       pool = customPool;
@@ -244,6 +275,8 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
     } else {
       reasons.push('custom_unavailable_explicit_managed');
     }
+  } else {
+    reasons.push('source=managed_or_local');
   }
 
   let distinctFamilyFromExcluded = true;

@@ -190,6 +190,7 @@ export class ScheduleService {
     const steps: RunStepResult[] = [];
     let failedStepId: string | null = null;
     let diagnosis: SessionDiagnosis | null = null;
+    let unexpectedError: string | null = null;
 
     try {
       for (const step of playbook.steps) {
@@ -231,7 +232,7 @@ export class ScheduleService {
           diagnosis = diagnoseSessionIssue(
             exec.output,
             step.requiresProfiles?.length
-              ? path.resolve(row.working_dir, step.requiresProfiles[0])
+              ? path.resolve(canonicalBaseDir, step.requiresProfiles[0])
               : undefined,
           );
           if (!step.continueOnError) {
@@ -240,21 +241,36 @@ export class ScheduleService {
           }
         }
       }
+    } catch (err) {
+      unexpectedError = err instanceof Error ? err.message : String(err);
+      failedStepId = failedStepId ?? 'runtime_error';
+      steps.push({
+        stepId: 'runtime_error',
+        label: 'Runtime error',
+        exitCode: 1,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        output: clampOutput(`[lỗi thực thi: ${unexpectedError}]`),
+      });
     } finally {
       this.active.delete(sessionId);
+      const status: RunStatus = failedStepId || unexpectedError ? 'failed' : 'success';
+      this.db.updateScheduledSessionRun({
+        ...runRow,
+        status,
+        ended_at: new Date().toISOString(),
+        failed_step_id: failedStepId,
+        steps: JSON.stringify(steps),
+        diagnosis: diagnosis ? JSON.stringify(diagnosis) : null,
+      });
     }
 
-    const status: RunStatus = failedStepId ? 'failed' : 'success';
-    this.db.updateScheduledSessionRun({
-      ...runRow,
-      status,
-      ended_at: new Date().toISOString(),
-      failed_step_id: failedStepId,
-      steps: JSON.stringify(steps),
-      diagnosis: diagnosis ? JSON.stringify(diagnosis) : null,
-    });
-
-    return { ok: status === 'success', runId, error: failedStepId ? 'Một bước thất bại' : undefined };
+    const finalOk = !failedStepId && !unexpectedError;
+    return {
+      ok: finalOk,
+      runId,
+      error: finalOk ? undefined : unexpectedError ? `Lỗi thực thi: ${unexpectedError}` : 'Một bước thất bại',
+    };
   }
 
   /** Health of every browser profile the schedules depend on (R4.4). */
@@ -283,15 +299,54 @@ export class ScheduleService {
   /**
    * Opens a browser on that profile so the human can log in (R4.3).
    * The app only launches the browser; it never types credentials and never stores them.
+   *
+   * Security (P2-7): validates `url` is strictly `https://` (blocks Chrome flag injection
+   * such as `--gpu-launcher=...` or `file://`), and restricts `profileDir` to canonical
+   * profile paths registered in `profileHealth()`.
    */
   openProfileForLogin(profileDir: string, url = 'https://www.facebook.com/'): { ok: boolean; error?: string } {
-    if (!profileDir.trim() || !existsSync(profileDir)) {
+    if (typeof url !== 'string' || url.trim().startsWith('-')) {
+      return { ok: false, error: 'URL đăng nhập không hợp lệ' };
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url.trim());
+    } catch {
+      return { ok: false, error: 'URL đăng nhập không đúng định dạng' };
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      return { ok: false, error: 'Chỉ chấp nhận URL https:// để mở trình duyệt đăng nhập' };
+    }
+
+    if (typeof profileDir !== 'string' || !profileDir.trim() || !existsSync(profileDir)) {
       return { ok: false, error: 'Không tìm thấy thư mục profile' };
     }
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+    let realTarget: string;
+    try {
+      realTarget = resolveReal(profileDir.trim());
+    } catch {
+      return { ok: false, error: 'Không xác thực được thư mục profile' };
+    }
+    const cmpTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+    const allowedProfiles = new Set<string>();
+    for (const item of this.profileHealth()) {
+      if (!item.exists) continue;
+      try {
+        const realKnown = resolveReal(item.profileDir);
+        allowedProfiles.add(process.platform === 'win32' ? realKnown.toLowerCase() : realKnown);
+      } catch {
+        /* ignore broken entries */
+      }
+    }
+    if (!allowedProfiles.has(cmpTarget)) {
+      return { ok: false, error: 'Thư mục profile không thuộc các phiên đặt lịch đã đăng ký' };
+    }
+
     const chrome = this.findChrome();
     if (!chrome) return { ok: false, error: 'Không tìm thấy Chrome trên máy' };
     try {
-      const child = spawn(chrome, [`--user-data-dir=${profileDir}`, url], {
+      const child = spawn(chrome, [`--user-data-dir=${realTarget}`, '--', parsedUrl.toString()], {
         detached: true,
         stdio: 'ignore',
       });
@@ -304,15 +359,16 @@ export class ScheduleService {
 
   // ── internals ──
 
-  /** Re-verify workingDir canonically via fs.realpathSync + validateWorkingDir (closes R3 P2-4). */
+  /** Re-verify workingDir canonically via fs.realpathSync.native + validateWorkingDir (closes R3 P2-4). */
   private verifyRuntimeWorkingDir(rawDir: string): { ok: true; realDir: string } | { ok: false; error: string } {
     const lexical = validateWorkingDir(rawDir);
     if (!lexical.ok) {
       return { ok: false, error: `Thư mục pipeline không hợp lệ (${lexical.reason})` };
     }
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
     let realDir: string;
     try {
-      realDir = realpathSync(lexical.normalized);
+      realDir = resolveReal(lexical.normalized);
     } catch {
       return { ok: false, error: 'Thư mục pipeline không tồn tại' };
     }
@@ -330,9 +386,10 @@ export class ScheduleService {
   ): { ok: true; realCwd: string } | { ok: false; error: string } {
     if (!stepCwd || !stepCwd.trim()) return { ok: true, realCwd: canonicalBaseDir };
     const candidate = path.resolve(canonicalBaseDir, stepCwd.trim());
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
     let realCwd: string;
     try {
-      realCwd = realpathSync(candidate);
+      realCwd = resolveReal(candidate);
     } catch {
       return { ok: false, error: 'step cwd không tồn tại' };
     }

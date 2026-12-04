@@ -318,7 +318,9 @@ export interface ToolAuthorizationResult {
   argsDigest: string;
 }
 
-const READ_ONLY_AUTOPOST_TOOLS = new Set(['autopost_list_accounts', 'autopost_list_posts', 'autopost_create_draft']);
+const READ_ONLY_AUTOPOST_TOOLS = new Set(['autopost_list_accounts', 'autopost_list_posts']);
+const EXTERNAL_DRAFT_AUTOPOST_TOOLS = new Set(['autopost_create_draft']);
+const HOST_TOOL_NAME_SET = new Set<string>(['read_file', 'list_dir', 'write_file', 'run_command']);
 
 /**
  * Central Enforcement Kernel decision point.
@@ -326,11 +328,22 @@ const READ_ONLY_AUTOPOST_TOOLS = new Set(['autopost_list_accounts', 'autopost_li
  * taint, and consume-once approval receipts fail-closed.
  */
 export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizationResult {
-  const isExternalPublishTool =
-    classifyExtraToolGroup(input.tool) === 'autopost' && !READ_ONLY_AUTOPOST_TOOLS.has(input.tool);
-  // External publish tools (e.g. autopost_schedule_post) are ALWAYS forced 'risky'
-  // BEFORE any safe short-circuit, regardless of an out-of-scope classifier.
-  const risk: ToolRisk = isExternalPublishTool ? 'risky' : (input.riskOverride ?? classifyFallbackRisk(input.tool));
+  const isAutopost = classifyExtraToolGroup(input.tool) === 'autopost';
+  const isReadOnlyAutopost = isAutopost && READ_ONLY_AUTOPOST_TOOLS.has(input.tool);
+  const isExternalDraftAutopost = isAutopost && EXTERNAL_DRAFT_AUTOPOST_TOOLS.has(input.tool);
+  const isExternalPublishTool = isAutopost && !isReadOnlyAutopost && !isExternalDraftAutopost;
+
+  const fallbackRisk = classifyFallbackRisk(input.tool);
+  // External publish AND external draft creation are ALWAYS forced 'risky' BEFORE
+  // any safe short-circuit. For host tools, riskOverride can ONLY raise risk, never lower it.
+  let risk: ToolRisk;
+  if (isExternalPublishTool || isExternalDraftAutopost) {
+    risk = 'risky';
+  } else if (HOST_TOOL_NAME_SET.has(input.tool)) {
+    risk = fallbackRisk === 'risky' || input.riskOverride === 'risky' ? 'risky' : 'safe';
+  } else {
+    risk = input.riskOverride ?? fallbackRisk;
+  }
   const role = getAgentRoleContract(input.roleId);
   if (!role) {
     return {

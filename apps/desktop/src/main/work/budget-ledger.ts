@@ -60,6 +60,20 @@ export const DEFAULT_BUDGET_LIMITS_POLICY: Readonly<BudgetLimitsPolicy> = Object
   maxRunLoops: 2,
 });
 
+/**
+ * Owner-level hard budget ceilings (P1-4). Per-run policy overrides can ONLY
+ * tighten limits (`min(override, ceiling)`), NEVER inflate them above owner caps.
+ */
+export const DEFAULT_OWNER_BUDGET_CEILINGS: Readonly<BudgetLimitsPolicy> = Object.freeze({
+  maxRunMicroUsd: 5_000_000, // $5.00 hard ceiling per run
+  maxDailyMicroUsd: 20_000_000, // $20.00 hard ceiling per 24h
+  maxMonthlyMicroUsd: 200_000_000, // $200.00 hard ceiling per 30d
+  maxRunTokens: 1_000_000,
+  maxRunSteps: 50,
+  maxRunWallMs: 30 * 60_000,
+  maxRunLoops: 5,
+});
+
 export interface ReserveBudgetInput {
   reservationId?: string;
   runId: string;
@@ -147,22 +161,25 @@ export function ensureBudgetLedgerSchema(db: WorkDb): void {
       UNIQUE (reservation_id, entry_kind)
     );
 
+    CREATE TABLE IF NOT EXISTS budget_policy_ceilings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      max_run_micro_usd INTEGER NOT NULL,
+      max_daily_micro_usd INTEGER NOT NULL,
+      max_monthly_micro_usd INTEGER NOT NULL,
+      max_run_tokens INTEGER NOT NULL,
+      max_run_steps INTEGER NOT NULL,
+      max_run_wall_ms INTEGER NOT NULL,
+      max_run_loops INTEGER NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_budget_ledger_run ON budget_ledger(run_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_budget_ledger_created ON budget_ledger(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_budget_ledger_department ON budget_ledger(department, created_at DESC);
   `);
 }
 
-function mergePolicy(overrides?: Partial<BudgetLimitsPolicy>): BudgetLimitsPolicy {
-  const p: BudgetLimitsPolicy = {
-    maxRunMicroUsd: overrides?.maxRunMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunMicroUsd,
-    maxDailyMicroUsd: overrides?.maxDailyMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxDailyMicroUsd,
-    maxMonthlyMicroUsd: overrides?.maxMonthlyMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxMonthlyMicroUsd,
-    maxRunTokens: overrides?.maxRunTokens ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunTokens,
-    maxRunSteps: overrides?.maxRunSteps ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunSteps,
-    maxRunWallMs: overrides?.maxRunWallMs ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunWallMs,
-    maxRunLoops: overrides?.maxRunLoops ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunLoops,
-  };
+function validatePolicyValues(p: BudgetLimitsPolicy): BudgetLimitsPolicy {
   assertNonNegativeSafeInt(p.maxRunMicroUsd, 'maxRunMicroUsd');
   assertNonNegativeSafeInt(p.maxDailyMicroUsd, 'maxDailyMicroUsd');
   assertNonNegativeSafeInt(p.maxMonthlyMicroUsd, 'maxMonthlyMicroUsd');
@@ -171,6 +188,44 @@ function mergePolicy(overrides?: Partial<BudgetLimitsPolicy>): BudgetLimitsPolic
   assertNonNegativeSafeInt(p.maxRunWallMs, 'maxRunWallMs');
   assertNonNegativeSafeInt(p.maxRunLoops, 'maxRunLoops');
   return p;
+}
+
+/**
+ * Clamp caller overrides against persisted owner ceilings (P1-4):
+ * per-run policy can ONLY tighten limits (`min(requested, ceiling)`), NEVER inflate them.
+ */
+function mergePolicyWithCeilings(
+  overrides: Partial<BudgetLimitsPolicy> | undefined,
+  ceilings: BudgetLimitsPolicy,
+): BudgetLimitsPolicy {
+  const requested = validatePolicyValues({
+    maxRunMicroUsd: overrides?.maxRunMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunMicroUsd,
+    maxDailyMicroUsd: overrides?.maxDailyMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxDailyMicroUsd,
+    maxMonthlyMicroUsd: overrides?.maxMonthlyMicroUsd ?? DEFAULT_BUDGET_LIMITS_POLICY.maxMonthlyMicroUsd,
+    maxRunTokens: overrides?.maxRunTokens ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunTokens,
+    maxRunSteps: overrides?.maxRunSteps ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunSteps,
+    maxRunWallMs: overrides?.maxRunWallMs ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunWallMs,
+    maxRunLoops: overrides?.maxRunLoops ?? DEFAULT_BUDGET_LIMITS_POLICY.maxRunLoops,
+  });
+  return {
+    maxRunMicroUsd: Math.min(requested.maxRunMicroUsd, ceilings.maxRunMicroUsd),
+    maxDailyMicroUsd: Math.min(requested.maxDailyMicroUsd, ceilings.maxDailyMicroUsd),
+    maxMonthlyMicroUsd: Math.min(requested.maxMonthlyMicroUsd, ceilings.maxMonthlyMicroUsd),
+    maxRunTokens: Math.min(requested.maxRunTokens, ceilings.maxRunTokens),
+    maxRunSteps: Math.min(requested.maxRunSteps, ceilings.maxRunSteps),
+    maxRunWallMs: Math.min(requested.maxRunWallMs, ceilings.maxRunWallMs),
+    maxRunLoops: Math.min(requested.maxRunLoops, ceilings.maxRunLoops),
+  };
+}
+
+interface RawCeilingsRow {
+  max_run_micro_usd: number;
+  max_daily_micro_usd: number;
+  max_monthly_micro_usd: number;
+  max_run_tokens: number;
+  max_run_steps: number;
+  max_run_wall_ms: number;
+  max_run_loops: number;
 }
 
 interface RawLedgerRow {
@@ -190,13 +245,85 @@ interface RawLedgerRow {
 }
 
 export class BudgetLedger {
-  constructor(private readonly db: WorkDb) {
+  constructor(
+    private readonly db: WorkDb,
+    ownerCeilings?: Partial<BudgetLimitsPolicy>,
+  ) {
     ensureBudgetLedgerSchema(db);
+    if (ownerCeilings) {
+      this.setOwnerCeilings(ownerCeilings);
+    } else {
+      this.ensureDefaultCeilingsRow();
+    }
+  }
+
+  /** Read the persisted owner-level hard budget ceilings (P1-4). */
+  getOwnerCeilings(): BudgetLimitsPolicy {
+    const row = this.db.get<RawCeilingsRow>('SELECT * FROM budget_policy_ceilings WHERE id = 1');
+    if (!row) return { ...DEFAULT_OWNER_BUDGET_CEILINGS };
+    return {
+      maxRunMicroUsd: Number(row.max_run_micro_usd),
+      maxDailyMicroUsd: Number(row.max_daily_micro_usd),
+      maxMonthlyMicroUsd: Number(row.max_monthly_micro_usd),
+      maxRunTokens: Number(row.max_run_tokens),
+      maxRunSteps: Number(row.max_run_steps),
+      maxRunWallMs: Number(row.max_run_wall_ms),
+      maxRunLoops: Number(row.max_run_loops),
+    };
+  }
+
+  /** Explicitly update owner-level hard budget ceilings (persisted in `WorkDb`). */
+  setOwnerCeilings(next: Partial<BudgetLimitsPolicy>, nowMs = Date.now()): BudgetLimitsPolicy {
+    if (!Number.isFinite(nowMs)) throw new RangeError('Invalid nowMs');
+    const timestamp = new Date(nowMs).toISOString();
+    return this.db.transaction(() => {
+      const current = this.getOwnerCeilings();
+      const merged = validatePolicyValues({
+        maxRunMicroUsd: next.maxRunMicroUsd ?? current.maxRunMicroUsd,
+        maxDailyMicroUsd: next.maxDailyMicroUsd ?? current.maxDailyMicroUsd,
+        maxMonthlyMicroUsd: next.maxMonthlyMicroUsd ?? current.maxMonthlyMicroUsd,
+        maxRunTokens: next.maxRunTokens ?? current.maxRunTokens,
+        maxRunSteps: next.maxRunSteps ?? current.maxRunSteps,
+        maxRunWallMs: next.maxRunWallMs ?? current.maxRunWallMs,
+        maxRunLoops: next.maxRunLoops ?? current.maxRunLoops,
+      });
+      this.db.run(
+        `INSERT INTO budget_policy_ceilings (
+          id, max_run_micro_usd, max_daily_micro_usd, max_monthly_micro_usd,
+          max_run_tokens, max_run_steps, max_run_wall_ms, max_run_loops, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          max_run_micro_usd = excluded.max_run_micro_usd,
+          max_daily_micro_usd = excluded.max_daily_micro_usd,
+          max_monthly_micro_usd = excluded.max_monthly_micro_usd,
+          max_run_tokens = excluded.max_run_tokens,
+          max_run_steps = excluded.max_run_steps,
+          max_run_wall_ms = excluded.max_run_wall_ms,
+          max_run_loops = excluded.max_run_loops,
+          updated_at = excluded.updated_at`,
+        merged.maxRunMicroUsd,
+        merged.maxDailyMicroUsd,
+        merged.maxMonthlyMicroUsd,
+        merged.maxRunTokens,
+        merged.maxRunSteps,
+        merged.maxRunWallMs,
+        merged.maxRunLoops,
+        timestamp,
+      );
+      return merged;
+    });
+  }
+
+  private ensureDefaultCeilingsRow(): void {
+    const row = this.db.get<{ id: number }>('SELECT id FROM budget_policy_ceilings WHERE id = 1');
+    if (!row) {
+      this.setOwnerCeilings(DEFAULT_OWNER_BUDGET_CEILINGS);
+    }
   }
 
   /**
-   * Atomically verify all 5 circuit-breaker axes and append a `'reserve'` hold
-   * inside `BEGIN IMMEDIATE`, eliminating parallel overspend races.
+   * Atomically verify all 5 circuit-breaker axes (clamped by persisted owner ceilings)
+   * and append a `'reserve'` hold inside `BEGIN IMMEDIATE`, eliminating parallel overspend races.
    */
   reserve(input: ReserveBudgetInput): ReserveBudgetResult {
     const estimatedMicroUsd = assertNonNegativeSafeInt(input.estimatedMicroUsd, 'estimatedMicroUsd');
@@ -205,7 +332,6 @@ export class BudgetLedger {
     const currentRunSteps = assertNonNegativeSafeInt(input.currentRunSteps, 'currentRunSteps');
     const elapsedWallMs = assertNonNegativeSafeInt(input.elapsedWallMs, 'elapsedWallMs');
     const currentLoops = assertNonNegativeSafeInt(input.currentLoops, 'currentLoops');
-    const policy = mergePolicy(input.policy);
 
     const nowMs = input.nowMs ?? Date.now();
     if (!Number.isFinite(nowMs)) throw new RangeError('Invalid nowMs');
@@ -213,7 +339,20 @@ export class BudgetLedger {
     const reservationId = input.reservationId?.trim() || `res-${randomUUID()}`;
 
     return this.db.transaction(() => {
+      const ceilings = this.getOwnerCeilings();
+      const policy = mergePolicyWithCeilings(input.policy, ceilings);
       const snapshot = this.computeSnapshotInTx(input.runId, nowMs);
+
+      // Ledger-backed wall-clock lower bound prevents a caller from resetting elapsedWallMs to 0.
+      const firstRow = this.db.get<{ first_ts: string | null }>(
+        `SELECT MIN(created_at) AS first_ts FROM budget_ledger WHERE run_id = ? AND entry_kind = 'reserve'`,
+        input.runId,
+      );
+      const ledgerElapsedMs =
+        firstRow?.first_ts && Number.isFinite(Date.parse(firstRow.first_ts))
+          ? Math.max(0, nowMs - Date.parse(firstRow.first_ts))
+          : 0;
+      const effectiveWallMs = Math.max(elapsedWallMs, ledgerElapsedMs);
 
       // Check non-monetary axes first so $0 subscription/local models still halt cleanly.
       // Use max(ledgerCount, callerCount) so parallel workers cannot race past maxRunSteps.
@@ -221,7 +360,7 @@ export class BudgetLedger {
       if (effectiveSteps >= policy.maxRunSteps) {
         return { ok: false, reason: 'budget_steps_exceeded', snapshot };
       }
-      if (elapsedWallMs > policy.maxRunWallMs) {
+      if (effectiveWallMs > policy.maxRunWallMs) {
         return { ok: false, reason: 'budget_wall_clock_exceeded', snapshot };
       }
       if (currentLoops > policy.maxRunLoops) {
@@ -271,10 +410,23 @@ export class BudgetLedger {
         timestamp,
       );
 
+      // Derive post-reserve snapshot directly in memory (avoids a second full table scan inside BEGIN IMMEDIATE).
+      const nextSnapshot: RunBudgetSnapshot = {
+        runId: input.runId,
+        netMicroUsd: snapshot.netMicroUsd + estimatedMicroUsd,
+        netInputTokens: snapshot.netInputTokens + estimatedInputTokens,
+        netOutputTokens: snapshot.netOutputTokens + estimatedOutputTokens,
+        netTotalTokens: snapshot.netTotalTokens + estimatedInputTokens + estimatedOutputTokens,
+        dailyNetMicroUsd: snapshot.dailyNetMicroUsd + estimatedMicroUsd,
+        monthlyNetMicroUsd: snapshot.monthlyNetMicroUsd + estimatedMicroUsd,
+        openReservations: snapshot.openReservations + 1,
+        committedAndOpenSteps: snapshot.committedAndOpenSteps + 1,
+      };
+
       return {
         ok: true,
         reservationId,
-        snapshot: this.computeSnapshotInTx(input.runId, nowMs),
+        snapshot: nextSnapshot,
       };
     });
   }
@@ -283,7 +435,10 @@ export class BudgetLedger {
    * Append an exact signed settlement delta (`actual - reserved`) for an open
    * reservation. Enforces one-time settlement inside `BEGIN IMMEDIATE`.
    */
-  settle(reservationId: string, input: SettleBudgetInput): RunBudgetSnapshot {
+  settle(
+    reservationId: string,
+    input: SettleBudgetInput & { expectedRunId?: string },
+  ): RunBudgetSnapshot {
     const actualMicroUsd = assertNonNegativeSafeInt(input.actualMicroUsd, 'actualMicroUsd');
     const actualInputTokens = assertNonNegativeSafeInt(input.actualInputTokens, 'actualInputTokens');
     const actualOutputTokens = assertNonNegativeSafeInt(input.actualOutputTokens, 'actualOutputTokens');
@@ -292,7 +447,7 @@ export class BudgetLedger {
     const timestamp = new Date(nowMs).toISOString();
 
     return this.db.transaction(() => {
-      const reserved = this.requireOpenReservationInTx(reservationId);
+      const reserved = this.requireOpenReservationInTx(reservationId, input.expectedRunId);
       const deltaMicroUsd = actualMicroUsd - reserved.amount_micro_usd;
       const deltaIn = actualInputTokens - reserved.input_tokens;
       const deltaOut = actualOutputTokens - reserved.output_tokens;
@@ -321,15 +476,15 @@ export class BudgetLedger {
   }
 
   /**
-   * Append a full refund (`-reserved`) when a reserved step fails or cancels
-   * before spending. Append-only (never deletes rows).
+   * Append a full refund (`-reserved`) ONLY when a reserved step failed BEFORE
+   * sending any remote model request. Append-only (never deletes rows).
    */
-  release(reservationId: string, nowMs = Date.now()): RunBudgetSnapshot {
+  release(reservationId: string, nowMs = Date.now(), expectedRunId?: string): RunBudgetSnapshot {
     if (!Number.isFinite(nowMs)) throw new RangeError('Invalid nowMs');
     const timestamp = new Date(nowMs).toISOString();
 
     return this.db.transaction(() => {
-      const reserved = this.requireOpenReservationInTx(reservationId);
+      const reserved = this.requireOpenReservationInTx(reservationId, expectedRunId);
       this.db.run(
         `INSERT INTO budget_ledger (
           id, entry_kind, reservation_id, run_id, step_id, agent_id, department,
@@ -408,8 +563,23 @@ export class BudgetLedger {
   getDepartmentSpendMicroUsd(department: string, sinceIso?: string): number {
     const row = sinceIso
       ? this.db.get<{ total: number | null }>(
-          'SELECT COALESCE(SUM(amount_micro_usd), 0) AS total FROM budget_ledger WHERE department = ? AND created_at >= ?',
+          `SELECT COALESCE(SUM(l.amount_micro_usd), 0) AS total
+           FROM budget_ledger l
+           WHERE l.department = ?
+             AND (
+               (l.entry_kind = 'legacy_import' AND l.created_at >= ?)
+               OR (
+                 l.entry_kind IN ('reserve', 'settle', 'release')
+                 AND EXISTS (
+                   SELECT 1 FROM budget_ledger r
+                   WHERE r.reservation_id = l.reservation_id
+                     AND r.entry_kind = 'reserve'
+                     AND r.created_at >= ?
+                 )
+               )
+             )`,
           department,
+          sinceIso,
           sinceIso,
         )
       : this.db.get<{ total: number | null }>(
@@ -419,13 +589,18 @@ export class BudgetLedger {
     return Number(row?.total ?? 0);
   }
 
-  private requireOpenReservationInTx(reservationId: string): RawLedgerRow {
+  private requireOpenReservationInTx(reservationId: string, expectedRunId?: string): RawLedgerRow {
     const reserved = this.db.get<RawLedgerRow>(
       `SELECT * FROM budget_ledger WHERE reservation_id = ? AND entry_kind = 'reserve'`,
       reservationId,
     );
     if (!reserved) {
       throw new Error(`Budget reservation "${reservationId}" not found`);
+    }
+    if (expectedRunId !== undefined && reserved.run_id !== expectedRunId) {
+      throw new Error(
+        `Budget reservation "${reservationId}" belongs to run "${reserved.run_id}", not "${expectedRunId}"`,
+      );
     }
     const closed = this.db.get<{ entry_kind: string }>(
       `SELECT entry_kind FROM budget_ledger WHERE reservation_id = ? AND entry_kind IN ('settle', 'release')`,

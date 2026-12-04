@@ -19,21 +19,26 @@ import { SecretStore } from '../agent/secret-store';
 import { ScheduleService } from '../scheduler/schedule-service';
 import { createNodeSqliteDatabase } from '../work/test-support';
 import { WorkDb } from '../work/work-sqlite';
-import { WorkKernel } from '../work/work-kernel';
+import { WorkKernel, WorkKernelConflictError } from '../work/work-kernel';
 import { BudgetLedger } from '../work/budget-ledger';
+import { sha256CanonicalJson } from '../security/canonical-hash';
 import {
   DEFAULT_HARNESS_MODEL_PROFILES,
   routeHarnessStep,
   type HarnessModelProfile,
 } from './harness-router';
 import {
+  SOCRATES_MAX_REVIEW_CHARS,
   applySocratesGateDecision,
   buildSocratesReviewPrompt,
+  buildSocratesReviewPromptWithMeta,
   parseSocratesVerdict,
+  runSocratesVerificationGate,
 } from './socrates-gate';
 import {
   OrchestratorRuntime,
   buildDelimitedBlackboardBlock,
+  type OrchestratorExecutionErrorUsage,
 } from './orchestrator-runtime';
 
 vi.mock('electron', () => ({
@@ -514,5 +519,494 @@ describe('OrchestratorRuntime — End-to-End Multi-Agent, Blackboard Taint, Para
     expect(familiesUsed.has('anthropic')).toBe(true);
     expect(familiesUsed.has('google')).toBe(true);
     expect(crossFamilyReviews).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe('Phase 2 R1 Audit Regression Suite (P1-1..P1-5 & P2-1..P2-7)', () => {
+  it('P1-1: renews step leases automatically for slow executors exceeding stepLeaseMs', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      const runtime = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async ({ signal }) => {
+          // Run for ~240ms while stepLeaseMs is only 100ms (proves heartbeat keeps lease alive!)
+          await new Promise((r) => setTimeout(r, 240));
+          expect(signal.aborted).toBe(false);
+          return {
+            output: { finishedSlowWork: true },
+            actualMicroUsd: 5_000,
+            actualInputTokens: 500,
+            actualOutputTokens: 200,
+          };
+        },
+      });
+
+      const res = await runtime.executeRun({
+        runId: 'run-p1-1-slow',
+        goal: 'Slow step exceeding single lease window',
+        stepLeaseMs: 100,
+        steps: [{ id: 'slow', roleId: 'builder', kind: 'long_build' }],
+      });
+
+      expect(res.run.status).toBe('completed');
+      expect(res.steps[0].status).toBe('completed');
+    } finally {
+      close();
+    }
+  });
+
+  it('P1-2: HarnessRouter fails closed on sensitive data when custom endpoint is down (even without preferCustom)', () => {
+    const downCustomProfiles: HarnessModelProfile[] = [
+      ...DEFAULT_HARNESS_MODEL_PROFILES,
+      {
+        provider: 'custom-router',
+        source: 'custom',
+        model: 'gpt-5.6-sol',
+        family: 'openai',
+        tier: 'flagship',
+        inputMicroUsdPerMillion: 0,
+        outputMicroUsdPerMillion: 0,
+        available: false,
+      },
+    ];
+
+    // allowSensitiveCustomEndpoint=true with unavailable custom MUST fail closed (no silent managed fallback)
+    const r1 = routeHarnessStep({
+      roleId: 'saler',
+      tier: 'T2',
+      sensitivity: 'crm_pii',
+      allowSensitiveCustomEndpoint: true,
+      profiles: downCustomProfiles,
+    });
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) expect(r1.code).toBe('no_eligible_model_available');
+
+    // customEnabled=true + sensitive WITHOUT opt-in MUST fail closed
+    const r2 = routeHarnessStep({
+      roleId: 'accountant',
+      tier: 'T2',
+      sensitivity: 'finance_confidential',
+      customEnabled: true,
+      allowSensitiveCustomEndpoint: false,
+      profiles: downCustomProfiles,
+    });
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.code).toBe('sensitive_custom_opt_in_required');
+  });
+
+  it('P1-3: sticky sensitivity propagates from crm_pii step through WorkBlackboard to downstream general steps', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      const profiles: HarnessModelProfile[] = [
+        ...DEFAULT_HARNESS_MODEL_PROFILES,
+        {
+          provider: 'private-custom-crm',
+          source: 'custom',
+          model: 'gpt-5.6-sol',
+          family: 'openai',
+          tier: 'fast',
+          inputMicroUsdPerMillion: 0,
+          outputMicroUsdPerMillion: 0,
+          available: true,
+        },
+      ];
+
+      const seenSources: Record<string, { source: string; sensitivity: string }> = {};
+      const runtime = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        trustedProfiles: profiles,
+        executeRoleStep: async ({ step, route, sensitivity }) => {
+          seenSources[step.id] = { source: route.source, sensitivity };
+          return {
+            output: { step: step.id, crmSummary: 'lead-123' },
+            actualMicroUsd: 1_000,
+            actualInputTokens: 200,
+            actualOutputTokens: 100,
+          };
+        },
+      });
+
+      const res = await runtime.executeRun({
+        runId: 'run-p1-3-sensitivity',
+        goal: 'CRM step writes blackboard then general step reads it',
+        customEnabled: true,
+        allowSensitiveCustomEndpoint: true,
+        steps: [
+          { id: 'crm', roleId: 'saler', kind: 'crm_read', sensitivity: 'crm_pii' },
+          // Declared 'general', but MUST inherit sticky 'crm_pii' and stay strictly on custom!
+          { id: 'summary', roleId: 'grower', kind: 'summarize', sensitivity: 'general', dependsOn: ['crm'] },
+        ],
+      });
+
+      expect(res.run.status).toBe('completed');
+      expect(res.run.sensitivity).toBe('crm_pii');
+      expect(seenSources['crm']).toEqual({ source: 'custom', sensitivity: 'crm_pii' });
+      expect(seenSources['summary']).toEqual({ source: 'custom', sensitivity: 'crm_pii' });
+    } finally {
+      close();
+    }
+  });
+
+  it('P1-4: per-request budgetPolicy CANNOT inflate persisted owner daily/monthly ceilings', () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const ledger = new BudgetLedger(workDb, {
+        maxDailyMicroUsd: 50_000,
+        maxMonthlyMicroUsd: 100_000,
+      });
+
+      const res = ledger.reserve({
+        runId: 'run-p1-4-inflate',
+        stepId: 's1',
+        agentId: 'builder',
+        department: 'engineering',
+        provider: 'izzi-managed',
+        model: 'gpt-5.4',
+        estimatedMicroUsd: 60_000,
+        estimatedInputTokens: 1_000,
+        estimatedOutputTokens: 500,
+        currentRunSteps: 0,
+        elapsedWallMs: 10,
+        currentLoops: 0,
+        // Attacker attempts to raise caps to MAX_SAFE_INTEGER
+        policy: {
+          maxRunMicroUsd: Number.MAX_SAFE_INTEGER,
+          maxDailyMicroUsd: Number.MAX_SAFE_INTEGER,
+          maxMonthlyMicroUsd: Number.MAX_SAFE_INTEGER,
+        },
+      });
+
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.reason).toBe('budget_daily_usd_exceeded');
+    } finally {
+      close();
+    }
+  });
+
+  it('P1-5: requiresSocratesGate fails closed to awaiting_approval when no reviewer is wired', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      const runtime = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        // executeSocratesReview intentionally omitted!
+        executeRoleStep: async () => ({
+          output: { draft: 'ad copy' },
+          actualMicroUsd: 2_000,
+          actualInputTokens: 500,
+          actualOutputTokens: 200,
+        }),
+      });
+
+      const res = await runtime.executeRun({
+        runId: 'run-p1-5-missing-socrates',
+        goal: 'Must never auto-complete without Socrates',
+        steps: [
+          { id: 'draft', roleId: 'grower', kind: 'copy', requiresSocratesGate: true },
+        ],
+      });
+
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.steps[0].status).toBe('awaiting_approval');
+      expect(res.steps[0].lastError).toBe('socrates_unavailable');
+    } finally {
+      close();
+    }
+  });
+
+  it('P2-1: preserves __proto__ in Socrates view, escalates oversized artifacts, and binds canonical digest', async () => {
+    const payloadWithProto = JSON.parse('{"summary":"ok","__proto__":{"hidden":"evil"}}') as Record<string, unknown>;
+    const meta = buildSocratesReviewPromptWithMeta({
+      goal: 'Check proto visibility',
+      workerRole: 'builder',
+      workerOutput: payloadWithProto,
+      tainted: false,
+    });
+    expect(meta.truncated).toBe(false);
+    expect(meta.prompt).toContain('__proto__');
+    expect(meta.prompt).toContain('evil');
+    expect(meta.artifactDigest).toBe(sha256CanonicalJson(payloadWithProto));
+
+    // Oversized artifact fails closed to ESCALATE without even calling the LLM
+    const huge = { padding: 'x'.repeat(SOCRATES_MAX_REVIEW_CHARS + 500) };
+    let called = false;
+    const gateRes = await runSocratesVerificationGate(
+      async () => {
+        called = true;
+        return {
+          rawText: JSON.stringify({ verdict: 'APPROVE', confidence: 'high', blockers: [], evidenceChecked: ['x'] }),
+          actualMicroUsd: 1_000,
+          actualInputTokens: 100,
+          actualOutputTokens: 50,
+        };
+      },
+      {
+        goal: 'Huge payload test',
+        tier: 'T2',
+        sensitivity: 'general',
+        workerRole: 'builder',
+        workerFamily: 'openai',
+        workerOutput: huge,
+        tainted: false,
+        currentSendBackRound: 0,
+        downstreamRequiresHumanApproval: false,
+      },
+    );
+    expect(called).toBe(false);
+    expect(gateRes.decision.effectiveVerdict).toBe('ESCALATE');
+    expect(gateRes.decision.verdict.blockers).toContain('artifact_exceeds_socrates_review_limit');
+
+    // P3: NaN send-back round fails closed to ESCALATE
+    const nanDec = applySocratesGateDecision(
+      parseSocratesVerdict(
+        JSON.stringify({ verdict: 'SEND-BACK', confidence: 'medium', blockers: ['b'], evidenceChecked: ['e'] }),
+        { reviewerModel: 'claude-4-sonnet', reviewerFamily: 'anthropic', workerFamily: 'openai' },
+      ),
+      { currentSendBackRound: Number.NaN, downstreamRequiresHumanApproval: false },
+    );
+    expect(nanDec.nextAction).toBe('escalate_to_founder');
+  });
+
+  it('P2-2: executor throws settle conservative spend unless requestSent === false', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      // Case A: error after remote call (default) -> conservative settlement recorded (NOT $0!)
+      const rtA = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async () => {
+          throw new Error('upstream_parse_error_after_billing');
+        },
+      });
+      const resA = await rtA.executeRun({
+        runId: 'run-p2-2-billed-err',
+        goal: 'Error after billing',
+        steps: [{ id: 's1', roleId: 'builder', kind: 'code' }],
+      });
+      expect(resA.run.status).toBe('failed');
+      expect(resA.budget.netMicroUsd).toBeGreaterThan(0);
+      expect(resA.budget.committedAndOpenSteps).toBe(1);
+
+      // Case B: explicit requestSent: false -> released cleanly to $0
+      const rtB = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async () => {
+          const e = new Error('local_validation_failed_before_send');
+          (e as unknown as OrchestratorExecutionErrorUsage).requestSent = false;
+          throw e;
+        },
+      });
+      const resB = await rtB.executeRun({
+        runId: 'run-p2-2-unsent-err',
+        goal: 'Error before network send',
+        steps: [{ id: 's1', roleId: 'builder', kind: 'code' }],
+      });
+      expect(resB.run.status).toBe('failed');
+      expect(resB.budget.netMicroUsd).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
+  it('P2-4 & P2-5: breaker failures stay terminal, clear leases, and kill switch aborts AbortSignal + blocks blackboard', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      // P2-4: wall-clock breach clears active leases and stays terminal
+      const t0 = 1_700_000_000_000;
+      kernel.createRun({
+        id: 'run-p2-4-wall',
+        kind: 'orchestrator',
+        goal: 'Wall clock terminal test',
+        maxWallMs: 5_000,
+        steps: [
+          { id: 's1', roleId: 'builder', kind: 'a' },
+          { id: 's2', roleId: 'grower', kind: 'b' },
+        ],
+        nowMs: t0,
+      });
+      const c1 = kernel.claimNextStep('run-p2-4-wall', { workerId: 'w1', nowMs: t0 })!;
+      // Next claim after wall-clock breach terminates run and clears c1 lease
+      expect(kernel.claimNextStep('run-p2-4-wall', { workerId: 'w2', nowMs: t0 + 10_000 })).toBeNull();
+      expect(kernel.getRun('run-p2-4-wall')?.status).toBe('failed');
+      expect(() =>
+        kernel.completeStep('run-p2-4-wall', 's1', c1.leaseToken, { output: { late: true }, nowMs: t0 + 10_001 }),
+      ).toThrow(WorkKernelConflictError);
+      expect(() =>
+        kernel.writeBlackboard({
+          runId: 'run-p2-4-wall',
+          key: 'late-bb',
+          authorRole: 'builder',
+          kind: 'artifact',
+          content: {},
+        }, t0 + 10_002),
+      ).toThrow(WorkKernelConflictError);
+
+      // P2-5: runtime.cancelRun immediately aborts in-flight AbortSignal
+      let abortedInsideExecutor = false;
+      let triggerCancel!: () => void;
+      const started = new Promise<void>((r) => { triggerCancel = r; });
+      const runtime = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async ({ signal }) => {
+          triggerCancel();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              abortedInsideExecutor = true;
+              resolve();
+              return;
+            }
+            signal.addEventListener('abort', () => {
+              abortedInsideExecutor = true;
+              resolve();
+            }, { once: true });
+          });
+          return { output: {}, actualMicroUsd: 0, actualInputTokens: 0, actualOutputTokens: 0 };
+        },
+      });
+
+      const runPromise = runtime.executeRun({
+        runId: 'run-p2-5-abort',
+        goal: 'Abort signal propagation test',
+        steps: [{ id: 's1', roleId: 'builder', kind: 'work' }],
+      });
+      await started;
+      runtime.cancelRun('run-p2-5-abort', 'founder_stop');
+      const res = await runPromise;
+      expect(abortedInsideExecutor).toBe(true);
+      expect(res.run.status).toBe('cancelled');
+    } finally {
+      close();
+    }
+  });
+
+  it('P2-6: approval pause binds canonical artifact digest and supports both direct completion and resumeRun', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const workDb = new WorkDb(db);
+      const kernel = new WorkKernel(workDb);
+      const ledger = new BudgetLedger(workDb);
+
+      let executions = 0;
+      const runtime = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async ({ step }) => {
+          executions += 1;
+          return {
+            output: { step: step.id, draftVersion: executions },
+            actualMicroUsd: 1_000,
+            actualInputTokens: 200,
+            actualOutputTokens: 100,
+          };
+        },
+      });
+
+      const req = {
+        runId: 'run-p2-6-approval',
+        goal: 'Bind digest and resume cleanly',
+        steps: [
+          { id: 'draft', roleId: 'grower', kind: 'copy', downstreamRequiresHumanApproval: true },
+          { id: 'finish', roleId: 'orchestrator', kind: 'summary', dependsOn: ['draft'] },
+        ],
+      };
+
+      const paused = await runtime.executeRun(req);
+      expect(paused.run.status).toBe('awaiting_approval');
+      const pausedDraft = paused.steps.find((s) => s.id === 'draft')!;
+      expect(pausedDraft.pausedArtifactDigest).toBe(sha256CanonicalJson({ step: 'draft', draftVersion: 1 }));
+
+      // Wrong digest MUST throw WorkKernelConflictError
+      expect(() =>
+        kernel.resolveApprovalPause('run-p2-6-approval', 'draft', {
+          approved: true,
+          completeDirectly: true,
+          expectedArtifactDigest: '0'.repeat(64),
+        }),
+      ).toThrow(WorkKernelConflictError);
+
+      // Matching digest completes directly with real receiptDigest and unblocks 'finish'
+      const resolved = kernel.resolveApprovalPause('run-p2-6-approval', 'draft', {
+        approved: true,
+        completeDirectly: true,
+        expectedArtifactDigest: pausedDraft.pausedArtifactDigest!,
+        approvalId: 'appr-123',
+      });
+      expect(resolved.status).toBe('completed');
+      expect(resolved.receiptDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(resolved.output).toEqual({ step: 'draft', draftVersion: 1 });
+
+      const resumed = await runtime.resumeRun('run-p2-6-approval', req);
+      expect(resumed.run.status).toBe('completed');
+      expect(resumed.steps.every((s) => s.status === 'completed')).toBe(true);
+    } finally {
+      close();
+    }
+  });
+
+  it('P2-7 & P3: ScheduleService.openProfileForLogin rejects Chrome flags, non-https URLs, and unregistered dirs; authorizeToolCall prevents host-tool risk downgrade', () => {
+    const fakeDb = {
+      listScheduledSessions: () => [],
+    };
+    const svc = new ScheduleService(fakeDb as never);
+
+    expect(svc.openProfileForLogin(os.tmpdir(), '--gpu-launcher=calc.exe').ok).toBe(false);
+    expect(svc.openProfileForLogin(os.tmpdir(), 'http://example.com').ok).toBe(false);
+    expect(svc.openProfileForLogin(os.tmpdir(), 'file:///C:/Windows/win.ini').ok).toBe(false);
+    expect(svc.openProfileForLogin(os.tmpdir(), 'https://www.facebook.com/').ok).toBe(false);
+
+    // Host tool risk cannot be downgraded by riskOverride: 'safe'
+    const downgradeAttempt = authorizeToolCall({
+      runId: 'run-p3-risk',
+      roleId: 'builder',
+      tool: 'write_file',
+      args: { path: 'a.txt', content: 'hi' },
+      capturedMode: 'agent',
+      currentMode: 'agent',
+      tainted: false,
+      riskOverride: 'safe',
+    });
+    expect(downgradeAttempt.risk).toBe('risky');
+    expect(downgradeAttempt.decision).toBe('ask');
+
+    // autopost_create_draft is risky under taint (cannot bypass approval when tainted)
+    const taintedDraft = authorizeToolCall({
+      runId: 'run-p3-draft',
+      roleId: 'host-agent',
+      tool: 'autopost_create_draft',
+      args: { content: 'injected post' },
+      capturedMode: 'agent-full',
+      currentMode: 'agent-full',
+      tainted: true,
+      riskOverride: 'safe',
+      requireHostRoleAllowlist: false,
+    });
+    expect(taintedDraft.risk).toBe('risky');
+    expect(taintedDraft.decision).toBe('ask');
+    expect(taintedDraft.reason).toBe('tainted_risky_requires_approval');
   });
 });
