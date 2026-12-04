@@ -79,10 +79,22 @@ interface RunHandle {
   child: ReturnType<typeof spawn> | null;
 }
 
+export interface ScheduleSlotClaimer {
+  claimScheduleSlot(
+    sessionId: string,
+    scheduledSlot: string,
+    runId: string,
+    nowMs?: number,
+  ): { claimed: boolean; existingRunId?: string };
+}
+
 export class ScheduleService {
   private active = new Map<string, RunHandle>();
+  private readonly slotClaimer?: ScheduleSlotClaimer;
 
-  constructor(private readonly db: DatabaseManager) {}
+  constructor(private readonly db: DatabaseManager, slotClaimer?: ScheduleSlotClaimer) {
+    this.slotClaimer = slotClaimer;
+  }
 
   listPlaybooks(): Playbook[] {
     return BUILTIN_PLAYBOOKS;
@@ -154,10 +166,29 @@ export class ScheduleService {
   }
 
   /**
+   * Compute a deterministic local-day scheduled slot (`YYYY-MM-DD@HH:MM`) for a session so
+   * OS-scheduler `catchUpMissed` wakeups and app restarts map to the exact same slot lock.
+   */
+  computeScheduledSlotForSession(sessionId: string, now = new Date()): string {
+    const row = this.db.getScheduledSession(sessionId);
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const hhmm =
+      row?.time_of_day && /^\d{2}:\d{2}$/.test(row.time_of_day)
+        ? row.time_of_day
+        : `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    return `${yyyy}-${mm}-${dd}@${hhmm}`;
+  }
+
+  /**
    * Runs a schedule's playbook now, step by step. Refuses to start when a run of the same schedule
    * is still active, so a slow run cannot overlap itself and publish twice (R2.5).
    */
-  async runNow(sessionId: string): Promise<{ ok: boolean; runId?: string; error?: string }> {
+  async runNow(
+    sessionId: string,
+    opts?: { scheduledSlot?: string },
+  ): Promise<{ ok: boolean; runId?: string; skippedDuplicateSlot?: boolean; error?: string }> {
     const row = this.db.getScheduledSession(sessionId);
     if (!row) return { ok: false, error: 'Không tìm thấy phiên' };
     if (this.active.has(sessionId) || this.db.hasRunningScheduledSessionRun(sessionId)) {
@@ -173,6 +204,21 @@ export class ScheduleService {
     const canonicalBaseDir = verifiedWorkingDir.realDir;
 
     const runId = randomUUID();
+
+    // Atomic once-per-slot claim lock `(sessionId, scheduledSlot)` in WorkDb (Claude R2 P2 #3):
+    // prevents duplicate publish when OS scheduler triggers `catchUpMissed` or after app restart!
+    if (opts?.scheduledSlot && this.slotClaimer) {
+      const claim = this.slotClaimer.claimScheduleSlot(sessionId, opts.scheduledSlot, runId);
+      if (!claim.claimed) {
+        return {
+          ok: false,
+          skippedDuplicateSlot: true,
+          runId: claim.existingRunId,
+          error: `Khe giờ "${opts.scheduledSlot}" đã được thực thi (run ${claim.existingRunId ?? 'trước đó'}) — chặn chạy trùng`,
+        };
+      }
+    }
+
     const startedAt = new Date().toISOString();
     const runRow: ScheduledSessionRunRow = {
       id: runId,
@@ -594,9 +640,13 @@ export async function handleScheduledRunArgv(
   if (!flag) return false;
   const sessionId = flag.slice('--run-session='.length).trim();
   if (!sessionId) return false;
-  const result = await service.runNow(sessionId);
-  if (!result.ok) {
-    // Non-zero exit lets the OS scheduler's "last result" reflect the failure (R3.1/R3.2).
+  const slotFlag = argv.find((arg) => arg.startsWith('--scheduled-slot='));
+  const explicitSlot = slotFlag ? slotFlag.slice('--scheduled-slot='.length).trim() : '';
+  const scheduledSlot = explicitSlot || service.computeScheduledSlotForSession(sessionId);
+  const result = await service.runNow(sessionId, { scheduledSlot });
+  if (!result.ok && !result.skippedDuplicateSlot) {
+    // Non-zero exit lets the OS scheduler's "last result" reflect real failures (R3.1/R3.2);
+    // idempotent duplicate-slot skips exit cleanly without retrying.
     process.exitCode = 1;
   }
   return true;

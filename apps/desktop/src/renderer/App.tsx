@@ -39,6 +39,7 @@ const QuickCaptureMiniPage = lazy(() =>
   import('./pages/QuickCaptureMini').then((module) => ({ default: module.QuickCaptureMiniPage })),
 );
 const ScheduledSessionsPage = lazy(() => import('./pages/ScheduledSessions').then((module) => ({ default: module.ScheduledSessionsPage })));
+const WorkflowStudioPage = lazy(() => import('./pages/WorkflowStudio').then((module) => ({ default: module.WorkflowStudioPage })));
 
 type Page =
   | 'chat'
@@ -56,6 +57,7 @@ type Page =
   | 'connections'
   | 'autopost'
   | 'scheduled-sessions'
+  | 'workflow-studio'
   | 'marketing'
   | 'customer-marketing'
   | 'affiliate';
@@ -390,6 +392,8 @@ function MainApp() {
         return <TasksPage />;
       case 'scheduled-sessions':
         return <ScheduledSessionsPage />;
+      case 'workflow-studio':
+        return <WorkflowStudioPage />;
       case 'memory':
         return <MemoryPage />;
       case 'status':

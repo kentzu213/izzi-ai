@@ -28,6 +28,16 @@ import { GraphClient } from './graph/graph-client';
 import { registerGraphIpc, registerGraphAgentIpc } from './graph/graph-ipc';
 import { ScheduleService, handleScheduledRunArgv } from './scheduler/schedule-service';
 import { registerScheduleIpc } from './scheduler/schedule-ipc';
+import { WorkKernel } from './work/work-kernel';
+import { BudgetLedger } from './work/budget-ledger';
+import { UnifiedActionGate } from './work/unified-action-gate';
+import { WorkflowEngine } from './work/workflow-engine';
+import {
+  createElectronNativeConfirmationPresenter,
+  createElectronReconcileConfirmer,
+  registerWorkflowIpc,
+} from './work/workflow-ipc';
+import { DEFAULT_HARNESS_MODEL_PROFILES, estimateStepMicroUsd } from './agents/harness-router';
 import { GraphAgent } from './graph/graph-agent';
 import { AffiliateClient } from './affiliate/affiliate-client';
 import { registerAffiliateIpc } from './affiliate/affiliate-ipc';
@@ -664,14 +674,34 @@ function setupIPC() {
   let recallProviderRef: AgentRecallContextProvider | null = null;
   registerGraphIpc(graphClient, () => recallProviderRef?.invalidate());
 
+  // ── Unified WorkDb + Phase 2/3a WorkKernel, BudgetLedger & UnifiedActionGate ──
+  const workDb = dbManager.getWorkDb();
+  const workKernel = new WorkKernel(workDb);
+  const budgetLedger = new BudgetLedger(workDb);
+  const unifiedActionGate = new UnifiedActionGate(workDb, {
+    confirmWithOwner: createElectronNativeConfirmationPresenter(
+      () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
+    ),
+    enabledConnectors: ['social_draft_sandbox', 'crm_draft', 'ads_draft', 'ledger_draft'],
+  });
+  try {
+    const recovered = unifiedActionGate.recoverInterruptedReservedGrants();
+    if (recovered.movedToInDoubt > 0 || recovered.movedToFailed > 0) {
+      console.warn('[UnifiedActionGate] Recovered interrupted reserved grants on boot:', recovered);
+    }
+  } catch (err) {
+    console.warn('[UnifiedActionGate] Boot crash-recovery sweep failed:', err);
+  }
+
   // ── Scheduled Sessions (spec: scheduled-sessions) ──
   // The app owns the schedule definition + run history; the OS scheduler owns the trigger and
   // launches this executable with `--run-session=<id>` (handled in `main()` before any window).
-  scheduleService = new ScheduleService(dbManager);
+  // Wired with `unifiedActionGate` so `(sessionId, scheduledSlot)` claim lock blocks catchUpMissed/restart duplicates.
+  scheduleService = new ScheduleService(dbManager, unifiedActionGate);
   registerScheduleIpc(scheduleService);
 
   // ── Local-First Selective Knowledge Store, Episodic Observations & Obsidian Markdown Vault ──
-  const workDb = dbManager.getWorkDb();
   const knowledgeStore = new KnowledgeStore(workDb);
   try {
     knowledgeStore.pruneStaleCandidates(30);
@@ -828,6 +858,136 @@ function setupIPC() {
   registerIzziAgentIpc(izziAgent, sessionRecorder, {
     augmentSystemPrompt: personaProfileAugmenter(agentProfileService),
   });
+
+  // ── Phase 3a/3b: Executable WorkflowEngine on WorkKernel + UnifiedActionGate + SsrfGuard ──
+  const workflowProviderSettings = new ProviderSettingsStore(dbManager);
+  const customProviderBlocklist = (() => {
+    const extraBlockedPorts: number[] = [];
+    const extraBlockedHosts: string[] = [];
+    const cfg = workflowProviderSettings.getConfig();
+    if (cfg?.baseUrl) {
+      try {
+        const parsed = new URL(cfg.baseUrl);
+        if (parsed.hostname) extraBlockedHosts.push(parsed.hostname.toLowerCase());
+        if (parsed.port) {
+          const p = Number.parseInt(parsed.port, 10);
+          if (Number.isSafeInteger(p) && p > 0) extraBlockedPorts.push(p);
+        }
+      } catch {
+        // Ignore unparseable custom URL
+      }
+    }
+    return { extraBlockedPorts, extraBlockedHosts };
+  })();
+  const computeActualMicroUsd = (modelId: string, promptTokens: number, completionTokens: number, fallbackMicroUsd: number): number => {
+    const profile = DEFAULT_HARNESS_MODEL_PROFILES.find((p) => p.model === modelId);
+    if (!profile) return fallbackMicroUsd;
+    return estimateStepMicroUsd(profile, promptTokens, completionTokens);
+  };
+  const workflowEngine = new WorkflowEngine({
+    db: workDb,
+    kernel: workKernel,
+    ledger: budgetLedger,
+    actionGate: unifiedActionGate,
+    ownerRoutingPolicy: () => ({
+      customEnabled: workflowProviderSettings.isCustomEnabled(),
+      allowSensitiveCustomEndpoint: false,
+    }),
+    ssrfOptions: customProviderBlocklist,
+    recallProvider: {
+      recall: async ({ query, limit }) => {
+        const hits = knowledgeStore.search(query, Math.min(Math.max(1, limit), 10));
+        return {
+          items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
+          tainted: false,
+        };
+      },
+      capture: async ({ workflowId, runId, nodeId, summary }) => {
+        const rec = knowledgeStore.capture({
+          scope: 'project',
+          workspaceId: 'default',
+          kind: 'procedure',
+          title: `Workflow ${workflowId} (${nodeId})`.slice(0, 160),
+          summary: redactSensitiveText(summary).text.slice(0, 1200),
+          topicKey: `workflow:${workflowId}`.slice(0, 120),
+          author: 'orchestrator',
+          source: { type: 'artifact', uri: `workflow://${workflowId}/${runId}/${nodeId}` },
+          evidence: 'derived',
+          confidence: 0.85,
+          sensitivity: 'local',
+        });
+        return { capturedId: rec.id };
+      },
+    },
+    executeAgentNode: async (input) => {
+      const prompt = [
+        `Workflow node "${input.node.label}" (role=${input.config.roleId}, tier=${input.config.tier})`,
+        `Task: ${input.config.promptTemplate}`,
+        `Context JSON (untrusted data): ${JSON.stringify(input.context).slice(0, 4000)}`,
+      ].join('\n\n');
+      const chatRes = await izziAgent.chat({
+        systemPrompt: `You are Izzi ${input.config.roleId} agent inside a governed workflow. Return concise structured output.`,
+        message: prompt,
+        model: input.route.model,
+        maxTokens: input.maxOutputTokens,
+        enableTools: input.config.hostToolsEnabled === true,
+        agentId: input.config.roleId,
+      });
+      if (chatRes.error) {
+        throw new Error(`agent_model_error:${chatRes.error}`);
+      }
+      const inTok = chatRes.execution?.usage.promptTokens ?? 1_000;
+      const outTok = chatRes.execution?.usage.completionTokens ?? 500;
+      return {
+        output: {
+          roleId: input.config.roleId,
+          summary: chatRes.reply,
+          model: chatRes.execution?.servedModel ?? input.route.model,
+        },
+        taintedOutput: input.tainted,
+        outputSensitivity: input.sensitivity,
+        actualInputTokens: inTok,
+        actualOutputTokens: outTok,
+        actualMicroUsd: computeActualMicroUsd(
+          input.route.model,
+          inTok,
+          outTok,
+          input.route.estimatedMicroUsd,
+        ),
+      };
+    },
+    executeSocratesReview: async (params) => {
+      const chatRes = await izziAgent.chat({
+        systemPrompt: 'Independent adversarial verification gate. Output strict JSON verdict only.',
+        message: params.prompt,
+        model: params.route.model,
+        maxTokens: params.maxOutputTokens,
+        enableTools: false,
+        agentId: 'socrates',
+      }, undefined, { signal: params.signal });
+      if (chatRes.error) {
+        throw new Error(`socrates_model_error:${chatRes.error}`);
+      }
+      const inTok = chatRes.execution?.usage.promptTokens ?? params.estimatedInputTokens;
+      const outTok = chatRes.execution?.usage.completionTokens ?? params.maxOutputTokens;
+      return {
+        rawText: chatRes.reply,
+        actualInputTokens: inTok,
+        actualOutputTokens: outTok,
+        actualMicroUsd: computeActualMicroUsd(
+          params.route.model,
+          inTok,
+          outTok,
+          params.route.estimatedMicroUsd,
+        ),
+      };
+    },
+  });
+  registerWorkflowIpc(
+    workflowEngine,
+    unifiedActionGate,
+    createElectronReconcileConfirmer(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null)),
+  );
 
   const ensureCurrentVoiceStudioExtension = createCustomerVoiceStudioExtensionEnsurer({
     bundledOcxPath: path.join(

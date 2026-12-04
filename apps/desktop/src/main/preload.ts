@@ -1105,6 +1105,44 @@ const electronAPI = {
       ipcRenderer.invoke('schedule:openProfile', profileDir, url),
   },
 
+  // Phase 3a/3b: Executable Workflow Studio & Main-Process UnifiedActionGate.
+  // Approval signing + native owner confirmation + HMAC secret stay strictly inside main process.
+  workflows: {
+    listTemplates: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listTemplates'),
+    listSaved: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listSaved'),
+    save: (definition: unknown): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
+      ipcRenderer.invoke('workflow:save', definition),
+    importJson: (rawJson: string): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
+      ipcRenderer.invoke('workflow:importJson', rawJson),
+    exportJson: (workflowId: string): Promise<{ ok: boolean; json?: string; graphDigest?: string; error?: string }> =>
+      ipcRenderer.invoke('workflow:exportJson', workflowId),
+    run: (input: {
+      workflowId: string;
+      triggerPayload?: Record<string, unknown>;
+      triggerTainted?: boolean;
+    }): Promise<{ ok: boolean; result?: any; error?: string }> =>
+      ipcRenderer.invoke('workflow:run', input),
+    resolveApproval: (input: {
+      runId: string;
+      nodeId: string;
+      expectedGraphDigest: string;
+      expectedArtifactDigest: string;
+      approved: boolean;
+      reviewerNote?: string;
+    }): Promise<{ ok: boolean; result?: any; error?: string }> =>
+      ipcRenderer.invoke('workflow:resolveApproval', input),
+    cancelRun: (runId: string, reason?: string): Promise<{ ok: boolean; result?: any; error?: string }> =>
+      ipcRenderer.invoke('workflow:cancelRun', runId, reason),
+    listGrants: (workflowId?: string): Promise<unknown[]> =>
+      ipcRenderer.invoke('workflow:listGrants', workflowId),
+    reconcileInDoubt: (input: {
+      grantId: string;
+      outcome: 'confirmed_applied' | 'confirmed_not_applied';
+      reconciliationMarker: string;
+    }): Promise<{ ok: boolean; grant?: unknown; error?: string }> =>
+      ipcRenderer.invoke('workflow:reconcileInDoubt', input),
+  },
+
   platform: {
     isElectron: true,
     os: process.platform,
