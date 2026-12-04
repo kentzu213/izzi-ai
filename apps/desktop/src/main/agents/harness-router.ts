@@ -228,9 +228,12 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
     };
   }
 
-  // Filter out unavailable models and unauthorized custom endpoints for sensitive payloads.
+  // Filter out unavailable models, disabled custom lanes (R3 P2-b), and unauthorized custom endpoints for sensitive payloads.
   const eligible = profiles.filter((p) => {
     if (!p.available) return false;
+    if (p.source === 'custom' && input.customEnabled === false) {
+      return false;
+    }
     if (p.source === 'custom' && sensitive && input.allowSensitiveCustomEndpoint !== true) {
       return false;
     }

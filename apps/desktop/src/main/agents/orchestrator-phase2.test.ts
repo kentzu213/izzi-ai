@@ -1127,31 +1127,38 @@ describe('Phase 2 R1 Audit Regression Suite (P1-1..P1-5 & P2-1..P2-7)', () => {
         expect(spoofGeneral.route.estimatedMicroUsd).toBeGreaterThan(0);
       }
 
-      // R2 P2: Approval MUST provide expectedArtifactDigest when pausedArtifactDigest exists,
-      // and completeDirectly: false resumes once without infinite re-pause!
+      // R3 P1 regression: pause with output A, approve digest(A) with completeDirectly: false,
+      // executor WOULD return unreviewed output B on retry -> MUST commit exact A with 0 extra LLM calls!
+      let resumeExecCount = 0;
       const rtResume = new OrchestratorRuntime({
         kernel,
         ledger,
-        executeRoleStep: async () => ({
-          output: { action: 'send_draft' },
-          actualMicroUsd: 1_000,
-          actualInputTokens: 100,
-          actualOutputTokens: 50,
-        }),
+        executeRoleStep: async () => {
+          resumeExecCount += 1;
+          return {
+            output: resumeExecCount === 1 ? { action: 'send_draft_A' } : { action: 'unreviewed_B' },
+            actualMicroUsd: 1_000,
+            actualInputTokens: 100,
+            actualOutputTokens: 50,
+          };
+        },
       });
       const resumeReq = {
         runId: 'run-r2-resume-loop',
-        goal: 'Resume without infinite pause loop',
+        goal: 'Commit exact approved artifact A on resume without re-running LLM',
         steps: [{ id: 'act', roleId: 'grower', kind: 'copy', downstreamRequiresHumanApproval: true }],
       };
       const paused = await rtResume.executeRun(resumeReq);
       const actStep = paused.steps[0];
+      expect(resumeExecCount).toBe(1);
+      // Unapproved artifact must NOT be on shared blackboard yet (R3 P2-c)
+      expect(kernel.readBlackboard('run-r2-resume-loop', { kind: 'artifact' })).toHaveLength(0);
       // Missing expectedArtifactDigest MUST throw
       expect(() =>
         kernel.resolveApprovalPause('run-r2-resume-loop', 'act', { approved: true, completeDirectly: false }),
       ).toThrow(WorkKernelConflictError);
 
-      // Valid digest + completeDirectly: false -> resumes & completes cleanly on next run
+      // Valid digest + completeDirectly: false -> commits EXACT artifact A without invoking executor again!
       kernel.resolveApprovalPause('run-r2-resume-loop', 'act', {
         approved: true,
         completeDirectly: false,
@@ -1159,6 +1166,45 @@ describe('Phase 2 R1 Audit Regression Suite (P1-1..P1-5 & P2-1..P2-7)', () => {
       });
       const completed = await rtResume.resumeRun('run-r2-resume-loop', resumeReq);
       expect(completed.run.status).toBe('completed');
+      expect(resumeExecCount).toBe(1);
+      expect(completed.steps[0].output).toEqual({ action: 'send_draft_A' });
+      expect(kernel.readBlackboard('run-r2-resume-loop', { kind: 'artifact' })).toHaveLength(1);
+
+      // R3 P2-a: ordinary Vietnamese prose with >50%, ### heading, and multi-paragraph \n\n passes Socrates cleanly
+      const normalMeta = buildSocratesReviewPromptWithMeta({
+        goal: 'Review promo copy',
+        workerRole: 'grower',
+        workerOutput: { copy: '### Flash Sale\n\nGiảm >50% hôm nay!\n' },
+        tainted: false,
+      });
+      expect(normalMeta.truncated).toBe(false);
+      expect(normalMeta.sanitizedModified).toBe(false);
+
+      // R3 P2-b: customEnabled: false excludes custom profiles even when preferCustom: true
+      const customDisabledRoute = routeHarnessStep({
+        roleId: 'grower',
+        tier: 'T1',
+        sensitivity: 'general',
+        customEnabled: false,
+        preferCustom: true,
+        profiles: [
+          ...DEFAULT_HARNESS_MODEL_PROFILES,
+          {
+            provider: 'custom-router',
+            source: 'custom',
+            model: 'my-custom-model',
+            family: 'openai',
+            tier: 'fast',
+            inputMicroUsdPerMillion: 0,
+            outputMicroUsdPerMillion: 0,
+            available: true,
+          },
+        ],
+      });
+      expect(customDisabledRoute.ok).toBe(true);
+      if (customDisabledRoute.ok) {
+        expect(customDisabledRoute.route.source).toBe('managed');
+      }
     } finally {
       close();
     }

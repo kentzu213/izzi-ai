@@ -274,30 +274,46 @@ export function applySocratesGateDecision(
 }
 
 const SANITIZE_ROLE_LINE_RE =
-  /^[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|người dùng|nhà phát triển|công cụ)[\s*_]*:.*$/gimu;
+  /^[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|nhà phát triển|công cụ)[\s*_]*:.*$/gimu;
 const SANITIZE_ESCAPED_ROLE_RE =
-  /\\n[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|người dùng|nhà phát triển|công cụ)[\s*_]*:[^\\\n]*/giu;
+  /\\n[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|nhà phát triển|công cụ)[\s*_]*:[^\\\n]*/giu;
+const DELIMITER_BREAKOUT_RE = /[<«‹]{2,}|[>»›]{2,}|(?:END_)?ARTIFACT_REVIEW_[A-Za-z0-9_-]*/gi;
 
 const MAX_REVIEW_DEPTH = 8;
 const MAX_REVIEW_COLLECTION_ITEMS = 200;
 const MAX_REVIEW_STRING_LEN = 6_000;
 
+/**
+ * Sanitize untrusted artifact text while separating cosmetic whitespace/line-ending
+ * normalization from adversarial content removal (R3 P2-a):
+ *  - `modified` is set ONLY on adversarial edits (invisible `\p{Cf}` chars, delimiter
+ *    breakouts like `<<<`/`>>>`, or role-impersonation lines), NEVER on ordinary prose
+ *    like multi-paragraph `\n\n`, trailing newlines, `giảm >50%`, or `###` headings.
+ */
 function sanitizeUntrustedString(
   text: string,
   maxLen: number,
 ): { value: string; truncated: boolean; modified: boolean } {
-  const cleaned = text
+  const normalized = text
     .normalize('NFKC')
-    .replace(/\p{Cf}/gu, '')
-    .replace(/\r\n?|[\u000B\u000C\u0085\u2028\u2029]/g, '\n')
-    .replace(/[<>«»‹›]/g, ' ')
-    .replace(/```|###/g, ' ')
+    .replace(/\r\n?|[\u000B\u000C\u0085\u2028\u2029]/g, '\n');
+
+  const hadControlFormat = /\p{Cf}/u.test(normalized);
+  const withoutCf = normalized.replace(/\p{Cf}/gu, '');
+  const hadDelimiterBreakout = DELIMITER_BREAKOUT_RE.test(withoutCf);
+  DELIMITER_BREAKOUT_RE.lastIndex = 0;
+  const withoutDelims = withoutCf.replace(DELIMITER_BREAKOUT_RE, ' ');
+  const hadRoleInjection =
+    SANITIZE_ROLE_LINE_RE.test(withoutDelims) || SANITIZE_ESCAPED_ROLE_RE.test(withoutDelims);
+  SANITIZE_ROLE_LINE_RE.lastIndex = 0;
+  SANITIZE_ESCAPED_ROLE_RE.lastIndex = 0;
+
+  const cleaned = withoutDelims
     .replace(SANITIZE_ROLE_LINE_RE, '')
     .replace(SANITIZE_ESCAPED_ROLE_RE, '')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{2,}/g, '\n')
     .trim();
-  const modified = cleaned !== text;
+
+  const modified = hadControlFormat || hadDelimiterBreakout || hadRoleInjection;
   if (cleaned.length > maxLen) {
     return { value: cleaned.slice(0, maxLen), truncated: true, modified: true };
   }

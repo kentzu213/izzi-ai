@@ -35,6 +35,7 @@ import {
   maxDataSensitivity,
   type DataSensitivityClass,
 } from '../agent/provider-resolver';
+import { sha256CanonicalJson } from '../security/canonical-hash';
 import {
   BudgetLedger,
   type BudgetDenialReason,
@@ -381,11 +382,7 @@ export class OrchestratorRuntime {
         this.deps.kernel.recoverStaleLeases(runId, this.nowMs());
 
         const currentRun = this.deps.kernel.getRun(runId);
-        if (
-          !currentRun ||
-          TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) ||
-          currentRun.status === 'awaiting_approval'
-        ) {
+        if (!currentRun || TERMINAL_WORK_RUN_STATUSES.has(currentRun.status)) {
           if (currentRun && TERMINAL_WORK_RUN_STATUSES.has(currentRun.status) && !runController.signal.aborted) {
             runController.abort(currentRun.cancelReason ?? currentRun.status);
           }
@@ -556,14 +553,53 @@ export class OrchestratorRuntime {
           bbBlock.maxSensitivity,
         );
 
+        // R3 P1 fix (a): if this step was paused with artifact A and human approved digest(A)
+        // via `resolveApprovalPause(approved: true, completeDirectly: false)`, commit the EXACT
+        // human-approved artifact A without re-invoking the LLM or generating an unreviewed B!
+        if (step.approvalGranted && step.pausedOutput && step.pausedArtifactDigest) {
+          const verifiedDigest = sha256CanonicalJson(step.pausedOutput);
+          if (verifiedDigest !== step.pausedArtifactDigest) {
+            this.safeFailStep(run.id, step.id, claimed.leaseToken, 'approved_artifact_digest_mismatch', true);
+            return { stepId: step.id, roleId: role.id, status: 'failed', route: null };
+          }
+          const approvedTainted = Boolean(claimed.runTainted || liveRun.tainted || bbBlock.anyTainted);
+          this.deps.kernel.writeBlackboard(
+            {
+              runId: run.id,
+              stepId: step.id,
+              key: `${step.id}:approved`,
+              authorRole: role.id,
+              kind: 'artifact',
+              content: step.pausedOutput,
+              tainted: approvedTainted,
+              sensitivity: effectiveSensitivity,
+              sourceLabel: 'human-approved-artifact',
+            },
+            this.nowMs(),
+          );
+          const completed = this.deps.kernel.completeStep(run.id, step.id, claimed.leaseToken, {
+            output: step.pausedOutput,
+            taintedOutput: approvedTainted,
+            provider: step.provider ?? 'human-approved',
+            model: step.model ?? 'approved-resume',
+            modelSource: step.modelSource ?? 'approved',
+            nowMs: this.nowMs(),
+          });
+          return { stepId: step.id, roleId: role.id, status: completed.status, route: null };
+        }
+
+        // Derive conservative worker input-token floor from actual goal + blackboard prompt size (R3 P2-d).
+        const promptCharFloor = request.goal.length + bbBlock.text.length + (fixBrief?.length ?? 0);
+        const effectiveEstIn = Math.max(estIn, Math.ceil(promptCharFloor / 3) + 200);
+
         const routeRes = routeHarnessStep({
           roleId: role.id,
           tier,
           sensitivity: effectiveSensitivity,
           customEnabled: ownerPolicy.customEnabled,
-          preferCustom,
+          preferCustom: ownerPolicy.customEnabled ? preferCustom : false,
           allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
-          estimatedInputTokens: estIn,
+          estimatedInputTokens: effectiveEstIn,
           estimatedOutputTokens: estOut,
           profiles,
         });
@@ -582,7 +618,7 @@ export class OrchestratorRuntime {
           provider: routeRes.route.provider,
           model: routeRes.route.model,
           estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
-          estimatedInputTokens: estIn,
+          estimatedInputTokens: effectiveEstIn,
           estimatedOutputTokens: estOut,
           currentRunSteps: Math.max(0, liveRun.stepCount - 1),
           elapsedWallMs: Math.max(0, now - ctx.runStartMs),
@@ -604,7 +640,7 @@ export class OrchestratorRuntime {
         openReservationId = reservation.reservationId;
         openReservationFallback = {
           estimatedMicroUsd: routeRes.route.estimatedMicroUsd,
-          estimatedInputTokens: estIn,
+          estimatedInputTokens: effectiveEstIn,
           estimatedOutputTokens: estOut,
         };
 
@@ -669,10 +705,10 @@ export class OrchestratorRuntime {
 
         const outputTainted = Boolean(stepTainted || execResult.taintedOutput);
         const outputSensitivity = maxDataSensitivity(effectiveSensitivity, execResult.outputSensitivity);
-        const needsHumanApproval = Boolean(spec.downstreamRequiresHumanApproval) && !step.approvalGranted;
+        const needsHumanApproval = Boolean(spec.downstreamRequiresHumanApproval);
 
         // Mandatory Socrates verification gate — runs BEFORE publishing worker output to shared blackboard (R2 P2)!
-        if (spec.requiresSocratesGate && !step.approvalGranted) {
+        if (spec.requiresSocratesGate) {
           if (!this.deps.executeSocratesReview) {
             this.deps.kernel.pauseStepForApproval(
               run.id,
@@ -745,7 +781,7 @@ export class OrchestratorRuntime {
               tier,
               sensitivity: outputSensitivity,
               customEnabled: ownerPolicy.customEnabled,
-              preferCustom,
+              preferCustom: ownerPolicy.customEnabled ? preferCustom : false,
               allowSensitiveCustomEndpoint: ownerPolicy.allowSensitiveCustomEndpoint,
               workerRole: role.id,
               workerFamily: routeRes.route.family,
@@ -817,23 +853,7 @@ export class OrchestratorRuntime {
             socRes.decision.nextAction === 'await_human_approval' ||
             socRes.decision.nextAction === 'escalate_to_founder'
           ) {
-            // Only publish artifact to blackboard if Socrates approved it; escalated/unapproved drafts stay paused only.
-            if (socRes.decision.effectiveVerdict === 'APPROVE') {
-              this.deps.kernel.writeBlackboard(
-                {
-                  runId: run.id,
-                  stepId: step.id,
-                  key: `${step.id}:r${sendBackRound}`,
-                  authorRole: role.id,
-                  kind: 'artifact',
-                  content: execResult.output,
-                  tainted: outputTainted,
-                  sensitivity: outputSensitivity,
-                  sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
-                },
-                this.nowMs(),
-              );
-            }
+            // Do NOT publish unapproved/pending-human artifacts to shared blackboard until human approves (R3 P2-c).
             this.deps.kernel.pauseStepForApproval(
               run.id,
               step.id,
