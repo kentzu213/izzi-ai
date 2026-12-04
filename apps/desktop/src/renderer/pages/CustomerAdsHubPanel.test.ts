@@ -11,6 +11,7 @@ import {
   compute24hBudgetBaseline,
   formatAdsCurrency,
   formatAdsMetricCost,
+  formatCompactCurrency,
   formatCampaignEffectiveStatus,
   formatMetaAccountStatus,
   formatOriginalSpendSummary,
@@ -27,6 +28,7 @@ import {
 import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import { AdsGoogleTelemetryPanel, isSafeExternalHttpUrl } from './AdsGoogleTelemetryPanel';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
@@ -454,6 +456,7 @@ describe('CustomerAdsHubPanel', () => {
     const drawerSource = readFileSync(fileURLToPath(new URL('./AdsOptimizerDrawer.tsx', import.meta.url)), 'utf8');
     const modalSource = readFileSync(fileURLToPath(new URL('./AdsKpiConfigModal.tsx', import.meta.url)), 'utf8');
     const execModalSource = readFileSync(fileURLToPath(new URL('./AdsCampaignExecuteModal.tsx', import.meta.url)), 'utf8');
+    const telemetrySource = readFileSync(fileURLToPath(new URL('./AdsGoogleTelemetryPanel.tsx', import.meta.url)), 'utf8');
     const cssSource = readFileSync(fileURLToPath(new URL('../styles/v2/customer-ads.css', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
@@ -469,7 +472,7 @@ describe('CustomerAdsHubPanel', () => {
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-warn");
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-danger");
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__chart-unpin:hover");
-    for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, execModalSource, cssSource]) {
+    for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, execModalSource, telemetrySource, cssSource]) {
       expect(fileSrc).not.toContain('—');
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
       expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign|deleteCampaign|mutateCampaign|setBudget/);
@@ -1944,5 +1947,428 @@ describe('CustomerAdsHubPanel', () => {
     );
     expect(lockedModalHtml).toContain('Google &amp; YouTube Ads đang ở chế độ Chỉ đọc an toàn (Pha 0)');
     expect(lockedModalHtml).not.toContain('Kết nối lại Google Ads');
+  });
+
+  it('Phase 1 Google Ads API v26 UI: renders YouTube Quartile Funnel, Search IS/Conversions Hero, native daily chart modes, and all 3 read-only drilldown views with safe URL filtering', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const ytV26Camp = {
+      id: 'gads_yt_v26',
+      adAccountId: 'gads_1317776474',
+      adAccountName: 'Google Ads 1317776474',
+      provider: 'youtube_ads' as const,
+      channelType: 'VIDEO' as const,
+      name: 'Video đồ đồng v26',
+      status: 'ACTIVE',
+      effectiveStatus: 'ACTIVE',
+      objective: 'VIDEO',
+      dailyBudget: 300_000,
+      lifetimeBudget: null,
+      pageId: null,
+      pageName: null,
+      spend: 1_200_000,
+      impressions: 24_000,
+      clicks: 240,
+      reach: 0,
+      ctr: 1.0,
+      cpc: 5_000,
+      cpm: 50_000,
+      frequency: 0,
+      messagingConversations: 0,
+      costPerMessagingConversation: null,
+      conversions: 2,
+      conversionsValue: 8_000_000,
+      costPerConversion: 600_000,
+      videoTrueViewViews: 6_000,
+      videoTrueViewViewRate: 25.0,
+      averageCpv: 200,
+      videoQuartileP25Rate: 49.0,
+      videoQuartileP50Rate: 33.5,
+      videoQuartileP75Rate: 21.0,
+      videoQuartileP100Rate: 13.5,
+      health: 'good' as const,
+      healthReasons: [],
+    };
+    const searchV26Camp = {
+      ...ytV26Camp,
+      id: 'gads_search_v26',
+      channelType: 'SEARCH' as const,
+      objective: 'SEARCH',
+      name: 'Search Đồ Đồng v26',
+      spend: 1_500_000,
+      impressions: 10_000,
+      clicks: 500,
+      ctr: 5.0,
+      cpc: 3_000,
+      conversions: 15,
+      conversionsValue: 45_000_000,
+      costPerConversion: 100_000,
+      videoTrueViewViews: 0,
+      videoTrueViewViewRate: null,
+      averageCpv: null,
+      videoQuartileP25Rate: null,
+      videoQuartileP50Rate: null,
+      videoQuartileP75Rate: null,
+      videoQuartileP100Rate: null,
+      searchImpressionShare: 58.2,
+      searchBudgetLostImpressionShare: 18.4,
+      searchRankLostImpressionShare: 23.4,
+    };
+
+    const ytOverview: AdsOverviewPayload = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d',
+      platform: 'youtube_ads',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      syncedAt: '2026-12-04T12:00:00.000Z',
+      cached: false,
+      connectedProviders: ['youtube_ads'],
+      blended: {
+        spend: 1_200_000,
+        impressions: 24_000,
+        clicks: 240,
+        reach: 0,
+        ctr: 1.0,
+        cpc: 5_000,
+        cpm: 50_000,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [],
+      pages: [],
+      campaigns: [ytV26Camp],
+      daily: [
+        { date: '2026-12-03', spend: 500_000, impressions: 10_000, clicks: 100, messagingConversations: 0, crmPhoneLeads: 0, videoTrueViewViews: 2_500 },
+        { date: '2026-12-04', spend: 700_000, impressions: 14_000, clicks: 140, messagingConversations: 0, crmPhoneLeads: 0, videoTrueViewViews: 3_500 },
+      ],
+    };
+
+    // 1. YouTube Video Command View with exact daily split renders TrueView Hero, Quartile Funnel, and exact title
+    const ytHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: ytOverview,
+        config: cfg,
+        platform: 'youtube_ads',
+        googleSubView: 'youtube_video',
+        hasExactDailySplit: true,
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: { youtube_ads: false },
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(ytHtml).toContain('25.0%');
+    expect(ytHtml).toContain('lượt xem TrueView');
+    expect(ytHtml).toContain('CPV trung bình');
+    expect(ytHtml).toContain('Phễu giữ chân Video YouTube (Quartile)');
+    expect(ytHtml).toContain('49.0%');
+    expect(ytHtml).toContain('13.5%');
+    expect(ytHtml).toContain('Xu hướng YouTube Ads (Video) theo ngày (7 ngày)');
+    expect(ytHtml).not.toContain('chưa tách theo loại chiến dịch');
+    expect(ytHtml).not.toContain('—');
+
+    // 2. Google Search Command View renders Conversions/CPA Hero & Search Impression Share Budget vs Rank Lost
+    const searchOverview: AdsOverviewPayload = {
+      ...ytOverview,
+      campaigns: [searchV26Camp],
+      blended: { ...ytOverview.blended, spend: 1_500_000, impressions: 10_000, clicks: 500, ctr: 5.0, cpc: 3_000 },
+      daily: [
+        { date: '2026-12-04', spend: 1_500_000, impressions: 10_000, clicks: 500, messagingConversations: 0, crmPhoneLeads: 0, conversions: 15 },
+      ],
+    };
+    const searchHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: searchOverview,
+        config: cfg,
+        platform: 'youtube_ads',
+        googleSubView: 'search_pmax',
+        hasExactDailySplit: true,
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: { youtube_ads: false },
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(searchHtml).toContain('Search Impression Share');
+    expect(searchHtml).toContain('58.2%');
+    expect(searchHtml).toContain('18.4%');
+    expect(searchHtml).toContain('23.4%');
+    expect(searchHtml).toContain('Chuyển đổi');
+    expect(searchHtml).not.toContain('—');
+
+    // 3. AdsDailyTrendChart native modes: youtube_video & google_search
+    const ytChartHtml = renderToStaticMarkup(
+      createElement(AdsDailyTrendChart, {
+        daily: ytOverview.daily,
+        currency: 'VND',
+        mode: 'youtube_video',
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        formatCompactCurrency,
+      }),
+    );
+    expect(ytChartHtml).toContain('Lượt xem TrueView');
+    expect(ytChartHtml).toContain('CPV:');
+    expect(ytChartHtml).not.toContain('SĐT CRM');
+
+    const gsChartHtml = renderToStaticMarkup(
+      createElement(AdsDailyTrendChart, {
+        daily: searchOverview.daily,
+        currency: 'VND',
+        mode: 'google_search',
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        formatCompactCurrency,
+      }),
+    );
+    expect(gsChartHtml).toContain('Chuyển đổi');
+    expect(gsChartHtml).toContain('CPA:');
+
+    // 4. AdsGoogleTelemetryPanel renders all 3 read-only drilldown tabs & enforces safe https:// links
+    expect(isSafeExternalHttpUrl('https://www.youtube.com/channel/UC123')).toBe(true);
+    expect(isSafeExternalHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeExternalHttpUrl('file:///C:/secret')).toBe(false);
+
+    const commonProps = {
+      datePreset: 'last_7d' as const,
+      reportingCurrency: 'VND',
+      loading: false,
+      error: null,
+      canAnalyze: true,
+      analyzingAi: false,
+      formatCurrency: formatAdsCurrency,
+      formatMetricCost: formatAdsMetricCost,
+      onRefresh: () => undefined,
+      onAskAi: () => undefined,
+    };
+
+    const stHtml = renderToStaticMarkup(
+      createElement(AdsGoogleTelemetryPanel, {
+        ...commonProps,
+        view: 'search_terms',
+        searchTerms: {
+          workspaceId: ytOverview.workspaceId,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: true,
+          summary: {
+            totalTermsCount: 1,
+            zeroConversionTermsCount: 1,
+            negativeIntentTermsCount: 1,
+            totalSpendVnd: 250_000,
+            wastedSpendVnd: 250_000,
+            wastedSpendPct: 100,
+          },
+          rows: [
+            {
+              searchTerm: 'đồ đồng miễn phí',
+              status: 'NONE',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_search_v26',
+              campaignName: 'Search Đồ Đồng v26',
+              channelType: 'SEARCH',
+              adGroupId: null,
+              adGroupName: null,
+              impressions: 200,
+              clicks: 15,
+              ctr: 7.5,
+              spend: 250_000,
+              cpc: 16_667,
+              conversions: 0,
+              conversionsValue: 0,
+              costPerConversion: null,
+              wasteFlag: 'negative_intent_vn',
+            },
+          ],
+        },
+        keywords: null,
+        placements: null,
+      }),
+    );
+    expect(stHtml).toContain('Cụm từ tìm kiếm thực tế');
+    expect(stHtml).toContain('đồ đồng miễn phí');
+    expect(stHtml).toContain('Ý định sai VN');
+    expect(stHtml).toContain('Pha 1 · Chỉ đọc (Zero-PII)');
+    expect(stHtml).not.toContain('—');
+
+    const kwHtml = renderToStaticMarkup(
+      createElement(AdsGoogleTelemetryPanel, {
+        ...commonProps,
+        view: 'keywords',
+        searchTerms: null,
+        keywords: {
+          workspaceId: ytOverview.workspaceId,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalKeywordsCount: 1,
+            scoredKeywordsCount: 1,
+            avgQualityScore: 4,
+            lowQualityScoreCount: 1,
+            belowAvgLandingPageCount: 1,
+            totalSpendVnd: 400_000,
+          },
+          rows: [
+            {
+              criterionId: 'kw_1',
+              keywordText: 'đồ đồng thờ cúng',
+              matchType: 'PHRASE',
+              status: 'ENABLED',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_search_v26',
+              campaignName: 'Search Đồ Đồng v26',
+              adGroupId: null,
+              adGroupName: null,
+              qualityScore: 4,
+              creativeQualityScore: 'AVERAGE',
+              postClickQualityScore: 'BELOW_AVERAGE',
+              searchPredictedCtr: 'BELOW_AVERAGE',
+              impressions: 900,
+              clicks: 42,
+              ctr: 4.67,
+              spend: 400_000,
+              cpc: 9_524,
+              conversions: 2,
+              conversionsValue: 9_000_000,
+              costPerConversion: 200_000,
+            },
+          ],
+        },
+        placements: null,
+      }),
+    );
+    expect(kwHtml).toContain('Điểm chất lượng từ khóa Search');
+    expect(kwHtml).toContain('not_applicable');
+    expect(kwHtml).toContain('4/10');
+    expect(kwHtml).toContain('Trang đích: Dưới TB');
+    expect(kwHtml).not.toContain('—');
+
+    const plHtml = renderToStaticMarkup(
+      createElement(AdsGoogleTelemetryPanel, {
+        ...commonProps,
+        view: 'placements',
+        searchTerms: null,
+        keywords: null,
+        placements: {
+          workspaceId: ytOverview.workspaceId,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalPlacementsCount: 2,
+            riskyPlacementsCount: 1,
+            totalSpendVnd: 300_000,
+            riskySpendVnd: 180_000,
+            riskySpendPct: 60,
+            totalVideoViews: 520,
+          },
+          rows: [
+            {
+              placement: 'youtube.com/channel/UCkids123',
+              displayName: 'Nhạc Thiếu Nhi Bé Na',
+              placementType: 'YOUTUBE_CHANNEL',
+              targetUrl: 'javascript:alert(1)',
+              groupPlacementTargetUrl: null,
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_yt_v26',
+              campaignName: 'Video đồ đồng v26',
+              channelType: 'VIDEO',
+              adGroupId: null,
+              adGroupName: null,
+              impressions: 4_000,
+              clicks: 12,
+              spend: 180_000,
+              conversions: 0,
+              videoTrueViewViews: 120,
+              videoTrueViewViewRate: 3.0,
+              averageCpv: 1_500,
+              riskFlag: 'kids_or_game',
+            },
+            {
+              placement: 'youtube.com/channel/UCcraft999',
+              displayName: 'Kênh Mỹ Nghệ Truyền Thống',
+              placementType: 'YOUTUBE_CHANNEL',
+              targetUrl: 'https://www.youtube.com/channel/UCcraft999',
+              groupPlacementTargetUrl: null,
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_yt_v26',
+              campaignName: 'Video đồ đồng v26',
+              channelType: 'VIDEO',
+              adGroupId: null,
+              adGroupName: null,
+              impressions: 1_600,
+              clicks: 40,
+              spend: 120_000,
+              conversions: 1,
+              videoTrueViewViews: 400,
+              videoTrueViewViewRate: 25.0,
+              averageCpv: 300,
+              riskFlag: 'none',
+            },
+          ],
+        },
+      }),
+    );
+    expect(plHtml).toContain('Vị trí hiển thị YouTube');
+    expect(plHtml).toContain('Nhạc Thiếu Nhi Bé Na');
+    expect(plHtml).toContain('Thiếu nhi / Game');
+    expect(plHtml).toContain('https://www.youtube.com/channel/UCcraft999');
+    expect(plHtml).not.toContain('javascript:alert(1)');
+    expect(plHtml).not.toContain('—');
   });
 });

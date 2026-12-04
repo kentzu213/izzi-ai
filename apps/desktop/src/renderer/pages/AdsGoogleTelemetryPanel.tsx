@@ -1,0 +1,699 @@
+import { useMemo, useState } from 'react';
+import {
+  ADS_DATE_PRESET_LABELS,
+  type AdsDatePreset,
+  type GoogleKeywordQualityRow,
+  type GoogleKeywordsPayload,
+  type GooglePlacementRiskFlag,
+  type GooglePlacementRow,
+  type GooglePlacementType,
+  type GooglePlacementsPayload,
+  type GoogleQualityRating,
+  type GoogleSearchTermRow,
+  type GoogleSearchTermWasteFlag,
+  type GoogleSearchTermsPayload,
+} from '../../shared/marketing-ads-types';
+import { RefreshIcon, ResearchIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
+
+export type AdsGoogleTelemetryTab = 'search_terms' | 'keywords' | 'placements';
+
+export interface AdsGoogleTelemetryPanelProps {
+  view: AdsGoogleTelemetryTab;
+  datePreset: AdsDatePreset;
+  reportingCurrency: string;
+  loading: boolean;
+  error: string | null;
+  searchTerms: GoogleSearchTermsPayload | null;
+  keywords: GoogleKeywordsPayload | null;
+  placements: GooglePlacementsPayload | null;
+  canAnalyze: boolean;
+  analyzingAi: boolean;
+  formatCurrency: (amount: number, currency: string) => string;
+  formatMetricCost: (amount: number | null, currency: string) => string;
+  onRefresh: () => void;
+  onAskAi: (prompt: string, campaignIds?: string[]) => void;
+}
+
+const SEARCH_TERM_STATUS_LABEL: Readonly<Record<GoogleSearchTermRow['status'], string>> = {
+  ADDED: 'Đã thêm',
+  EXCLUDED: 'Đã loại trừ',
+  ADDED_EXCLUDED: 'Đã thêm & loại',
+  NONE: 'Chưa gắn',
+  UNKNOWN: 'Không rõ',
+};
+
+const SEARCH_WASTE_META: Readonly<Record<GoogleSearchTermWasteFlag, { label: string; tone: 'danger' | 'warn' | 'neutral' }>> = {
+  negative_intent_vn: { label: 'Ý định sai VN', tone: 'danger' },
+  zero_conv_spend: { label: '0 chuyển đổi', tone: 'warn' },
+  none: { label: 'Bình thường', tone: 'neutral' },
+};
+
+const QUALITY_RATING_META: Readonly<Record<GoogleQualityRating, { label: string; tone: 'good' | 'warn' | 'danger' | 'neutral' }>> = {
+  ABOVE_AVERAGE: { label: 'Trên TB', tone: 'good' },
+  AVERAGE: { label: 'Trung bình', tone: 'neutral' },
+  BELOW_AVERAGE: { label: 'Dưới TB', tone: 'danger' },
+  UNKNOWN: { label: '-', tone: 'neutral' },
+};
+
+const MATCH_TYPE_LABEL: Readonly<Record<GoogleKeywordQualityRow['matchType'], string>> = {
+  EXACT: 'Chính xác',
+  PHRASE: 'Cụm từ',
+  BROAD: 'Mở rộng',
+  UNKNOWN: 'Khác',
+};
+
+const PLACEMENT_TYPE_LABEL: Readonly<Record<GooglePlacementType, string>> = {
+  YOUTUBE_VIDEO: 'Video YouTube',
+  YOUTUBE_CHANNEL: 'Kênh YouTube',
+  MOBILE_APPLICATION: 'Mobile App',
+  MOBILE_APP_CATEGORY: 'Nhóm App',
+  WEBSITE: 'Website',
+  GOOGLE_PRODUCTS: 'Google',
+  UNKNOWN: 'Khác',
+};
+
+const PLACEMENT_RISK_META: Readonly<Record<GooglePlacementRiskFlag, { label: string; tone: 'danger' | 'warn' | 'neutral' }>> = {
+  kids_or_game: { label: 'Thiếu nhi / Game', tone: 'danger' },
+  mobile_app: { label: 'Mobile App', tone: 'warn' },
+  zero_view_spend: { label: '0 lượt xem', tone: 'warn' },
+  none: { label: 'Ổn định', tone: 'neutral' },
+};
+
+export function isSafeExternalHttpUrl(raw: string | null | undefined): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function qualityScoreTone(score: number | null): 'good' | 'warn' | 'danger' | 'neutral' {
+  if (score === null) return 'neutral';
+  if (score >= 7) return 'good';
+  if (score >= 5) return 'warn';
+  return 'danger';
+}
+
+function formatSyncTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+}
+
+type SearchTermFilter = 'all' | 'wasted' | 'negative_intent_vn' | 'zero_conv_spend';
+type KeywordFilter = 'all' | 'low_qs' | 'poor_lp';
+type PlacementFilter = 'all' | 'risky' | 'kids_or_game' | 'mobile_app' | 'zero_view_spend';
+
+export function AdsGoogleTelemetryPanel({
+  view,
+  datePreset,
+  reportingCurrency,
+  loading,
+  error,
+  searchTerms,
+  keywords,
+  placements,
+  canAnalyze,
+  analyzingAi,
+  formatCurrency,
+  formatMetricCost,
+  onRefresh,
+  onAskAi,
+}: AdsGoogleTelemetryPanelProps) {
+  const [searchFilter, setSearchFilter] = useState<SearchTermFilter>('all');
+  const [keywordFilter, setKeywordFilter] = useState<KeywordFilter>('all');
+  const [placementFilter, setPlacementFilter] = useState<PlacementFilter>('all');
+  const [query, setQuery] = useState('');
+
+  const dateLabel = ADS_DATE_PRESET_LABELS[datePreset];
+  const needle = query.trim().toLowerCase();
+
+  const filteredSearchRows = useMemo<GoogleSearchTermRow[]>(() => {
+    const rows = searchTerms?.rows ?? [];
+    return rows.filter((row) => {
+      if (searchFilter === 'wasted' && row.wasteFlag === 'none') return false;
+      if (searchFilter === 'negative_intent_vn' && row.wasteFlag !== 'negative_intent_vn') return false;
+      if (searchFilter === 'zero_conv_spend' && row.wasteFlag !== 'zero_conv_spend') return false;
+      if (needle) {
+        const hay = `${row.searchTerm} ${row.campaignName} ${row.adGroupName ?? ''}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [needle, searchFilter, searchTerms?.rows]);
+
+  const filteredKeywordRows = useMemo<GoogleKeywordQualityRow[]>(() => {
+    const rows = keywords?.rows ?? [];
+    return rows.filter((row) => {
+      if (keywordFilter === 'low_qs' && (row.qualityScore === null || row.qualityScore > 4)) return false;
+      if (keywordFilter === 'poor_lp' && row.postClickQualityScore !== 'BELOW_AVERAGE') return false;
+      if (needle) {
+        const hay = `${row.keywordText} ${row.campaignName} ${row.adGroupName ?? ''}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [keywordFilter, keywords?.rows, needle]);
+
+  const filteredPlacementRows = useMemo<GooglePlacementRow[]>(() => {
+    const rows = placements?.rows ?? [];
+    return rows.filter((row) => {
+      if (placementFilter === 'risky' && row.riskFlag === 'none') return false;
+      if (placementFilter === 'kids_or_game' && row.riskFlag !== 'kids_or_game') return false;
+      if (placementFilter === 'mobile_app' && row.riskFlag !== 'mobile_app') return false;
+      if (placementFilter === 'zero_view_spend' && row.riskFlag !== 'zero_view_spend') return false;
+      if (needle) {
+        const hay = `${row.displayName} ${row.placement} ${row.campaignName}`.toLowerCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [needle, placementFilter, placements?.rows]);
+
+  const activePayloadSyncedAt =
+    view === 'search_terms'
+      ? searchTerms?.syncedAt
+      : view === 'keywords'
+        ? keywords?.syncedAt
+        : placements?.syncedAt;
+  const activePayloadCached =
+    view === 'search_terms'
+      ? searchTerms?.cached
+      : view === 'keywords'
+        ? keywords?.cached
+        : placements?.cached;
+
+  const panelMeta =
+    view === 'search_terms'
+      ? {
+        title: `Cụm từ tìm kiếm thực tế · Search Terms (${dateLabel})`,
+        hint: 'Đọc trực tiếp từ Google Ads API v26 (search_term_view, đã lọc Zero-PII). Pha 1 chỉ đọc và lập bản nháp từ khóa phủ định, chưa ghi trực tiếp lên Google Ads cho tới Pha 2 có Hoàn tác.',
+        aiLabel: 'AI lọc từ khóa rác (Bản nháp)',
+        aiPrompt: `Dựa trên báo cáo cụm từ tìm kiếm Google Search kỳ ${dateLabel}, hãy liệt kê bản nháp nhóm từ khóa phủ định (Negative Keywords) nên loại trừ ưu tiên theo mức lãng phí chi tiêu và ý định sai tại Việt Nam (chỉ đọc, chưa ghi tự động).`,
+        searchPlaceholder: 'Tìm cụm từ tìm kiếm, chiến dịch...',
+      }
+      : view === 'keywords'
+        ? {
+          title: `Điểm chất lượng từ khóa Search · Quality Score (${dateLabel})`,
+          hint: 'Đọc từ keyword_view (Google Ads API v26). Lưu ý: Quality Score chỉ áp dụng cho chiến dịch Search; Performance Max là không áp dụng (not_applicable).',
+          aiLabel: 'AI tối ưu QS & Trang đích',
+          aiPrompt: `Phân tích các từ khóa Google Search có Điểm chất lượng (Quality Score <= 4) hoặc Trải nghiệm trang đích Dưới trung bình kỳ ${dateLabel}, đề xuất thứ tự sửa mẫu quảng cáo RSA và trang đích để giảm CPC.`,
+          searchPlaceholder: 'Tìm từ khóa, chiến dịch Search...',
+        }
+        : {
+          title: `Vị trí hiển thị YouTube · Where Ads Showed (${dateLabel})`,
+          hint: 'Đọc từ detail_placement_view (Google Ads API v26). Giúp phát hiện kênh thiếu nhi, game, mobile app hoặc vị trí đốt tiền 0 lượt xem TrueView. Pha 1 chỉ đọc bản nháp, chưa loại trừ tự động.',
+          aiLabel: 'AI rà soát kênh YouTube rác',
+          aiPrompt: `Rà soát danh sách vị trí hiển thị YouTube (Placements) kỳ ${dateLabel}, phân loại các kênh thiếu nhi, game, mobile app và vị trí 0 lượt xem TrueView đang tiêu ngân sách để lập bản nháp loại trừ an toàn.`,
+          searchPlaceholder: 'Tìm tên kênh YouTube, video, chiến dịch...',
+        };
+
+  const activeHasData =
+    (view === 'search_terms' && searchTerms !== null)
+    || (view === 'keywords' && keywords !== null)
+    || (view === 'placements' && placements !== null);
+
+  return (
+    <section className="v2-ads__panel v2-ads__telemetry-panel" aria-label={panelMeta.title}>
+      <div className="v2-ads__panel-head">
+        <div>
+          <div className="v2-ads__title-row">
+            <h3 className="v2-ads__panel-title">{panelMeta.title}</h3>
+            <span className="v2-ads__meta-chip">
+              <StatusIcon className="v2-ads__chip-icon" />
+              Pha 1 · Chỉ đọc (Zero-PII)
+            </span>
+          </div>
+          <p className="v2-ads__panel-hint">{panelMeta.hint}</p>
+        </div>
+
+        <div className="v2-ads__header-actions">
+          {activePayloadSyncedAt && (
+            <span className="v2-ads__sync-meta">
+              Đồng bộ {formatSyncTime(activePayloadSyncedAt)}{activePayloadCached ? ' (cache 6h)' : ''}
+            </span>
+          )}
+          <button
+            type="button"
+            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+            disabled={loading}
+            onClick={onRefresh}
+          >
+            <RefreshIcon className={`v2-ads__btn-icon${loading ? ' is-spinning' : ''}`} />
+            {loading ? 'Đang tải...' : 'Làm mới'}
+          </button>
+          {canAnalyze && (
+            <button
+              type="button"
+              className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+              disabled={analyzingAi || loading}
+              onClick={() => onAskAi(panelMeta.aiPrompt)}
+            >
+              <SparkIcon className="v2-ads__btn-icon" />
+              {panelMeta.aiLabel}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <div className="cmr-alert cmr-alert--error v2-ads__banner" role="alert">
+          <span>{error}</span>
+        </div>
+      )}
+
+      {loading && !activeHasData ? (
+        <div className="v2-ads__empty-inline" role="status" aria-busy="true">
+          Đang kéo dữ liệu chi tiết từ Google Ads API v26...
+        </div>
+      ) : view === 'search_terms' && searchTerms ? (
+        <>
+          <div className="v2-ads__telemetry-kpis">
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Tổng cụm tìm kiếm</span>
+              <strong>{searchTerms.summary.totalTermsCount.toLocaleString('vi-VN')}</strong>
+              <small>Chi tiêu: {formatCurrency(searchTerms.summary.totalSpendVnd, reportingCurrency)}</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Chi tiêu nghi lãng phí</span>
+              <strong className={searchTerms.summary.wastedSpendVnd > 0 ? 'v2-ads__text-danger' : ''}>
+                {formatCurrency(searchTerms.summary.wastedSpendVnd, reportingCurrency)}
+              </strong>
+              <small>{searchTerms.summary.wastedSpendPct.toFixed(1)}% tổng chi tiêu cụm từ</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Cụm 0 chuyển đổi</span>
+              <strong className={searchTerms.summary.zeroConversionTermsCount > 0 ? 'v2-ads__text-warn' : ''}>
+                {searchTerms.summary.zeroConversionTermsCount.toLocaleString('vi-VN')}
+              </strong>
+              <small>Có phát sinh chi tiêu nhưng 0 CV</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Ý định sai (VN)</span>
+              <strong className={searchTerms.summary.negativeIntentTermsCount > 0 ? 'v2-ads__text-danger' : ''}>
+                {searchTerms.summary.negativeIntentTermsCount.toLocaleString('vi-VN')}
+              </strong>
+              <small>Miễn phí, tuyển dụng, học nghề, thanh lý...</small>
+            </article>
+          </div>
+
+          <div className="v2-ads__telemetry-toolbar">
+            <div className="v2-ads__health-filters" role="group" aria-label="Lọc cụm tìm kiếm">
+              {(
+                [
+                  ['all', `Tất cả (${searchTerms.rows.length})`],
+                  ['wasted', `Nghi lãng phí (${searchTerms.rows.filter((r) => r.wasteFlag !== 'none').length})`],
+                  ['negative_intent_vn', `Ý định sai VN (${searchTerms.summary.negativeIntentTermsCount})`],
+                  ['zero_conv_spend', `0 chuyển đổi (${searchTerms.summary.zeroConversionTermsCount})`],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`v2-ads__filter-chip${searchFilter === id ? ' is-active' : ''}`}
+                  aria-pressed={searchFilter === id}
+                  onClick={() => setSearchFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <label className="v2-ads__search-box" htmlFor="v2-ads-telemetry-search">
+              <ResearchIcon className="v2-ads__search-icon" />
+              <input
+                id="v2-ads-telemetry-search"
+                type="search"
+                placeholder={panelMeta.searchPlaceholder}
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+
+          {filteredSearchRows.length === 0 ? (
+            <div className="v2-ads__empty-inline">
+              Chưa có cụm từ tìm kiếm nào khớp bộ lọc hiện tại trong kỳ {dateLabel}.
+            </div>
+          ) : (
+            <div className="v2-ads__table-wrap">
+              <table className="v2-ads__table">
+                <thead>
+                  <tr>
+                    <th>Cụm tìm kiếm (Zero-PII)</th>
+                    <th>Chiến dịch</th>
+                    <th>Trạng thái</th>
+                    <th className="is-num">Chi tiêu</th>
+                    <th className="is-num">Click · CTR</th>
+                    <th className="is-num">Chuyển đổi · CPA</th>
+                    <th>Đánh giá</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSearchRows.map((row, idx) => {
+                    const waste = SEARCH_WASTE_META[row.wasteFlag];
+                    return (
+                      <tr key={`${row.campaignId}-${row.searchTerm}-${idx}`}>
+                        <td>
+                          <strong className="v2-ads__cell-main">{row.searchTerm}</strong>
+                          {row.adGroupName && <span className="v2-ads__cell-sub">{row.adGroupName}</span>}
+                        </td>
+                        <td>
+                          <span className="v2-ads__cell-main">{row.campaignName}</span>
+                          <span className="v2-ads__cell-sub">{row.adAccountName}</span>
+                        </td>
+                        <td>
+                          <span className="v2-ads__pill">{SEARCH_TERM_STATUS_LABEL[row.status]}</span>
+                        </td>
+                        <td className="is-num">
+                          <strong>{formatCurrency(row.spend, reportingCurrency)}</strong>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.clicks.toLocaleString('vi-VN')} click</strong>
+                            <small>CTR {row.ctr.toFixed(2)}% · CPC {formatMetricCost(row.cpc > 0 ? row.cpc : null, reportingCurrency)}</small>
+                          </div>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.conversions.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} CV</strong>
+                            <small>CPA {formatMetricCost(row.costPerConversion, reportingCurrency)}</small>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`v2-ads__pill${waste.tone !== 'neutral' ? ` v2-ads__pill--${waste.tone}` : ''}`}>
+                            {waste.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      ) : view === 'keywords' && keywords ? (
+        <>
+          <div className="v2-ads__telemetry-kpis">
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Từ khóa Search</span>
+              <strong>{keywords.summary.totalKeywordsCount.toLocaleString('vi-VN')}</strong>
+              <small>{keywords.summary.scoredKeywordsCount} từ có điểm QS</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Điểm chất lượng TB</span>
+              <strong
+                className={
+                  keywords.summary.avgQualityScore === null
+                    ? ''
+                    : keywords.summary.avgQualityScore >= 7
+                      ? 'v2-ads__text-good'
+                      : keywords.summary.avgQualityScore >= 5
+                        ? 'v2-ads__text-warn'
+                        : 'v2-ads__text-danger'
+                }
+              >
+                {keywords.summary.avgQualityScore !== null ? `${keywords.summary.avgQualityScore.toFixed(1)}/10` : '-'}
+              </strong>
+              <small>Chuẩn tốt: &ge; 7/10</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">QS thấp (&le; 4/10)</span>
+              <strong className={keywords.summary.lowQualityScoreCount > 0 ? 'v2-ads__text-danger' : ''}>
+                {keywords.summary.lowQualityScoreCount.toLocaleString('vi-VN')}
+              </strong>
+              <small>Cần tối ưu RSA hoặc khớp từ khóa</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Trang đích Dưới TB</span>
+              <strong className={keywords.summary.belowAvgLandingPageCount > 0 ? 'v2-ads__text-warn' : ''}>
+                {keywords.summary.belowAvgLandingPageCount.toLocaleString('vi-VN')}
+              </strong>
+              <small>Liên kết tối ưu tốc độ &amp; nội dung SEO</small>
+            </article>
+          </div>
+
+          <div className="v2-ads__telemetry-toolbar">
+            <div className="v2-ads__health-filters" role="group" aria-label="Lọc từ khóa Search">
+              {(
+                [
+                  ['all', `Tất cả (${keywords.rows.length})`],
+                  ['low_qs', `QS thấp <= 4 (${keywords.summary.lowQualityScoreCount})`],
+                  ['poor_lp', `Trang đích kém (${keywords.summary.belowAvgLandingPageCount})`],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`v2-ads__filter-chip${keywordFilter === id ? ' is-active' : ''}`}
+                  aria-pressed={keywordFilter === id}
+                  onClick={() => setKeywordFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <label className="v2-ads__search-box" htmlFor="v2-ads-telemetry-search">
+              <ResearchIcon className="v2-ads__search-icon" />
+              <input
+                id="v2-ads-telemetry-search"
+                type="search"
+                placeholder={panelMeta.searchPlaceholder}
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+
+          {filteredKeywordRows.length === 0 ? (
+            <div className="v2-ads__empty-inline">
+              Chưa có từ khóa Google Search nào khớp bộ lọc hiện tại (Performance Max không sử dụng bảng từ khóa QS).
+            </div>
+          ) : (
+            <div className="v2-ads__table-wrap">
+              <table className="v2-ads__table">
+                <thead>
+                  <tr>
+                    <th>Từ khóa · Kiểu khớp</th>
+                    <th>Chiến dịch</th>
+                    <th className="is-num">Điểm QS</th>
+                    <th>CTR dự kiến · Liên quan · Trang đích</th>
+                    <th className="is-num">Chi tiêu</th>
+                    <th className="is-num">Click · CTR</th>
+                    <th className="is-num">Chuyển đổi · CPA</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredKeywordRows.map((row) => {
+                    const qsTone = qualityScoreTone(row.qualityScore);
+                    const ctrMeta = QUALITY_RATING_META[row.searchPredictedCtr];
+                    const adMeta = QUALITY_RATING_META[row.creativeQualityScore];
+                    const lpMeta = QUALITY_RATING_META[row.postClickQualityScore];
+                    return (
+                      <tr key={`${row.campaignId}-${row.criterionId}`}>
+                        <td>
+                          <strong className="v2-ads__cell-main">{row.keywordText}</strong>
+                          <span className="v2-ads__cell-sub">
+                            {MATCH_TYPE_LABEL[row.matchType]}
+                            {row.adGroupName ? ` · ${row.adGroupName}` : ''}
+                          </span>
+                        </td>
+                        <td>
+                          <span className="v2-ads__cell-main">{row.campaignName}</span>
+                          <span className="v2-ads__cell-sub">{row.adAccountName}</span>
+                        </td>
+                        <td className="is-num">
+                          <span className={`v2-ads__pill${qsTone !== 'neutral' ? ` v2-ads__pill--${qsTone}` : ''}`}>
+                            {row.qualityScore !== null ? `${row.qualityScore}/10` : '-'}
+                          </span>
+                        </td>
+                        <td>
+                          <div className="v2-ads__telemetry-ratings">
+                            <span className={`v2-ads__pill${ctrMeta.tone !== 'neutral' ? ` v2-ads__pill--${ctrMeta.tone}` : ''}`}>
+                              CTR: {ctrMeta.label}
+                            </span>
+                            <span className={`v2-ads__pill${adMeta.tone !== 'neutral' ? ` v2-ads__pill--${adMeta.tone}` : ''}`}>
+                              Mẫu QC: {adMeta.label}
+                            </span>
+                            <span className={`v2-ads__pill${lpMeta.tone !== 'neutral' ? ` v2-ads__pill--${lpMeta.tone}` : ''}`}>
+                              Trang đích: {lpMeta.label}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="is-num">
+                          <strong>{formatCurrency(row.spend, reportingCurrency)}</strong>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.clicks.toLocaleString('vi-VN')} click</strong>
+                            <small>CTR {row.ctr.toFixed(2)}% · CPC {formatMetricCost(row.cpc > 0 ? row.cpc : null, reportingCurrency)}</small>
+                          </div>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.conversions.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} CV</strong>
+                            <small>CPA {formatMetricCost(row.costPerConversion, reportingCurrency)}</small>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      ) : view === 'placements' && placements ? (
+        <>
+          <div className="v2-ads__telemetry-kpis">
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Tổng vị trí hiển thị</span>
+              <strong>{placements.summary.totalPlacementsCount.toLocaleString('vi-VN')}</strong>
+              <small>Chi tiêu: {formatCurrency(placements.summary.totalSpendVnd, reportingCurrency)}</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Vị trí nghi rác</span>
+              <strong className={placements.summary.riskyPlacementsCount > 0 ? 'v2-ads__text-danger' : ''}>
+                {placements.summary.riskyPlacementsCount.toLocaleString('vi-VN')}
+              </strong>
+              <small>Thiếu nhi, game, mobile app hoặc 0 view</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Chi tiêu nghi rác</span>
+              <strong className={placements.summary.riskySpendVnd > 0 ? 'v2-ads__text-danger' : ''}>
+                {formatCurrency(placements.summary.riskySpendVnd, reportingCurrency)}
+              </strong>
+              <small>{placements.summary.riskySpendPct.toFixed(1)}% tổng chi tiêu vị trí</small>
+            </article>
+            <article className="v2-ads__telemetry-kpi">
+              <span className="v2-ads__kpi-label">Lượt xem TrueView</span>
+              <strong>{placements.summary.totalVideoViews.toLocaleString('vi-VN')}</strong>
+              <small>Tính theo vị trí báo cáo được</small>
+            </article>
+          </div>
+
+          <div className="v2-ads__telemetry-toolbar">
+            <div className="v2-ads__health-filters" role="group" aria-label="Lọc vị trí hiển thị YouTube">
+              {(
+                [
+                  ['all', `Tất cả (${placements.rows.length})`],
+                  ['risky', `Nghi rác (${placements.summary.riskyPlacementsCount})`],
+                  ['kids_or_game', `Thiếu nhi / Game (${placements.rows.filter((r) => r.riskFlag === 'kids_or_game').length})`],
+                  ['mobile_app', `Mobile App (${placements.rows.filter((r) => r.riskFlag === 'mobile_app').length})`],
+                  ['zero_view_spend', `0 lượt xem (${placements.rows.filter((r) => r.riskFlag === 'zero_view_spend').length})`],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`v2-ads__filter-chip${placementFilter === id ? ' is-active' : ''}`}
+                  aria-pressed={placementFilter === id}
+                  onClick={() => setPlacementFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <label className="v2-ads__search-box" htmlFor="v2-ads-telemetry-search">
+              <ResearchIcon className="v2-ads__search-icon" />
+              <input
+                id="v2-ads-telemetry-search"
+                type="search"
+                placeholder={panelMeta.searchPlaceholder}
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+
+          {filteredPlacementRows.length === 0 ? (
+            <div className="v2-ads__empty-inline">
+              Chưa có vị trí hiển thị YouTube nào khớp bộ lọc hiện tại trong kỳ {dateLabel}.
+            </div>
+          ) : (
+            <div className="v2-ads__table-wrap">
+              <table className="v2-ads__table">
+                <thead>
+                  <tr>
+                    <th>Kênh / Vị trí hiển thị</th>
+                    <th>Loại</th>
+                    <th>Chiến dịch</th>
+                    <th className="is-num">Chi tiêu</th>
+                    <th className="is-num">Hiển thị · Lượt xem</th>
+                    <th className="is-num">View Rate · CPV</th>
+                    <th>Cảnh báo</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredPlacementRows.map((row, idx) => {
+                    const risk = PLACEMENT_RISK_META[row.riskFlag];
+                    const safeHref = isSafeExternalHttpUrl(row.targetUrl)
+                      ? row.targetUrl
+                      : isSafeExternalHttpUrl(row.groupPlacementTargetUrl)
+                        ? row.groupPlacementTargetUrl
+                        : null;
+                    return (
+                      <tr key={`${row.campaignId}-${row.placement}-${idx}`}>
+                        <td>
+                          {safeHref ? (
+                            <a
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="v2-ads__telemetry-link"
+                            >
+                              {row.displayName}
+                            </a>
+                          ) : (
+                            <strong className="v2-ads__cell-main">{row.displayName}</strong>
+                          )}
+                          <span className="v2-ads__cell-sub">{row.placement}</span>
+                        </td>
+                        <td>
+                          <span className="v2-ads__pill">{PLACEMENT_TYPE_LABEL[row.placementType]}</span>
+                        </td>
+                        <td>
+                          <span className="v2-ads__cell-main">{row.campaignName}</span>
+                          <span className="v2-ads__cell-sub">{row.adAccountName}</span>
+                        </td>
+                        <td className="is-num">
+                          <strong>{formatCurrency(row.spend, reportingCurrency)}</strong>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.videoTrueViewViews.toLocaleString('vi-VN')} view</strong>
+                            <small>{row.impressions.toLocaleString('vi-VN')} hiển thị · {row.clicks} click</small>
+                          </div>
+                        </td>
+                        <td className="is-num">
+                          <div className="v2-ads__metric-stack">
+                            <strong>{row.videoTrueViewViewRate !== null ? `${row.videoTrueViewViewRate.toFixed(1)}%` : '-'}</strong>
+                            <small>CPV {formatMetricCost(row.averageCpv, reportingCurrency)}</small>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`v2-ads__pill${risk.tone !== 'neutral' ? ` v2-ads__pill--${risk.tone}` : ''}`}>
+                            {risk.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="v2-ads__empty-inline">
+          Chưa có dữ liệu chi tiết. Hãy bấm Làm mới để kéo báo cáo mới nhất từ Google Ads API v26.
+        </div>
+      )}
+    </section>
+  );
+}

@@ -34,7 +34,7 @@ import {
   StatusIcon,
   TrendUpIcon,
 } from '../components/AppIcons';
-import { AdsDailyTrendChart } from './AdsDailyTrendChart';
+import { AdsDailyTrendChart, type AdsDailyTrendChartMode } from './AdsDailyTrendChart';
 
 export interface AdsAiCommandViewProps {
   overview: AdsOverviewPayload | null;
@@ -42,6 +42,8 @@ export interface AdsAiCommandViewProps {
   watchSnapshot?: AdsWatchSchedulerSnapshot | null;
   platform: AdsProvider | 'all';
   googleSubView?: GoogleAdsSubView;
+  /** True when `overview.daily` already reflects the exact Google sub-view split from `dailyByChannelType`. */
+  hasExactDailySplit?: boolean;
   vndMultiplier: number | null;
   reportingCurrency: string;
   canAnalyze: boolean;
@@ -141,6 +143,113 @@ function clampPct(value: number): number {
   return Math.min(100, Math.max(4, Math.round(value)));
 }
 
+interface GoogleV26Summary {
+  totalConversions: number;
+  totalConversionsValue: number;
+  cpa: number | null;
+  totalVideoViews: number;
+  videoViewRatePct: number | null;
+  averageCpv: number | null;
+  quartiles: {
+    p25: number | null;
+    p50: number | null;
+    p75: number | null;
+    p100: number | null;
+  };
+  searchIS: {
+    impressionShare: number | null;
+    budgetLost: number | null;
+    rankLost: number | null;
+  };
+  hasVideoTelemetry: boolean;
+  hasSearchTelemetry: boolean;
+  hasAnyV26Telemetry: boolean;
+}
+
+function weightedOptionalRate(
+  campaigns: readonly UnifiedAdCampaign[],
+  getter: (c: UnifiedAdCampaign) => number | null | undefined,
+): number | null {
+  let num = 0;
+  let den = 0;
+  for (const camp of campaigns) {
+    const val = getter(camp);
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    const weight = camp.impressions > 0 ? camp.impressions : (camp.spend > 0 ? camp.spend : 1);
+    num += val * weight;
+    den += weight;
+  }
+  return den > 0 ? Number((num / den).toFixed(1)) : null;
+}
+
+function computeGoogleV26Summary(campaigns: readonly UnifiedAdCampaign[]): GoogleV26Summary {
+  let totalSpend = 0;
+  let totalConversions = 0;
+  let totalConversionsValue = 0;
+  let videoSpend = 0;
+  let videoImpressions = 0;
+  let totalVideoViews = 0;
+  const videoCampaigns: UnifiedAdCampaign[] = [];
+  const searchCampaigns: UnifiedAdCampaign[] = [];
+
+  for (const camp of campaigns) {
+    totalSpend += camp.spend;
+    totalConversions += camp.conversions ?? 0;
+    totalConversionsValue += camp.conversionsValue ?? 0;
+    const channelType = resolveGoogleChannelType(camp);
+    if (channelType === 'VIDEO' || (camp.videoTrueViewViews ?? 0) > 0) {
+      videoCampaigns.push(camp);
+      videoSpend += camp.spend;
+      videoImpressions += camp.impressions;
+      totalVideoViews += camp.videoTrueViewViews ?? 0;
+    }
+    if (channelType === 'SEARCH') {
+      searchCampaigns.push(camp);
+    }
+  }
+
+  const cpa = totalConversions > 0 && totalSpend > 0 ? totalSpend / totalConversions : null;
+  const averageCpv = totalVideoViews > 0 && videoSpend > 0 ? videoSpend / totalVideoViews : null;
+  const weightedVr = weightedOptionalRate(videoCampaigns, (c) => c.videoTrueViewViewRate);
+  const videoViewRatePct = weightedVr
+    ?? (videoImpressions > 0 && totalVideoViews > 0 ? Number(((totalVideoViews / videoImpressions) * 100).toFixed(1)) : null);
+
+  const quartiles = {
+    p25: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP25Rate),
+    p50: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP50Rate),
+    p75: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP75Rate),
+    p100: weightedOptionalRate(videoCampaigns, (c) => c.videoQuartileP100Rate),
+  };
+
+  const searchIS = {
+    impressionShare: weightedOptionalRate(searchCampaigns, (c) => c.searchImpressionShare),
+    budgetLost: weightedOptionalRate(searchCampaigns, (c) => c.searchBudgetLostImpressionShare),
+    rankLost: weightedOptionalRate(searchCampaigns, (c) => c.searchRankLostImpressionShare),
+  };
+
+  const hasVideoTelemetry =
+    totalVideoViews > 0
+    || videoViewRatePct !== null
+    || quartiles.p25 !== null;
+  const hasSearchTelemetry =
+    totalConversions > 0
+    || searchIS.impressionShare !== null;
+
+  return {
+    totalConversions: Number(totalConversions.toFixed(2)),
+    totalConversionsValue: Number(totalConversionsValue.toFixed(2)),
+    cpa,
+    totalVideoViews,
+    videoViewRatePct,
+    averageCpv,
+    quartiles,
+    searchIS,
+    hasVideoTelemetry,
+    hasSearchTelemetry,
+    hasAnyV26Telemetry: hasVideoTelemetry || hasSearchTelemetry,
+  };
+}
+
 function pickTopCampaigns(
   campaigns: readonly UnifiedAdCampaign[],
   evaluationsById: Readonly<Record<string, { status: string }>>,
@@ -165,6 +274,7 @@ export function AdsAiCommandView({
   watchSnapshot = null,
   platform,
   googleSubView = 'all',
+  hasExactDailySplit = false,
   vndMultiplier,
   reportingCurrency,
   canAnalyze,
@@ -355,6 +465,25 @@ export function AdsAiCommandView({
   const googleSearchPmaxCount = platform === 'youtube_ads'
     ? overview.campaigns.length - googleVideoCount
     : 0;
+  const googleAgg = platform === 'youtube_ads'
+    ? computeGoogleV26Summary(overview.campaigns)
+    : null;
+  const showYouTubeHero = Boolean(
+    platform === 'youtube_ads'
+    && googleAgg?.hasVideoTelemetry
+    && (googleSubView === 'youtube_video' || (googleSubView === 'all' && googleSearchPmaxCount === 0)),
+  );
+  const showGoogleSearchHero = Boolean(
+    platform === 'youtube_ads'
+    && !showYouTubeHero
+    && googleAgg
+    && googleAgg.totalConversions > 0,
+  );
+  const chartMode: AdsDailyTrendChartMode = !isNonMetaPlatform
+    ? 'messenger'
+    : platform === 'youtube_ads'
+      ? (googleSubView === 'youtube_video' ? 'youtube_video' : 'google_search')
+      : 'performance';
   const activeChannelHeading =
     platform === 'youtube_ads'
       ? (googleSubView === 'youtube_video'
@@ -366,54 +495,124 @@ export function AdsAiCommandView({
         ? 'Tất cả kênh'
         : CHANNEL_DISPLAY_LABEL[platform];
 
-  const renderNonMetaGoalsPanel = () => (
-    <div className="v2-ads__goal-list">
-      <div className="v2-ads__goal-row">
-        <div className="v2-ads__goal-meta">
-          <span>Trạng thái đo lường</span>
-          <strong>
-            {platform === 'youtube_ads'
-              ? 'Chỉ đọc · Chờ Conversion & Video v26'
-              : 'Chỉ đọc · Chờ chuyển đổi TikTok'}
-          </strong>
-        </div>
-        <span className="v2-ads__goal-note">
-          {platform === 'youtube_ads'
-            ? 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên Google & YouTube. Pha 1 sẽ bổ sung Conversion thực, Search Terms, Quality Score và TrueView Views.'
-            : 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên TikTok. Theo dõi CTR, CPC, CPM và đối chiếu Blended MER toàn shop.'}
-        </span>
-      </div>
+  const renderNonMetaGoalsPanel = () => {
+    const showQuartiles = Boolean(
+      platform === 'youtube_ads'
+      && googleAgg
+      && googleAgg.quartiles.p25 !== null
+      && (googleSubView === 'youtube_video' || googleSearchPmaxCount === 0),
+    );
+    const showSearchIS = Boolean(
+      platform === 'youtube_ads'
+      && !showQuartiles
+      && googleAgg
+      && googleAgg.searchIS.impressionShare !== null,
+    );
 
-      {platform === 'youtube_ads' && (
+    return (
+      <div className="v2-ads__goal-list">
         <div className="v2-ads__goal-row">
           <div className="v2-ads__goal-meta">
-            <span>Phân loại chiến dịch Google Ads</span>
+            <span>Trạng thái đo lường</span>
             <strong>
-              {googleSearchPmaxCount} Search/PMax · {googleVideoCount} YouTube Video
+              {platform === 'youtube_ads'
+                ? (googleAgg?.hasAnyV26Telemetry
+                    ? 'Pha 1 · Chỉ đọc · Đã đồng bộ API v26'
+                    : 'Chỉ đọc · Chờ Conversion & Video v26')
+                : 'Chỉ đọc · Chờ chuyển đổi TikTok'}
             </strong>
           </div>
           <span className="v2-ads__goal-note">
-            Tách mục tiêu Nhận diện (YouTube Video) khỏi mục tiêu Chuyển đổi (Search/PMax) trước khi đánh giá hiệu quả.
+            {platform === 'youtube_ads'
+              ? (googleAgg?.hasAnyV26Telemetry
+                  ? 'Đọc trực tiếp TrueView, Quartile, Conversion và Search IS từ Google Ads API v26. Chỉ dùng Primary Conversion sạch (không tính trùng Page View) khi đối chiếu CPA.'
+                  : 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên Google & YouTube. Pha 1 sẽ bổ sung Conversion thực, Search Terms, Quality Score và TrueView Views.')
+              : 'Không áp tiêu chí Tin nhắn/SĐT Facebook lên TikTok. Theo dõi CTR, CPC, CPM và đối chiếu Blended MER toàn shop.'}
           </span>
         </div>
-      )}
 
-      <div className="v2-ads__goal-row">
-        <div className="v2-ads__goal-meta">
-          <span>Phân phối &amp; chi phí đầu vào</span>
-          <strong>
-            CPM {formatMetricCost(overview.blended.cpm > 0 ? overview.blended.cpm : null, reportingCurrency)}
-            <small> · CTR {overview.blended.ctr.toFixed(2)}%</small>
-          </strong>
+        {showQuartiles && googleAgg ? (
+          <div className="v2-ads__goal-row">
+            <div className="v2-ads__goal-meta">
+              <span>Phễu giữ chân Video YouTube (Quartile)</span>
+              <strong>
+                {googleAgg.videoViewRatePct !== null ? `View Rate ${googleAgg.videoViewRatePct.toFixed(1)}%` : 'TrueView'}
+                <small> · CPV {formatMetricCost(googleAgg.averageCpv, reportingCurrency)}</small>
+              </strong>
+            </div>
+            <div className="v2-ads__quartile-funnel" aria-label="Tỷ lệ xem đến các mốc 25%, 50%, 75% và 100% thời lượng video">
+              {(
+                [
+                  ['25%', googleAgg.quartiles.p25],
+                  ['50%', googleAgg.quartiles.p50],
+                  ['75%', googleAgg.quartiles.p75],
+                  ['100%', googleAgg.quartiles.p100],
+                ] as const
+              ).map(([label, pct]) => (
+                <div key={label} className="v2-ads__quartile-row">
+                  <span className="v2-ads__quartile-label">{label}</span>
+                  <div className="v2-ads__quartile-track" aria-hidden="true">
+                    <div
+                      className="v2-ads__quartile-fill"
+                      style={{ width: `${pct !== null ? Math.min(100, Math.max(2, Math.round(pct))) : 0}%` }}
+                    />
+                  </div>
+                  <strong className="v2-ads__quartile-val">{pct !== null ? `${pct.toFixed(1)}%` : '-'}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : showSearchIS && googleAgg ? (
+          <div className="v2-ads__goal-row">
+            <div className="v2-ads__goal-meta">
+              <span>Search Impression Share (Đấu giá Search)</span>
+              <strong>
+                IS {googleAgg.searchIS.impressionShare!.toFixed(1)}%
+              </strong>
+            </div>
+            <div className="v2-ads__is-split">
+              <span>
+                Mất do Ngân sách: <strong>{googleAgg.searchIS.budgetLost !== null ? `${googleAgg.searchIS.budgetLost.toFixed(1)}%` : '-'}</strong>
+              </span>
+              <span>
+                Mất do Thứ hạng/QS: <strong>{googleAgg.searchIS.rankLost !== null ? `${googleAgg.searchIS.rankLost.toFixed(1)}%` : '-'}</strong>
+              </span>
+            </div>
+            <span className="v2-ads__goal-note">
+              Chỉ áp dụng cho chiến dịch Search (Performance Max không có chỉ số Search IS).
+            </span>
+          </div>
+        ) : platform === 'youtube_ads' ? (
+          <div className="v2-ads__goal-row">
+            <div className="v2-ads__goal-meta">
+              <span>Phân loại chiến dịch Google Ads</span>
+              <strong>
+                {googleSearchPmaxCount} Search/PMax · {googleVideoCount} YouTube Video
+              </strong>
+            </div>
+            <span className="v2-ads__goal-note">
+              Tách mục tiêu Nhận diện (YouTube Video) khỏi mục tiêu Chuyển đổi (Search/PMax) trước khi đánh giá hiệu quả.
+            </span>
+          </div>
+        ) : null}
+
+        <div className="v2-ads__goal-row">
+          <div className="v2-ads__goal-meta">
+            <span>Phân phối &amp; chi phí đầu vào</span>
+            <strong>
+              CPM {formatMetricCost(overview.blended.cpm > 0 ? overview.blended.cpm : null, reportingCurrency)}
+              <small> · CTR {overview.blended.ctr.toFixed(2)}%</small>
+            </strong>
+          </div>
+          <span className="v2-ads__goal-note">
+            {isGoogleAdsMutationLocked(platform)
+              ? 'Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn ở chế độ Chỉ đọc cho tới Pha 2 có Hoàn tác.'
+              : `Mốc chi phí MKT tham chiếu: ${targetCirPct}% doanh thu toàn shop.`}
+          </span>
         </div>
-        <span className="v2-ads__goal-note">
-          {isGoogleAdsMutationLocked(platform)
-            ? 'Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn ở Pha 0 để tránh cắt nhầm khi chưa có Conversion thực.'
-            : `Mốc chi phí MKT tham chiếu: ${targetCirPct}% doanh thu toàn shop.`}
-        </span>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderGoalsProgressRows = () => (
     <div className="v2-ads__goal-list">
@@ -1042,6 +1241,70 @@ export function AdsAiCommandView({
                     </div>
                   </div>
                 </>
+              ) : showYouTubeHero && googleAgg ? (
+                <>
+                  <div className="v2-ads__ai-hero-main">
+                    <strong className="v2-ads__ai-hero-num">
+                      {googleAgg.videoViewRatePct !== null
+                        ? `${googleAgg.videoViewRatePct.toFixed(1)}%`
+                        : googleAgg.totalVideoViews.toLocaleString('vi-VN')}
+                    </strong>
+                    <span className="v2-ads__ai-hero-meta">
+                      View Rate · {googleAgg.totalVideoViews.toLocaleString('vi-VN')} lượt xem TrueView / {overview.blended.impressions.toLocaleString('vi-VN')} hiển thị
+                    </span>
+                  </div>
+
+                  <div className="v2-ads__ai-hero-stats">
+                    <div>
+                      <small>CPV trung bình</small>
+                      <strong>{formatMetricCost(googleAgg.averageCpv, reportingCurrency)}</strong>
+                    </div>
+                    <div>
+                      <small>Chi tiêu Ads</small>
+                      <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
+                    </div>
+                    <div>
+                      <small>Clicks · CTR</small>
+                      <strong>
+                        {overview.blended.clicks.toLocaleString('vi-VN')} · {overview.blended.ctr.toFixed(2)}%
+                      </strong>
+                    </div>
+                  </div>
+                </>
+              ) : showGoogleSearchHero && googleAgg ? (
+                <>
+                  <div className="v2-ads__ai-hero-main">
+                    <strong className="v2-ads__ai-hero-num">
+                      {googleAgg.totalConversions.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} <small>CV</small>
+                    </strong>
+                    <span className="v2-ads__ai-hero-meta">
+                      CPA {formatMetricCost(googleAgg.cpa, reportingCurrency)} · {overview.blended.clicks.toLocaleString('vi-VN')} click · CTR {overview.blended.ctr.toFixed(2)}%
+                    </span>
+                  </div>
+
+                  <div className="v2-ads__ai-hero-stats">
+                    <div>
+                      <small>{googleAgg.searchIS.impressionShare !== null ? 'Search IS' : 'CPC trung bình'}</small>
+                      <strong>
+                        {googleAgg.searchIS.impressionShare !== null
+                          ? `${googleAgg.searchIS.impressionShare.toFixed(1)}%`
+                          : formatMetricCost(overview.blended.cpc > 0 ? overview.blended.cpc : null, reportingCurrency)}
+                      </strong>
+                    </div>
+                    <div>
+                      <small>Chi tiêu Ads</small>
+                      <strong>{formatCurrency(overview.blended.spend, reportingCurrency)}</strong>
+                    </div>
+                    <div>
+                      <small>DS cần (mốc {targetCirPct}%)</small>
+                      <strong>
+                        {phoneCir.requiredRevenueAtTargetCirVnd !== null
+                          ? formatCurrency(phoneCir.requiredRevenueAtTargetCirVnd, 'VND')
+                          : '-'}
+                      </strong>
+                    </div>
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="v2-ads__ai-hero-main">
@@ -1137,12 +1400,14 @@ export function AdsAiCommandView({
           {renderLiveAiPanel(`AI đang phân tích dữ liệu ${activeChannelHeading} & đề xuất bản nháp tối ưu...`)}
 
           <AdsDailyTrendChart
-            key={isNonMetaPlatform ? 'performance' : 'messenger'}
+            key={chartMode}
             daily={overview.daily}
             currency={reportingCurrency}
-            mode={isNonMetaPlatform ? 'performance' : 'messenger'}
+            mode={chartMode}
             title={platform === 'youtube_ads' && googleSubView !== 'all'
-              ? `Xu hướng toàn tài khoản Google Ads theo ngày (${dateLabel} · chưa tách theo loại chiến dịch)`
+              ? (hasExactDailySplit
+                  ? `Xu hướng ${activeChannelHeading} theo ngày (${dateLabel})`
+                  : `Xu hướng toàn tài khoản Google Ads theo ngày (${dateLabel} · chưa tách theo loại chiến dịch)`)
               : isNonMetaPlatform
                 ? `Xu hướng ${activeChannelHeading} theo ngày (${dateLabel})`
                 : `Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
@@ -1213,8 +1478,24 @@ export function AdsAiCommandView({
                 <tr>
                   <th>Chiến dịch</th>
                   <th className="is-num">Chi tiêu</th>
-                  <th className="is-num">{isNonMetaPlatform ? 'Click / Hiển thị' : 'Tin / Click'}</th>
-                  <th className="is-num">{isNonMetaPlatform ? 'CPC · CTR' : 'Giá/Tin · CTR · TS'}</th>
+                  <th className="is-num">
+                    {showYouTubeHero
+                      ? 'Lượt xem / Click'
+                      : showGoogleSearchHero
+                        ? 'Click / CV'
+                        : isNonMetaPlatform
+                          ? 'Click / Hiển thị'
+                          : 'Tin / Click'}
+                  </th>
+                  <th className="is-num">
+                    {showYouTubeHero
+                      ? 'CPV · View Rate'
+                      : showGoogleSearchHero
+                        ? 'CPC · CPA / IS%'
+                        : isNonMetaPlatform
+                          ? 'CPC · CTR'
+                          : 'Giá/Tin · CTR · TS'}
+                  </th>
                   <th>Trạng thái KPI</th>
                   <th className="is-num">Can thiệp AI</th>
                 </tr>
@@ -1253,6 +1534,22 @@ export function AdsAiCommandView({
                             </strong>
                             <span className="v2-ads__cell-sub">{camp.clicks.toLocaleString('vi-VN')} click</span>
                           </>
+                        ) : isYouTubeVideoCampaign(camp) && (camp.videoTrueViewViews ?? 0) > 0 ? (
+                          <>
+                            <strong className="v2-ads__cell-main">
+                              {camp.videoTrueViewViews!.toLocaleString('vi-VN')} lượt xem
+                            </strong>
+                            <span className="v2-ads__cell-sub">{camp.clicks.toLocaleString('vi-VN')} click</span>
+                          </>
+                        ) : camp.provider === 'youtube_ads' && (camp.conversions ?? 0) > 0 ? (
+                          <>
+                            <strong className="v2-ads__cell-main">
+                              {camp.clicks.toLocaleString('vi-VN')} click
+                            </strong>
+                            <span className="v2-ads__cell-sub">
+                              {camp.conversions!.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} CV
+                            </span>
+                          </>
                         ) : (
                           <>
                             <strong className="v2-ads__cell-main">
@@ -1266,7 +1563,11 @@ export function AdsAiCommandView({
                         <span className="v2-ads__matrix-signal">
                           {camp.provider === 'facebook_ads'
                             ? `${formatMetricCost(camp.costPerMessagingConversation, reportingCurrency)} · ${camp.ctr.toFixed(2)}% · TS ${camp.frequency.toFixed(2)}`
-                            : `CPC ${formatMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)} · ${camp.ctr.toFixed(2)}%`}
+                            : isYouTubeVideoCampaign(camp) && (camp.videoTrueViewViews ?? 0) > 0
+                              ? `CPV ${formatMetricCost(camp.averageCpv ?? null, reportingCurrency)} · VR ${camp.videoTrueViewViewRate !== null && camp.videoTrueViewViewRate !== undefined ? `${camp.videoTrueViewViewRate.toFixed(1)}%` : '-'}`
+                              : camp.provider === 'youtube_ads' && ((camp.conversions ?? 0) > 0 || (camp.searchImpressionShare !== null && camp.searchImpressionShare !== undefined))
+                                ? `CPC ${formatMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)}${(camp.conversions ?? 0) > 0 ? ` · CPA ${formatMetricCost(camp.costPerConversion ?? null, reportingCurrency)}` : ''}${camp.searchImpressionShare !== null && camp.searchImpressionShare !== undefined ? ` · IS ${camp.searchImpressionShare.toFixed(0)}%` : ''}`
+                                : `CPC ${formatMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)} · ${camp.ctr.toFixed(2)}%`}
                         </span>
                       </td>
                       <td>

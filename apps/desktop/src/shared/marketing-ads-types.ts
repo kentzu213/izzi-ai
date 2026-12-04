@@ -177,6 +177,7 @@ export interface UnifiedAdCampaign {
   adAccountName: string;
   provider: AdsProvider;
   channelType?: GoogleAdsChannelType | null;
+  biddingStrategyType?: string | null;
   name: string;
   status: string;
   effectiveStatus: string;
@@ -198,6 +199,20 @@ export interface UnifiedAdCampaign {
   frequency: number;
   messagingConversations: number;
   costPerMessagingConversation: number | null;
+  /** Phase 1 Google Ads API v26 telemetry (all monetary values normalized to reportingCurrency VND). */
+  conversions?: number;
+  conversionsValue?: number;
+  costPerConversion?: number | null;
+  videoTrueViewViews?: number;
+  videoTrueViewViewRate?: number | null;
+  averageCpv?: number | null;
+  videoQuartileP25Rate?: number | null;
+  videoQuartileP50Rate?: number | null;
+  videoQuartileP75Rate?: number | null;
+  videoQuartileP100Rate?: number | null;
+  searchImpressionShare?: number | null;
+  searchBudgetLostImpressionShare?: number | null;
+  searchRankLostImpressionShare?: number | null;
   health: AdsHealthStatus;
   healthReasons: string[];
 }
@@ -246,6 +261,8 @@ export interface AdsDailyPoint {
   clicks: number;
   messagingConversations: number;
   crmPhoneLeads: number;
+  conversions?: number;
+  videoTrueViewViews?: number;
 }
 
 export interface AdsBlendedKpis {
@@ -287,7 +304,169 @@ export interface AdsOverviewPayload {
   pages: AdsPageBreakdown[];
   campaigns: UnifiedAdCampaign[];
   daily: AdsDailyPoint[];
+  /** Optional Phase 1 Google sub-view daily splits (`search_pmax` vs `youtube_video`). */
+  dailyByChannelType?: Partial<Record<'search_pmax' | 'youtube_video', AdsDailyPoint[]>>;
 }
+
+export type GoogleSearchTermWasteFlag = 'zero_conv_spend' | 'negative_intent_vn' | 'none';
+
+export interface GoogleSearchTermRow {
+  searchTerm: string;
+  status: 'ADDED' | 'EXCLUDED' | 'ADDED_EXCLUDED' | 'NONE' | 'UNKNOWN';
+  adAccountId: string;
+  adAccountName: string;
+  campaignId: string;
+  campaignName: string;
+  channelType: GoogleAdsChannelType;
+  adGroupId: string | null;
+  adGroupName: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  spend: number;
+  cpc: number;
+  conversions: number;
+  conversionsValue: number;
+  costPerConversion: number | null;
+  wasteFlag: GoogleSearchTermWasteFlag;
+}
+
+export interface GoogleSearchTermsPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  summary: {
+    totalTermsCount: number;
+    zeroConversionTermsCount: number;
+    negativeIntentTermsCount: number;
+    totalSpendVnd: number;
+    wastedSpendVnd: number;
+    wastedSpendPct: number;
+  };
+  rows: GoogleSearchTermRow[];
+}
+
+export type GoogleQualityRating = 'BELOW_AVERAGE' | 'AVERAGE' | 'ABOVE_AVERAGE' | 'UNKNOWN';
+
+export interface GoogleKeywordQualityRow {
+  criterionId: string;
+  keywordText: string;
+  matchType: 'EXACT' | 'PHRASE' | 'BROAD' | 'UNKNOWN';
+  status: string;
+  adAccountId: string;
+  adAccountName: string;
+  campaignId: string;
+  campaignName: string;
+  adGroupId: string | null;
+  adGroupName: string | null;
+  qualityScore: number | null;
+  creativeQualityScore: GoogleQualityRating;
+  postClickQualityScore: GoogleQualityRating;
+  searchPredictedCtr: GoogleQualityRating;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  spend: number;
+  cpc: number;
+  conversions: number;
+  conversionsValue: number;
+  costPerConversion: number | null;
+}
+
+export interface GoogleKeywordsPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  summary: {
+    totalKeywordsCount: number;
+    scoredKeywordsCount: number;
+    avgQualityScore: number | null;
+    lowQualityScoreCount: number;
+    belowAvgLandingPageCount: number;
+    totalSpendVnd: number;
+  };
+  rows: GoogleKeywordQualityRow[];
+}
+
+export type GooglePlacementType =
+  | 'YOUTUBE_VIDEO'
+  | 'YOUTUBE_CHANNEL'
+  | 'MOBILE_APPLICATION'
+  | 'MOBILE_APP_CATEGORY'
+  | 'WEBSITE'
+  | 'GOOGLE_PRODUCTS'
+  | 'UNKNOWN';
+
+export type GooglePlacementRiskFlag = 'kids_or_game' | 'mobile_app' | 'zero_view_spend' | 'none';
+
+export interface GooglePlacementRow {
+  placement: string;
+  displayName: string;
+  placementType: GooglePlacementType;
+  targetUrl: string | null;
+  groupPlacementTargetUrl: string | null;
+  adAccountId: string;
+  adAccountName: string;
+  campaignId: string;
+  campaignName: string;
+  channelType: GoogleAdsChannelType;
+  adGroupId: string | null;
+  adGroupName: string | null;
+  impressions: number;
+  clicks: number;
+  spend: number;
+  conversions: number;
+  videoTrueViewViews: number;
+  videoTrueViewViewRate: number | null;
+  averageCpv: number | null;
+  riskFlag: GooglePlacementRiskFlag;
+}
+
+export interface GooglePlacementsPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  summary: {
+    totalPlacementsCount: number;
+    riskyPlacementsCount: number;
+    totalSpendVnd: number;
+    riskySpendVnd: number;
+    riskySpendPct: number;
+    totalVideoViews: number;
+  };
+  rows: GooglePlacementRow[];
+}
+
+export interface MarketingAdsGoogleDrilldownInput {
+  datePreset?: AdsDatePreset;
+  accountId?: string | null;
+  campaignId?: string | null;
+  refresh?: boolean;
+}
+
+export type MarketingAdsGoogleSearchTermsResult =
+  | { ok: true; payload: GoogleSearchTermsPayload }
+  | MarketingAdsFailure;
+
+export type MarketingAdsGoogleKeywordsResult =
+  | { ok: true; payload: GoogleKeywordsPayload }
+  | MarketingAdsFailure;
+
+export type MarketingAdsGooglePlacementsResult =
+  | { ok: true; payload: GooglePlacementsPayload }
+  | MarketingAdsFailure;
 
 export interface AdsProviderConnectionStatus {
   provider: AdsProvider;

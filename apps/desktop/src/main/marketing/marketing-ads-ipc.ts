@@ -21,6 +21,9 @@ const METHODS = [
   'getOverview',
   'executeCampaignAction',
   'listCampaignActionAudits',
+  'getGoogleSearchTerms',
+  'getGoogleKeywords',
+  'getGooglePlacements',
   'takeOAuthEvent',
 ] as const;
 
@@ -53,7 +56,16 @@ export function registerMarketingAdsIpc(
     | 'saveTikTokAccounts'
     | 'disconnectTikTokAds'
     | 'getOverview'
-  > & Partial<Pick<MarketingAdsService, 'executeCampaignAction' | 'listCampaignActionAudits'>>,
+  > & Partial<
+    Pick<
+      MarketingAdsService,
+      | 'executeCampaignAction'
+      | 'listCampaignActionAudits'
+      | 'getGoogleSearchTerms'
+      | 'getGoogleKeywords'
+      | 'getGooglePlacements'
+    >
+  >,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
   optimizer?: Pick<
     MarketingAdsOptimizerService,
@@ -94,6 +106,18 @@ export function registerMarketingAdsIpc(
         if (method === 'listCampaignActionAudits') {
           if (!service.listCampaignActionAudits) return { ok: true, audits: [] };
           return await service.listCampaignActionAudits(input);
+        }
+        if (method === 'getGoogleSearchTerms') {
+          if (!service.getGoogleSearchTerms) return { ok: false, error: 'unsupported' };
+          return await service.getGoogleSearchTerms(input);
+        }
+        if (method === 'getGoogleKeywords') {
+          if (!service.getGoogleKeywords) return { ok: false, error: 'unsupported' };
+          return await service.getGoogleKeywords(input);
+        }
+        if (method === 'getGooglePlacements') {
+          if (!service.getGooglePlacements) return { ok: false, error: 'unsupported' };
+          return await service.getGooglePlacements(input);
         }
         return oauth.takeOAuthEvent();
       } catch {

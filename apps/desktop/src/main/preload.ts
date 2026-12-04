@@ -8,6 +8,10 @@ import type {
   MarketingAdsDisconnectResult,
   MarketingAdsExecuteActionInput,
   MarketingAdsExecuteActionResult,
+  MarketingAdsGoogleDrilldownInput,
+  MarketingAdsGoogleKeywordsResult,
+  MarketingAdsGooglePlacementsResult,
+  MarketingAdsGoogleSearchTermsResult,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -850,6 +854,12 @@ const electronAPI = {
       ipcRenderer.invoke('marketingAds:executeCampaignAction', input),
     listCampaignActionAudits: (input?: { limit?: number }): Promise<MarketingAdsAuditListResult> =>
       ipcRenderer.invoke('marketingAds:listCampaignActionAudits', input),
+    getGoogleSearchTerms: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleSearchTermsResult> =>
+      ipcRenderer.invoke('marketingAds:getGoogleSearchTerms', input),
+    getGoogleKeywords: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleKeywordsResult> =>
+      ipcRenderer.invoke('marketingAds:getGoogleKeywords', input),
+    getGooglePlacements: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePlacementsResult> =>
+      ipcRenderer.invoke('marketingAds:getGooglePlacements', input),
     takeOAuthEvent: (): Promise<MarketingAdsOAuthEvent | null> =>
       ipcRenderer.invoke('marketingAds:takeOAuthEvent'),
     onOAuthEvent: (listener: (event: MarketingAdsOAuthEvent) => void) => {

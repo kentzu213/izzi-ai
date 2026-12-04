@@ -18,6 +18,9 @@ import {
   type AdsProvider,
   type AdsStatusPayload,
   type GoogleAdsSubView,
+  type GoogleKeywordsPayload,
+  type GooglePlacementsPayload,
+  type GoogleSearchTermsPayload,
   type MarketingAdsExecuteActionInput,
   type UnifiedAdAccount,
   type UnifiedAdCampaign,
@@ -51,13 +54,27 @@ import {
 } from '../components/AppIcons';
 import { AdsAiCommandView, isSpendingCampaign } from './AdsAiCommandView';
 import { AdsCampaignExecuteModal, type AdsCampaignExecuteDraft } from './AdsCampaignExecuteModal';
-import { AdsDailyTrendChart } from './AdsDailyTrendChart';
+import { AdsDailyTrendChart, type AdsDailyTrendChartMode } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
+import { AdsGoogleTelemetryPanel, type AdsGoogleTelemetryTab } from './AdsGoogleTelemetryPanel';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import '../styles/v2/customer-ads.css';
 
-type AdsSubView = 'ai_home' | 'campaigns' | 'goals';
+type AdsSubView =
+  | 'ai_home'
+  | 'campaigns'
+  | 'google_search_terms'
+  | 'google_keywords'
+  | 'youtube_placements'
+  | 'goals';
+
+function resolveGoogleTelemetryTab(subView: AdsSubView): AdsGoogleTelemetryTab | null {
+  if (subView === 'google_search_terms') return 'search_terms';
+  if (subView === 'google_keywords') return 'keywords';
+  if (subView === 'youtube_placements') return 'placements';
+  return null;
+}
 
 export interface CustomerAdsHubPanelProps {
   workspaceId: string;
@@ -590,8 +607,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [watchSnapshot, setWatchSnapshot] = useState<AdsWatchSchedulerSnapshot | null>(null);
   const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
-  // Phase 3: Guarded human-approved campaign mutations + audit history.
+  // Phase 1 Google Ads API v26 read-only drilldown telemetry state (Search Terms, Quality Score, YouTube Placements).
   const [googleSubView, setGoogleSubView] = useState<GoogleAdsSubView>('all');
+  const [googleSearchTerms, setGoogleSearchTerms] = useState<GoogleSearchTermsPayload | null>(null);
+  const [googleKeywords, setGoogleKeywords] = useState<GoogleKeywordsPayload | null>(null);
+  const [googlePlacements, setGooglePlacements] = useState<GooglePlacementsPayload | null>(null);
+  const [drilldownLoading, setDrilldownLoading] = useState<boolean>(false);
+  const [drilldownError, setDrilldownError] = useState<string | null>(null);
   const [actionAudits, setActionAudits] = useState<AdsCampaignActionAuditEntry[]>([]);
   const [execDraft, setExecDraft] = useState<AdsCampaignExecuteDraft | null>(null);
   const [execSubmitting, setExecSubmitting] = useState<boolean>(false);
@@ -599,6 +621,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const seqRef = useRef(0);
   const analysisSeqRef = useRef(0);
+  const drilldownSeqRef = useRef(0);
   const hasOverviewRef = useRef(false);
   const modalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const canManage = role === 'owner' || role === 'manager';
@@ -611,6 +634,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   useEffect(() => {
     analysisSeqRef.current += 1;
+    drilldownSeqRef.current += 1;
     setStatus(null);
     setOverview(null);
     setPageOptions([]);
@@ -618,6 +642,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setPageId('all');
     setPlatform('all');
     setGoogleSubView('all');
+    setGoogleSearchTerms(null);
+    setGoogleKeywords(null);
+    setGooglePlacements(null);
+    setDrilldownLoading(false);
+    setDrilldownError(null);
     setError(null);
     setNotice(null);
     setConnectingProvider(null);
@@ -1003,8 +1032,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const resetAllFilters = useCallback(() => {
     invalidateInlineAnalysis();
+    drilldownSeqRef.current += 1;
     setPlatform('all');
     setGoogleSubView('all');
+    setGoogleSearchTerms(null);
+    setGoogleKeywords(null);
+    setGooglePlacements(null);
+    setDrilldownLoading(false);
+    setDrilldownError(null);
+    setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) ? 'ai_home' : prev));
     setDatePreset('last_7d');
     setAccountId('all');
     setPageId('all');
@@ -1244,12 +1280,105 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     return { total: overview.campaigns.length, searchPmax: overview.campaigns.length - video, video };
   }, [overview, platform]);
 
+  const activeGoogleTelemetryTab = useMemo(
+    () => (platform === 'youtube_ads' && isGoogleConnected ? resolveGoogleTelemetryTab(activeSubView) : null),
+    [activeSubView, isGoogleConnected, platform],
+  );
+
+  const loadGoogleDrilldown = useCallback(async (
+    tab: AdsGoogleTelemetryTab,
+    forceRefresh = false,
+  ) => {
+    const adsApi = getAdsApi();
+    if (!adsApi || platform !== 'youtube_ads' || !isGoogleConnected) return;
+    const reqSeq = ++drilldownSeqRef.current;
+    setDrilldownLoading(true);
+    setDrilldownError(null);
+    const input = {
+      datePreset,
+      accountId: accountId === 'all' ? undefined : accountId,
+      refresh: forceRefresh,
+    };
+    try {
+      if (tab === 'search_terms') {
+        if (!adsApi.getGoogleSearchTerms) {
+          setDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Cụm từ tìm kiếm.');
+          return;
+        }
+        const res = await adsApi.getGoogleSearchTerms(input);
+        if (reqSeq !== drilldownSeqRef.current) return;
+        if (!res.ok) {
+          setDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'youtube_ads'));
+          return;
+        }
+        setGoogleSearchTerms(res.payload);
+      } else if (tab === 'keywords') {
+        if (!adsApi.getGoogleKeywords) {
+          setDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Điểm chất lượng từ khóa.');
+          return;
+        }
+        const res = await adsApi.getGoogleKeywords(input);
+        if (reqSeq !== drilldownSeqRef.current) return;
+        if (!res.ok) {
+          setDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'youtube_ads'));
+          return;
+        }
+        setGoogleKeywords(res.payload);
+      } else {
+        if (!adsApi.getGooglePlacements) {
+          setDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Vị trí hiển thị YouTube.');
+          return;
+        }
+        const res = await adsApi.getGooglePlacements(input);
+        if (reqSeq !== drilldownSeqRef.current) return;
+        if (!res.ok) {
+          setDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'youtube_ads'));
+          return;
+        }
+        setGooglePlacements(res.payload);
+      }
+    } catch {
+      if (reqSeq === drilldownSeqRef.current) {
+        setDrilldownError(formatAdsErrorMessage('unavailable', undefined, 'youtube_ads'));
+      }
+    } finally {
+      if (reqSeq === drilldownSeqRef.current) {
+        setDrilldownLoading(false);
+      }
+    }
+  }, [accountId, datePreset, isGoogleConnected, platform]);
+
+  // Clear stale drilldown payloads whenever datePreset or accountId changes.
+  useEffect(() => {
+    drilldownSeqRef.current += 1;
+    setGoogleSearchTerms(null);
+    setGoogleKeywords(null);
+    setGooglePlacements(null);
+    setDrilldownError(null);
+  }, [accountId, datePreset, workspaceId]);
+
+  // Lazy-load the active Google Phase 1 read-only drilldown tab on entry / filter change.
+  useEffect(() => {
+    if (!activeGoogleTelemetryTab) return;
+    void loadGoogleDrilldown(activeGoogleTelemetryTab, false);
+  }, [activeGoogleTelemetryTab, loadGoogleDrilldown, workspaceId]);
+
+  const hasExactGoogleDailySplit = useMemo(
+    () => Boolean(
+      platform === 'youtube_ads'
+      && googleSubView !== 'all'
+      && Array.isArray(overview?.dailyByChannelType?.[googleSubView]),
+    ),
+    [googleSubView, overview?.dailyByChannelType, platform],
+  );
+
   const effectiveOverview = useMemo<AdsOverviewPayload | null>(() => {
     if (!overview) return null;
     if (platform !== 'youtube_ads' || googleSubView === 'all') return overview;
     const scopedCampaigns = overview.campaigns.filter((camp) => (
       googleSubView === 'youtube_video' ? isYouTubeVideoCampaign(camp) : !isYouTubeVideoCampaign(camp)
     ));
+    const splitDaily = overview.dailyByChannelType?.[googleSubView];
     const spend = scopedCampaigns.reduce((s, c) => s + c.spend, 0);
     const impressions = scopedCampaigns.reduce((s, c) => s + c.impressions, 0);
     const clicks = scopedCampaigns.reduce((s, c) => s + c.clicks, 0);
@@ -1259,6 +1388,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     return {
       ...overview,
       campaigns: scopedCampaigns,
+      daily: Array.isArray(splitDaily) ? splitDaily : overview.daily,
       blended: {
         ...overview.blended,
         spend,
@@ -1772,6 +1902,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       invalidateInlineAnalysis();
       setAccountId('all');
       setGoogleSubView('all');
+      if (next !== 'youtube_ads') {
+        drilldownSeqRef.current += 1;
+        setDrilldownLoading(false);
+        setDrilldownError(null);
+        setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) ? 'ai_home' : prev));
+      }
       if (next !== 'facebook_ads' && next !== 'all' && healthFilter === 'unmapped') {
         setHealthFilter('all');
       }
@@ -1835,7 +1971,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             type="button"
             className="v2-button v2-button--ghost v2-ads__btn"
             disabled={loading || refreshing}
-            onClick={() => { void loadData(true); }}
+            onClick={() => {
+              void loadData(true);
+              if (activeGoogleTelemetryTab) {
+                void loadGoogleDrilldown(activeGoogleTelemetryTab, true);
+              }
+            }}
           >
             <RefreshIcon className={`v2-ads__btn-icon${refreshing ? ' is-spinning' : ''}`} />
             {refreshing ? 'Đang tải...' : 'Làm mới'}
@@ -1958,7 +2099,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           role="tablist"
           aria-label="Góc nhìn Quảng cáo Ads"
           onKeyDown={(e) => {
-            const order: AdsSubView[] = ['ai_home', 'campaigns', 'goals'];
+            const order: AdsSubView[] =
+              platform === 'youtube_ads' && isGoogleConnected
+                ? ['ai_home', 'campaigns', 'google_search_terms', 'google_keywords', 'youtube_placements', 'goals']
+                : ['ai_home', 'campaigns', 'goals'];
             const idx = order.indexOf(activeSubView);
             if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
               e.preventDefault();
@@ -2003,6 +2147,58 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 : `Chiến dịch & Chi tiết${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`}
             </span>
           </button>
+          {platform === 'youtube_ads' && isGoogleConnected && (
+            <>
+              <button
+                id="v2-ads-subtab-google_search_terms"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'google_search_terms' ? 0 : -1}
+                aria-selected={activeSubView === 'google_search_terms'}
+                aria-controls={activeSubView === 'google_search_terms' ? 'v2-ads-subpanel-google_search_terms' : undefined}
+                className={`v2-tab${activeSubView === 'google_search_terms' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('google_search_terms')}
+              >
+                <ResearchIcon className="v2-ads__btn-icon" />
+                <span>Cụm tìm kiếm</span>
+                {(googleSearchTerms?.summary.negativeIntentTermsCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{googleSearchTerms!.summary.negativeIntentTermsCount}</span>
+                )}
+              </button>
+              <button
+                id="v2-ads-subtab-google_keywords"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'google_keywords' ? 0 : -1}
+                aria-selected={activeSubView === 'google_keywords'}
+                aria-controls={activeSubView === 'google_keywords' ? 'v2-ads-subpanel-google_keywords' : undefined}
+                className={`v2-tab${activeSubView === 'google_keywords' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('google_keywords')}
+              >
+                <StatusIcon className="v2-ads__btn-icon" />
+                <span>Điểm chất lượng</span>
+                {(googleKeywords?.summary.lowQualityScoreCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{googleKeywords!.summary.lowQualityScoreCount}</span>
+                )}
+              </button>
+              <button
+                id="v2-ads-subtab-youtube_placements"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'youtube_placements' ? 0 : -1}
+                aria-selected={activeSubView === 'youtube_placements'}
+                aria-controls={activeSubView === 'youtube_placements' ? 'v2-ads-subpanel-youtube_placements' : undefined}
+                className={`v2-tab${activeSubView === 'youtube_placements' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('youtube_placements')}
+              >
+                <TrendUpIcon className="v2-ads__btn-icon" />
+                <span>Vị trí YouTube</span>
+                {(googlePlacements?.summary.riskyPlacementsCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{googlePlacements!.summary.riskyPlacementsCount}</span>
+                )}
+              </button>
+            </>
+          )}
           <button
             id="v2-ads-subtab-goals"
             type="button"
@@ -2241,6 +2437,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           watchSnapshot={watchSnapshot}
           platform={platform}
           googleSubView={googleSubView}
+          hasExactDailySplit={hasExactGoogleDailySplit}
           vndMultiplier={vndFx.multiplier}
           reportingCurrency={reportingCurrency}
           canAnalyze={canAnalyze}
@@ -2277,6 +2474,32 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
             setAnalysisError(null);
           }}
         />
+        </div>
+      ) : activeGoogleTelemetryTab !== null ? (
+        <div
+          id={`v2-ads-subpanel-${activeSubView}`}
+          role="tabpanel"
+          aria-labelledby={`v2-ads-subtab-${activeSubView}`}
+        >
+          <AdsGoogleTelemetryPanel
+            view={activeGoogleTelemetryTab}
+            datePreset={datePreset}
+            reportingCurrency={reportingCurrency}
+            loading={drilldownLoading}
+            error={drilldownError}
+            searchTerms={googleSearchTerms}
+            keywords={googleKeywords}
+            placements={googlePlacements}
+            canAnalyze={canAnalyze}
+            analyzingAi={analyzingAi}
+            formatCurrency={formatAdsCurrency}
+            formatMetricCost={formatAdsMetricCost}
+            onRefresh={() => { void loadGoogleDrilldown(activeGoogleTelemetryTab, true); }}
+            onAskAi={(prompt, campaignIds) => {
+              openOptimizerFor(campaignIds ?? []);
+              void runOptimizerPrompt(prompt, campaignIds ?? []);
+            }}
+          />
         </div>
       ) : activeSubView === 'goals' ? (
         <div id="v2-ads-subpanel-goals" role="tabpanel" aria-labelledby="v2-ads-subtab-goals">
@@ -2598,8 +2821,22 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                                   </>
                                 ) : (
                                   <>
-                                    <strong>{camp.clicks.toLocaleString('vi-VN')} click</strong>
-                                    <small>{camp.impressions.toLocaleString('vi-VN')} hiển thị</small>
+                                    {isYouTubeVideoCampaign(camp) && (camp.videoTrueViewViews ?? 0) > 0 ? (
+                                      <>
+                                        <strong>{camp.videoTrueViewViews!.toLocaleString('vi-VN')} lượt xem</strong>
+                                        <small>{camp.clicks.toLocaleString('vi-VN')} click · {camp.impressions.toLocaleString('vi-VN')} hiển thị</small>
+                                      </>
+                                    ) : camp.provider === 'youtube_ads' && (camp.conversions ?? 0) > 0 ? (
+                                      <>
+                                        <strong>{camp.clicks.toLocaleString('vi-VN')} click</strong>
+                                        <small>{camp.conversions!.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} chuyển đổi</small>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <strong>{camp.clicks.toLocaleString('vi-VN')} click</strong>
+                                        <small>{camp.impressions.toLocaleString('vi-VN')} hiển thị</small>
+                                      </>
+                                    )}
                                   </>
                                 )}
                               </div>
@@ -2616,6 +2853,27 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                                     ) : showNativeCost ? (
                                       <small>{formatAdsMetricCost(camp.originalCostPerMessagingConversation!, campOriginCurrency)}</small>
                                     ) : null}
+                                  </>
+                                ) : isYouTubeVideoCampaign(camp) && (camp.videoTrueViewViews ?? 0) > 0 ? (
+                                  <>
+                                    <span>CPV {formatAdsMetricCost(camp.averageCpv ?? null, reportingCurrency)}</span>
+                                    <small>
+                                      VR {camp.videoTrueViewViewRate !== null && camp.videoTrueViewViewRate !== undefined ? `${camp.videoTrueViewViewRate.toFixed(1)}%` : '-'}
+                                      {camp.videoQuartileP100Rate !== null && camp.videoQuartileP100Rate !== undefined ? ` · P100 ${camp.videoQuartileP100Rate.toFixed(0)}%` : ''}
+                                    </small>
+                                  </>
+                                ) : camp.provider === 'youtube_ads' && ((camp.conversions ?? 0) > 0 || (camp.searchImpressionShare !== null && camp.searchImpressionShare !== undefined)) ? (
+                                  <>
+                                    <span>
+                                      {(camp.conversions ?? 0) > 0
+                                        ? `CPA ${formatAdsMetricCost(camp.costPerConversion ?? null, reportingCurrency)}`
+                                        : `CPC ${formatAdsMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)}`}
+                                    </span>
+                                    <small>
+                                      {camp.searchImpressionShare !== null && camp.searchImpressionShare !== undefined
+                                        ? `IS ${camp.searchImpressionShare.toFixed(0)}% · CTR ${camp.ctr.toFixed(2)}%`
+                                        : `CPC ${formatAdsMetricCost(camp.cpc > 0 ? camp.cpc : null, reportingCurrency)} · CTR ${camp.ctr.toFixed(2)}%`}
+                                    </small>
                                   </>
                                 ) : (
                                   <>
@@ -2758,35 +3016,46 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
           {/* Page Reconciliation (with clamped MKT Required Revenue) + Daily Trend Chart below table */}
           <div className={`v2-ads__analytics-row${showPageColumn ? '' : ' v2-ads__analytics-row--single'}`}>
-            <AdsDailyTrendChart
-              key={isNonMetaPlatform ? 'performance' : 'messenger'}
-              daily={effectiveOverview?.daily ?? []}
-              currency={reportingCurrency}
-              mode={isNonMetaPlatform ? 'performance' : 'messenger'}
-              title={platform === 'youtube_ads' && googleSubView !== 'all'
-                ? `Xu hướng toàn tài khoản Google Ads theo ngày (${ADS_DATE_PRESET_LABELS[datePreset]} · chưa tách theo loại chiến dịch)`
-                : undefined}
-              showClicksToggle={platform !== 'facebook_ads'}
-              hasUnattributedLeads={(accountKpiSummary?.unattributedLeads ?? 0) > 0}
-              canAnalyze={canAnalyze}
-              analyzingAi={analyzingAi}
-              formatCurrency={formatAdsCurrency}
-              formatMetricCost={formatAdsMetricCost}
-              formatCompactCurrency={formatCompactCurrency}
-              onAiAnalyzeTrend={(focusDate) => {
-                openOptimizerFor([]);
-                void runOptimizerPrompt(
-                  isNonMetaPlatform
-                    ? (focusDate
-                        ? `Phân tích biến động chi tiêu, clicks và CTR theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
-                        : 'Phân tích xu hướng chi tiêu, clicks và CTR theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.')
-                    : (focusDate
-                        ? `Phân tích biến động chi tiêu, tin nhắn và SĐT CRM theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
-                        : 'Phân tích xu hướng chi tiêu và SĐT CRM theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.'),
-                  [],
-                );
-              }}
-            />
+            {(() => {
+              const campaignsChartMode: AdsDailyTrendChartMode = !isNonMetaPlatform
+                ? 'messenger'
+                : platform === 'youtube_ads'
+                  ? (googleSubView === 'youtube_video' ? 'youtube_video' : 'google_search')
+                  : 'performance';
+              return (
+                <AdsDailyTrendChart
+                  key={campaignsChartMode}
+                  daily={effectiveOverview?.daily ?? []}
+                  currency={reportingCurrency}
+                  mode={campaignsChartMode}
+                  title={platform === 'youtube_ads' && googleSubView !== 'all'
+                    ? (hasExactGoogleDailySplit
+                        ? `Xu hướng ${googleSubView === 'youtube_video' ? 'YouTube Ads (Video)' : 'Google Search & PMax'} theo ngày (${ADS_DATE_PRESET_LABELS[datePreset]})`
+                        : `Xu hướng toàn tài khoản Google Ads theo ngày (${ADS_DATE_PRESET_LABELS[datePreset]} · chưa tách theo loại chiến dịch)`)
+                    : undefined}
+                  showClicksToggle={platform !== 'facebook_ads'}
+                  hasUnattributedLeads={(accountKpiSummary?.unattributedLeads ?? 0) > 0}
+                  canAnalyze={canAnalyze}
+                  analyzingAi={analyzingAi}
+                  formatCurrency={formatAdsCurrency}
+                  formatMetricCost={formatAdsMetricCost}
+                  formatCompactCurrency={formatCompactCurrency}
+                  onAiAnalyzeTrend={(focusDate) => {
+                    openOptimizerFor([]);
+                    void runOptimizerPrompt(
+                      isNonMetaPlatform
+                        ? (focusDate
+                            ? `Phân tích biến động chi tiêu, clicks và CTR theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
+                            : 'Phân tích xu hướng chi tiêu, clicks và CTR theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.')
+                        : (focusDate
+                            ? `Phân tích biến động chi tiêu, tin nhắn và SĐT CRM theo ngày (đặc biệt ngày ${focusDate}) và đề xuất điều chỉnh bản nháp.`
+                            : 'Phân tích xu hướng chi tiêu và SĐT CRM theo ngày trong kỳ hiện tại và đề xuất tối ưu bản nháp.'),
+                      [],
+                    );
+                  }}
+                />
+              );
+            })()}
 
             {showPageColumn && (
               <section className="v2-ads__panel v2-ads__page-panel" aria-label="Đối soát theo từng Page">

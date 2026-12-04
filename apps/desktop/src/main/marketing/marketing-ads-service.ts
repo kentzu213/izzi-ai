@@ -27,6 +27,10 @@ import {
   type MarketingAdsExecuteActionInput,
   type MarketingAdsExecuteActionResult,
   type MarketingAdsFailure,
+  type MarketingAdsGoogleDrilldownInput,
+  type MarketingAdsGoogleKeywordsResult,
+  type MarketingAdsGooglePlacementsResult,
+  type MarketingAdsGoogleSearchTermsResult,
   type MarketingAdsOAuthEvent,
   type MarketingAdsOverviewInput,
   type MarketingAdsOverviewResult,
@@ -74,6 +78,9 @@ export interface MarketingAdsServiceOptions {
         | 'disconnectTikTokAds'
         | 'executeCampaignAction'
         | 'listCampaignActionAudits'
+        | 'getGoogleSearchTerms'
+        | 'getGoogleKeywords'
+        | 'getGooglePlacements'
       >
     >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
@@ -303,6 +310,39 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
     nextDailyBudget,
     ...(revertsAuditId ? { revertsAuditId } : {}),
   };
+}
+
+function parseGoogleDrilldownInput(raw: unknown): MarketingAdsGoogleDrilldownInput | null {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainRecord(raw)) return null;
+  const allowed = new Set(['datePreset', 'accountId', 'campaignId', 'refresh']);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return null;
+  }
+  const out: MarketingAdsGoogleDrilldownInput = {};
+  if (raw.datePreset !== undefined) {
+    if (typeof raw.datePreset !== 'string' || !(ADS_DATE_PRESETS as readonly string[]).includes(raw.datePreset)) {
+      return null;
+    }
+    out.datePreset = raw.datePreset as AdsDatePreset;
+  }
+  if (raw.accountId !== undefined && raw.accountId !== null) {
+    if (typeof raw.accountId !== 'string' || !GOOGLE_AD_ACCOUNT_ID_PATTERN.test(raw.accountId)) return null;
+    out.accountId = raw.accountId;
+  } else if (raw.accountId === null) {
+    out.accountId = null;
+  }
+  if (raw.campaignId !== undefined && raw.campaignId !== null) {
+    if (typeof raw.campaignId !== 'string' || !GOOGLE_CAMPAIGN_ID_PATTERN.test(raw.campaignId)) return null;
+    out.campaignId = raw.campaignId;
+  } else if (raw.campaignId === null) {
+    out.campaignId = null;
+  }
+  if (raw.refresh !== undefined) {
+    if (typeof raw.refresh !== 'boolean') return null;
+    out.refresh = raw.refresh;
+  }
+  return out;
 }
 
 function parseAuditListLimit(raw: unknown): number | null {
@@ -620,6 +660,42 @@ export class MarketingAdsService {
     const res = await this.runCall(g.authority, () => list(g.authority.workspaceId, limit));
     if (!res.ok) return res;
     return { ok: true, audits: res.value };
+  }
+
+  async getGoogleSearchTerms(input?: unknown): Promise<MarketingAdsGoogleSearchTermsResult> {
+    const parsed = parseGoogleDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getGoogleSearchTerms) return { ok: false, error: 'unsupported' };
+    const fetchTerms = this.options.client.getGoogleSearchTerms.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchTerms(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
+  }
+
+  async getGoogleKeywords(input?: unknown): Promise<MarketingAdsGoogleKeywordsResult> {
+    const parsed = parseGoogleDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getGoogleKeywords) return { ok: false, error: 'unsupported' };
+    const fetchKeywords = this.options.client.getGoogleKeywords.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchKeywords(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
+  }
+
+  async getGooglePlacements(input?: unknown): Promise<MarketingAdsGooglePlacementsResult> {
+    const parsed = parseGoogleDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getGooglePlacements) return { ok: false, error: 'unsupported' };
+    const fetchPlacements = this.options.client.getGooglePlacements.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchPlacements(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
   }
 }
 

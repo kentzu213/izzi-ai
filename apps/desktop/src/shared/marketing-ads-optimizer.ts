@@ -1982,10 +1982,42 @@ function diagnoseGoogleYouTubeSnapshot(
   const totalSpend = targetCampaigns.reduce((sum, c) => sum + c.spend, 0);
   const totalImpressions = targetCampaigns.reduce((sum, c) => sum + c.impressions, 0);
   const totalClicks = targetCampaigns.reduce((sum, c) => sum + c.clicks, 0);
+  const totalConversions = Math.round(targetCampaigns.reduce((sum, c) => sum + (c.conversions ?? 0), 0) * 100) / 100;
+  const totalVideoViews = targetCampaigns.reduce((sum, c) => sum + (c.videoTrueViewViews ?? 0), 0);
   const blendedCtr = totalImpressions > 0 ? (totalClicks / totalImpressions) * 100 : 0;
   const spendVnd = vndMult !== null ? totalSpend * vndMult : null;
   const avgCpcVnd = spendVnd !== null && totalClicks > 0 ? Math.round(spendVnd / totalClicks) : null;
+  const avgCpaVnd = spendVnd !== null && totalConversions > 0 ? Math.round(spendVnd / totalConversions) : null;
+  const avgCpvVnd = spendVnd !== null && totalVideoViews > 0 ? Math.round(spendVnd / totalVideoViews) : null;
   const spendText = spendVnd !== null ? fmtVnd(spendVnd) : `${totalSpend.toFixed(2)} ${overview.reportingCurrency ?? 'VND'}`;
+
+  // Impression-weighted video view rate & quartiles when Phase 1 v26 telemetry is available
+  const weightedRate = (getter: (c: UnifiedAdCampaign) => number | null | undefined, pool: readonly UnifiedAdCampaign[]): number | null => {
+    let wSum = 0;
+    let totalW = 0;
+    for (const c of pool) {
+      const val = getter(c);
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        const w = c.impressions > 0 ? c.impressions : 1;
+        wSum += val * w;
+        totalW += w;
+      }
+    }
+    return totalW > 0 ? Math.round((wSum / totalW) * 100) / 100 : null;
+  };
+
+  const videoViewRatePct = weightedRate((c) => c.videoTrueViewViewRate, videoCamps);
+  const videoP25 = weightedRate((c) => c.videoQuartileP25Rate, videoCamps);
+  const videoP50 = weightedRate((c) => c.videoQuartileP50Rate, videoCamps);
+  const videoP75 = weightedRate((c) => c.videoQuartileP75Rate, videoCamps);
+  const videoP100 = weightedRate((c) => c.videoQuartileP100Rate, videoCamps);
+  const hasVideoV26 = totalVideoViews > 0 || videoViewRatePct !== null || videoP25 !== null;
+
+  const searchIsPct = weightedRate((c) => c.searchImpressionShare, searchPmaxCamps);
+  const searchBudgetLostPct = weightedRate((c) => c.searchBudgetLostImpressionShare, searchPmaxCamps);
+  const searchRankLostPct = weightedRate((c) => c.searchRankLostImpressionShare, searchPmaxCamps);
+  const hasSearchIsV26 = searchIsPct !== null || searchBudgetLostPct !== null || searchRankLostPct !== null;
+
   const zeroClickCamps = vndMult !== null
     ? targetCampaigns.filter(
       (c) =>
@@ -1997,23 +2029,31 @@ function diagnoseGoogleYouTubeSnapshot(
     : [];
   const pmaxOnly = searchPmaxCamps.length > 0 && searchPmaxCamps.every((c) => resolveGoogleChannelType(c) === 'PERFORMANCE_MAX');
 
-  // Layer 0: Conversion & Attribution Hygiene (honest unknown until Phase 1 v26 conversion actions)
+  // Layer 0: Conversion & Attribution Hygiene (shows real v26 telemetry when present while verifying Primary Conversion purity per R2)
   findings.push({
     layer: 'tracking_attribution',
     layerLabel: labels.tracking_attribution,
     state: 'unknown',
     title: isPureVideo
-      ? 'Chưa đồng bộ chỉ số Video v26 & mục tiêu chuyển đổi YouTube'
-      : 'Chưa xác minh Primary Conversion thực (Hotline / Zalo / Form / OCI)',
+      ? (hasVideoV26
+          ? `Đã đồng bộ TrueView v26 (${totalVideoViews.toLocaleString('vi-VN')} lượt xem${avgCpvVnd !== null ? ` · CPV ${fmtVnd(avgCpvVnd)}` : ''}) - cần xác minh mục tiêu chuyển đổi`
+          : 'Chưa đồng bộ chỉ số Video v26 & mục tiêu chuyển đổi YouTube')
+      : (totalConversions > 0
+          ? `Ghi nhận ${totalConversions} chuyển đổi Google (CPA ${avgCpaVnd !== null ? fmtVnd(avgCpaVnd) : 'N/A'}) - cần xác minh Primary Conversion sạch`
+          : 'Chưa xác minh Primary Conversion thực (Hotline / Zalo / Form / OCI)'),
     observation: isPureVideo
-      ? `Đang có ${targetCampaigns.length} chiến dịch YouTube Video (chi ${spendText}, ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalClicks.toLocaleString('vi-VN')} click). Bản Pha 0 chưa kéo video_trueview_views, CPV và tỷ lệ giữ chân 25-100%.`
-      : `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video; chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click). Chưa có dữ liệu Primary Conversion thật và Search Terms từ Google Ads API v26.`,
+      ? (hasVideoV26
+          ? `Đang có ${targetCampaigns.length} chiến dịch YouTube Video: chi ${spendText}, ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalVideoViews.toLocaleString('vi-VN')} lượt xem TrueView${videoViewRatePct !== null ? ` (View Rate ${videoViewRatePct.toFixed(1)}%)` : ''}${avgCpvVnd !== null ? `, CPV ${fmtVnd(avgCpvVnd)}` : ''}.`
+          : `Đang có ${targetCampaigns.length} chiến dịch YouTube Video (chi ${spendText}, ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalClicks.toLocaleString('vi-VN')} click). Chưa có số liệu video_trueview_views, CPV và tỷ lệ giữ chân 25-100%.`)
+      : (totalConversions > 0
+          ? `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video): chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click, ${totalConversions} chuyển đổi (${avgCpaVnd !== null ? `CPA ${fmtVnd(avgCpaVnd)}` : 'chưa tính CPA'}).`
+          : `Đang theo dõi ${targetCampaigns.length} chiến dịch Google (${searchPmaxCamps.length} Search/PMax, ${videoCamps.length} YouTube Video; chi ${spendText}, ${totalClicks.toLocaleString('vi-VN')} click). Chưa ghi nhận chuyển đổi Primary Conversion thực.`),
     diagnosis: isPureVideo
       ? 'Không được chấm YouTube Video bằng tiêu chí Tin nhắn Facebook hay SĐT Messenger. Cần tách mục tiêu Nhận diện (CPV, View Rate) khỏi mục tiêu Chuyển đổi (Video Action).'
-      : 'Với SMB Việt Nam (khách gọi Hotline/nhắn Zalo trực tiếp), nếu Google Ads chỉ đếm micro-event mềm (page_view, scroll) thì không thể dựa vào đó để tự cắt hoặc tăng ngân sách.',
+      : 'Với SMB Việt Nam (khách gọi Hotline/nhắn Zalo trực tiếp), cần chắc chắn cột Conversions không đếm gộp micro-event mềm (page_view, scroll) trước khi ra quyết định tăng/giảm ngân sách.',
     recommendation: isPureVideo
-      ? 'Giữ chế độ chỉ đọc an toàn trong Pha 0; xác nhận rõ chiến dịch đang chạy Video Views hay Video Action và chờ Pha 1 mở khóa TrueView Views, CPV và danh sách kênh hiển thị.'
-      : 'Kiểm tra danh sách Primary Conversion trên Google Ads (chỉ giữ gọi Hotline, nhắn Zalo, gửi Form hoặc đơn hàng chốt), gắn tham số UTM/GCLID và dùng Blended MER toàn shop làm sàn an toàn.',
+      ? 'Giữ chế độ chỉ đọc an toàn; xác nhận chiến dịch chạy Video Views hay Video Action và mở tab Kênh hiển thị YouTube để rà soát kênh thiếu nhi/game.'
+      : 'Kiểm tra danh sách Primary Conversion trên Google Ads (chỉ giữ gọi Hotline, nhắn Zalo, gửi Form hoặc đơn hàng chốt), mở tab Từ khóa tìm kiếm (Search Terms) để lọc cụm sai ý định và đối chiếu Blended MER toàn shop.',
     confidence: 'high',
     affectedCampaignIds: targetCampaigns.map((c) => c.id),
   });
@@ -2027,37 +2067,60 @@ function diagnoseGoogleYouTubeSnapshot(
     priority: 'medium',
     targetCampaignId: targetCampaigns[0]?.id ?? null,
     targetCampaignName: targetCampaigns[0]?.name ?? null,
-    observation: `Chi ${spendText} | ${totalClicks.toLocaleString('vi-VN')} click | CTR ${blendedCtr.toFixed(2)}%${avgCpcVnd !== null ? ` | CPC ${fmtVnd(avgCpcVnd)}` : ''}.`,
-    diagnosis: 'Chưa có tín hiệu chuyển đổi thực xác minh từ Google Ads API v26 nên hệ thống giữ nguyên trạng thái chỉ đọc (an toàn, không tự sinh lệnh tạm dừng/giảm ngân sách).',
+    observation: isPureVideo && hasVideoV26
+      ? `Chi ${spendText} | ${totalVideoViews.toLocaleString('vi-VN')} lượt xem TrueView${videoViewRatePct !== null ? ` | View Rate ${videoViewRatePct.toFixed(1)}%` : ''}${avgCpvVnd !== null ? ` | CPV ${fmtVnd(avgCpvVnd)}` : ''}.`
+      : `Chi ${spendText} | ${totalClicks.toLocaleString('vi-VN')} click | CTR ${blendedCtr.toFixed(2)}%${avgCpcVnd !== null ? ` | CPC ${fmtVnd(avgCpcVnd)}` : ''}${totalConversions > 0 ? ` | ${totalConversions} chuyển đổi` : ''}.`,
+    diagnosis: 'Hệ thống giữ chế độ chỉ đọc an toàn (chưa mở chỉnh sửa tự động trên Google Ads) cho tới khi hoàn tất quy trình hoàn tác Pha 2.',
     proposedChange: isPureVideo
-      ? 'Phân loại từng chiến dịch Video thành Nhận diện (tối ưu CPV & giữ chân 5s) hoặc Chuyển đổi (gắn GA4/Form/Hotline) và loại trừ nhóm kênh thiếu nhi/game trong Google Ads.'
-      : 'Trong Google Ads -> Goals -> Conversions, đặt các sự kiện mềm (Page View, Scroll) về Secondary; chỉ giữ Form/Hotline/Zalo/Đơn hàng làm Primary Conversion và liên kết Search Console + GA4.',
-    expectedImpact: 'Tránh Smart Bidding tối ưu vào click rác và tạo nền dữ liệu sạch cho Pha 1 (Search Terms, Quality Score, Paid x SEO).',
+      ? 'Phân loại từng chiến dịch Video thành Nhận diện (tối ưu CPV & giữ chân 5s) hoặc Chuyển đổi (gắn GA4/Form/Hotline) và mở tab Kênh hiển thị YouTube để lọc kênh thiếu nhi/game.'
+      : 'Trong Google Ads -> Goals -> Conversions, đặt các sự kiện mềm (Page View, Scroll) về Secondary; chỉ giữ Form/Hotline/Zalo/Đơn hàng làm Primary Conversion và kiểm tra tab Từ khóa tìm kiếm.',
+    expectedImpact: 'Tránh Smart Bidding tối ưu vào click rác và tập trung ngân sách vào nhóm truy vấn / kênh hiển thị có khách thật.',
     learningPhaseRisk: 'none',
     rollbackNote: 'Chỉ là checklist kiểm tra đo lường, không tác động trực tiếp lên chiến dịch đang chạy.',
     executionMode: 'draft_only',
     executableAction: null,
   });
 
-  // Layer 1: Creative / Video 5s Hook OR Search Term Waste (NEVER false-pass on frequency=0!)
+  // Layer 1: Creative / Video 5s Hook & Quartile Funnel OR Search Term Waste (NEVER false-pass on frequency=0!)
   if (zeroClickCamps.length > 0) {
     findings.push({
       layer: 'creative_attention',
       layerLabel: labels.creative_attention,
       state: 'fail',
-      title: `${zeroClickCamps.length} chiến dịch đã chi tiêu nhưng có 0 lượt click`,
+      title: `${zeroClickCamps.length} chiến dịch Search/Shopping đã chi tiêu nhưng có 0 lượt click`,
       observation: zeroClickCamps
         .slice(0, 3)
         .map((c) => `${c.name} (${c.impressions.toLocaleString('vi-VN')} hiển thị, 0 click)`)
         .join('; '),
-      diagnosis: isPureVideo
-        ? 'Video có hiển thị nhưng 5 giây đầu và CTA chưa đủ giữ người xem tương tác hoặc phân phối lệch kênh.'
-        : 'Mẫu quảng cáo hiển thị nhưng không khớp ý định tìm kiếm hoặc đối tượng mục tiêu đang bị rộng/lệch.',
-      recommendation: isPureVideo
-        ? 'Kiểm tra lại Hook 5 giây đầu (nêu thẳng sản phẩm + lợi ích + CTA nói/chữ) và rà soát danh sách kênh hiển thị.'
-        : 'Kiểm tra báo cáo Search Terms, loại bỏ truy vấn không liên quan và viết lại tiêu đề khớp trực tiếp cụm từ khách tìm.',
+      diagnosis: 'Mẫu quảng cáo hiển thị nhưng không khớp ý định tìm kiếm hoặc đối tượng mục tiêu đang bị rộng/lệch.',
+      recommendation: 'Mở tab Từ khóa tìm kiếm (Search Terms), loại bỏ truy vấn không liên quan và viết lại tiêu đề khớp trực tiếp cụm từ khách tìm.',
       confidence: 'high',
       affectedCampaignIds: zeroClickCamps.map((c) => c.id),
+    });
+  } else if (isPureVideo && hasVideoV26) {
+    const weakHook = videoViewRatePct !== null && videoViewRatePct < 15;
+    const strongHook = videoViewRatePct !== null && videoViewRatePct >= 25;
+    const quartileSummary = videoP25 !== null
+      ? `Phễu giữ chân: P25 ${videoP25.toFixed(1)}% -> P50 ${videoP50 !== null ? `${videoP50.toFixed(1)}%` : 'N/A'} -> P75 ${videoP75 !== null ? `${videoP75.toFixed(1)}%` : 'N/A'} -> P100 ${videoP100 !== null ? `${videoP100.toFixed(1)}%` : 'N/A'}.`
+      : 'Chưa đủ mẫu tỷ lệ giữ chân theo mốc 25-100%.';
+    findings.push({
+      layer: 'creative_attention',
+      layerLabel: labels.creative_attention,
+      state: weakHook ? 'fail' : strongHook ? 'pass' : 'unknown',
+      title: weakHook
+        ? `Tỷ lệ xem TrueView thấp (${videoViewRatePct?.toFixed(1)}%) - 5 giây đầu cần làm sắc lại`
+        : strongHook
+          ? `Sức hút 5 giây đầu tốt (View Rate ${videoViewRatePct?.toFixed(1)}%)`
+          : `Tỷ lệ xem TrueView đạt ${videoViewRatePct !== null ? `${videoViewRatePct.toFixed(1)}%` : 'N/A'} - theo dõi độ rơi giữ chân`,
+      observation: `${totalVideoViews.toLocaleString('vi-VN')} lượt xem trên ${totalImpressions.toLocaleString('vi-VN')} hiển thị${avgCpvVnd !== null ? ` (CPV ${fmtVnd(avgCpvVnd)})` : ''}. ${quartileSummary}`,
+      diagnosis: weakHook
+        ? 'Người xem bấm Bỏ qua quá sớm trước mốc 5-30 giây, đẩy chi phí CPV tăng cao.'
+        : 'Đánh giá YouTube bằng View Rate & Quartile P25-P100 phản ánh trực tiếp chất lượng Hook 5s đầu và mạch giữ chân video.',
+      recommendation: weakHook
+        ? 'Cắt lại 5 giây đầu: đưa sản phẩm thực tế + lợi ích nổi bật + câu móc ngay giây 0-3, đồng thời kiểm tra tab Kênh hiển thị YouTube.'
+        : 'Duy trì mẫu mở đầu tốt và nhân bản 2 biến thể CTA rõ (số Hotline/Zalo trên màn hình) để kiểm tra tỷ lệ giữ chân qua mốc 50%.',
+      confidence: 'high',
+      affectedCampaignIds: weakHook ? videoCamps.map((c) => c.id) : [],
     });
   } else {
     findings.push({
@@ -2068,45 +2131,71 @@ function diagnoseGoogleYouTubeSnapshot(
         ? 'Cần kiểm tra Hook 5 giây đầu & giữ chân Video (chưa có dữ liệu Quartile v26)'
         : pmaxOnly
           ? 'Chiến dịch Performance Max (cần kiểm tra Asset Group Ad Strength)'
-          : 'Cần rà soát báo cáo Search Terms để lọc từ khóa lãng phí',
+          : 'Cần rà soát tab Từ khóa tìm kiếm (Search Terms) để lọc từ khóa lãng phí',
       observation: targetCampaigns.length > 0
-        ? `Tổng lưu lượng ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalClicks.toLocaleString('vi-VN')} click (CTR ${blendedCtr.toFixed(2)}%). Chưa có dữ liệu ${isPureVideo ? 'View Rate / P25-P100' : 'Search Terms / Quality Score'} trong Pha 0.`
+        ? `Tổng lưu lượng ${totalImpressions.toLocaleString('vi-VN')} hiển thị, ${totalClicks.toLocaleString('vi-VN')} click (CTR ${blendedCtr.toFixed(2)}%).`
         : 'Chưa phát sinh chi tiêu hoặc hiển thị trong khoảng thời gian đang chọn.',
       diagnosis: isPureVideo
         ? 'Không thể đánh giá mỏi creative YouTube bằng Tần suất Facebook (0.00). Điểm rơi lớn nhất trên YouTube nằm ở 5 giây đầu (skip rate) và 25% thời lượng đầu.'
         : 'Trên Google Search, rò rỉ ngân sách thường đến từ Broad/Phrase Match khớp truy vấn miễn phí, tự làm hoặc tìm đối thủ.',
       recommendation: isPureVideo
-        ? 'Chuẩn bị 2-3 biến thể mở đầu 5 giây đầu có hình ảnh sản phẩm thực tế + CTA rõ ràng; chờ Pha 1 đọc trực tiếp video_trueview_views và Quartile.'
-        : 'Rà soát báo cáo Search Terms theo tuần và lập danh sách Negative Keyword cấp chiến dịch (tuyệt đối không sửa Shared List dùng chung nếu chưa kiểm xung đột).',
+        ? 'Chuẩn bị 2-3 biến thể mở đầu 5 giây đầu có hình ảnh sản phẩm thực tế + CTA rõ ràng và kiểm tra tab Kênh hiển thị YouTube.'
+        : 'Mở tab Từ khóa tìm kiếm (Search Terms) theo tuần để lọc cụm sai ý định và lập danh sách Negative Keyword cấp chiến dịch.',
       confidence: 'medium',
       affectedCampaignIds: [],
     });
   }
 
   // Layer 2: Placements (YouTube) OR Quality Score & Impression Share (Search/PMax)
-  findings.push({
-    layer: 'auction_targeting',
-    layerLabel: labels.auction_targeting,
-    state: pmaxOnly ? 'not_applicable' : 'unknown',
-    title: isPureVideo
-      ? 'Vệ sinh kênh hiển thị YouTube (Placements) & giới hạn tần suất'
-      : pmaxOnly
-        ? 'Search Impression Share & Keyword Quality Score không áp dụng trực tiếp cho Performance Max'
-        : 'Chưa có tách biệt Mất hiển thị do Ngân sách vs Thứ hạng (Impression Share)',
-    observation: avgCpcVnd !== null
-      ? `CPC trung bình hiện tại ${fmtVnd(avgCpcVnd)} trên ${totalClicks.toLocaleString('vi-VN')} click. Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn ở Pha 0.`
-      : 'Chưa đủ mẫu click hoặc chưa đồng bộ chỉ số đấu giá chuyên sâu (Impression Share / Placement View).',
-    diagnosis: isPureVideo
-      ? 'Chiến dịch YouTube Video thường bị rò ngân sách vào kênh thiếu nhi, game mobile hoặc nội dung ngoại ngữ nếu không loại trừ placement định kỳ.'
-      : pmaxOnly
-        ? 'Performance Max tự động phân phối đa kênh nên cần kiểm tra Brand Exclusion và sức mạnh Asset Group thay vì điểm chất lượng từng từ khóa.'
-        : 'Cần tách rõ mất hiển thị do Ngân sách (cơ hội tăng tiền khi CPA tốt) với mất do Thứ hạng (phải sửa mẫu QC, từ khóa và trang đích trước).',
-    recommendation: isPureVideo
-      ? 'Lọc và loại trừ kênh thiếu nhi / ứng dụng game trên Google Ads ở cấp chiến dịch, đồng thời đặt Frequency Cap hợp lý cho chiến dịch nhận diện.'
-      : 'Trước khi tăng ngân sách Search, kiểm tra Search Lost IS (Budget) vs Search Lost IS (Rank) và độ phủ tiện ích mở rộng (Sitelink, Callout, Call Extension).',
-    confidence: 'medium',
-    affectedCampaignIds: [],
-  });
+  if (!isPureVideo && !pmaxOnly && hasSearchIsV26) {
+    const highRankLoss = searchRankLostPct !== null && searchRankLostPct >= 30;
+    const highBudgetLoss = searchBudgetLostPct !== null && searchBudgetLostPct >= 25;
+    findings.push({
+      layer: 'auction_targeting',
+      layerLabel: labels.auction_targeting,
+      state: highRankLoss ? 'fail' : highBudgetLoss ? 'unknown' : 'pass',
+      title: highRankLoss
+        ? `Mất ${searchRankLostPct?.toFixed(1)}% hiển thị Search do Thứ hạng (Rank) - không nên tăng tiền vội`
+        : highBudgetLoss
+          ? `Mất ${searchBudgetLostPct?.toFixed(1)}% hiển thị Search do Ngân sách (IS hiện tại ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'})`
+          : `Tỷ lệ hiển thị Search ổn định (IS ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'})`,
+      observation: `Search Impression Share: ${searchIsPct !== null ? `${searchIsPct.toFixed(1)}%` : 'N/A'} | Mất do Ngân sách: ${searchBudgetLostPct !== null ? `${searchBudgetLostPct.toFixed(1)}%` : 'N/A'} | Mất do Thứ hạng: ${searchRankLostPct !== null ? `${searchRankLostPct.toFixed(1)}%` : 'N/A'}.`,
+      diagnosis: highRankLoss
+        ? 'Mất hiển thị do Thứ hạng (Ad Rank) bắt nguồn từ Quality Score thấp, mẫu quảng cáo chưa sát từ khóa hoặc trang đích tải chậm.'
+        : highBudgetLoss
+          ? 'Chiến dịch còn dư địa lưu lượng tìm kiếm bị chặn bởi trần ngân sách ngày; chỉ nên cân nhắc tăng ngân sách sau khi lọc sạch Search Terms và xác minh CPA.'
+          : 'Phân phối đấu giá Search không bị nghẽn nặng bởi ngân sách hay thứ hạng.',
+      recommendation: highRankLoss
+        ? 'Mở tab Chất lượng Từ khóa (QS) để xử lý các từ khóa điểm <= 4, tối ưu Ad Relevance và đo tốc độ Trang đích Mobile trước khi tăng bid/ngân sách.'
+        : 'Theo dõi tab Từ khóa tìm kiếm (Search Terms) & Chất lượng Từ khóa (QS) để giữ CPA ổn định.',
+      confidence: 'high',
+      affectedCampaignIds: highRankLoss ? searchPmaxCamps.map((c) => c.id) : [],
+    });
+  } else {
+    findings.push({
+      layer: 'auction_targeting',
+      layerLabel: labels.auction_targeting,
+      state: pmaxOnly ? 'not_applicable' : 'unknown',
+      title: isPureVideo
+        ? 'Vệ sinh kênh hiển thị YouTube (Placements) & giới hạn tần suất'
+        : pmaxOnly
+          ? 'Search Impression Share & Keyword Quality Score không áp dụng trực tiếp cho Performance Max'
+          : 'Chưa có tách biệt Mất hiển thị do Ngân sách vs Thứ hạng (Impression Share)',
+      observation: avgCpcVnd !== null
+        ? `CPC trung bình hiện tại ${fmtVnd(avgCpcVnd)} trên ${totalClicks.toLocaleString('vi-VN')} click. Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn.`
+        : 'Chưa đủ mẫu click hoặc chưa đồng bộ chỉ số đấu giá chuyên sâu (Impression Share / Placement View).',
+      diagnosis: isPureVideo
+        ? 'Chiến dịch YouTube Video thường bị rò ngân sách vào kênh thiếu nhi, game mobile hoặc nội dung ngoại ngữ nếu không loại trừ placement định kỳ.'
+        : pmaxOnly
+          ? 'Performance Max tự động phân phối đa kênh nên cần kiểm tra Brand Exclusion và sức mạnh Asset Group thay vì điểm chất lượng từng từ khóa.'
+          : 'Cần tách rõ mất hiển thị do Ngân sách (cơ hội tăng tiền khi CPA tốt) với mất do Thứ hạng (phải sửa mẫu QC, từ khóa và trang đích trước).',
+      recommendation: isPureVideo
+        ? 'Mở tab Kênh hiển thị YouTube (Placements) để phát hiện kênh thiếu nhi / ứng dụng game đang tốn tiền và loại trừ cấp chiến dịch.'
+        : 'Mở tab Chất lượng Từ khóa (QS) và kiểm tra Search Lost IS (Budget) vs Search Lost IS (Rank) cùng tiện ích mở rộng (Sitelink, Callout, Call Extension).',
+      confidence: 'medium',
+      affectedCampaignIds: [],
+    });
+  }
 
   if (isPureVideo) {
     draftActions.push({
@@ -2938,12 +3027,13 @@ export function buildAdsOptimizerLlmPrompt(input: {
     mult !== null ? fmtVnd(amount * mult) : `${amount.toFixed(2)} ${fx.currency}`
   );
 
-  // Closes H4: channel-native campaign payload (Google/YouTube & TikTok carry clicks/CPC/CPM/channelType, not fake Meta msgs/pageMapped).
+  // Closes H4 & Phase 1 v26: channel-native campaign payload carrying real v26 telemetry when present.
   const compactCampaigns = input.selectedCampaigns.slice(0, 8).map((c) => {
     if (c.provider !== 'facebook_ads') {
       return {
         provider: c.provider,
         channelType: c.provider === 'youtube_ads' ? resolveGoogleChannelType(c) : 'TIKTOK',
+        ...(c.biddingStrategyType ? { biddingStrategy: c.biddingStrategyType } : {}),
         name: c.name.slice(0, 80),
         status: c.effectiveStatus,
         spend: fmtSpendForPrompt(c.spend),
@@ -2952,6 +3042,29 @@ export function buildAdsOptimizerLlmPrompt(input: {
         ctrPct: Number(c.ctr.toFixed(2)),
         cpc: c.cpc > 0 ? fmtSpendForPrompt(c.cpc) : null,
         cpm: c.cpm > 0 ? fmtSpendForPrompt(c.cpm) : null,
+        ...(typeof c.conversions === 'number' && c.conversions > 0 ? { conversions: c.conversions } : {}),
+        ...(c.costPerConversion !== undefined && c.costPerConversion !== null
+          ? { cpa: fmtSpendForPrompt(c.costPerConversion) }
+          : {}),
+        ...(typeof c.videoTrueViewViews === 'number' && c.videoTrueViewViews > 0
+          ? { videoTrueViewViews: c.videoTrueViewViews }
+          : {}),
+        ...(c.videoTrueViewViewRate !== undefined && c.videoTrueViewViewRate !== null
+          ? { videoViewRatePct: c.videoTrueViewViewRate }
+          : {}),
+        ...(c.averageCpv !== undefined && c.averageCpv !== null
+          ? { cpv: fmtSpendForPrompt(c.averageCpv) }
+          : {}),
+        ...(c.videoQuartileP25Rate !== undefined && c.videoQuartileP25Rate !== null
+          ? { quartilesPct: [c.videoQuartileP25Rate, c.videoQuartileP50Rate ?? null, c.videoQuartileP75Rate ?? null, c.videoQuartileP100Rate ?? null] }
+          : {}),
+        ...(c.searchImpressionShare !== undefined && c.searchImpressionShare !== null
+          ? {
+              searchIS: c.searchImpressionShare,
+              budgetLostIS: c.searchBudgetLostImpressionShare ?? null,
+              rankLostIS: c.searchRankLostImpressionShare ?? null,
+            }
+          : {}),
         kpiStatus: input.accountSummary.evaluationsById[c.id]?.status ?? 'insufficient_data',
       };
     }

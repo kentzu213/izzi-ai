@@ -40,6 +40,10 @@ import type {
   MarketingAdsDisconnectResult,
   MarketingAdsExecuteActionInput,
   MarketingAdsExecuteActionResult,
+  MarketingAdsGoogleDrilldownInput,
+  MarketingAdsGoogleKeywordsResult,
+  MarketingAdsGooglePlacementsResult,
+  MarketingAdsGoogleSearchTermsResult,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -862,6 +866,9 @@ declare global {
       getOverview(input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult>;
       executeCampaignAction?(input: MarketingAdsExecuteActionInput): Promise<MarketingAdsExecuteActionResult>;
       listCampaignActionAudits?(input?: { limit?: number }): Promise<MarketingAdsAuditListResult>;
+      getGoogleSearchTerms?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleSearchTermsResult>;
+      getGoogleKeywords?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleKeywordsResult>;
+      getGooglePlacements?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePlacementsResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
       getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;

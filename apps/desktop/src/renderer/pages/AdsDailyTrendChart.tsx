@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AdsDailyPoint, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { SparkIcon } from '../components/AppIcons';
 
+export type AdsDailyTrendChartMode = 'messenger' | 'performance' | 'google_search' | 'youtube_video';
+
 export interface AdsDailyTrendChartProps {
   daily: AdsOverviewPayload['daily'];
   currency: string;
   title?: string;
-  /** 'messenger' for Facebook/Omnichannel CRM flow; 'performance' for Google/YouTube/TikTok (Spend + Clicks + Impressions, no SĐT/Tin nhắn). */
-  mode?: 'messenger' | 'performance';
+  /** 'messenger' for Facebook/Omnichannel CRM flow; 'google_search' for Search/PMax Conversions + Clicks; 'youtube_video' for TrueView Views + Clicks; 'performance' for TikTok/generic Spend + Clicks + Impressions. */
+  mode?: AdsDailyTrendChartMode;
   showClicksToggle?: boolean;
   /** True when workspace has unattributed CRM leads so daily crmPhoneLeads reflects total CRM (not Ads-only). */
   hasUnattributedLeads?: boolean;
@@ -41,34 +43,70 @@ export function AdsDailyTrendChart({
   formatCompactCurrency,
   onAiAnalyzeTrend,
 }: AdsDailyTrendChartProps) {
-  const isPerformanceMode = mode === 'performance';
+  const isMessengerMode = mode === 'messenger';
+  const isGoogleSearchMode = mode === 'google_search';
+  const isYouTubeMode = mode === 'youtube_video';
+  const isPerformanceMode = !isMessengerMode;
+  const hasDailyViews = useMemo(
+    () => daily.some((d) => (d.videoTrueViewViews ?? 0) > 0),
+    [daily],
+  );
+  const hasDailyConversions = useMemo(
+    () => daily.some((d) => (d.conversions ?? 0) > 0),
+    [daily],
+  );
+
   const effectiveTitle = title ?? (
-    isPerformanceMode
-      ? 'Xu hướng Chi tiêu & Clicks theo ngày'
-      : 'Xu hướng Chi tiêu & SĐT CRM theo ngày'
+    isYouTubeMode
+      ? 'Xu hướng Chi tiêu & Lượt xem YouTube theo ngày'
+      : isGoogleSearchMode
+        ? 'Xu hướng Chi tiêu, Chuyển đổi & Clicks theo ngày'
+        : isPerformanceMode
+          ? 'Xu hướng Chi tiêu & Clicks theo ngày'
+          : 'Xu hướng Chi tiêu & SĐT CRM theo ngày'
   );
   const [showSpend, setShowSpend] = useState(true);
   const [showLeads, setShowLeads] = useState(true);
   const [showMessages, setShowMessages] = useState(false);
-  const [showClicks, setShowClicks] = useState(isPerformanceMode);
+  const [showViews, setShowViews] = useState(() => isYouTubeMode && hasDailyViews);
+  const [showConversions, setShowConversions] = useState(() => isGoogleSearchMode && hasDailyConversions);
+  const [showClicks, setShowClicks] = useState(() => (
+    isPerformanceMode
+    && !(isYouTubeMode && hasDailyViews)
+    && !(isGoogleSearchMode && hasDailyConversions)
+  ));
   const [showImpressions, setShowImpressions] = useState(false);
 
   useEffect(() => {
-    setShowClicks(isPerformanceMode);
+    setShowViews(isYouTubeMode && hasDailyViews);
+    setShowConversions(isGoogleSearchMode && hasDailyConversions);
+    setShowClicks(
+      isPerformanceMode
+      && !(isYouTubeMode && hasDailyViews)
+      && !(isGoogleSearchMode && hasDailyConversions),
+    );
     if (!isPerformanceMode) {
       setShowImpressions(false);
     }
-  }, [isPerformanceMode]);
+  }, [hasDailyConversions, hasDailyViews, isGoogleSearchMode, isPerformanceMode, isYouTubeMode]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [pinnedDate, setPinnedDate] = useState<string | null>(null);
   const [rovingIndex, setRovingIndex] = useState<number | null>(null);
   const dayRefs = useRef<Array<SVGGElement | null>>([]);
 
-  const effectiveShowLeads = !isPerformanceMode && showLeads;
-  const effectiveShowMessages = !isPerformanceMode && showMessages;
+  const effectiveShowLeads = isMessengerMode && showLeads;
+  const effectiveShowMessages = isMessengerMode && showMessages;
+  const effectiveShowViews = isYouTubeMode && showViews;
+  const effectiveShowConversions = isGoogleSearchMode && showConversions;
   const effectiveShowClicks = isPerformanceMode ? showClicks : (showClicksToggle && showClicks);
   const effectiveShowImpressions = isPerformanceMode && showImpressions;
-  const hasRightAxisSeries = effectiveShowLeads || effectiveShowMessages || effectiveShowClicks || effectiveShowImpressions;
+  const hasRightAxisSeries =
+    effectiveShowLeads
+    || effectiveShowMessages
+    || effectiveShowViews
+    || effectiveShowConversions
+    || effectiveShowClicks
+    || effectiveShowImpressions;
   const leadSeriesLabel = hasUnattributedLeads ? 'Tổng SĐT CRM' : 'SĐT CRM';
 
   const activePinnedDate = useMemo(
@@ -101,6 +139,8 @@ export function AdsDailyTrendChart({
       Math.max(
         effectiveShowLeads ? d.crmPhoneLeads : 0,
         effectiveShowMessages ? d.messagingConversations : 0,
+        effectiveShowViews ? (d.videoTrueViewViews ?? 0) : 0,
+        effectiveShowConversions ? (d.conversions ?? 0) : 0,
         effectiveShowClicks ? d.clicks : 0,
         effectiveShowImpressions ? d.impressions : 0,
       ),
@@ -118,16 +158,26 @@ export function AdsDailyTrendChart({
   const groupW = daily.length > 0 ? plotW / daily.length : plotW;
   const gridSteps = [0, 0.25, 0.5, 0.75, 1];
   const visibleCostPerLead =
-    !isPerformanceMode && !hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
+    isMessengerMode && !hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.crmPhoneLeads > 0
       ? visiblePoint.spend / visiblePoint.crmPhoneLeads
       : null;
   const visibleCostPerMsg =
-    !isPerformanceMode && hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.messagingConversations > 0
+    isMessengerMode && hasUnattributedLeads && visiblePoint && visiblePoint.spend > 0 && visiblePoint.messagingConversations > 0
       ? visiblePoint.spend / visiblePoint.messagingConversations
       : null;
   const visibleCpc =
     isPerformanceMode && visiblePoint && visiblePoint.spend > 0 && visiblePoint.clicks > 0
       ? visiblePoint.spend / visiblePoint.clicks
+      : null;
+  const visibleViews = visiblePoint?.videoTrueViewViews ?? 0;
+  const visibleCpv =
+    isYouTubeMode && visiblePoint && visiblePoint.spend > 0 && visibleViews > 0
+      ? visiblePoint.spend / visibleViews
+      : null;
+  const visibleConversions = visiblePoint?.conversions ?? 0;
+  const visibleCpa =
+    isGoogleSearchMode && visiblePoint && visiblePoint.spend > 0 && visibleConversions > 0
+      ? visiblePoint.spend / visibleConversions
       : null;
 
   const focusDayAt = (idx: number) => {
@@ -152,6 +202,22 @@ export function AdsDailyTrendChart({
               <span>Chi tiêu: {formatCurrency(visiblePoint.spend, currency)}</span>
               {isPerformanceMode ? (
                 <>
+                  {isYouTubeMode && (hasDailyViews || visibleViews > 0) && (
+                    <>
+                      <span>Lượt xem TrueView: {visibleViews.toLocaleString('vi-VN')}</span>
+                      {visibleCpv !== null && (
+                        <span>CPV: {formatMetricCost(visibleCpv, currency)}</span>
+                      )}
+                    </>
+                  )}
+                  {isGoogleSearchMode && (hasDailyConversions || visibleConversions > 0) && (
+                    <>
+                      <span>Chuyển đổi: {visibleConversions.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}</span>
+                      {visibleCpa !== null && (
+                        <span>CPA: {formatMetricCost(visibleCpa, currency)}</span>
+                      )}
+                    </>
+                  )}
                   <span>Clicks: {visiblePoint.clicks.toLocaleString('vi-VN')}</span>
                   <span>Hiển thị: {visiblePoint.impressions.toLocaleString('vi-VN')}</span>
                   {visibleCpc !== null && (
@@ -196,6 +262,28 @@ export function AdsDailyTrendChart({
             </button>
             {isPerformanceMode ? (
               <>
+                {isYouTubeMode && (
+                  <button
+                    type="button"
+                    className={`v2-ads__series-pill${showViews ? ' is-active' : ''}`}
+                    aria-pressed={showViews}
+                    onClick={() => setShowViews((v) => !v)}
+                  >
+                    <i className="v2-ads__swatch v2-ads__swatch--leads" />
+                    Lượt xem TrueView
+                  </button>
+                )}
+                {isGoogleSearchMode && (
+                  <button
+                    type="button"
+                    className={`v2-ads__series-pill${showConversions ? ' is-active' : ''}`}
+                    aria-pressed={showConversions}
+                    onClick={() => setShowConversions((v) => !v)}
+                  >
+                    <i className="v2-ads__swatch v2-ads__swatch--leads" />
+                    Chuyển đổi
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`v2-ads__series-pill${showClicks ? ' is-active' : ''}`}
@@ -271,9 +359,13 @@ export function AdsDailyTrendChart({
             className="v2-ads__chart-svg"
             viewBox={`0 0 ${chartWidth} ${chartHeight}`}
             role="group"
-            aria-label={isPerformanceMode
-              ? 'Biểu đồ cột đôi Chi tiêu Ads và Clicks theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'
-              : 'Biểu đồ cột đôi Chi tiêu Ads và SĐT CRM theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'}
+            aria-label={isYouTubeMode
+              ? 'Biểu đồ cột đôi Chi tiêu Ads và Lượt xem TrueView YouTube theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'
+              : isGoogleSearchMode
+                ? 'Biểu đồ cột đôi Chi tiêu Ads, Chuyển đổi và Clicks Google Ads theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'
+                : isPerformanceMode
+                  ? 'Biểu đồ cột đôi Chi tiêu Ads và Clicks theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'
+                  : 'Biểu đồ cột đôi Chi tiêu Ads và SĐT CRM theo ngày. Dùng phím mũi tên để chọn ngày và Enter để ghim.'}
           >
             {gridSteps.map((ratio) => {
               const y = padTop + plotH * (1 - ratio);
@@ -314,6 +406,8 @@ export function AdsDailyTrendChart({
                 (showSpend ? 1 : 0)
                 + (effectiveShowLeads ? 1 : 0)
                 + (effectiveShowMessages ? 1 : 0)
+                + (effectiveShowViews ? 1 : 0)
+                + (effectiveShowConversions ? 1 : 0)
                 + (effectiveShowClicks ? 1 : 0)
                 + (effectiveShowImpressions ? 1 : 0);
               const barW = Math.min(18, Math.max(5, Math.floor((groupW * 0.66) / Math.max(1, barCount))));
@@ -337,15 +431,29 @@ export function AdsDailyTrendChart({
               const clickX = cursorX;
               if (effectiveShowClicks) cursorX += barW + gap;
 
+              const ptViews = pt.videoTrueViewViews ?? 0;
+              const viewH = effectiveShowViews ? Math.max(ptViews > 0 ? 3 : 0, (ptViews / maxRight) * plotH) : 0;
+              const viewX = cursorX;
+              if (effectiveShowViews) cursorX += barW + gap;
+
+              const ptConv = pt.conversions ?? 0;
+              const convH = effectiveShowConversions ? Math.max(ptConv > 0 ? 3 : 0, (ptConv / maxRight) * plotH) : 0;
+              const convX = cursorX;
+              if (effectiveShowConversions) cursorX += barW + gap;
+
               const leadH = effectiveShowLeads ? Math.max(pt.crmPhoneLeads > 0 ? 3 : 0, (pt.crmPhoneLeads / maxRight) * plotH) : 0;
               const leadX = cursorX;
 
               const baseY = padTop + plotH;
               const stepSkip = daily.length > 14 ? Math.ceil(daily.length / 10) : 1;
               const showTick = idx % stepSkip === 0 || idx === daily.length - 1;
-              const dayAriaLabel = isPerformanceMode
-                ? `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, Clicks ${pt.clicks}, Hiển thị ${pt.impressions}${isPinned ? ' (đang ghim)' : ''}`
-                : `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, ${leadSeriesLabel} ${pt.crmPhoneLeads}, Tin nhắn ${pt.messagingConversations}${effectiveShowClicks ? `, Clicks ${pt.clicks}` : ''}${isPinned ? ' (đang ghim)' : ''}`;
+              const dayAriaLabel = isYouTubeMode
+                ? `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, Lượt xem ${ptViews}, Clicks ${pt.clicks}, Hiển thị ${pt.impressions}${isPinned ? ' (đang ghim)' : ''}`
+                : isGoogleSearchMode
+                  ? `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, Chuyển đổi ${ptConv}, Clicks ${pt.clicks}, Hiển thị ${pt.impressions}${isPinned ? ' (đang ghim)' : ''}`
+                  : isPerformanceMode
+                    ? `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, Clicks ${pt.clicks}, Hiển thị ${pt.impressions}${isPinned ? ' (đang ghim)' : ''}`
+                    : `${pt.date}: Chi tiêu ${formatCurrency(pt.spend, currency)}, ${leadSeriesLabel} ${pt.crmPhoneLeads}, Tin nhắn ${pt.messagingConversations}${effectiveShowClicks ? `, Clicks ${pt.clicks}` : ''}${isPinned ? ' (đang ghim)' : ''}`;
 
               return (
                 <g
@@ -432,6 +540,26 @@ export function AdsDailyTrendChart({
                       height={clickH}
                       rx={3}
                       className="v2-ads__bar-clicks-svg"
+                    />
+                  )}
+                  {effectiveShowViews && (
+                    <rect
+                      x={viewX}
+                      y={baseY - viewH}
+                      width={barW}
+                      height={viewH}
+                      rx={3}
+                      className="v2-ads__bar-leads-svg"
+                    />
+                  )}
+                  {effectiveShowConversions && (
+                    <rect
+                      x={convX}
+                      y={baseY - convH}
+                      width={barW}
+                      height={convH}
+                      rx={3}
+                      className="v2-ads__bar-leads-svg"
                     />
                   )}
                   {effectiveShowLeads && (

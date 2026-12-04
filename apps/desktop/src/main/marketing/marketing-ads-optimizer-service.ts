@@ -209,12 +209,33 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       rawChannelType && VALID_GOOGLE_CHANNEL_TYPES.has(rawChannelType)
         ? (rawChannelType as GoogleAdsChannelType)
         : undefined;
+    const biddingStrategyType = typeof item.biddingStrategyType === 'string' && item.biddingStrategyType.trim()
+      ? item.biddingStrategyType.trim().slice(0, 64)
+      : undefined;
+    const optNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
+    const optNullNum = (v: unknown): number | null | undefined => (
+      v === null ? null : (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined)
+    );
+    const conversions = optNum(item.conversions);
+    const conversionsValue = optNum(item.conversionsValue);
+    const costPerConversion = optNullNum(item.costPerConversion);
+    const videoTrueViewViews = optNum(item.videoTrueViewViews);
+    const videoTrueViewViewRate = optNullNum(item.videoTrueViewViewRate);
+    const averageCpv = optNullNum(item.averageCpv);
+    const videoQuartileP25Rate = optNullNum(item.videoQuartileP25Rate);
+    const videoQuartileP50Rate = optNullNum(item.videoQuartileP50Rate);
+    const videoQuartileP75Rate = optNullNum(item.videoQuartileP75Rate);
+    const videoQuartileP100Rate = optNullNum(item.videoQuartileP100Rate);
+    const searchImpressionShare = optNullNum(item.searchImpressionShare);
+    const searchBudgetLostImpressionShare = optNullNum(item.searchBudgetLostImpressionShare);
+    const searchRankLostImpressionShare = optNullNum(item.searchRankLostImpressionShare);
     campaigns.push({
       id,
       adAccountId: clampStr(item.adAccountId, 64),
       adAccountName: clampStr(item.adAccountName, 120),
       provider,
       ...(channelType !== undefined ? { channelType } : {}),
+      ...(biddingStrategyType !== undefined ? { biddingStrategyType } : {}),
       name: clampStr(item.name, 160),
       status: clampStr(item.status, 32),
       effectiveStatus: clampStr(item.effectiveStatus, 32),
@@ -234,6 +255,19 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       frequency: finiteNonNeg(item.frequency),
       messagingConversations: finiteNonNeg(item.messagingConversations),
       costPerMessagingConversation: finiteNullableNonNeg(item.costPerMessagingConversation),
+      ...(conversions !== undefined ? { conversions } : {}),
+      ...(conversionsValue !== undefined ? { conversionsValue } : {}),
+      ...(costPerConversion !== undefined ? { costPerConversion } : {}),
+      ...(videoTrueViewViews !== undefined ? { videoTrueViewViews } : {}),
+      ...(videoTrueViewViewRate !== undefined ? { videoTrueViewViewRate } : {}),
+      ...(averageCpv !== undefined ? { averageCpv } : {}),
+      ...(videoQuartileP25Rate !== undefined ? { videoQuartileP25Rate } : {}),
+      ...(videoQuartileP50Rate !== undefined ? { videoQuartileP50Rate } : {}),
+      ...(videoQuartileP75Rate !== undefined ? { videoQuartileP75Rate } : {}),
+      ...(videoQuartileP100Rate !== undefined ? { videoQuartileP100Rate } : {}),
+      ...(searchImpressionShare !== undefined ? { searchImpressionShare } : {}),
+      ...(searchBudgetLostImpressionShare !== undefined ? { searchBudgetLostImpressionShare } : {}),
+      ...(searchRankLostImpressionShare !== undefined ? { searchRankLostImpressionShare } : {}),
       health,
       healthReasons: [],
     });

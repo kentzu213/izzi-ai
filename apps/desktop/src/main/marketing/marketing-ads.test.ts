@@ -949,4 +949,287 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       error: 'invalid-response',
     });
   });
+
+  it('Phase 1 Google Ads API v26 telemetry: parses v26 campaign/dailyByChannelType and serves RBAC-gated Zero-PII Search Terms, Quality Score & YouTube Placements', async () => {
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes('/api/marketing/ads/overview')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          platform: 'youtube_ads',
+          accountId: null,
+          pageId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          connectedProviders: ['youtube_ads'],
+          blended: {
+            spend: 2_500_000,
+            impressions: 35_000,
+            clicks: 500,
+            reach: 0,
+            ctr: 1.43,
+            cpc: 5_000,
+            cpm: 71_429,
+            messagingConversations: 0,
+            costPerMessagingConversation: null,
+            crmPhoneLeads: 0,
+            costPerPhoneLead: null,
+            phoneCaptureRate: null,
+            crmDeposits: 0,
+            costPerDeposit: null,
+          },
+          channels: [],
+          accounts: [],
+          pages: [],
+          campaigns: [
+            {
+              id: 'gads_101',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              provider: 'youtube_ads',
+              channelType: 'VIDEO',
+              biddingStrategyType: 'TARGET_CPV',
+              name: 'Video đồ đồng Long',
+              status: 'ACTIVE',
+              effectiveStatus: 'ACTIVE',
+              objective: 'VIDEO',
+              dailyBudget: 300_000,
+              lifetimeBudget: null,
+              pageId: null,
+              pageName: null,
+              spend: 1_500_000,
+              impressions: 25_000,
+              clicks: 200,
+              reach: 0,
+              ctr: 0.8,
+              cpc: 7_500,
+              cpm: 60_000,
+              frequency: 0,
+              messagingConversations: 0,
+              costPerMessagingConversation: null,
+              conversions: 2,
+              conversionsValue: 8_000_000,
+              costPerConversion: 750_000,
+              videoTrueViewViews: 6_250,
+              videoTrueViewViewRate: 25.0,
+              averageCpv: 240,
+              videoQuartileP25Rate: 48.5,
+              videoQuartileP50Rate: 31.2,
+              videoQuartileP75Rate: 22.0,
+              videoQuartileP100Rate: 14.5,
+              health: 'good',
+              healthReasons: [],
+            },
+          ],
+          daily: [
+            { date: '2026-12-04', spend: 2_500_000, impressions: 35_000, clicks: 500, messagingConversations: 0, crmPhoneLeads: 0, conversions: 12, videoTrueViewViews: 6_250 },
+          ],
+          dailyByChannelType: {
+            search_pmax: [
+              { date: '2026-12-04', spend: 1_000_000, impressions: 10_000, clicks: 300, messagingConversations: 0, crmPhoneLeads: 0, conversions: 10, videoTrueViewViews: 0 },
+            ],
+            youtube_video: [
+              { date: '2026-12-04', spend: 1_500_000, impressions: 25_000, clicks: 200, messagingConversations: 0, crmPhoneLeads: 0, conversions: 2, videoTrueViewViews: 6_250 },
+            ],
+          },
+        });
+      }
+      if (url.includes('/api/marketing/ads/google/search-terms')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: true,
+          summary: {
+            totalTermsCount: 1,
+            zeroConversionTermsCount: 1,
+            negativeIntentTermsCount: 1,
+            totalSpendVnd: 250_000,
+            wastedSpendVnd: 250_000,
+            wastedSpendPct: 100,
+          },
+          rows: [
+            {
+              searchTerm: 'mua đồ đồng miễn phí 0912345678 khach@example.com',
+              status: 'NONE',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_201',
+              campaignName: 'QC NT Tiến Dũng',
+              channelType: 'SEARCH',
+              adGroupId: 'ag_1',
+              adGroupName: 'Nhóm Search 1',
+              impressions: 320,
+              clicks: 18,
+              ctr: 5.63,
+              spend: 250_000,
+              cpc: 13_889,
+              conversions: 0,
+              conversionsValue: 0,
+              costPerConversion: null,
+              wasteFlag: 'negative_intent_vn',
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/marketing/ads/google/keywords')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalKeywordsCount: 1,
+            scoredKeywordsCount: 1,
+            avgQualityScore: 4,
+            lowQualityScoreCount: 1,
+            belowAvgLandingPageCount: 1,
+            totalSpendVnd: 400_000,
+          },
+          rows: [
+            {
+              criterionId: 'kw_1',
+              keywordText: 'đồ đồng thờ cúng',
+              matchType: 'PHRASE',
+              status: 'ENABLED',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_201',
+              campaignName: 'QC NT Tiến Dũng',
+              adGroupId: 'ag_1',
+              adGroupName: 'Nhóm Search 1',
+              qualityScore: 4,
+              creativeQualityScore: 'AVERAGE',
+              postClickQualityScore: 'BELOW_AVERAGE',
+              searchPredictedCtr: 'BELOW_AVERAGE',
+              impressions: 900,
+              clicks: 42,
+              ctr: 4.67,
+              spend: 400_000,
+              cpc: 9_524,
+              conversions: 2,
+              conversionsValue: 9_000_000,
+              costPerConversion: 200_000,
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/marketing/ads/google/placements')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalPlacementsCount: 1,
+            riskyPlacementsCount: 1,
+            totalSpendVnd: 180_000,
+            riskySpendVnd: 180_000,
+            riskySpendPct: 100,
+            totalVideoViews: 120,
+          },
+          rows: [
+            {
+              placement: 'youtube.com/channel/UCkids123',
+              displayName: 'Nhạc Thiếu Nhi Bé Na',
+              placementType: 'YOUTUBE_CHANNEL',
+              targetUrl: 'javascript:alert(1)',
+              groupPlacementTargetUrl: 'https://www.youtube.com/channel/UCkids123',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_101',
+              campaignName: 'Video đồ đồng Long',
+              channelType: 'VIDEO',
+              adGroupId: 'ag_v1',
+              adGroupName: 'Video View',
+              impressions: 4_000,
+              clicks: 12,
+              spend: 180_000,
+              conversions: 0,
+              videoTrueViewViews: 120,
+              videoTrueViewViewRate: 3.0,
+              averageCpv: 1_500,
+              riskFlag: 'kids_or_game',
+            },
+          ],
+        });
+      }
+      return json({ success: false }, 404);
+    });
+
+    const client = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+    const editorService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u-editor', workspaceId: WORKSPACE, role: 'editor' }),
+      currentIdentityId: () => 'u-editor',
+    });
+    const viewerService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u-viewer', workspaceId: WORKSPACE, role: 'viewer' }),
+      currentIdentityId: () => 'u-viewer',
+    });
+
+    // Overview preserves v26 campaign metrics & dailyByChannelType splits
+    const ov = await editorService.getOverview({ datePreset: 'last_7d', platform: 'youtube_ads' });
+    expect(ov.ok).toBe(true);
+    if (ov.ok) {
+      expect(ov.overview.campaigns[0]?.videoTrueViewViews).toBe(6_250);
+      expect(ov.overview.campaigns[0]?.videoQuartileP100Rate).toBe(14.5);
+      expect(ov.overview.dailyByChannelType?.youtube_video?.[0]?.videoTrueViewViews).toBe(6_250);
+      expect(ov.overview.dailyByChannelType?.search_pmax?.[0]?.conversions).toBe(10);
+    }
+
+    // RBAC: viewer is forbidden on all 3 drilldown endpoints
+    expect(await viewerService.getGoogleSearchTerms({ datePreset: 'last_7d' })).toEqual({ ok: false, error: 'forbidden' });
+    expect(await viewerService.getGoogleKeywords({ datePreset: 'last_7d' })).toEqual({ ok: false, error: 'forbidden' });
+    expect(await viewerService.getGooglePlacements({ datePreset: 'last_7d' })).toEqual({ ok: false, error: 'forbidden' });
+
+    // Strict input validation rejects non-Google accountId / campaignId / unknown keys
+    expect(await editorService.getGoogleSearchTerms({ accountId: 'act_123456' })).toEqual({ ok: false, error: 'invalid_input' });
+    expect(await editorService.getGoogleKeywords({ campaignId: '12345678' })).toEqual({ ok: false, error: 'invalid_input' });
+    expect(await editorService.getGooglePlacements({ datePreset: 'bad_preset' as never })).toEqual({ ok: false, error: 'invalid_input' });
+
+    // Search Terms: defense-in-depth Zero-PII redacts phone & email even if upstream leaked them
+    const stRes = await editorService.getGoogleSearchTerms({ datePreset: 'last_7d', accountId: 'gads_1317776474' });
+    expect(stRes.ok).toBe(true);
+    if (stRes.ok) {
+      expect(stRes.payload.rows[0]?.searchTerm).not.toContain('0912345678');
+      expect(stRes.payload.rows[0]?.searchTerm).not.toContain('khach@example.com');
+      expect(stRes.payload.rows[0]?.wasteFlag).toBe('negative_intent_vn');
+    }
+
+    // Keywords Quality Score parses cleanly
+    const kwRes = await editorService.getGoogleKeywords({ datePreset: 'last_7d' });
+    expect(kwRes.ok).toBe(true);
+    if (kwRes.ok) {
+      expect(kwRes.payload.summary.avgQualityScore).toBe(4);
+      expect(kwRes.payload.rows[0]?.postClickQualityScore).toBe('BELOW_AVERAGE');
+    }
+
+    // Placements strips unsafe javascript: URL while preserving safe https:// URL
+    const plRes = await editorService.getGooglePlacements({ datePreset: 'last_7d' });
+    expect(plRes.ok).toBe(true);
+    if (plRes.ok) {
+      expect(plRes.payload.rows[0]?.targetUrl).toBeNull();
+      expect(plRes.payload.rows[0]?.groupPlacementTargetUrl).toBe('https://www.youtube.com/channel/UCkids123');
+      expect(plRes.payload.rows[0]?.riskFlag).toBe('kids_or_game');
+    }
+  });
 });

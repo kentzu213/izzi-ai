@@ -962,4 +962,167 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: null, objective: 'LOCAL' })).toBe('UNKNOWN');
     expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: null, objective: 'SHOPPING' })).toBe('SHOPPING');
   });
+
+  it('Phase 1 Google Ads v26 diagnostics: evaluates YouTube View Rate/Quartiles, Search IS Budget vs Rank Lost, keeps PMax not_applicable, and enriches LLM prompt JSON', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const weakYouTubeCamp = {
+      id: 'gads_yt_weak',
+      adAccountId: 'gads_1317776474',
+      adAccountName: 'Google Ads 1317776474',
+      provider: 'youtube_ads' as const,
+      channelType: 'VIDEO' as const,
+      biddingStrategyType: 'TARGET_CPV',
+      name: 'Video yếu Hook 5s',
+      status: 'ACTIVE',
+      effectiveStatus: 'ACTIVE',
+      objective: 'VIDEO',
+      dailyBudget: 400_000,
+      lifetimeBudget: null,
+      pageId: null,
+      pageName: null,
+      spend: 1_200_000,
+      impressions: 30_000,
+      clicks: 90,
+      reach: 0,
+      ctr: 0.3,
+      cpc: 13_333,
+      cpm: 40_000,
+      frequency: 0,
+      messagingConversations: 0,
+      costPerMessagingConversation: null,
+      conversions: 0,
+      conversionsValue: 0,
+      costPerConversion: null,
+      videoTrueViewViews: 3_300,
+      videoTrueViewViewRate: 11.0,
+      averageCpv: 364,
+      videoQuartileP25Rate: 21.0,
+      videoQuartileP50Rate: 11.5,
+      videoQuartileP75Rate: 6.2,
+      videoQuartileP100Rate: 3.1,
+      health: 'good' as const,
+      healthReasons: [],
+    };
+    const strongYouTubeCamp = {
+      ...weakYouTubeCamp,
+      id: 'gads_yt_strong',
+      name: 'Video mạnh Hook 5s',
+      videoTrueViewViews: 9_600,
+      videoTrueViewViewRate: 32.0,
+      averageCpv: 125,
+      videoQuartileP25Rate: 54.0,
+      videoQuartileP50Rate: 36.0,
+      videoQuartileP75Rate: 24.0,
+      videoQuartileP100Rate: 16.0,
+    };
+    const searchRankLostCamp = {
+      ...weakYouTubeCamp,
+      id: 'gads_search_1',
+      channelType: 'SEARCH' as const,
+      objective: 'SEARCH',
+      name: 'Search Đồ Đồng',
+      spend: 1_500_000,
+      impressions: 8_000,
+      clicks: 400,
+      ctr: 5.0,
+      cpc: 3_750,
+      conversions: 15,
+      conversionsValue: 45_000_000,
+      costPerConversion: 100_000,
+      videoTrueViewViews: 0,
+      videoTrueViewViewRate: null,
+      averageCpv: null,
+      videoQuartileP25Rate: null,
+      videoQuartileP50Rate: null,
+      videoQuartileP75Rate: null,
+      videoQuartileP100Rate: null,
+      searchImpressionShare: 46.5,
+      searchBudgetLostImpressionShare: 12.0,
+      searchRankLostImpressionShare: 41.5,
+    };
+    const pmaxCamp = {
+      ...searchRankLostCamp,
+      id: 'gads_pmax_1',
+      channelType: 'PERFORMANCE_MAX' as const,
+      objective: 'PERFORMANCE_MAX',
+      name: 'PMax Toàn Quốc',
+      searchImpressionShare: null,
+      searchBudgetLostImpressionShare: null,
+      searchRankLostImpressionShare: null,
+    };
+
+    const mkOverview = (campaigns: AdsOverviewPayload['campaigns']): AdsOverviewPayload => ({
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d',
+      platform: 'youtube_ads',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      syncedAt: '2026-12-04T12:00:00.000Z',
+      cached: false,
+      connectedProviders: ['youtube_ads'],
+      blended: {
+        spend: campaigns.reduce((s, c) => s + c.spend, 0),
+        impressions: campaigns.reduce((s, c) => s + c.impressions, 0),
+        clicks: campaigns.reduce((s, c) => s + c.clicks, 0),
+        reach: 0,
+        ctr: 1.5,
+        cpc: 4_000,
+        cpm: 50_000,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [],
+      pages: [],
+      campaigns,
+      daily: [],
+    });
+
+    // Weak YouTube View Rate (<15%) triggers Layer 1 fail with quartile numbers and zero executableAction
+    const weakDiag = diagnoseAdsSnapshot(mkOverview([weakYouTubeCamp]), [], cfg);
+    const weakL1 = weakDiag.findings.find((f) => f.layer === 'creative_attention');
+    expect(weakL1?.state).toBe('fail');
+    expect(`${weakL1?.title} ${weakL1?.observation}`).toContain('11.0%');
+    expect(weakL1?.observation).toContain('P25 21.0%');
+    expect(weakDiag.draftActions.every((d) => d.executableAction === null)).toBe(true);
+
+    // Strong YouTube View Rate (>=25%) passes Layer 1
+    const strongDiag = diagnoseAdsSnapshot(mkOverview([strongYouTubeCamp]), [], cfg);
+    expect(strongDiag.findings.find((f) => f.layer === 'creative_attention')?.state).toBe('pass');
+
+    // Search with high Rank Lost IS (>=30%) triggers Layer 2 fail; Layer 0 shows real Conversions & CPA
+    const searchDiag = diagnoseAdsSnapshot(mkOverview([searchRankLostCamp]), [], cfg);
+    const searchL0 = searchDiag.findings.find((f) => f.layer === 'tracking_attribution');
+    const searchL2 = searchDiag.findings.find((f) => f.layer === 'auction_targeting');
+    expect(searchL0?.observation).toContain('15');
+    expect(`${searchL0?.diagnosis} ${searchL0?.recommendation}`).toContain('Primary Conversion');
+    expect(searchL2?.state).toBe('fail');
+    expect(`${searchL2?.title} ${searchL2?.observation}`).toContain('41.5%');
+
+    // Performance Max keeps Layer 2 honestly not_applicable (no fake Search IS / QS)
+    const pmaxDiag = diagnoseAdsSnapshot(mkOverview([pmaxCamp]), [], cfg);
+    expect(pmaxDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('not_applicable');
+
+    // LLM prompt carries v26 metrics JSON cleanly
+    const prompt = buildAdsOptimizerLlmPrompt({
+      userPrompt: 'Phân tích video và search v26',
+      scopeLabel: searchDiag.scopeLabel,
+      overview: mkOverview([weakYouTubeCamp, searchRankLostCamp]),
+      selectedCampaigns: [weakYouTubeCamp, searchRankLostCamp],
+      accountSummary: searchDiag.accountSummary,
+      findings: searchDiag.findings,
+      draftActions: searchDiag.draftActions,
+      skillsReferenceBlock: '### SKILL: google-youtube-ads-audit',
+    });
+    expect(prompt.userMessage).toContain('"videoTrueViewViews":3300');
+    expect(prompt.userMessage).toContain('"quartilesPct":[21,11.5,6.2,3.1]');
+    expect(prompt.userMessage).toContain('"searchIS":46.5,"budgetLostIS":12,"rankLostIS":41.5');
+    expect(prompt.userMessage).toContain('"conversions":15');
+  });
 });
