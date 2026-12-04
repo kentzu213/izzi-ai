@@ -29,8 +29,11 @@ import {
   ADS_PROVIDERS,
   ADS_PROVIDER_LABELS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
+  GOOGLE_ADS_CHANNEL_TYPES,
+  GOOGLE_ADS_PHASE0_LOCK_REASON,
   META_AD_ACCOUNT_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
+  normalizeLegacyAdsProvider,
   type AdsBlendedKpis,
   type AdsCampaignActionAuditEntry,
   type AdsCampaignMutationAction,
@@ -43,6 +46,7 @@ import {
   type AdsProvider,
   type AdsProviderConnectionStatus,
   type AdsStatusPayload,
+  type GoogleAdsChannelType,
   type MarketingAdsErrorCode,
   type MarketingAdsExecuteActionInput,
   type MarketingAdsOverviewInput,
@@ -95,6 +99,7 @@ const ALLOWED_FAILURE_REASONS = new Set<string>([
   'action_in_progress',
   'idempotency_conflict',
   'developer_token_not_approved',
+  GOOGLE_ADS_PHASE0_LOCK_REASON,
 ]);
 const CAMPAIGN_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const AD_ACCOUNT_DIGITS_PATTERN = /^[0-9]{5,30}$/;
@@ -181,9 +186,7 @@ function parseScopes(value: unknown): string[] | null {
 }
 
 function parseProvider(value: unknown): AdsProvider | null {
-  return typeof value === 'string' && (ADS_PROVIDERS as readonly string[]).includes(value)
-    ? value as AdsProvider
-    : null;
+  return normalizeLegacyAdsProvider(value);
 }
 
 function parseDatePreset(value: unknown): AdsDatePreset | null {
@@ -341,10 +344,13 @@ function parseStatusPayload(body: unknown, workspaceId: string): AdsStatusPayloa
   if (!rawProviders) return null;
   const providers = {} as Record<AdsProvider, AdsProviderConnectionStatus>;
   for (const provider of ADS_PROVIDERS) {
-    if (rawProviders[provider] === undefined) {
+    const rawProviderEntry = provider === 'youtube_ads'
+      ? (rawProviders.youtube_ads ?? rawProviders.google_ads)
+      : rawProviders[provider];
+    if (rawProviderEntry === undefined) {
       providers[provider] = defaultProviderStatus(provider);
     } else {
-      const parsed = parseProviderConnectionStatus(provider, rawProviders[provider]);
+      const parsed = parseProviderConnectionStatus(provider, rawProviderEntry);
       if (!parsed) {
         if (provider === 'facebook_ads') return null;
         providers[provider] = {
@@ -512,11 +518,17 @@ function parseCampaign(raw: unknown): UnifiedAdCampaign | null {
     item.originalCostPerMessagingConversation === null || isFiniteNumber(item.originalCostPerMessagingConversation)
       ? item.originalCostPerMessagingConversation
       : undefined;
+  const rawChannelType = typeof item.channelType === 'string' ? item.channelType.trim().toUpperCase() : '';
+  const channelType: GoogleAdsChannelType | undefined =
+    rawChannelType && (GOOGLE_ADS_CHANNEL_TYPES as readonly string[]).includes(rawChannelType)
+      ? (rawChannelType as GoogleAdsChannelType)
+      : undefined;
   return {
     id,
     adAccountId,
     adAccountName,
     provider,
+    ...(channelType ? { channelType } : {}),
     name,
     status,
     effectiveStatus,
@@ -641,7 +653,7 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
   for (const item of envelope.connectedProviders) {
     const p = parseProvider(item);
     if (!p) return null;
-    connectedProviders.push(p);
+    if (!connectedProviders.includes(p)) connectedProviders.push(p);
   }
   const blended = parseBlended(envelope.blended);
   const accounts = parseAdAccounts(envelope.accounts);
@@ -655,9 +667,12 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
     return null;
   }
   const channels: UnifiedChannelRollup[] = [];
+  const seenChannelProviders = new Set<AdsProvider>();
   for (const raw of envelope.channels) {
     const c = parseChannelRollup(raw);
     if (!c) return null;
+    if (seenChannelProviders.has(c.provider)) continue;
+    seenChannelProviders.add(c.provider);
     channels.push(c);
   }
   const pages: AdsPageBreakdown[] = [];

@@ -1849,7 +1849,27 @@ describe('CustomerAdsHubPanel', () => {
     expect(drawerHtml).not.toContain('Page đối soát');
     expect(drawerHtml).toContain('Hook 5 giây đầu');
 
-    // 2. Command view on YouTube Ads hides SĐT/Tin columns, hides quick-mutate buttons when locked, and uses performance chart
+    // 2. Command view on YouTube Ads hides SĐT/Tin columns, hides quick-mutate & Undo buttons when locked, and uses honest sub-view chart title
+    const recentGoogleAudit: AdsCampaignActionAuditEntry = {
+      id: '33333333-3333-4333-8333-333333333333',
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      actorUserId: '99999999-9999-4999-8999-999999999999',
+      idempotencyKey: 'ads-google-prior-0123456789',
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_131777647401',
+      campaignName: 'Video đồ đồng Long',
+      action: 'pause_campaign',
+      status: 'succeeded',
+      previousValue: { status: 'ACTIVE' },
+      newValue: { status: 'PAUSED' },
+      currency: 'VND',
+      reason: 'Prior pre-Phase0 pause',
+      failureReason: null,
+      revertsAuditId: null,
+      createdAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+    };
     const ytCmdHtml = renderToStaticMarkup(
       createElement(AdsAiCommandView, {
         overview: googleOverview,
@@ -1861,6 +1881,7 @@ describe('CustomerAdsHubPanel', () => {
         canAnalyze: true,
         canManage: true,
         canMutateByProvider: { facebook_ads: true, youtube_ads: false, tiktok_ads: false },
+        recentAudits: [recentGoogleAudit],
         skills: allSkills,
         analyzingAi: false,
         analysisResult: null,
@@ -1875,6 +1896,7 @@ describe('CustomerAdsHubPanel', () => {
         onOpenDrawerFullAnalysis: () => undefined,
         onSaveLesson: async () => undefined,
         onQuickCampaignAction: () => undefined,
+        onUndoAudit: () => undefined,
         onGoToGoals: () => undefined,
         onGoToCampaigns: () => undefined,
         onClearAnalysis: () => undefined,
@@ -1884,10 +1906,43 @@ describe('CustomerAdsHubPanel', () => {
     expect(ytCmdHtml).toContain('CPC · CTR');
     expect(ytCmdHtml).toContain('YouTube Video');
     expect(ytCmdHtml).toContain('3 skill SHA-256');
+    // F4: sub-view chart discloses whole-account Google scope honestly
+    expect(ytCmdHtml).toContain('chưa tách theo loại chiến dịch');
     expect(ytCmdHtml).not.toContain('Tin / Click');
     expect(ytCmdHtml).not.toContain('Tỷ lệ ra SĐT');
     expect(ytCmdHtml).not.toContain('SĐT CRM');
     expect(ytCmdHtml).not.toContain('Tạm dừng Video đồ đồng Long');
     expect(ytCmdHtml).not.toContain('Sửa ngân sách Video đồ đồng Long');
+    // F1: Undo button is hidden for locked Google audit entries
+    expect(ytCmdHtml).not.toContain('>Hoàn tác<');
+
+    // 3. F1 defense-in-depth: AdsCampaignExecuteModal fails closed on Google even if canMutateProvider were true
+    const lockedModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'youtube_ads',
+          accountId: 'gads_1317776474',
+          campaignId: 'gads_131777647401',
+          campaignName: 'Video đồ đồng Long',
+          action: 'pause_campaign',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 500_000,
+          defaultReason: 'Test lock',
+          idempotencyKey: 'ads-lock-check-0123456789',
+          sourceLabel: 'Hoàn tác 1 chạm',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onReconnectProvider: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(lockedModalHtml).toContain('Google &amp; YouTube Ads đang ở chế độ Chỉ đọc an toàn (Pha 0)');
+    expect(lockedModalHtml).not.toContain('Kết nối lại Google Ads');
   });
 });

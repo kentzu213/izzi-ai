@@ -4,6 +4,8 @@ import {
   ADS_DATE_PRESETS,
   ADS_DATE_PRESET_LABELS,
   GOOGLE_ADS_CHANNEL_TYPE_LABELS,
+  GOOGLE_ADS_PHASE0_LOCK_REASON,
+  isGoogleAdsMutationLocked,
   isYouTubeVideoCampaign,
   quantizeAdsBudgetAmount,
   resolveGoogleChannelType,
@@ -266,6 +268,9 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
       return 'Ứng dụng TikTok Ads chưa được duyệt quyền chỉnh sửa chiến dịch (Create and update campaigns) hoặc tài khoản chưa cấp quyền.';
     }
     return `Tài khoản ${label} chưa có quyền chỉnh sửa chiến dịch. Vui lòng kết nối lại.`;
+  }
+  if (reason === GOOGLE_ADS_PHASE0_LOCK_REASON) {
+    return 'Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.';
   }
   if (reason === 'budget_cap_exceeded') {
     return 'Mức tăng ngân sách vượt trần bảo vệ +30% trong 24 giờ cho chiến dịch này.';
@@ -602,10 +607,6 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   useEffect(() => {
     hasOverviewRef.current = overview !== null;
-    if (!overview) return;
-    const validIds = new Set(overview.campaigns.map((c) => c.id));
-    setSelectedCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
-    setDrawerCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [overview]);
 
   useEffect(() => {
@@ -1270,6 +1271,15 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     };
   }, [googleSubView, overview, platform]);
 
+  // Prune campaign selections against `effectiveOverview` so switching Google sub-view
+  // never leaves hidden campaign IDs in bulk bars or the AI Drawer (closes F5).
+  useEffect(() => {
+    if (!effectiveOverview) return;
+    const validIds = new Set(effectiveOverview.campaigns.map((c) => c.id));
+    setSelectedCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
+    setDrawerCampaignIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [effectiveOverview]);
+
   const runOptimizerPrompt = useCallback(async (prompt: string, campaignIdsOverride?: string[]): Promise<boolean> => {
     const adsApi = getAdsApi();
     const activeOverview = effectiveOverview ?? overview;
@@ -1356,7 +1366,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openProposalExecuteModal = useCallback((proposal: AdsCampaignMutationProposal) => {
     if (!canManage) return;
-    if (proposal.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) {
+    if (isGoogleAdsMutationLocked(proposal.provider)) {
       setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
       return;
     }
@@ -1417,7 +1427,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openQuickCampaignExecuteModal = useCallback((camp: UnifiedAdCampaign, action: AdsCampaignMutationAction) => {
     if (!canManage) return;
-    if (camp.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) {
+    if (isGoogleAdsMutationLocked(camp.provider)) {
       setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
       return;
     }
@@ -1471,6 +1481,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
   const openUndoAuditModal = useCallback((audit: AdsCampaignActionAuditEntry) => {
     if (!canManage || audit.status !== 'succeeded' || audit.revertsAuditId) return;
+    if (isGoogleAdsMutationLocked(audit.provider)) {
+      setError('Quyền chỉnh sửa và hoàn tác trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc).');
+      return;
+    }
     const liveCamp = overview?.campaigns.find(
       (c) => c.provider === audit.provider && c.adAccountId === audit.accountId && c.id === audit.campaignId,
     );
@@ -1535,6 +1549,12 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     const adsApi = getAdsApi();
     if (!adsApi?.executeCampaignAction || !canManage) {
       setExecError('Bản Desktop hiện tại chưa kích hoạt API áp dụng chiến dịch.');
+      return;
+    }
+    if (isGoogleAdsMutationLocked(payload.provider)) {
+      setExecDraft(null);
+      setExecError(null);
+      setError('Quyền chỉnh sửa trực tiếp Google & YouTube Ads đang tạm khóa an toàn (Pha 0 - Chỉ đọc) cho tới khi hoàn tất đo lường Conversion & Video v26.');
       return;
     }
     setExecSubmitting(true);
@@ -2048,6 +2068,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                 onChange={(e) => {
                   invalidateInlineAnalysis();
                   setGoogleSubView(e.currentTarget.value as GoogleAdsSubView);
+                  setSelectedCampaignIds([]);
+                  setDrawerCampaignIds([]);
                   setCampaignPage(1);
                 }}
               >
@@ -2619,7 +2641,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                             </td>
                             <td>
                               <div className="v2-ads__row-actions">
-                                {canManage && !(camp.provider === 'youtube_ads' && !canMutateByProvider.youtube_ads) && (() => {
+                                {canManage && !isGoogleAdsMutationLocked(camp.provider) && (() => {
                                   const upper = camp.status.trim().toUpperCase();
                                   const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
                                   const isPaused = upper === 'PAUSED' || upper === 'DISABLE' || upper === 'DISABLED';
@@ -2737,9 +2759,13 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           {/* Page Reconciliation (with clamped MKT Required Revenue) + Daily Trend Chart below table */}
           <div className={`v2-ads__analytics-row${showPageColumn ? '' : ' v2-ads__analytics-row--single'}`}>
             <AdsDailyTrendChart
+              key={isNonMetaPlatform ? 'performance' : 'messenger'}
               daily={effectiveOverview?.daily ?? []}
               currency={reportingCurrency}
               mode={isNonMetaPlatform ? 'performance' : 'messenger'}
+              title={platform === 'youtube_ads' && googleSubView !== 'all'
+                ? `Xu hướng toàn tài khoản Google Ads theo ngày (${ADS_DATE_PRESET_LABELS[datePreset]} · chưa tách theo loại chiến dịch)`
+                : undefined}
               showClicksToggle={platform !== 'facebook_ads'}
               hasUnattributedLeads={(accountKpiSummary?.unattributedLeads ?? 0) > 0}
               canAnalyze={canAnalyze}

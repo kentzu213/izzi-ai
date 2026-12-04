@@ -15,6 +15,7 @@ import {
 import {
   ADS_DATE_PRESET_LABELS,
   GOOGLE_ADS_CHANNEL_TYPE_LABELS,
+  isGoogleAdsMutationLocked,
   isYouTubeVideoCampaign,
   resolveGoogleChannelType,
   type AdsCampaignActionAuditEntry,
@@ -344,7 +345,7 @@ export function AdsAiCommandView({
     (other) => other.provider !== 'facebook_ads' && other.status === 'connected' && (other.crmPhoneLeads ?? 0) > 0,
   );
   const spendingCampaignsTotal = overview.campaigns.filter(isSpendingCampaign).length;
-  const channelSkills = filterAdsSkillSummariesForChannel(skills, platform);
+  const channelSkills = filterAdsSkillSummariesForChannel(skills, platform, overview.connectedProviders);
   const channelPrompts = getAdsOneClickPromptsForChannel(platform, googleSubView);
   const channelProfile = getAdsChannelProfileMeta(platform, config, googleSubView);
   const isNonMetaPlatform = platform === 'youtube_ads' || platform === 'tiktok_ads';
@@ -406,7 +407,7 @@ export function AdsAiCommandView({
           </strong>
         </div>
         <span className="v2-ads__goal-note">
-          {canMutateByProvider.youtube_ads !== true && platform === 'youtube_ads'
+          {isGoogleAdsMutationLocked(platform)
             ? 'Quyền sửa trực tiếp Google Ads đang tạm khóa an toàn ở Pha 0 để tránh cắt nhầm khi chưa có Conversion thực.'
             : `Mốc chi phí MKT tham chiếu: ${targetCirPct}% doanh thu toàn shop.`}
         </span>
@@ -1136,12 +1137,15 @@ export function AdsAiCommandView({
           {renderLiveAiPanel(`AI đang phân tích dữ liệu ${activeChannelHeading} & đề xuất bản nháp tối ưu...`)}
 
           <AdsDailyTrendChart
+            key={isNonMetaPlatform ? 'performance' : 'messenger'}
             daily={overview.daily}
             currency={reportingCurrency}
             mode={isNonMetaPlatform ? 'performance' : 'messenger'}
-            title={isNonMetaPlatform
-              ? `Xu hướng ${activeChannelHeading} theo ngày (${dateLabel})`
-              : `Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
+            title={platform === 'youtube_ads' && googleSubView !== 'all'
+              ? `Xu hướng toàn tài khoản Google Ads theo ngày (${dateLabel} · chưa tách theo loại chiến dịch)`
+              : isNonMetaPlatform
+                ? `Xu hướng ${activeChannelHeading} theo ngày (${dateLabel})`
+                : `Xu hướng ${CHANNEL_DISPLAY_LABEL[platform]} & SĐT CRM theo ngày (${dateLabel})`}
             showClicksToggle={platform !== 'facebook_ads'}
             hasUnattributedLeads={summary.unattributedLeads > 0}
             canAnalyze={canAnalyze}
@@ -1225,7 +1229,7 @@ export function AdsAiCommandView({
                   const allowQuickMutate = Boolean(
                     canManage
                     && onQuickCampaignAction
-                    && !(camp.provider === 'youtube_ads' && canMutateByProvider.youtube_ads !== true),
+                    && !isGoogleAdsMutationLocked(camp.provider),
                   );
                   return (
                     <tr key={camp.id}>
@@ -1333,10 +1337,10 @@ export function AdsAiCommandView({
               Trung tâm Can thiệp AI ({activeCards.length} đề xuất cần xử lý)
             </h3>
             <p className="v2-ads__panel-hint">
-              {platform === 'youtube_ads' && canMutateByProvider.youtube_ads !== true
+              {isGoogleAdsMutationLocked(platform)
                 ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 dành riêng cho Google & YouTube ở chế độ chỉ đọc an toàn (Pha 0, chưa bật chỉnh trực tiếp chiến dịch).`
                 : canManage
-                  ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
+                  ? `AI chẩn đoán theo ${channelSkills.length} skill SHA-256${platform === 'all' ? ' (tự chọn đúng kênh khi phân tích)' : ''} và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
                   : `AI chẩn đoán theo ${channelSkills.length} skill SHA-256 ở chế độ chỉ xem. Chỉ Chủ workspace hoặc Quản trị mới có quyền áp dụng thay đổi lên chiến dịch.`}
             </p>
           </div>
@@ -1521,7 +1525,7 @@ export function AdsAiCommandView({
                     </div>
 
                     <div className="v2-ads__queue-actions">
-                      {proposal && canManage && onExecuteProposal && (
+                      {proposal && canManage && onExecuteProposal && !isGoogleAdsMutationLocked(proposal.provider) && (
                         needsWriteScope && onConnectProvider ? (
                           <button
                             type="button"
@@ -1657,6 +1661,7 @@ export function AdsAiCommandView({
                 const canUndo = Boolean(
                   canManage
                   && onUndoAudit
+                  && !isGoogleAdsMutationLocked(audit.provider)
                   && audit.status === 'succeeded'
                   && within24h
                   && !alreadyReverted

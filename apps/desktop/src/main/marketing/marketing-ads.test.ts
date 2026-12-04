@@ -810,20 +810,43 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expectedCurrentStatus: 'ACTIVE',
     })).toEqual({ ok: false, error: 'invalid_input' });
 
-    const pauseOk = await ownerService.executeCampaignAction({
+    // Phase 0 Security Gate (F1): main-process executeCampaignAction blocks Google/YouTube mutations
+    // fail-closed across BOTH legacy `youtube_ads` and canonical `google_ads` aliases without hitting backend.
+    const executeCallsBeforeGoogle = fetchImpl.mock.calls.filter(([u]) => String(u).endsWith('/actions/execute')).length;
+    const gadsPauseBlocked = await ownerService.executeCampaignAction({
       provider: 'youtube_ads',
       accountId: 'gads_1317776474',
       campaignId: 'gads_2345678901',
       action: 'pause_campaign',
       confirm: true,
       idempotencyKey: 'ads-gads-pause-0123456789',
-      reason: 'Tam dung Google\u202E camp',
+      reason: 'Tam dung Google camp',
       expectedCurrentStatus: 'ACTIVE',
     });
-    expect(pauseOk.ok).toBe(true);
-    if (pauseOk.ok) {
-      expect(pauseOk.audit.reason).not.toContain('\u202E');
-    }
+    expect(gadsPauseBlocked).toEqual({
+      ok: false,
+      error: 'forbidden',
+      reason: 'google_phase0_readonly_lock',
+    });
+
+    const gadsAliasBlocked = await ownerService.executeCampaignAction({
+      provider: 'google_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_2345678901',
+      action: 'enable_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-gads-alias-0123456789',
+      reason: 'Hoan tac Google camp via google_ads alias',
+      expectedCurrentStatus: 'PAUSED',
+      revertsAuditId: auditId,
+    });
+    expect(gadsAliasBlocked).toEqual({
+      ok: false,
+      error: 'forbidden',
+      reason: 'google_phase0_readonly_lock',
+    });
+    const executeCallsAfterGoogle = fetchImpl.mock.calls.filter(([u]) => String(u).endsWith('/actions/execute')).length;
+    expect(executeCallsAfterGoogle).toBe(executeCallsBeforeGoogle);
 
     const tiktokOk = await ownerService.executeCampaignAction({
       provider: 'tiktok_ads',
@@ -832,10 +855,13 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       action: 'enable_campaign',
       confirm: true,
       idempotencyKey: 'ads-tt-enable-0123456789',
-      reason: 'Bat lai TikTok camp dat KPI',
+      reason: 'Bat lai TikTok\u202E camp dat KPI',
       expectedCurrentStatus: 'PAUSED',
     });
     expect(tiktokOk.ok).toBe(true);
+    if (tiktokOk.ok) {
+      expect(tiktokOk.audit.reason).not.toContain('\u202E');
+    }
 
     // Cross-provider campaignId mismatch rejected
     expect(await ownerService.executeCampaignAction({

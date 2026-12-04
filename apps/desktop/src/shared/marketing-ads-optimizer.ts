@@ -15,6 +15,7 @@ import {
   ADS_DATE_PRESET_LABELS,
   GOOGLE_ADS_CHANNEL_TYPE_LABELS,
   isYouTubeVideoCampaign,
+  normalizeLegacyAdsProvider,
   quantizeAdsBudgetAmount,
   resolveGoogleChannelType,
   type AdsCampaignMutationAction,
@@ -507,17 +508,68 @@ const CHANNEL_SCOPED_SUMMARY_OWNERS: Readonly<Record<string, AdsProvider>> = {
 };
 
 /**
+ * Canonical single-source-of-truth resolver for effective Ads channel across deterministic
+ * diagnostics, LLM prompt synthesis, Drawer UI, and main-process skill routing (closes F6).
+ * Prioritizes a single-provider campaign selection first, then falls back to `overviewPlatform`.
+ */
+export function resolveEffectiveAdsPlatform(
+  overviewPlatform: AdsProvider | 'all' | undefined,
+  selectedCampaigns: readonly Pick<UnifiedAdCampaign, 'provider'>[],
+): AdsProvider | 'all' {
+  const selectedProviders = new Set(
+    selectedCampaigns
+      .map((c) => normalizeLegacyAdsProvider(c.provider))
+      .filter((p): p is AdsProvider => p !== null),
+  );
+  if (selectedProviders.size === 1) {
+    return [...selectedProviders][0];
+  }
+  if (overviewPlatform && overviewPlatform !== 'all') {
+    return normalizeLegacyAdsProvider(overviewPlatform) ?? 'all';
+  }
+  return 'all';
+}
+
+/**
+ * Click-intent Google Ads campaign types where 0 clicks after sufficient spend + impressions
+ * is a genuine delivery failure (exempts YouTube Video Views, Demand Gen, Display, PMax).
+ */
+function isClickIntentGoogleCampaign(
+  campaign: Pick<UnifiedAdCampaign, 'provider' | 'channelType' | 'objective'>,
+): boolean {
+  if (normalizeLegacyAdsProvider(campaign.provider) !== 'youtube_ads') return false;
+  const channelType = resolveGoogleChannelType(campaign);
+  return channelType === 'SEARCH' || channelType === 'SHOPPING';
+}
+
+/**
  * Filters SHA-256 verified skill summaries strictly to the active channel so Meta/Pancake
  * skills never appear on Google/YouTube or TikTok surfaces (and vice versa).
+ * When `platform === 'all'` and `connectedProviders` is supplied, narrows channel-scoped
+ * skills to providers actually connected in the workspace.
  */
 export function filterAdsSkillSummariesForChannel(
   skills: readonly AdsOptimizerSkillSummary[],
   platform: AdsProvider | 'all',
+  connectedProviders?: readonly AdsProvider[],
 ): AdsOptimizerSkillSummary[] {
-  if (platform === 'all') return [...skills];
+  if (platform === 'all') {
+    if (!connectedProviders || connectedProviders.length === 0) return [...skills];
+    const connectedSet = new Set(
+      connectedProviders
+        .map((p) => normalizeLegacyAdsProvider(p))
+        .filter((p): p is AdsProvider => p !== null),
+    );
+    if (connectedSet.size === 0) return [...skills];
+    return skills.filter((sk) => {
+      const owner = CHANNEL_SCOPED_SUMMARY_OWNERS[sk.id];
+      return owner === undefined || connectedSet.has(owner);
+    });
+  }
+  const normalized = normalizeLegacyAdsProvider(platform) ?? platform;
   return skills.filter((sk) => {
     const owner = CHANNEL_SCOPED_SUMMARY_OWNERS[sk.id];
-    return owner === undefined || owner === platform;
+    return owner === undefined || owner === normalized;
   });
 }
 
@@ -1640,8 +1692,12 @@ export function evaluateCampaignKpi(
       };
     }
 
+    // Only click-intent Google campaigns (Search / Shopping) fail on 0 clicks.
+    // YouTube Video Views, Demand Gen, Display, PMax, and TikTok awareness campaigns
+    // legitimately accrue views/impressions with 0 clicks and must NEVER be marked false-red (closes F2).
     if (
-      spendVnd >= kpi.minSpendSampleVnd
+      isClickIntentGoogleCampaign(campaign)
+      && spendVnd >= kpi.minSpendSampleVnd
       && campaign.clicks === 0
       && campaign.impressions >= kpi.minImpressionsSample
     ) {
@@ -1664,7 +1720,9 @@ export function evaluateCampaignKpi(
     const cpcVnd = campaign.cpc > 0 ? campaign.cpc * fx.multiplier : null;
     reasons.push(
       campaign.provider === 'youtube_ads'
-        ? `[${channelLabel}] Ghi nhận ${campaign.clicks.toLocaleString('vi-VN')} click (CTR ${campaign.ctr.toFixed(2)}%${cpcVnd !== null ? `, CPC ${fmtVnd(cpcVnd)}` : ''}). Chưa có dữ liệu Conversion thực (OCI/Hotline/Form) hoặc chỉ số Video v26 nên giữ trạng thái Chưa đủ dữ liệu thay vì chấm Đạt/Đỏ giả.`
+        ? (isYouTubeVideoCampaign(campaign)
+            ? `[${channelLabel}] Ghi nhận ${campaign.impressions.toLocaleString('vi-VN')} hiển thị, ${campaign.clicks.toLocaleString('vi-VN')} click. Chiến dịch Video/Nhận diện không chấm đỏ theo lượt click hay Tin nhắn; chờ chỉ số TrueView Views, CPV & Quartile v26 (Pha 1).`
+            : `[${channelLabel}] Ghi nhận ${campaign.clicks.toLocaleString('vi-VN')} click (CTR ${campaign.ctr.toFixed(2)}%${cpcVnd !== null ? `, CPC ${fmtVnd(cpcVnd)}` : ''}). Chưa có dữ liệu Conversion thực (OCI/Hotline/Form) hoặc chỉ số Video v26 nên giữ trạng thái Chưa đủ dữ liệu thay vì chấm Đạt/Đỏ giả.`)
         : `[${channelLabel}] Ghi nhận ${campaign.clicks.toLocaleString('vi-VN')} click (CTR ${campaign.ctr.toFixed(2)}%${cpcVnd !== null ? `, CPC ${fmtVnd(cpcVnd)}` : ''}). Chưa có dữ liệu chuyển đổi thực TikTok nên giữ trạng thái Chưa đủ dữ liệu.`,
     );
     return {
@@ -1930,7 +1988,11 @@ function diagnoseGoogleYouTubeSnapshot(
   const spendText = spendVnd !== null ? fmtVnd(spendVnd) : `${totalSpend.toFixed(2)} ${overview.reportingCurrency ?? 'VND'}`;
   const zeroClickCamps = vndMult !== null
     ? targetCampaigns.filter(
-      (c) => (c.spend * vndMult) >= config.kpi.minSpendSampleVnd && c.impressions >= config.kpi.minImpressionsSample && c.clicks === 0,
+      (c) =>
+        isClickIntentGoogleCampaign(c)
+        && (c.spend * vndMult) >= config.kpi.minSpendSampleVnd
+        && c.impressions >= config.kpi.minImpressionsSample
+        && c.clicks === 0,
     )
     : [];
   const pmaxOnly = searchPmaxCamps.length > 0 && searchPmaxCamps.every((c) => resolveGoogleChannelType(c) === 'PERFORMANCE_MAX');
@@ -1962,7 +2024,7 @@ function diagnoseGoogleYouTubeSnapshot(
       ? 'Chuẩn hóa mục tiêu đo lường YouTube Video & khóa tự cắt ngân sách nhầm'
       : 'Rà soát Primary Conversion (loại micro-event mềm) trước khi tối ưu ngân sách Google',
     category: 'tracking',
-    priority: 'high',
+    priority: 'medium',
     targetCampaignId: targetCampaigns[0]?.id ?? null,
     targetCampaignName: targetCampaigns[0]?.name ?? null,
     observation: `Chi ${spendText} | ${totalClicks.toLocaleString('vi-VN')} click | CTR ${blendedCtr.toFixed(2)}%${avgCpcVnd !== null ? ` | CPC ${fmtVnd(avgCpcVnd)}` : ''}.`,
@@ -2265,15 +2327,7 @@ export function diagnoseAdsSnapshot(
         ? `${targetCampaigns.length} chiến dịch đã chọn`
         : `Toàn bộ chiến dịch phát sinh (${targetCampaigns.length} CD)`;
 
-  const selectedProviders = new Set(targetCampaigns.map((c) => c.provider));
-  const effectiveProvider: AdsProvider | 'all' =
-    selectedSet.size > 0 && selectedProviders.size === 1
-      ? [...selectedProviders][0]
-      : overview.platform !== 'all'
-        ? overview.platform
-        : selectedProviders.size === 1
-          ? [...selectedProviders][0]
-          : 'all';
+  const effectiveProvider = resolveEffectiveAdsPlatform(overview.platform, targetCampaigns);
 
   if (effectiveProvider === 'youtube_ads') {
     return diagnoseGoogleYouTubeSnapshot(overview, targetCampaigns, accountSummary, config, vndMult, scopeLabel);
@@ -2835,11 +2889,7 @@ export function buildAdsOptimizerLlmPrompt(input: {
   draftActions: readonly AdsDraftActionCard[];
   skillsReferenceBlock: string;
 }): { systemPrompt: string; userMessage: string } {
-  const selectedProviders = new Set(input.selectedCampaigns.map((c) => c.provider));
-  const effectivePlatform: AdsProvider | 'all' =
-    input.overview.platform !== 'all'
-      ? input.overview.platform
-      : (selectedProviders.size === 1 ? [...selectedProviders][0] : 'all');
+  const effectivePlatform = resolveEffectiveAdsPlatform(input.overview.platform, input.selectedCampaigns);
   const isNonMeta = effectivePlatform === 'youtube_ads' || effectivePlatform === 'tiktok_ads';
 
   const platformPromptLabel =

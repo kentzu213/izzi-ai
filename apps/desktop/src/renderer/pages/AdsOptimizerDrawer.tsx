@@ -5,6 +5,7 @@ import {
   filterAdsSkillSummariesForChannel,
   getAdsChannelProfileMeta,
   getAdsOneClickPromptsForChannel,
+  resolveEffectiveAdsPlatform,
   type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
@@ -12,6 +13,7 @@ import {
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
 import {
+  isGoogleAdsMutationLocked,
   isYouTubeVideoCampaign,
   type AdsOverviewPayload,
   type AdsProvider,
@@ -126,15 +128,11 @@ export function AdsOptimizerDrawer({
   const activeDrafts = analysisResult?.draftActions ?? instantDiagnosis?.draftActions ?? [];
   const activeScopeLabel = analysisResult?.scopeLabel ?? instantDiagnosis?.scopeLabel ?? 'Chưa có dữ liệu chiến dịch';
 
-  // Derive active channel & Google sub-view from selected campaigns first, falling back to tab prop/overview.
+  // Derive active channel & Google sub-view via shared resolver (closes F6).
   const selectedCampaigns = overview && selectedCampaignIds.length > 0
     ? overview.campaigns.filter((c) => selectedCampaignIds.includes(c.id))
     : [];
-  const selectedProviders = new Set(selectedCampaigns.map((c) => c.provider));
-  const effectivePlatform: AdsProvider | 'all' =
-    selectedProviders.size === 1
-      ? [...selectedProviders][0]
-      : (platform ?? overview?.platform ?? 'all');
+  const effectivePlatform = resolveEffectiveAdsPlatform(platform ?? overview?.platform, selectedCampaigns);
   const effectiveGoogleSubView: GoogleAdsSubView =
     effectivePlatform === 'youtube_ads'
       ? (selectedCampaigns.length > 0
@@ -145,10 +143,10 @@ export function AdsOptimizerDrawer({
   const hasRunAi = Boolean(analysisResult?.skillsUsed && analysisResult.skillsUsed.length > 0);
   const activeSkills = hasRunAi
     ? analysisResult!.skillsUsed
-    : filterAdsSkillSummariesForChannel(skills, effectivePlatform);
+    : filterAdsSkillSummariesForChannel(skills, effectivePlatform, overview?.connectedProviders);
   const channelProfile = getAdsChannelProfileMeta(effectivePlatform, config, effectiveGoogleSubView);
   const channelPrompts = getAdsOneClickPromptsForChannel(effectivePlatform, effectiveGoogleSubView);
-  const isGoogleWriteLocked = effectivePlatform === 'youtube_ads' && canMutateByProvider.youtube_ads !== true;
+  const isGoogleWriteLocked = isGoogleAdsMutationLocked(effectivePlatform);
   const schedules = analysisResult?.scheduleTemplates ?? [...ADS_SCHEDULE_TEMPLATE_PREVIEWS];
 
   const handlePromptSubmit = async (raw: string) => {
@@ -202,7 +200,11 @@ export function AdsOptimizerDrawer({
           <section className="v2-ads__drawer-section" aria-label="Skill tối ưu đã xác thực">
             <div className="v2-ads__drawer-section-head">
               <span className="v2-ads__kpi-label">
-                {hasRunAi ? 'Skill đã nạp cho phân tích này (SHA-256 verified)' : 'Skill sẵn sàng cho kênh (SHA-256 verified)'}
+                {hasRunAi
+                  ? 'Skill đã nạp cho phân tích này (SHA-256 verified)'
+                  : effectivePlatform === 'all'
+                    ? 'Bộ skill đa kênh sẵn có (tự chọn đúng kênh khi chạy AI)'
+                    : 'Skill sẵn sàng cho kênh (SHA-256 verified)'}
               </span>
               <button type="button" className="v2-ads__link-btn" onClick={onOpenKpiConfig}>
                 Chỉnh KPI &amp; Giá vốn
@@ -363,7 +365,7 @@ export function AdsOptimizerDrawer({
                       <div className="v2-ads__action-card-foot">
                         <small>{learningRiskLabel(card.learningPhaseRisk)} · Hoàn tác: {card.rollbackNote}</small>
                         <div className="v2-ads__row-actions">
-                          {proposal && canManage && onExecuteProposal && (
+                          {proposal && canManage && onExecuteProposal && !isGoogleAdsMutationLocked(proposal.provider) && (
                             needsWriteScope && onReconnectProvider ? (
                               <button
                                 type="button"

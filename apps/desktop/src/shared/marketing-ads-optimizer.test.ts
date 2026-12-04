@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isGoogleAdsMutationLocked,
   isValidAdsCampaignId,
   maxAllowedAdsDailyBudget,
   normalizeLegacyAdsProvider,
@@ -20,6 +21,7 @@ import {
   getAdsOneClickPromptsForChannel,
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
+  resolveEffectiveAdsPlatform,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
@@ -904,7 +906,60 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       'google-youtube-ads-audit',
       'ads-optimize-creative',
     ]);
+    // F8: connectedProviders narrows 'all' mode skills to actually connected platforms
+    expect(filterAdsSkillSummariesForChannel(mockSkills, 'all', ['facebook_ads', 'youtube_ads']).map((s) => s.id)).toEqual([
+      'meta-ads-audit',
+      'vn-messenger-pancake',
+      'google-youtube-ads-audit',
+      'ads-optimize-creative',
+    ]);
     expect(getAdsOneClickPromptsForChannel('youtube_ads', 'youtube_video').some((p) => p.label.includes('Skip Hook'))).toBe(true);
     expect(getAdsOneClickPromptsForChannel('youtube_ads', 'search_pmax').some((p) => p.label.includes('Negative Keywords'))).toBe(true);
+
+    // F1 helper: both legacy `youtube_ads` and canonical `google_ads` are fail-closed locked in Phase 0
+    expect(isGoogleAdsMutationLocked('youtube_ads')).toBe(true);
+    expect(isGoogleAdsMutationLocked('google_ads')).toBe(true);
+    expect(isGoogleAdsMutationLocked('facebook_ads')).toBe(false);
+    expect(isGoogleAdsMutationLocked('tiktok_ads')).toBe(false);
+
+    // F2: 0-click YouTube Video / Demand Gen / Display MUST stay insufficient_data (zero false-red);
+    // only click-intent Google Search / Shopping triggers 0-click not_met / fail.
+    const ytZeroClickVideo = {
+      ...googleVideoCamp,
+      id: 'gads_9012349',
+      spend: 1_500_000,
+      impressions: 25_000,
+      clicks: 0,
+      ctr: 0,
+      cpc: 0,
+    };
+    const demandGenZeroClick = { ...ytZeroClickVideo, id: 'gads_9012350', objective: 'DEMAND_GEN' };
+    const displayZeroClick = { ...ytZeroClickVideo, id: 'gads_9012351', objective: 'DISPLAY' };
+    const searchZeroClick = { ...ytZeroClickVideo, id: 'gads_9012352', objective: 'SEARCH' };
+    expect(evaluateCampaignKpi(ytZeroClickVideo, undefined, cfg).status).toBe('insufficient_data');
+    expect(evaluateCampaignKpi(demandGenZeroClick, undefined, cfg).status).toBe('insufficient_data');
+    expect(evaluateCampaignKpi(displayZeroClick, undefined, cfg).status).toBe('insufficient_data');
+    expect(evaluateCampaignKpi(searchZeroClick, undefined, cfg).status).toBe('not_met');
+
+    const ytZeroOverview: AdsOverviewPayload = {
+      ...googleOverview,
+      campaigns: [ytZeroClickVideo],
+    };
+    const ytZeroDiag = diagnoseAdsSnapshot(ytZeroOverview, [], cfg);
+    expect(ytZeroDiag.accountSummary.counts.not_met).toBe(0);
+    expect(ytZeroDiag.findings.find((f) => f.layer === 'creative_attention')?.state).toBe('unknown');
+    // Watchdog anti-spam: hygiene drafts must be 'medium' priority so healthy Google accounts never trigger 3h OS alert spam
+    expect(ytZeroDiag.draftActions.every((d) => d.priority === 'medium')).toBe(true);
+
+    // F6: shared effective platform resolver stays consistent across callers
+    expect(resolveEffectiveAdsPlatform('all', [googleVideoCamp])).toBe('youtube_ads');
+    expect(resolveEffectiveAdsPlatform('youtube_ads', [])).toBe('youtube_ads');
+    expect(resolveEffectiveAdsPlatform('all', [googleVideoCamp, tiktokCamp])).toBe('all');
+
+    // F7: resolveGoogleChannelType falls back from 'UNKNOWN' to objective & does not mislabel SMART/LOCAL as SHOPPING
+    expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: 'UNKNOWN', objective: 'VIDEO' })).toBe('VIDEO');
+    expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: null, objective: 'SMART' })).toBe('UNKNOWN');
+    expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: null, objective: 'LOCAL' })).toBe('UNKNOWN');
+    expect(resolveGoogleChannelType({ provider: 'youtube_ads', channelType: null, objective: 'SHOPPING' })).toBe('SHOPPING');
   });
 });

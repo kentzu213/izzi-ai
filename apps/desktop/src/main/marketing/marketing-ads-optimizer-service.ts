@@ -41,6 +41,7 @@ import {
   type AdsPancakePosSnapshot,
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
+  resolveEffectiveAdsPlatform,
   validateAdsOptimizerConfig,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerConfigResult,
@@ -180,11 +181,23 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
   }
 
   const campaigns: UnifiedAdCampaign[] = [];
+  let droppedUnknownCount = 0;
+  let droppedUnknownSpend = 0;
+  let droppedUnknownImpressions = 0;
+  let droppedUnknownClicks = 0;
+  let droppedUnknownMessages = 0;
   for (const item of raw.campaigns) {
     if (!isPlainRecord(item)) continue;
     // Fail-closed provider normalization (closes R6: never coerce unknown providers into facebook_ads).
     const provider = normalizeLegacyAdsProvider(item.provider);
-    if (!provider) continue;
+    if (!provider) {
+      droppedUnknownCount += 1;
+      droppedUnknownSpend += finiteNonNeg(item.spend);
+      droppedUnknownImpressions += finiteNonNeg(item.impressions);
+      droppedUnknownClicks += finiteNonNeg(item.clicks);
+      droppedUnknownMessages += finiteNonNeg(item.messagingConversations);
+      continue;
+    }
     const id = clampStr(item.id, 64);
     // Multi-provider campaign ID validation (closes H5: preserves Meta numeric, Google gads_*, TikTok tt_*).
     if (!isValidAdsCampaignId(id, provider)) continue;
@@ -248,7 +261,7 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     }
   }
 
-  const channels: UnifiedChannelRollup[] = [];
+  const channelsByProvider = new Map<AdsProvider, UnifiedChannelRollup>();
   if (Array.isArray(raw.channels)) {
     for (const item of raw.channels.slice(0, 10)) {
       if (!isPlainRecord(item)) continue;
@@ -257,7 +270,7 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
       const st = item.status === 'connected' || item.status === 'ready_to_connect' || item.status === 'error'
         ? item.status
         : 'ready_to_connect';
-      channels.push({
+      const entry: UnifiedChannelRollup = {
         provider: prov,
         label: clampStr(item.label, 80) || prov,
         status: st,
@@ -274,9 +287,43 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
         costPerMessagingConversation: finiteNullableNonNeg(item.costPerMessagingConversation),
         crmPhoneLeads: finiteNullableNonNeg(item.crmPhoneLeads),
         costPerPhoneLead: finiteNullableNonNeg(item.costPerPhoneLead),
-      });
+      };
+      // Deduplicate alias rows (e.g. legacy `youtube_ads` + canonical `google_ads`) so React keys stay unique (closes F7).
+      const prev = channelsByProvider.get(prov);
+      if (!prev) {
+        channelsByProvider.set(prov, entry);
+      } else {
+        const spend = prev.spend + entry.spend;
+        const impressions = prev.impressions + entry.impressions;
+        const clicks = prev.clicks + entry.clicks;
+        const reach = prev.reach + entry.reach;
+        const messagingConversations = prev.messagingConversations + entry.messagingConversations;
+        const crmPhoneLeads = prev.crmPhoneLeads !== null || entry.crmPhoneLeads !== null
+          ? (prev.crmPhoneLeads ?? 0) + (entry.crmPhoneLeads ?? 0)
+          : null;
+        channelsByProvider.set(prov, {
+          ...prev,
+          status: prev.status === 'connected' || entry.status === 'connected'
+            ? 'connected'
+            : (prev.status === 'error' || entry.status === 'error' ? 'error' : 'ready_to_connect'),
+          adAccountsCount: prev.adAccountsCount + entry.adAccountsCount,
+          activeCampaignsCount: prev.activeCampaignsCount + entry.activeCampaignsCount,
+          spend,
+          impressions,
+          clicks,
+          reach,
+          ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
+          cpc: clicks > 0 ? Number((spend / clicks).toFixed(2)) : 0,
+          cpm: impressions > 0 ? Number(((spend / impressions) * 1000).toFixed(2)) : 0,
+          messagingConversations,
+          costPerMessagingConversation: messagingConversations > 0 ? spend / messagingConversations : null,
+          crmPhoneLeads,
+          costPerPhoneLead: crmPhoneLeads !== null && crmPhoneLeads > 0 ? spend / crmPhoneLeads : null,
+        });
+      }
     }
   }
+  const channels = Array.from(channelsByProvider.values());
 
   const daily: AdsDailyPoint[] = [];
   if (Array.isArray(raw.daily)) {
@@ -295,6 +342,15 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     }
   }
 
+  const rawSpend = finiteNonNeg(b.spend);
+  const rawImpressions = finiteNonNeg(b.impressions);
+  const rawClicks = finiteNonNeg(b.clicks);
+  const rawMessages = finiteNonNeg(b.messagingConversations);
+  const adjSpend = droppedUnknownCount > 0 ? Math.max(0, rawSpend - droppedUnknownSpend) : rawSpend;
+  const adjImpressions = droppedUnknownCount > 0 ? Math.max(0, rawImpressions - droppedUnknownImpressions) : rawImpressions;
+  const adjClicks = droppedUnknownCount > 0 ? Math.max(0, rawClicks - droppedUnknownClicks) : rawClicks;
+  const adjMessages = droppedUnknownCount > 0 ? Math.max(0, rawMessages - droppedUnknownMessages) : rawMessages;
+
   return {
     workspaceId: expectedWorkspaceId,
     datePreset: raw.datePreset as AdsDatePreset,
@@ -308,15 +364,23 @@ function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string)
     cached: Boolean(raw.cached),
     connectedProviders,
     blended: {
-      spend: finiteNonNeg(b.spend),
-      impressions: finiteNonNeg(b.impressions),
-      clicks: finiteNonNeg(b.clicks),
+      spend: adjSpend,
+      impressions: adjImpressions,
+      clicks: adjClicks,
       reach: finiteNonNeg(b.reach),
-      ctr: finiteNonNeg(b.ctr),
-      cpc: finiteNonNeg(b.cpc),
-      cpm: finiteNonNeg(b.cpm),
-      messagingConversations: finiteNonNeg(b.messagingConversations),
-      costPerMessagingConversation: finiteNullableNonNeg(b.costPerMessagingConversation),
+      ctr: droppedUnknownCount > 0
+        ? (adjImpressions > 0 ? Number(((adjClicks / adjImpressions) * 100).toFixed(2)) : 0)
+        : finiteNonNeg(b.ctr),
+      cpc: droppedUnknownCount > 0
+        ? (adjClicks > 0 ? Number((adjSpend / adjClicks).toFixed(2)) : 0)
+        : finiteNonNeg(b.cpc),
+      cpm: droppedUnknownCount > 0
+        ? (adjImpressions > 0 ? Number(((adjSpend / adjImpressions) * 1000).toFixed(2)) : 0)
+        : finiteNonNeg(b.cpm),
+      messagingConversations: adjMessages,
+      costPerMessagingConversation: droppedUnknownCount > 0
+        ? (adjMessages > 0 ? adjSpend / adjMessages : null)
+        : finiteNullableNonNeg(b.costPerMessagingConversation),
       crmPhoneLeads: finiteNonNeg(b.crmPhoneLeads),
       costPerPhoneLead: finiteNullableNonNeg(b.costPerPhoneLead),
       phoneCaptureRate: finiteNullableNonNeg(b.phoneCaptureRate),
@@ -873,11 +937,7 @@ export class MarketingAdsOptimizerService {
     const selectedCampaigns = selectedSet.size > 0
       ? overview.campaigns.filter((c) => selectedSet.has(c.id))
       : overview.campaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0 || c.clicks > 0 || c.impressions > 0);
-    const selectedProviders = new Set(selectedCampaigns.map((c) => c.provider));
-    const effectiveSkillPlatform: AdsProvider | 'all' =
-      overview.platform !== 'all'
-        ? overview.platform
-        : (selectedProviders.size === 1 ? [...selectedProviders][0] : 'all');
+    const effectiveSkillPlatform = resolveEffectiveAdsPlatform(overview.platform, selectedCampaigns);
 
     const safePrompt = redactSensitiveText(rawPrompt).text;
     const deterministic = diagnoseAdsSnapshot(overview, selectedCampaignIds, config);

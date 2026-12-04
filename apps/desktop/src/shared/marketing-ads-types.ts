@@ -77,6 +77,17 @@ export function normalizeLegacyAdsProvider(raw: unknown): AdsProvider | null {
   return null;
 }
 
+export const GOOGLE_ADS_PHASE0_LOCK_REASON = 'google_phase0_readonly_lock' as const;
+
+/**
+ * Phase 0 Security Gate (ADR 2026-12-04): fail-closed mutation lock for Google & YouTube Ads
+ * across both `youtube_ads` and canonical `google_ads` aliases until Phase 1 v26 telemetry
+ * and Phase 2 exclusion undo + cost cap gates pass.
+ */
+export function isGoogleAdsMutationLocked(provider: unknown): boolean {
+  return normalizeLegacyAdsProvider(provider) === 'youtube_ads';
+}
+
 export const GOOGLE_ADS_CHANNEL_TYPES = [
   'SEARCH',
   'PERFORMANCE_MAX',
@@ -101,24 +112,38 @@ export const GOOGLE_ADS_CHANNEL_TYPE_LABELS: Readonly<Record<GoogleAdsChannelTyp
   UNKNOWN: 'Google Ads',
 };
 
+function parseGoogleChannelTypeToken(rawToken: string): GoogleAdsChannelType {
+  if (rawToken === 'SEARCH') return 'SEARCH';
+  if (rawToken === 'PERFORMANCE_MAX' || rawToken === 'MULTI_CHANNEL') return 'PERFORMANCE_MAX';
+  if (rawToken === 'VIDEO' || rawToken === 'YOUTUBE') return 'VIDEO';
+  if (rawToken === 'SHOPPING') return 'SHOPPING';
+  if (rawToken === 'DEMAND_GEN' || rawToken === 'DISCOVERY') return 'DEMAND_GEN';
+  if (rawToken === 'DISPLAY') return 'DISPLAY';
+  return 'UNKNOWN';
+}
+
 export function resolveGoogleChannelType(
   campaign: Pick<UnifiedAdCampaign, 'provider' | 'channelType' | 'objective'>,
 ): GoogleAdsChannelType {
-  if (campaign.provider !== 'youtube_ads') return 'UNKNOWN';
-  const raw = (campaign.channelType ?? campaign.objective ?? '').trim().toUpperCase();
-  if (raw === 'SEARCH') return 'SEARCH';
-  if (raw === 'PERFORMANCE_MAX' || raw === 'MULTI_CHANNEL') return 'PERFORMANCE_MAX';
-  if (raw === 'VIDEO' || raw === 'YOUTUBE') return 'VIDEO';
-  if (raw === 'SHOPPING' || raw === 'LOCAL' || raw === 'SMART') return 'SHOPPING';
-  if (raw === 'DEMAND_GEN' || raw === 'DISCOVERY') return 'DEMAND_GEN';
-  if (raw === 'DISPLAY') return 'DISPLAY';
-  return 'UNKNOWN';
+  if (normalizeLegacyAdsProvider(campaign.provider) !== 'youtube_ads') return 'UNKNOWN';
+  const explicit = typeof campaign.channelType === 'string'
+    ? campaign.channelType.trim().toUpperCase()
+    : '';
+  if (explicit && explicit !== 'UNKNOWN') {
+    const resolvedExplicit = parseGoogleChannelTypeToken(explicit);
+    if (resolvedExplicit !== 'UNKNOWN') return resolvedExplicit;
+  }
+  const fallback = typeof campaign.objective === 'string'
+    ? campaign.objective.trim().toUpperCase()
+    : '';
+  return parseGoogleChannelTypeToken(fallback);
 }
 
 export function isYouTubeVideoCampaign(
   campaign: Pick<UnifiedAdCampaign, 'provider' | 'channelType' | 'objective'>,
 ): boolean {
-  return campaign.provider === 'youtube_ads' && resolveGoogleChannelType(campaign) === 'VIDEO';
+  return normalizeLegacyAdsProvider(campaign.provider) === 'youtube_ads'
+    && resolveGoogleChannelType(campaign) === 'VIDEO';
 }
 
 export const ADS_HEALTH_STATUSES = [

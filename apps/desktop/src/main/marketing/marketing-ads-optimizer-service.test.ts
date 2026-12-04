@@ -754,6 +754,50 @@ describe('MarketingAdsOptimizerService', () => {
       ...makeOverview(),
       platform: 'youtube_ads',
       connectedProviders: ['youtube_ads'],
+      blended: {
+        ...makeOverview().blended,
+        spend: 10_200_000, // 1.2M valid Google + 9.0M rogue_provider (must be subtracted when rogue is dropped)
+        impressions: 28_000,
+        clicks: 230,
+      },
+      channels: [
+        {
+          provider: 'youtube_ads',
+          label: 'Google Ads',
+          status: 'connected',
+          adAccountsCount: 1,
+          activeCampaignsCount: 1,
+          spend: 1_000_000,
+          impressions: 15_000,
+          clicks: 200,
+          reach: 0,
+          ctr: 1.33,
+          cpc: 5_000,
+          cpm: 66_667,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          crmPhoneLeads: null,
+          costPerPhoneLead: null,
+        },
+        {
+          provider: 'google_ads' as never,
+          label: 'Google Ads Alias',
+          status: 'connected',
+          adAccountsCount: 1,
+          activeCampaignsCount: 0,
+          spend: 200_000,
+          impressions: 3_000,
+          clicks: 20,
+          reach: 0,
+          ctr: 0.67,
+          cpc: 10_000,
+          cpm: 66_667,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          crmPhoneLeads: null,
+          costPerPhoneLead: null,
+        },
+      ],
       pages: [],
       campaigns: [
         {
@@ -830,5 +874,8 @@ describe('MarketingAdsOptimizerService', () => {
     const sentPrompt = String((chat.mock.calls[0]?.[0] as { message?: string })?.message ?? '');
     expect(sentPrompt).toContain('Video đồ đồng Long');
     expect(sentPrompt).not.toContain('Rogue Camp');
+    // F7: dropped rogue_provider spend (9,000,000) must not leak into blended spend sent to LLM
+    expect(sentPrompt).toContain('1.200.000');
+    expect(sentPrompt).not.toContain('10.200.000');
   });
 });

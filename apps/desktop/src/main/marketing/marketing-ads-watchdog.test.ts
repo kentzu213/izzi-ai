@@ -185,4 +185,84 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
     service.start();
     service.stop();
   });
+
+  it('closes F2 & Watchdog anti-spam: 0-click YouTube Video awareness overview records ok with zero desktop alert spam', async () => {
+    const store = new Map<string, string>();
+    const notifyDesktop = vi.fn();
+    const ytOverview: AdsOverviewPayload = {
+      ...buildAlertingOverview(),
+      platform: 'youtube_ads',
+      connectedProviders: ['youtube_ads'],
+      blended: {
+        ...buildAlertingOverview().blended,
+        spend: 1_500_000,
+        impressions: 30_000,
+        clicks: 0,
+        ctr: 0,
+        cpc: 0,
+        cpm: 50_000,
+        messagingConversations: 0,
+        costPerMessagingConversation: null,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        attributedCrmPhoneLeads: 0,
+        unattributedCrmPhoneLeads: 0,
+      },
+      pages: [],
+      campaigns: [
+        {
+          id: 'gads_9012345',
+          adAccountId: 'gads_1317776474',
+          adAccountName: 'Google Ads 1317776474',
+          provider: 'youtube_ads',
+          channelType: 'VIDEO',
+          name: 'Video đồ đồng Long',
+          status: 'ENABLED',
+          effectiveStatus: 'ENABLED',
+          objective: 'VIDEO',
+          dailyBudget: 500_000,
+          lifetimeBudget: null,
+          pageId: null,
+          pageName: null,
+          spend: 1_500_000,
+          impressions: 30_000,
+          clicks: 0,
+          reach: 0,
+          ctr: 0,
+          cpc: 0,
+          cpm: 50_000,
+          frequency: 0,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+          health: 'good',
+          healthReasons: [],
+        },
+      ],
+    };
+
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: ytOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop,
+      now: () => new Date(2026, 11, 4, 10, 5, 0).getTime(),
+    });
+
+    expect((await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false })).ok).toBe(true);
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).not.toHaveBeenCalled();
+
+    const snap = await service.getSnapshot();
+    expect(snap.ok).toBe(true);
+    if (snap.ok) {
+      expect(snap.snapshot.recentRuns[0]?.status).toBe('ok');
+      expect(snap.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
+    }
+  });
 });

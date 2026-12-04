@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AdsDailyPoint, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { SparkIcon } from '../components/AppIcons';
 
@@ -52,6 +52,13 @@ export function AdsDailyTrendChart({
   const [showMessages, setShowMessages] = useState(false);
   const [showClicks, setShowClicks] = useState(isPerformanceMode);
   const [showImpressions, setShowImpressions] = useState(false);
+
+  useEffect(() => {
+    setShowClicks(isPerformanceMode);
+    if (!isPerformanceMode) {
+      setShowImpressions(false);
+    }
+  }, [isPerformanceMode]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [pinnedDate, setPinnedDate] = useState<string | null>(null);
   const [rovingIndex, setRovingIndex] = useState<number | null>(null);

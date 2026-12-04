@@ -4,6 +4,7 @@ import {
   ADS_MAX_BUDGET_INCREASE_RATIO,
   ADS_PROVIDER_LABELS,
   ADS_ZERO_DECIMAL_CURRENCIES,
+  isGoogleAdsMutationLocked,
   maxAllowedAdsDailyBudget,
   quantizeAdsBudgetAmount,
   type AdsCampaignMutationAction,
@@ -55,6 +56,13 @@ function providerScopeNotice(provider: AdsProvider): { title: string; body: stri
       title: 'Cần cấp thêm quyền chỉnh sửa Meta (ads_management)',
       body: 'Phiên Facebook Ads hiện tại chỉ có quyền đọc (ads_read). Bấm nút bên dưới để kết nối lại và cấp quyền ads_management trước khi áp dụng thay đổi thật.',
       cta: 'Cấp quyền sửa (Meta)',
+    };
+  }
+  if (isGoogleAdsMutationLocked(provider)) {
+    return {
+      title: 'Google & YouTube Ads đang ở chế độ Chỉ đọc an toàn (Pha 0)',
+      body: 'Quyền chỉnh sửa trực tiếp chiến dịch Google & YouTube Ads đang tạm khóa ở Pha 0 cho tới khi hoàn tất đo lường Conversion & Video v26 và cơ chế hoàn tác Pha 2.',
+      cta: '',
     };
   }
   if (provider === 'youtube_ads') {
@@ -153,7 +161,8 @@ export function AdsCampaignExecuteModal({
   const budgetUnavailable = isBudgetAction && (currencyUnknown || currentBudget === null || currentBudget <= 0);
   const cleanReason = reasonText.replace(/\s+/g, ' ').trim();
   const reasonValid = cleanReason.length >= 4 && cleanReason.length <= 300;
-  const needsProviderWriteScope = !draft.canMutateProvider;
+  const isGooglePhase0Locked = isGoogleAdsMutationLocked(draft.provider);
+  const needsProviderWriteScope = isGooglePhase0Locked || !draft.canMutateProvider;
   const scopeNotice = needsProviderWriteScope ? providerScopeNotice(draft.provider) : null;
 
   const canSubmit =
@@ -239,7 +248,7 @@ export function AdsCampaignExecuteModal({
               <strong>{scopeNotice.title}</strong>
               <p>{scopeNotice.body}</p>
             </div>
-            {onReconnectProvider && (
+            {onReconnectProvider && !isGooglePhase0Locked && scopeNotice.cta && (
               <button
                 type="button"
                 className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"

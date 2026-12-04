@@ -12,10 +12,12 @@ import {
   ADS_DATE_PRESETS,
   ADS_IDEMPOTENCY_KEY_PATTERN,
   ADS_MAX_BUDGET_INCREASE_RATIO,
-  ADS_PROVIDERS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
+  GOOGLE_ADS_PHASE0_LOCK_REASON,
   META_AD_ACCOUNT_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
+  isGoogleAdsMutationLocked,
+  normalizeLegacyAdsProvider,
   type AdsCampaignMutationAction,
   type AdsDatePreset,
   type AdsProvider,
@@ -99,13 +101,13 @@ function parseOverviewInput(raw: unknown): MarketingAdsOverviewInput | null {
     out.datePreset = raw.datePreset as AdsDatePreset;
   }
   if (raw.platform !== undefined) {
-    if (
-      raw.platform !== 'all'
-      && (typeof raw.platform !== 'string' || !(ADS_PROVIDERS as readonly string[]).includes(raw.platform))
-    ) {
-      return null;
+    if (raw.platform === 'all') {
+      out.platform = 'all';
+    } else {
+      const normalizedPlatform = normalizeLegacyAdsProvider(raw.platform);
+      if (!normalizedPlatform) return null;
+      out.platform = normalizedPlatform;
     }
-    out.platform = raw.platform as AdsProvider | 'all';
   }
   if (raw.accountId !== undefined && raw.accountId !== null) {
     if (typeof raw.accountId !== 'string' || !AD_ACCOUNT_ID_PATTERN.test(raw.accountId)) return null;
@@ -216,10 +218,8 @@ function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput |
     if (!allowedKeys.has(key)) return null;
   }
   if (raw.confirm !== true) return null;
-  if (typeof raw.provider !== 'string' || !(ADS_PROVIDERS as readonly string[]).includes(raw.provider)) {
-    return null;
-  }
-  const provider = raw.provider as AdsProvider;
+  const provider = normalizeLegacyAdsProvider(raw.provider);
+  if (!provider) return null;
   if (typeof raw.accountId !== 'string') return null;
   const accountOk =
     provider === 'facebook_ads'
@@ -595,6 +595,11 @@ export class MarketingAdsService {
     if (!parsed) return { ok: false, error: 'invalid_input' };
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
+    // Phase 0 Security Gate (ADR 2026-12-04): fail-closed main-process mutation lock for Google & YouTube Ads
+    // across both `youtube_ads` and `google_ads` aliases until Phase 1 v26 telemetry & Phase 2 undo/cost-cap pass.
+    if (isGoogleAdsMutationLocked(parsed.provider)) {
+      return { ok: false, error: 'forbidden', reason: GOOGLE_ADS_PHASE0_LOCK_REASON };
+    }
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
     const exec = this.options.client.executeCampaignAction.bind(this.options.client);
     // Do NOT wrap in runCall: once a real-money campaign mutation succeeds on the backend,
