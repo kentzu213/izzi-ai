@@ -318,13 +318,32 @@ export interface ToolAuthorizationResult {
   argsDigest: string;
 }
 
+const READ_ONLY_AUTOPOST_TOOLS = new Set(['autopost_list_accounts', 'autopost_list_posts']);
+const EXTERNAL_DRAFT_AUTOPOST_TOOLS = new Set(['autopost_create_draft']);
+const HOST_TOOL_NAME_SET = new Set<string>(['read_file', 'list_dir', 'write_file', 'run_command']);
+
 /**
  * Central Enforcement Kernel decision point.
  * Evaluates role contract (host + extra tools), live mode ceiling, sticky
  * taint, and consume-once approval receipts fail-closed.
  */
 export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizationResult {
-  const risk: ToolRisk = input.riskOverride ?? classifyFallbackRisk(input.tool);
+  const isAutopost = classifyExtraToolGroup(input.tool) === 'autopost';
+  const isReadOnlyAutopost = isAutopost && READ_ONLY_AUTOPOST_TOOLS.has(input.tool);
+  const isExternalDraftAutopost = isAutopost && EXTERNAL_DRAFT_AUTOPOST_TOOLS.has(input.tool);
+  const isExternalPublishTool = isAutopost && !isReadOnlyAutopost && !isExternalDraftAutopost;
+
+  const fallbackRisk = classifyFallbackRisk(input.tool);
+  // External publish AND external draft creation are ALWAYS forced 'risky' BEFORE
+  // any safe short-circuit. For host tools, riskOverride can ONLY raise risk, never lower it.
+  let risk: ToolRisk;
+  if (isExternalPublishTool || isExternalDraftAutopost) {
+    risk = 'risky';
+  } else if (HOST_TOOL_NAME_SET.has(input.tool)) {
+    risk = fallbackRisk === 'risky' || input.riskOverride === 'risky' ? 'risky' : 'safe';
+  } else {
+    risk = input.riskOverride ?? fallbackRisk;
+  }
   const role = getAgentRoleContract(input.roleId);
   if (!role) {
     return {
@@ -398,11 +417,8 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
     };
   }
 
-  // Irreversible external-publishing tools (e.g. autopost_schedule_post) ALWAYS require
-  // fresh explicit human approval — NEVER auto-allowed by agent-full or untainted "allow all".
-  const isExternalPublishTool = classifyExtraToolGroup(input.tool) === 'autopost';
-
   // Risky tool: untainted local workspace calls in agent-full may proceed without a fresh receipt.
+  // Irreversible external-publishing tools (e.g. autopost_schedule_post) NEVER auto-allow.
   const taintedBlocked = role.taintBlocksAutoRisky && input.tainted;
   if (!isExternalPublishTool && !taintedBlocked && effectiveMode === 'agent-full') {
     return {

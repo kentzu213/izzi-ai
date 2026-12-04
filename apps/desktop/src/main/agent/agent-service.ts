@@ -374,7 +374,18 @@ export class AgentService extends EventEmitter {
 
       this.emitStatus(input.requestId, input.sessionId, 'running');
 
-      const provider = this.resolver.resolve();
+      const resolution = this.resolver.resolveWithTrace({ sensitivity: 'general' });
+      if (!resolution.ok) {
+        throw new Error(resolution.reason);
+      }
+      if (resolution.fellBackToManaged) {
+        this.db.appendDiagnosticEvent({
+          type: 'provider.routing_fallback',
+          status: 'info',
+          detail: `Fell back to managed provider (${resolution.model}): ${resolution.reason}`,
+        });
+      }
+      const provider = resolution.provider;
       for await (const event of provider.streamChat({
         sessionId: input.sessionId,
         message: input.message,

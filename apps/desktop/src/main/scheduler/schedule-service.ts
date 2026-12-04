@@ -13,10 +13,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseManager, ScheduledSessionRow, ScheduledSessionRunRow } from '../db/database.js';
+import { validateWorkingDir } from '../agent/agent-permissions.js';
 import {
   BUILTIN_PLAYBOOKS,
   findPlaybook,
@@ -98,6 +99,10 @@ export class ScheduleService {
     if (!input.workingDir.trim() || !existsSync(input.workingDir)) {
       return { ok: false, error: 'Thư mục pipeline không tồn tại' };
     }
+    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(input.workingDir);
+    if (!verifiedWorkingDir.ok) {
+      return { ok: false, error: verifiedWorkingDir.error };
+    }
     if (!input.name.trim()) return { ok: false, error: 'Chưa đặt tên phiên' };
 
     const now = new Date().toISOString();
@@ -108,7 +113,7 @@ export class ScheduleService {
       id,
       name: input.name.trim(),
       playbook_id: playbook.id,
-      working_dir: input.workingDir,
+      working_dir: verifiedWorkingDir.realDir,
       time_of_day: normalizeTimeOfDay(input.timeOfDay)!,
       recurrence: JSON.stringify(input.recurrence),
       machine_policy: JSON.stringify(policy),
@@ -161,6 +166,12 @@ export class ScheduleService {
     const playbook = findPlaybook(row.playbook_id);
     if (!playbook) return { ok: false, error: `Playbook "${row.playbook_id}" không còn tồn tại` };
 
+    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(row.working_dir);
+    if (!verifiedWorkingDir.ok) {
+      return { ok: false, error: verifiedWorkingDir.error };
+    }
+    const canonicalBaseDir = verifiedWorkingDir.realDir;
+
     const runId = randomUUID();
     const startedAt = new Date().toISOString();
     const runRow: ScheduledSessionRunRow = {
@@ -179,10 +190,24 @@ export class ScheduleService {
     const steps: RunStepResult[] = [];
     let failedStepId: string | null = null;
     let diagnosis: SessionDiagnosis | null = null;
+    let unexpectedError: string | null = null;
 
     try {
       for (const step of playbook.steps) {
-        const cwd = step.cwd ? path.resolve(row.working_dir, step.cwd) : row.working_dir;
+        const verifiedCwd = this.verifyRuntimeStepCwd(canonicalBaseDir, step.cwd);
+        if (!verifiedCwd.ok) {
+          steps.push({
+            stepId: step.id,
+            label: step.label,
+            exitCode: 1,
+            startedAt: new Date().toISOString(),
+            endedAt: new Date().toISOString(),
+            output: `[từ chối bảo mật: ${verifiedCwd.error}]`,
+          });
+          failedStepId = step.id;
+          break;
+        }
+        const cwd = verifiedCwd.realCwd;
         const stepStarted = new Date().toISOString();
         const exec = await this.spawnStep({
           sessionId,
@@ -207,7 +232,7 @@ export class ScheduleService {
           diagnosis = diagnoseSessionIssue(
             exec.output,
             step.requiresProfiles?.length
-              ? path.resolve(row.working_dir, step.requiresProfiles[0])
+              ? path.resolve(canonicalBaseDir, step.requiresProfiles[0])
               : undefined,
           );
           if (!step.continueOnError) {
@@ -216,21 +241,36 @@ export class ScheduleService {
           }
         }
       }
+    } catch (err) {
+      unexpectedError = err instanceof Error ? err.message : String(err);
+      failedStepId = failedStepId ?? 'runtime_error';
+      steps.push({
+        stepId: 'runtime_error',
+        label: 'Runtime error',
+        exitCode: 1,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        output: clampOutput(`[lỗi thực thi: ${unexpectedError}]`),
+      });
     } finally {
       this.active.delete(sessionId);
+      const status: RunStatus = failedStepId || unexpectedError ? 'failed' : 'success';
+      this.db.updateScheduledSessionRun({
+        ...runRow,
+        status,
+        ended_at: new Date().toISOString(),
+        failed_step_id: failedStepId,
+        steps: JSON.stringify(steps),
+        diagnosis: diagnosis ? JSON.stringify(diagnosis) : null,
+      });
     }
 
-    const status: RunStatus = failedStepId ? 'failed' : 'success';
-    this.db.updateScheduledSessionRun({
-      ...runRow,
-      status,
-      ended_at: new Date().toISOString(),
-      failed_step_id: failedStepId,
-      steps: JSON.stringify(steps),
-      diagnosis: diagnosis ? JSON.stringify(diagnosis) : null,
-    });
-
-    return { ok: status === 'success', runId, error: failedStepId ? 'Một bước thất bại' : undefined };
+    const finalOk = !failedStepId && !unexpectedError;
+    return {
+      ok: finalOk,
+      runId,
+      error: finalOk ? undefined : unexpectedError ? `Lỗi thực thi: ${unexpectedError}` : 'Một bước thất bại',
+    };
   }
 
   /** Health of every browser profile the schedules depend on (R4.4). */
@@ -259,15 +299,54 @@ export class ScheduleService {
   /**
    * Opens a browser on that profile so the human can log in (R4.3).
    * The app only launches the browser; it never types credentials and never stores them.
+   *
+   * Security (P2-7): validates `url` is strictly `https://` (blocks Chrome flag injection
+   * such as `--gpu-launcher=...` or `file://`), and restricts `profileDir` to canonical
+   * profile paths registered in `profileHealth()`.
    */
   openProfileForLogin(profileDir: string, url = 'https://www.facebook.com/'): { ok: boolean; error?: string } {
-    if (!profileDir.trim() || !existsSync(profileDir)) {
+    if (typeof url !== 'string' || url.trim().startsWith('-')) {
+      return { ok: false, error: 'URL đăng nhập không hợp lệ' };
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url.trim());
+    } catch {
+      return { ok: false, error: 'URL đăng nhập không đúng định dạng' };
+    }
+    if (parsedUrl.protocol !== 'https:') {
+      return { ok: false, error: 'Chỉ chấp nhận URL https:// để mở trình duyệt đăng nhập' };
+    }
+
+    if (typeof profileDir !== 'string' || !profileDir.trim() || !existsSync(profileDir)) {
       return { ok: false, error: 'Không tìm thấy thư mục profile' };
     }
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+    let realTarget: string;
+    try {
+      realTarget = resolveReal(profileDir.trim());
+    } catch {
+      return { ok: false, error: 'Không xác thực được thư mục profile' };
+    }
+    const cmpTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+    const allowedProfiles = new Set<string>();
+    for (const item of this.profileHealth()) {
+      if (!item.exists) continue;
+      try {
+        const realKnown = resolveReal(item.profileDir);
+        allowedProfiles.add(process.platform === 'win32' ? realKnown.toLowerCase() : realKnown);
+      } catch {
+        /* ignore broken entries */
+      }
+    }
+    if (!allowedProfiles.has(cmpTarget)) {
+      return { ok: false, error: 'Thư mục profile không thuộc các phiên đặt lịch đã đăng ký' };
+    }
+
     const chrome = this.findChrome();
     if (!chrome) return { ok: false, error: 'Không tìm thấy Chrome trên máy' };
     try {
-      const child = spawn(chrome, [`--user-data-dir=${profileDir}`, url], {
+      const child = spawn(chrome, [`--user-data-dir=${realTarget}`, '--', parsedUrl.toString()], {
         detached: true,
         stdio: 'ignore',
       });
@@ -279,6 +358,49 @@ export class ScheduleService {
   }
 
   // ── internals ──
+
+  /** Re-verify workingDir canonically via fs.realpathSync.native + validateWorkingDir (closes R3 P2-4). */
+  private verifyRuntimeWorkingDir(rawDir: string): { ok: true; realDir: string } | { ok: false; error: string } {
+    const lexical = validateWorkingDir(rawDir);
+    if (!lexical.ok) {
+      return { ok: false, error: `Thư mục pipeline không hợp lệ (${lexical.reason})` };
+    }
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+    let realDir: string;
+    try {
+      realDir = resolveReal(lexical.normalized);
+    } catch {
+      return { ok: false, error: 'Thư mục pipeline không tồn tại' };
+    }
+    const canonical = validateWorkingDir(realDir);
+    if (!canonical.ok) {
+      return { ok: false, error: `Thư mục pipeline không hợp lệ sau khi chuẩn hóa (${canonical.reason})` };
+    }
+    return { ok: true, realDir: canonical.normalized };
+  }
+
+  /** Ensure step.cwd resolves canonically inside canonicalBaseDir before spawn. */
+  private verifyRuntimeStepCwd(
+    canonicalBaseDir: string,
+    stepCwd: string | undefined,
+  ): { ok: true; realCwd: string } | { ok: false; error: string } {
+    if (!stepCwd || !stepCwd.trim()) return { ok: true, realCwd: canonicalBaseDir };
+    const candidate = path.resolve(canonicalBaseDir, stepCwd.trim());
+    const resolveReal = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+    let realCwd: string;
+    try {
+      realCwd = resolveReal(candidate);
+    } catch {
+      return { ok: false, error: 'step cwd không tồn tại' };
+    }
+    const cmpBase = process.platform === 'win32' ? canonicalBaseDir.toLowerCase() : canonicalBaseDir;
+    const cmpCwd = process.platform === 'win32' ? realCwd.toLowerCase() : realCwd;
+    const prefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+    if (cmpCwd !== cmpBase && !cmpCwd.startsWith(prefix)) {
+      return { ok: false, error: 'step cwd vượt ra ngoài thư mục pipeline cho phép' };
+    }
+    return { ok: true, realCwd };
+  }
 
   private toSummary(row: ScheduledSessionRow): ScheduleSummary {
     const playbook = findPlaybook(row.playbook_id);
