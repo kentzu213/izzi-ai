@@ -1432,7 +1432,7 @@ function setupIPC() {
     getOwnerId: () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
     getActionGateAlertCounts: () => {
       const awaitingRow = workDb.get<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM work_steps WHERE status = 'awaiting_approval'`,
+        `SELECT COUNT(*) AS cnt FROM work_kernel_steps WHERE status = 'awaiting_approval'`,
       );
       const grants = unifiedActionGate.listPublicGrants();
       return {
