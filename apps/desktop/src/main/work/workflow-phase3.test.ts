@@ -1227,7 +1227,32 @@ describe('Phase 3a/3b — WorkflowEngine Hardening (R1 P1-3, P1-4, P1-5, P2 #4, 
     expect(protoConn.ok).toBe(false);
     if (!protoConn.ok) expect(protoConn.code).toBe('connector_disabled');
 
-    // 5. R2A N4: Connector behind human_approval's `rejected` handle MUST FAIL validation as ungated!
+    // 5. R2A N4 + R3 P2: Connector behind rejected handle fails, AND prototype connector ids (`constructor`, `toString`)
+    // return `{ ok: false, errors }` cleanly from BOTH validateWorkflowDefinition & parseAndValidateWorkflowJson without throwing TypeError!
+    for (const protoId of ['constructor', 'toString', 'hasOwnProperty']) {
+      const protoWf: WorkflowDefinition = {
+        schemaVersion: WORKFLOW_SCHEMA_VERSION,
+        id: `wf-proto-${protoId}`,
+        name: 'Proto Connector',
+        department: 'marketing',
+        version: 1,
+        nodes: [
+          { id: 't1', kind: 'trigger', label: 'T', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+          { id: 'h1', kind: 'human_approval', label: 'H', position: { x: 100, y: 0 }, config: { title: 'H', instructions: 'x', requireNativeConfirmation: true } },
+          { id: 'c1', kind: 'connector_action', label: 'C', position: { x: 200, y: 0 }, config: { connector: protoId, action: 'crm_draft', supportsIdempotencyKey: true, captureToMyGraph: false } },
+        ],
+        edges: [
+          { id: 'e1', source: 't1', target: 'h1' },
+          { id: 'e2', source: 'h1', target: 'c1', sourceHandle: 'approved' },
+        ],
+      };
+      const valRes = validateWorkflowDefinition(protoWf);
+      expect(valRes.ok).toBe(false);
+      expect(valRes.errors.some((e) => e.includes('invalid connector id'))).toBe(true);
+      const parseRes = parseAndValidateWorkflowJson(JSON.stringify(protoWf));
+      expect(parseRes.ok).toBe(false);
+    }
+
     const rejectedGatedWf: WorkflowDefinition = {
       schemaVersion: WORKFLOW_SCHEMA_VERSION,
       id: 'wf-rejected-conn',

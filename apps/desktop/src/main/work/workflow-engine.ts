@@ -905,10 +905,8 @@ export class WorkflowEngine {
     });
   }
 
-  private hasRunInDoubtGrant(workflowId: string, runId: string): boolean {
-    return this.deps.actionGate
-      .listGrants(workflowId)
-      .some((g) => g.runId === runId && g.status === 'in_doubt');
+  private hasRunInDoubtGrant(_workflowId: string, runId: string): boolean {
+    return this.deps.actionGate.hasInDoubtGrantForRun(runId);
   }
 
   /**

@@ -612,6 +612,9 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
         ) {
           errors.push(`SocratesGate node "${node.id}" maxSendBackRounds must be integer 0..2`);
         }
+        if (typeof c.downstreamRequiresHumanApproval !== 'boolean') {
+          errors.push(`SocratesGate node "${node.id}" must declare boolean downstreamRequiresHumanApproval`);
+        }
         break;
       }
       case 'condition_router': {
@@ -662,7 +665,12 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
       }
       case 'connector_action': {
         const c = node.config as Partial<ConnectorActionNodeConfig>;
-        if (typeof c.connector !== 'string' || !VALID_NODE_ID_RE.test(c.connector)) {
+        if (
+          typeof c.connector !== 'string' ||
+          !VALID_NODE_ID_RE.test(c.connector) ||
+          FORBIDDEN_PATH_SEGMENTS.has(c.connector) ||
+          c.connector === 'hasOwnProperty'
+        ) {
           errors.push(`ConnectorAction node "${node.id}" has invalid connector id`);
         }
         if (!c.action || !VALID_CONNECTOR_ACTIONS.has(c.action)) {
@@ -700,7 +708,11 @@ export function validateWorkflowDefinition(def: unknown): WorkflowValidationResu
           if (c.endpointUrl !== undefined && String(c.endpointUrl).trim() !== '') {
             errors.push(`ConnectorAction node "${node.id}" non-webhook action "${String(c.action)}" MUST NOT set endpointUrl`);
           }
-          const knownSpec = typeof c.connector === 'string' ? DEFAULT_CONNECTOR_CAPABILITIES[c.connector] : undefined;
+          const knownSpec =
+            typeof c.connector === 'string' &&
+            Object.prototype.hasOwnProperty.call(DEFAULT_CONNECTOR_CAPABILITIES, c.connector)
+              ? DEFAULT_CONNECTOR_CAPABILITIES[c.connector]
+              : undefined;
           if (knownSpec && c.action && !knownSpec.allowedActions.includes(c.action)) {
             errors.push(
               `ConnectorAction node "${node.id}" connector "${c.connector}" does not permit action "${c.action}"`,

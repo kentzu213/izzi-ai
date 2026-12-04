@@ -291,6 +291,12 @@ const SPEND_PAYLOAD_KEYS_NORM = new Set([
   'budgetvnd',
   'totalvnd',
   'costvnd',
+  'spend',
+  'budget',
+  'dailybudget',
+  'price',
+  'cost',
+  'total',
 ]);
 const ITEM_PAYLOAD_KEYS_NORM = new Set(['items', 'itemcount', 'drafts', 'posts']);
 const RECIPIENT_PAYLOAD_KEYS_NORM = new Set(['recipients', 'recipientcount', 'emails', 'to', 'targets']);
@@ -1008,7 +1014,9 @@ export class UnifiedActionGate {
     return this.db.transaction(() => {
       const res = this.db.run(
         `UPDATE action_gate_grants
-         SET status = 'revoked', last_error = 'workflow_graph_modified'
+         SET status = 'revoked',
+             idempotency_key = idempotency_key || ':revoked:' || grant_id,
+             last_error = 'workflow_graph_modified'
          WHERE workflow_id = ? AND status = 'issued' AND graph_digest != ?`,
         workflowId,
         currentGraphDigest,
@@ -1482,6 +1490,9 @@ export class UnifiedActionGate {
       const row = this.db.get<RawGrantRow>('SELECT * FROM action_gate_grants WHERE grant_id = ?', grantId);
       if (!row) throw new Error(`Grant "${grantId}" not found`);
       const grant = mapGrant(row);
+      if (!this.verifyGrantHmac(grant)) {
+        throw new Error(`Grant "${grantId}" HMAC verification failed inside reconcile transaction`);
+      }
       if (grant.status !== 'in_doubt') {
         throw new Error(`Grant "${grantId}" is no longer in_doubt (current: ${grant.status})`);
       }
@@ -1683,6 +1694,15 @@ export class UnifiedActionGate {
         )
       : this.db.all<RawGrantRow>('SELECT * FROM action_gate_grants ORDER BY created_at DESC LIMIT 100');
     return rows.map(mapGrant);
+  }
+
+  /** Indexed run-scoped `in_doubt` existence check (uses `idx_action_gate_grants_run`, never truncated by LIMIT 100). */
+  hasInDoubtGrantForRun(runId: string): boolean {
+    const row = this.db.get<{ found: number }>(
+      `SELECT 1 AS found FROM action_gate_grants WHERE run_id = ? AND status = 'in_doubt' LIMIT 1`,
+      runId,
+    );
+    return row !== null && row !== undefined;
   }
 
   /** Renderer-safe grant listing with `hmacSignature` stripped (P2 #10). */
