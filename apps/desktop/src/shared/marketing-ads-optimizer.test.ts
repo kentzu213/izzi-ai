@@ -1162,6 +1162,15 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     }]), [], cfg);
     expect(oneSplitMissingDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('unknown');
 
+    const symmetricSplitMissingDiag = diagnoseAdsSnapshot(mkOverview([{
+      ...searchPartialIs,
+      id: 'gads_search_sym_split',
+      searchImpressionShare: 45.0,
+      searchBudgetLostImpressionShare: null,
+      searchRankLostImpressionShare: 10.0,
+    }]), [], cfg);
+    expect(symmetricSplitMissingDiag.findings.find((f) => f.layer === 'auction_targeting')?.state).toBe('unknown');
+
     const healthySplitsDiag = diagnoseAdsSnapshot(mkOverview([{
       ...searchPartialIs,
       id: 'gads_search_healthy_is',

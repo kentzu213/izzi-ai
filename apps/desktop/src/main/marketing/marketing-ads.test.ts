@@ -1278,5 +1278,39 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(dirtyRes.value.campaigns[0]?.searchImpressionShare).toBeUndefined();
       expect(dirtyRes.value.dailyByChannelType).toBeUndefined();
     }
+
+    // R3 #3: Placement videoTrueViewViewRate out of [0, 100] (e.g. 250) becomes null cleanly
+    const badPlacementClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalPlacementsCount: 1, riskyPlacementsCount: 0, totalSpendVnd: 100_000,
+            riskySpendVnd: 0, riskySpendPct: 0, totalVideoViews: 500,
+          },
+          rows: [{
+            placement: 'youtube.com/channel/UC123', displayName: 'Test Channel', placementType: 'YOUTUBE_CHANNEL',
+            targetUrl: 'https://www.youtube.com/channel/UC123', groupPlacementTargetUrl: null,
+            adAccountId: 'gads_1317776474', adAccountName: 'Google Ads', campaignId: 'gads_101',
+            campaignName: 'Video Test', channelType: 'VIDEO', adGroupId: null, adGroupName: null,
+            impressions: 1_000, clicks: 10, spend: 100_000, conversions: 0,
+            videoTrueViewViews: 500, videoTrueViewViewRate: 250, averageCpv: 200, riskFlag: 'none',
+          }],
+        })) as unknown as typeof fetch,
+      },
+    );
+    const badPlRes = await badPlacementClient.getGooglePlacements(WORKSPACE, { datePreset: 'last_7d' });
+    expect(badPlRes.ok).toBe(true);
+    if (badPlRes.ok) {
+      expect(badPlRes.value.rows[0]?.videoTrueViewViewRate).toBeNull();
+    }
   });
 });

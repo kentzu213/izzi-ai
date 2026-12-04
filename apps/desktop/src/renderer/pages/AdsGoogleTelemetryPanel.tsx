@@ -109,6 +109,8 @@ const MAX_DRILLDOWN_PROMPT_CHARS = 960;
 
 function sanitizePromptDataCell(raw: string, maxLen = 60): string {
   return raw
+    .normalize('NFKC')
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
     .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
     .replace(/["`[\]]/g, "'")
     .replace(/\s+/g, ' ')

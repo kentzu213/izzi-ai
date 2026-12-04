@@ -2,7 +2,8 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
-import { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
+import { MarketingAdsOptimizerService, sanitizeOverviewForOptimizer } from './marketing-ads-optimizer-service';
+import { buildDrilldownAiPrompt } from '../../renderer/pages/AdsGoogleTelemetryPanel';
 import { PancakePosClient } from './marketing-ads-pancake-client';
 
 const WORKSPACE = '11111111-1111-4111-8111-111111111111';
@@ -878,20 +879,25 @@ describe('MarketingAdsOptimizerService', () => {
     expect(sentPrompt).toContain('1.200.000');
     expect(sentPrompt).not.toContain('10.200.000');
 
-    // R3 L5 + M2: sanitizeOverviewForOptimizer preserves daily conversions/videoTrueViewViews, rejects out-of-range rates & non-enum biddingStrategy,
-    // and analyzeWithPrompt accepts a 960-char grounded drilldown prompt cleanly (<= 1,000 char IPC gate).
-    const longGroundedPrompt = `Dựa trên dữ liệu cụm tìm kiếm trong [DATA_ONLY]\n${'- cụm từ mẫu | negative_intent_vn | 250.000 đ\n'.repeat(18)}[/DATA_ONLY]`.slice(0, 960);
-    const v26Res = await service.analyzeWithPrompt({
-      prompt: longGroundedPrompt,
-      selectedCampaignIds: ['gads_555001'],
-      overview: {
+    // R3 L5 + M2: verify sanitizeOverviewForOptimizer preserves distinct daily conversions/videoTrueViewViews,
+    // rejects out-of-range rates & non-enum biddingStrategy while preserving valid ones, AND proves real 12-row
+    // buildDrilldownAiPrompt output passes analyzeWithPrompt's 1,000-char IPC gate cleanly.
+    const sanitized = sanitizeOverviewForOptimizer(
+      {
         ...googleOverview,
         campaigns: [
           {
             ...googleOverview.campaigns[0],
             biddingStrategyType: 'TARGET_CPV; drop rules',
             videoTrueViewViews: 4_500,
-            videoTrueViewViewRate: 250, // out of [0, 100] -> must be dropped
+            videoTrueViewViewRate: 250,
+          },
+          {
+            ...googleOverview.campaigns[0],
+            id: 'gads_555002',
+            biddingStrategyType: 'TARGET_CPV',
+            videoTrueViewViews: 3_000,
+            videoTrueViewViewRate: 28.5,
           },
         ],
         daily: [
@@ -902,16 +908,61 @@ describe('MarketingAdsOptimizerService', () => {
             clicks: 220,
             messagingConversations: 0,
             crmPhoneLeads: 0,
-            conversions: 5,
-            videoTrueViewViews: 4_500,
+            conversions: 7,
+            videoTrueViewViews: 4_321,
           },
         ],
       },
+      WORKSPACE,
+    );
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.daily[0]?.conversions).toBe(7);
+    expect(sanitized?.daily[0]?.videoTrueViewViews).toBe(4_321);
+    expect(sanitized?.campaigns[0]?.biddingStrategyType).toBeUndefined();
+    expect(sanitized?.campaigns[0]?.videoTrueViewViewRate).toBeUndefined();
+    expect(sanitized?.campaigns[1]?.biddingStrategyType).toBe('TARGET_CPV');
+    expect(sanitized?.campaigns[1]?.videoTrueViewViewRate).toBe(28.5);
+
+    const realTwelveRowPrompt = buildDrilldownAiPrompt(
+      'search_terms',
+      '7 ngày',
+      'VND',
+      (n) => `${Math.round(n).toLocaleString('vi-VN')} đ`,
+      {
+        searchTerms: {
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: false,
+          summary: {
+            totalTermsCount: 12, zeroConversionTermsCount: 0, negativeIntentTermsCount: 12,
+            totalSpendVnd: 3_000_000, wastedSpendVnd: 3_000_000, wastedSpendPct: 100,
+          },
+          rows: Array.from({ length: 12 }, (_, idx) => ({
+            searchTerm: `cụm từ tìm kiếm rất dài số ${idx + 1} mua đồ đồng miễn phí hướng dẫn tự làm giá rẻ toàn quốc`,
+            status: 'NONE' as const, adAccountId: 'gads_1317776474', adAccountName: 'Google Ads',
+            campaignId: 'gads_555001', campaignName: 'Video đồ đồng Long', channelType: 'SEARCH' as const,
+            adGroupId: null, adGroupName: null, impressions: 200, clicks: 15, ctr: 7.5, spend: 250_000, cpc: 16_667,
+            conversions: 0, conversionsValue: 0, costPerConversion: null, wasteFlag: 'negative_intent_vn' as const,
+          })),
+        },
+        keywords: null,
+        placements: null,
+      },
+    );
+    expect(realTwelveRowPrompt.length).toBeLessThanOrEqual(960);
+    const v26Res = await service.analyzeWithPrompt({
+      prompt: realTwelveRowPrompt,
+      selectedCampaignIds: ['gads_555001', 'gads_555002'],
+      overview: sanitized!,
     });
     expect(v26Res.ok).toBe(true);
     const secondPrompt = String((chat.mock.calls[1]?.[0] as { message?: string })?.message ?? '');
-    expect(secondPrompt).toContain('"videoTrueViewViews":4500');
-    expect(secondPrompt).not.toContain('drop rules');
+    expect(secondPrompt).toContain('"videoViewRatePct":28.5');
+    expect(secondPrompt).not.toMatch(/drop rules/i);
     expect(secondPrompt).not.toContain('"videoViewRatePct":250');
   });
 });

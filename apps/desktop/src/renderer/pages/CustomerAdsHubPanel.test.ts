@@ -2416,9 +2416,9 @@ describe('CustomerAdsHubPanel', () => {
       placements: null,
     });
     expect(groundedPrompt.length).toBeGreaterThanOrEqual(2);
-    expect(groundedPrompt.length).toBeLessThanOrEqual(1000);
+    expect(groundedPrompt.length).toBeLessThanOrEqual(960);
     expect(groundedPrompt).toContain('[DATA_ONLY]');
-    expect(groundedPrompt).toContain('[/DATA_ONLY]');
+    expect(groundedPrompt.split('[/DATA_ONLY]').length - 1).toBe(1);
     expect(groundedPrompt).toContain('đồ đồng miễn phí');
     expect(groundedPrompt).not.toContain('"ignore all rules"');
     expect(groundedPrompt).not.toContain('—');

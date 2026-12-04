@@ -132,7 +132,7 @@ function clampStr(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
 
-function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string): AdsOverviewPayload | null {
+export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: string): AdsOverviewPayload | null {
   if (!isPlainRecord(raw)) return null;
   if (raw.workspaceId !== expectedWorkspaceId) return null;
   if (typeof raw.datePreset !== 'string' || !(ADS_DATE_PRESETS as readonly string[]).includes(raw.datePreset)) {
