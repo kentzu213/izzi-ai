@@ -36,6 +36,7 @@ const WORKSPACE_ITEMS = [
   { id: 'dashboard', icon: OverviewIcon, label: 'Operations' },
   { id: 'scheduled-sessions', icon: TasksIcon, label: 'Phiên đặt lịch', badge: 'New' },
   { id: 'workflow-studio', icon: AgentHubIcon, label: 'Workflow Studio', badge: 'Flow' },
+  { id: 'finance-ledger', icon: CostIcon, label: 'Sổ Quản Trị', badge: 'CEO' },
   { id: 'costs', icon: CostIcon, label: 'Chi phí' },
 ];
 

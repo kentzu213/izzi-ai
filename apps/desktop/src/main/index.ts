@@ -38,6 +38,12 @@ import {
   createElectronReconcileConfirmer,
   registerWorkflowIpc,
 } from './work/workflow-ipc';
+import { DepartmentEventBus } from './work/department-event-bus';
+import { ManagementLedger } from './finance/management-ledger';
+import {
+  createElectronFinanceConfirmationPresenter,
+  registerFinanceIpc,
+} from './finance/finance-ipc';
 import { DEFAULT_HARNESS_MODEL_PROFILES, estimateStepMicroUsd } from './agents/harness-router';
 import { GraphAgent } from './graph/graph-agent';
 import { AffiliateClient } from './affiliate/affiliate-client';
@@ -1410,6 +1416,40 @@ function setupIPC() {
   powerMonitor.on('resume', () => void marketingAdsWatchdog.tick());
   powerMonitor.on('unlock-screen', () => void marketingAdsWatchdog.tick());
   app.on('before-quit', () => marketingAdsWatchdog.stop());
+
+  // ── Phase 4: Append-Only Management Ledger + Zero-PII Cross-Department Event Bus + Founder Command Center ──
+  const departmentEventBus = new DepartmentEventBus(workDb);
+  const managementLedger = new ManagementLedger(workDb, {
+    confirmOwnerAction: createElectronFinanceConfirmationPresenter(
+      () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
+    ),
+    eventBus: departmentEventBus,
+  });
+  registerFinanceIpc({
+    ledger: managementLedger,
+    eventBus: departmentEventBus,
+    getOwnerId: () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
+    getActionGateAlertCounts: () => {
+      const awaitingRow = workDb.get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM work_steps WHERE status = 'awaiting_approval'`,
+      );
+      const grants = unifiedActionGate.listPublicGrants();
+      return {
+        pendingApprovalCount: Number(awaitingRow?.cnt ?? 0),
+        inDoubtGrantCount: grants.filter((g) => g.status === 'in_doubt').length,
+      };
+    },
+    getSavedWorkflowCount: () => workflowEngine.listSavedWorkflows().length,
+    getLatestPancakePosSnapshot: async () => {
+      const cfg = await marketingAdsOptimizerService.getConfig();
+      if (!cfg.ok || !cfg.config.pancakeSync) return null;
+      return {
+        deliveredRevenueVnd: cfg.config.pancakeSync.deliveredRevenueVnd,
+        totalCogsVnd: cfg.config.pancakeSync.totalCogsVnd,
+      };
+    },
+  });
   registerAgentProfileIpc(agentProfileService);
   // Care → MyGraph: three count-only nodes, written only when they change; the Director reads them back
   // from the synced node list, so the Care block costs no request at planning time.

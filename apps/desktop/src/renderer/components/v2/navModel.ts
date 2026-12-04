@@ -26,6 +26,7 @@ export type V2PageId =
   | 'autopost'
   | 'scheduled-sessions'
   | 'workflow-studio'
+  | 'finance-ledger'
   | 'marketing'
   | 'customer-marketing'
   | 'affiliate';
@@ -110,7 +111,8 @@ export const NAV_GROUPS: NavGroup[] = [
       { page: 'tasks', label: 'Replay tasks' },
       { page: 'memory', label: 'Recall library' },
       { page: 'status', label: 'Guardrails' },
-      { page: 'dashboard', label: 'Operations' },
+      { page: 'dashboard', label: 'Operations', note: 'Founder Command Center' },
+      { page: 'finance-ledger', label: 'Sổ Quản Trị', note: 'Management Ledger' },
       { page: 'scheduled-sessions', label: 'Phiên đặt lịch' },
     ],
   },

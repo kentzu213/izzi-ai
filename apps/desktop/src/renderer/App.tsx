@@ -40,6 +40,7 @@ const QuickCaptureMiniPage = lazy(() =>
 );
 const ScheduledSessionsPage = lazy(() => import('./pages/ScheduledSessions').then((module) => ({ default: module.ScheduledSessionsPage })));
 const WorkflowStudioPage = lazy(() => import('./pages/WorkflowStudio').then((module) => ({ default: module.WorkflowStudioPage })));
+const FinanceLedgerPage = lazy(() => import('./pages/FinanceLedger').then((module) => ({ default: module.FinanceLedgerPage })));
 
 type Page =
   | 'chat'
@@ -58,6 +59,7 @@ type Page =
   | 'autopost'
   | 'scheduled-sessions'
   | 'workflow-studio'
+  | 'finance-ledger'
   | 'marketing'
   | 'customer-marketing'
   | 'affiliate';
@@ -394,6 +396,8 @@ function MainApp() {
         return <ScheduledSessionsPage />;
       case 'workflow-studio':
         return <WorkflowStudioPage />;
+      case 'finance-ledger':
+        return <FinanceLedgerPage />;
       case 'memory':
         return <MemoryPage />;
       case 'status':
@@ -406,6 +410,8 @@ function MainApp() {
             onOpenClawQuickInstall={handleOpenClawQuickInstall}
             onBuyApi={handleBuyApi}
             onGoChat={() => setCurrentPage('chat')}
+            onGoWorkflows={() => setCurrentPage('workflow-studio')}
+            onGoFinance={() => setCurrentPage('finance-ledger')}
           />
         );
       case 'marketplace':

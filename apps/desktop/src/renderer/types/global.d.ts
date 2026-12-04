@@ -1,6 +1,18 @@
 import type { GraphNode, GraphLink, MemoryItemDTO } from '../../shared/graph-types';
 import type { WorkflowDefinition, WorkflowExecutionResult } from '../../shared/workflow-types';
 import type {
+  BankTransactionRecord,
+  DepartmentEventEnvelope,
+  DepartmentEventTopic,
+  FounderCommandCenterSnapshot,
+  FxRateProvenance,
+  JournalEntryRecord,
+  LedgerIntegrityReport,
+  PostJournalEntryInput,
+  ReconciliationDraftRecord,
+  TrueUnitEconomicsSummary,
+} from '../../shared/finance-types';
+import type {
   CaptureSessionResult,
   SessionMemoryWriteInput,
   UnifiedRecallResult,
@@ -916,6 +928,41 @@ declare global {
         outcome: 'confirmed_applied' | 'confirmed_not_applied';
         reconciliationMarker: string;
       }): Promise<{ ok: boolean; grant?: unknown; error?: string }>;
+    };
+    finance?: {
+      getOverview(input?: {
+        fromDate?: string;
+        toDate?: string;
+        fx?: FxRateProvenance;
+      }): Promise<{ ok: boolean; overview?: TrueUnitEconomicsSummary; complianceNotice?: string; error?: string }>;
+      listEntries(limit?: number): Promise<JournalEntryRecord[]>;
+      postEntry(input: Omit<PostJournalEntryInput, 'approvedBy'>): Promise<{ ok: boolean; entry?: JournalEntryRecord; error?: string }>;
+      reverseEntry(input: { entryId: string; reason: string; entryDate?: string }): Promise<{ ok: boolean; entry?: JournalEntryRecord; error?: string }>;
+      importBankCsv(input: { bankAccount: string; rawCsv: string }): Promise<{
+        ok: boolean;
+        importedCount?: number;
+        duplicateCount?: number;
+        skippedRows?: number;
+        error?: string;
+      }>;
+      listBankTransactions(limit?: number): Promise<BankTransactionRecord[]>;
+      listReconciliationDrafts(status?: ReconciliationDraftRecord['status']): Promise<ReconciliationDraftRecord[]>;
+      proposeReconciliation(
+        candidates: Array<{ orderRef: string; expectedAmountVnd: number; productSku?: string | null; cogsVnd?: number }>,
+      ): Promise<{ ok: boolean; drafts?: ReconciliationDraftRecord[]; error?: string }>;
+      confirmReconciliation(input: {
+        draftId: string;
+        approve: boolean;
+        productSku?: string | null;
+        cogsVnd?: number;
+      }): Promise<{ ok: boolean; draft?: ReconciliationDraftRecord; entry?: JournalEntryRecord | null; error?: string }>;
+      verifyIntegrity(): Promise<LedgerIntegrityReport>;
+      listEvents(input?: { limit?: number; topic?: DepartmentEventTopic }): Promise<DepartmentEventEnvelope[]>;
+      commandCenterSnapshot(input?: {
+        fromDate?: string;
+        toDate?: string;
+        fx?: FxRateProvenance;
+      }): Promise<{ ok: boolean; snapshot?: FounderCommandCenterSnapshot; error?: string }>;
     };
     knowledge?: ElectronKnowledgeApi;
     vault?: ElectronVaultApi;

@@ -30,9 +30,10 @@ describe('V2 navigation model', () => {
   it('covers every App.tsx Page ID, including hyphenated ones', () => {
     const appIds = appPageIds();
 
-    expect(appIds).toHaveLength(19);
+    expect(appIds).toHaveLength(20);
     expect(appIds).toContain('scheduled-sessions');
     expect(appIds).toContain('workflow-studio');
+    expect(appIds).toContain('finance-ledger');
     expect(appIds).toContain('customer-marketing');
     expect(new Set(ALL_NAV_ITEMS.map((item) => item.page))).toEqual(new Set(appIds));
   });
