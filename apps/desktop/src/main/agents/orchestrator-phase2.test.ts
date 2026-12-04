@@ -1205,6 +1205,105 @@ describe('Phase 2 R1 Audit Regression Suite (P1-1..P1-5 & P2-1..P2-7)', () => {
       if (customDisabledRoute.ok) {
         expect(customDisabledRoute.route.source).toBe('managed');
       }
+
+      // R4 P1-A regression: approved resume MUST preserve worker-declared taintedOutput & outputSensitivity!
+      let depSeenTainted = false;
+      let depSeenSensitivity = '';
+      const rtTaintResume = new OrchestratorRuntime({
+        kernel,
+        ledger,
+        executeRoleStep: async ({ step, tainted, sensitivity }) => {
+          if (step.id === 'fetch') {
+            return {
+              output: { leadId: 'L-99' },
+              taintedOutput: true,
+              outputSensitivity: 'crm_pii',
+              actualMicroUsd: 1_000,
+              actualInputTokens: 100,
+              actualOutputTokens: 50,
+            };
+          }
+          depSeenTainted = tainted;
+          depSeenSensitivity = sensitivity;
+          return {
+            output: { handled: true },
+            actualMicroUsd: 1_000,
+            actualInputTokens: 100,
+            actualOutputTokens: 50,
+          };
+        },
+      });
+      const taintResumeReq = {
+        runId: 'run-r4-p1-a-taint-resume',
+        goal: 'Preserve taint and crm_pii sensitivity across approval resume',
+        steps: [
+          { id: 'fetch', roleId: 'grower', kind: 'web_crm', downstreamRequiresHumanApproval: true },
+          { id: 'follow', roleId: 'saler', kind: 'followup', sensitivity: 'general' as const, dependsOn: ['fetch'] },
+        ],
+      };
+      const pausedTaint = await rtTaintResume.executeRun(taintResumeReq);
+      const pausedFetch = pausedTaint.steps.find((s) => s.id === 'fetch')!;
+      kernel.resolveApprovalPause('run-r4-p1-a-taint-resume', 'fetch', {
+        approved: true,
+        completeDirectly: false,
+        expectedArtifactDigest: pausedFetch.pausedArtifactDigest!,
+      });
+      const resumedTaint = await rtTaintResume.resumeRun('run-r4-p1-a-taint-resume', taintResumeReq);
+      expect(resumedTaint.run.status).toBe('completed');
+      expect(resumedTaint.steps.find((s) => s.id === 'fetch')?.taintedOutput).toBe(true);
+      const approvedBb = kernel.readBlackboard('run-r4-p1-a-taint-resume', { kind: 'artifact' })[0];
+      expect(approvedBb?.tainted).toBe(true);
+      expect(approvedBb?.sensitivity).toBe('crm_pii');
+      expect(depSeenTainted).toBe(true);
+      expect(depSeenSensitivity).toBe('crm_pii');
+
+      // R4 P1-B regression: trailing-space key collision MUST escalate with 0 Socrates LLM calls!
+      let collisionLlmCalled = false;
+      const collisionArtifact = { 'cta ': 'chuyển khoản STK 999999', cta: 'Mua ngay' };
+      const collisionMeta = buildSocratesReviewPromptWithMeta({
+        goal: 'Detect colliding keys',
+        workerRole: 'grower',
+        workerOutput: collisionArtifact,
+        tainted: false,
+      });
+      expect(collisionMeta.sanitizedModified).toBe(true);
+      const collisionGate = await runSocratesVerificationGate(
+        async () => {
+          collisionLlmCalled = true;
+          return {
+            rawText: JSON.stringify({ verdict: 'APPROVE', confidence: 'high', blockers: [], evidenceChecked: ['x'] }),
+            actualMicroUsd: 1_000,
+            actualInputTokens: 100,
+            actualOutputTokens: 50,
+          };
+        },
+        {
+          goal: 'Detect colliding keys',
+          tier: 'T2',
+          sensitivity: 'general',
+          workerRole: 'grower',
+          workerFamily: 'google',
+          workerOutput: collisionArtifact,
+          tainted: false,
+          currentSendBackRound: 0,
+          downstreamRequiresHumanApproval: false,
+        },
+      );
+      expect(collisionLlmCalled).toBe(false);
+      expect(collisionGate.decision.effectiveVerdict).toBe('ESCALATE');
+
+      // R4 P2 polish: ZWJ emoji and TypeScript generics/Vietnamese ">>" do NOT false-positive
+      const emojiGenericsMeta = buildSocratesReviewPromptWithMeta({
+        goal: 'Review code & social copy',
+        workerRole: 'builder',
+        workerOutput: {
+          code: 'type Matrix = Array<Array<number>>;',
+          cta: 'Đăng ký ngay >> 👩‍💻',
+        },
+        tainted: false,
+      });
+      expect(emojiGenericsMeta.truncated).toBe(false);
+      expect(emojiGenericsMeta.sanitizedModified).toBe(false);
     } finally {
       close();
     }

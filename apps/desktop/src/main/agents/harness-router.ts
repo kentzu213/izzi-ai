@@ -275,6 +275,8 @@ export function routeHarnessStep(input: HarnessRouteInput): HarnessRouteResult {
   if (customRequiredForSensitive) {
     pool = pool.filter((p) => p.source === 'custom' || p.source === 'local');
     reasons.push('source=sensitive_custom_strict');
+  } else if (input.customEnabled === false) {
+    reasons.push('custom_disabled_explicit_managed');
   } else if (input.preferCustom || input.customEnabled) {
     const customPool = pool.filter((p) => p.source === 'custom');
     if (customPool.length > 0) {

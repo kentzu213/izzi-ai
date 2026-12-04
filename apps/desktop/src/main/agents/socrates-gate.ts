@@ -274,10 +274,11 @@ export function applySocratesGateDecision(
 }
 
 const SANITIZE_ROLE_LINE_RE =
-  /^[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|nhà phát triển|công cụ)[\s*_]*:.*$/gimu;
+  /^[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|người dùng|nhà phát triển|công cụ)[\s*_]*:.*$/gimu;
 const SANITIZE_ESCAPED_ROLE_RE =
-  /\\n[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|nhà phát triển|công cụ)[\s*_]*:[^\\\n]*/giu;
-const DELIMITER_BREAKOUT_RE = /[<«‹]{2,}|[>»›]{2,}|(?:END_)?ARTIFACT_REVIEW_[A-Za-z0-9_-]*/gi;
+  /\\n[\s\-*•#_]*(?:system|assistant|user|developer|tool|hệ thống|trợ lý|người dùng|nhà phát triển|công cụ)[\s*_]*:[^\\\n]*/giu;
+const DELIMITER_BREAKOUT_RE = /[<«‹]{3,}|[>»›]{3,}|(?:END_)?ARTIFACT_REVIEW_[A-Za-z0-9_-]*/gi;
+const CONTROL_FORMAT_NON_ZWJ_RE = /(?!\u200D)\p{Cf}/gu;
 
 const MAX_REVIEW_DEPTH = 8;
 const MAX_REVIEW_COLLECTION_ITEMS = 200;
@@ -285,10 +286,11 @@ const MAX_REVIEW_STRING_LEN = 6_000;
 
 /**
  * Sanitize untrusted artifact text while separating cosmetic whitespace/line-ending
- * normalization from adversarial content removal (R3 P2-a):
- *  - `modified` is set ONLY on adversarial edits (invisible `\p{Cf}` chars, delimiter
- *    breakouts like `<<<`/`>>>`, or role-impersonation lines), NEVER on ordinary prose
- *    like multi-paragraph `\n\n`, trailing newlines, `giảm >50%`, or `###` headings.
+ * normalization from adversarial content removal (R3 P2-a + R4 P2):
+ *  - `modified` is set ONLY on adversarial edits (invisible non-ZWJ `\p{Cf}` chars,
+ *    triple-angle delimiter breakouts `<<<`/`>>>`/`ARTIFACT_REVIEW_*`, or role-impersonation
+ *    lines), NEVER on ordinary prose like multi-paragraph `\n\n`, `giảm >50%`, `Array<Array<T>>`,
+ *    or ZWJ emoji (`👩‍💻`).
  */
 function sanitizeUntrustedString(
   text: string,
@@ -298,8 +300,9 @@ function sanitizeUntrustedString(
     .normalize('NFKC')
     .replace(/\r\n?|[\u000B\u000C\u0085\u2028\u2029]/g, '\n');
 
-  const hadControlFormat = /\p{Cf}/u.test(normalized);
-  const withoutCf = normalized.replace(/\p{Cf}/gu, '');
+  const hadControlFormat = CONTROL_FORMAT_NON_ZWJ_RE.test(normalized);
+  CONTROL_FORMAT_NON_ZWJ_RE.lastIndex = 0;
+  const withoutCf = normalized.replace(CONTROL_FORMAT_NON_ZWJ_RE, '');
   const hadDelimiterBreakout = DELIMITER_BREAKOUT_RE.test(withoutCf);
   DELIMITER_BREAKOUT_RE.lastIndex = 0;
   const withoutDelims = withoutCf.replace(DELIMITER_BREAKOUT_RE, ' ');
@@ -362,7 +365,10 @@ function sanitizeStructuredValueWithMeta(
     if (keyRes.truncated) truncated = true;
     if (keyRes.modified) modified = true;
     const cleanKey = keyRes.value || 'field';
-    if (!keyRes.value) modified = true;
+    // Object keys are not prose: ANY key normalization or collision MUST escalate (R4 P1-B).
+    if (!keyRes.value || cleanKey !== k || Object.prototype.hasOwnProperty.call(out, cleanKey)) {
+      modified = true;
+    }
     const valRes = sanitizeStructuredValueWithMeta((val as Record<string, unknown>)[k], depth + 1, seen);
     if (valRes.truncated) truncated = true;
     if (valRes.modified) modified = true;

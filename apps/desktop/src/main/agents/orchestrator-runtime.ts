@@ -710,6 +710,25 @@ export class OrchestratorRuntime {
         // Mandatory Socrates verification gate — runs BEFORE publishing worker output to shared blackboard (R2 P2)!
         if (spec.requiresSocratesGate) {
           if (!this.deps.executeSocratesReview) {
+            // Persist content-free taint & sensitivity provenance marker before pausing (R4 P1-A).
+            this.deps.kernel.writeBlackboard(
+              {
+                runId: run.id,
+                stepId: step.id,
+                key: `${step.id}:pause:r${sendBackRound}`,
+                authorRole: role.id,
+                kind: 'verdict',
+                content: {
+                  nextAction: 'await_human_approval',
+                  reason: 'socrates_unavailable',
+                  artifactDigest: sha256CanonicalJson(execResult.output),
+                },
+                tainted: outputTainted,
+                sensitivity: outputSensitivity,
+                sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
+              },
+              this.nowMs(),
+            );
             this.deps.kernel.pauseStepForApproval(
               run.id,
               step.id,
@@ -871,6 +890,25 @@ export class OrchestratorRuntime {
             };
           }
         } else if (needsHumanApproval) {
+          // Persist content-free taint & sensitivity provenance marker before pausing (R4 P1-A).
+          this.deps.kernel.writeBlackboard(
+            {
+              runId: run.id,
+              stepId: step.id,
+              key: `${step.id}:pause:r${sendBackRound}`,
+              authorRole: role.id,
+              kind: 'verdict',
+              content: {
+                nextAction: 'await_human_approval',
+                reason: 'human_approval_required',
+                artifactDigest: sha256CanonicalJson(execResult.output),
+              },
+              tainted: outputTainted,
+              sensitivity: outputSensitivity,
+              sourceLabel: `${routeRes.route.provider}:${routeRes.route.model}`,
+            },
+            this.nowMs(),
+          );
           // Even without Socrates gate, a step marked for human approval NEVER auto-completes (P2-6).
           this.deps.kernel.pauseStepForApproval(
             run.id,
