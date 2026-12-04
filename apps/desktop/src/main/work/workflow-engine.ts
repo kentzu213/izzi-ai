@@ -71,6 +71,10 @@ import {
 } from '../security/ssrf-guard';
 import { BudgetLedger, type BudgetLimitsPolicy } from './budget-ledger';
 import {
+  opaqueEventEntityId,
+  type DepartmentEventPublisher,
+} from './department-event-bus';
+import {
   UnifiedActionGate,
   type ActionGateConnectorExecutor,
   type ConnectorExecutionOutcome,
@@ -145,6 +149,8 @@ export interface WorkflowEngineDeps {
   ownerRoutingPolicy?: OwnerRoutingPolicy | (() => OwnerRoutingPolicy);
   /** SSRF guard options (extra blocked ports/hosts, injectable lookup/transport for tests). */
   ssrfOptions?: PinnedHttpsRequestOptions;
+  /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for `workflow.approval_needed`. */
+  eventBus?: DepartmentEventPublisher;
   nowMs?: () => number;
 }
 
@@ -1505,6 +1511,22 @@ export class WorkflowEngine {
           status: 'awaiting_approval',
           artifactDigest,
         });
+        if (this.deps.eventBus) {
+          try {
+            const safeShortId = (raw: string, fallbackPrefix: string): string =>
+              /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(raw)
+                ? raw
+                : opaqueEventEntityId(fallbackPrefix, raw);
+            this.deps.eventBus.publish('workflow.approval_needed', {
+              runId: safeShortId(runId, 'run'),
+              workflowId: safeShortId(state.workflowId, 'wf'),
+              nodeId: safeShortId(node.id, 'node'),
+              department: safeShortId(state.definition.department || 'executive', 'dept'),
+            });
+          } catch {
+            // Event bus telemetry failure never blocks a committed approval pause.
+          }
+        }
         return 'paused';
       }
 

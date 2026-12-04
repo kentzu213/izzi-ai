@@ -156,12 +156,19 @@ export class DistilledSessionCapturer {
       }
 
       // Notify local selective knowledge inbox (Slice 2) — always best-effort.
+      // When `input.tainted === true`, local hooks tag derived candidates `tainted: true`.
       for (const hook of this.candidateHooks) {
         try {
           hook.onWorkBlockDistilled(workBlock, input);
         } catch {
           // Never allow candidate hook errors to fail capture.
         }
+      }
+
+      // Security (taint-across-memory boundary): turns that recalled tainted local knowledge
+      // MUST NEVER sync distilled work blocks, procedure feedback, or graph fallback notes to cloud!
+      if (input.tainted === true) {
+        return { ok: true, via: 'skipped', reason: 'tainted-local-only' };
       }
 
       // Closed-loop L5 procedural feedback: report real turn outcome ONLY when:
@@ -252,6 +259,7 @@ interface RecallCacheEntry {
   scopeKey: string;
   briefing: string;
   hadExternalContext: boolean;
+  hadTaintedLocal: boolean;
   injectedProcedureIds: string[];
   injectedProcedures: InjectedProcedureRef[];
   expiresAt: number;
@@ -323,11 +331,18 @@ export class AgentRecallContextProvider {
   }): Promise<{
     briefing: string;
     hadExternalContext: boolean;
+    hadTaintedLocal: boolean;
     injectedProcedureIds: string[];
     injectedProcedures: InjectedProcedureRef[];
   }> {
     if (!this.isRecallEnabled()) {
-      return { briefing: '', hadExternalContext: false, injectedProcedureIds: [], injectedProcedures: [] };
+      return {
+        briefing: '',
+        hadExternalContext: false,
+        hadTaintedLocal: false,
+        injectedProcedureIds: [],
+        injectedProcedures: [],
+      };
     }
 
     const scopeKey = opts.scopeKey || 'default';
@@ -364,6 +379,7 @@ export class AgentRecallContextProvider {
       return {
         briefing: cached.briefing,
         hadExternalContext: cached.hadExternalContext,
+        hadTaintedLocal: cached.hadTaintedLocal,
         injectedProcedureIds: cached.injectedProcedureIds.slice(),
         injectedProcedures: cached.injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
       };
@@ -510,7 +526,9 @@ export class AgentRecallContextProvider {
       cloudRecall.status === 'error' ||
       cloudRecall.status === 'unauthorized';
     const degradedNeural = Boolean(neuralModelKey && effectiveQuery && this.localKnowledge && !queryVector);
+    const hadTaintedLocal = localRecords.some((r) => r.tainted);
     const hadExternalContext =
+      hadTaintedLocal ||
       graphHints.length > 0 ||
       provisionalRecords.length > 0 ||
       pinnedMemories.length > 0 ||
@@ -523,6 +541,7 @@ export class AgentRecallContextProvider {
       scopeKey,
       briefing,
       hadExternalContext,
+      hadTaintedLocal,
       injectedProcedureIds,
       injectedProcedures,
       expiresAt: now + (briefing && !degradedCloud && !degradedNeural ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
@@ -530,6 +549,7 @@ export class AgentRecallContextProvider {
     return {
       briefing,
       hadExternalContext,
+      hadTaintedLocal,
       injectedProcedureIds: injectedProcedureIds.slice(),
       injectedProcedures: injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
     };

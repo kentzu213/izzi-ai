@@ -17,7 +17,7 @@
  *
  * @module main/work/department-event-bus
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   DEPARTMENT_EVENT_TOPICS,
   containsInlinePii,
@@ -92,6 +92,30 @@ const INTERNAL_SYSTEM_UUID_RE =
   /^(?:btx|je|run|evt|wf)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SYSTEM_UUID_KEYS = new Set(['bankTxId', 'entryId', 'runId']);
 const MAX_PAYLOAD_DEPTH = 6;
+const OPAQUE_ID_ALPHABET = 'bcdfghjkmnpqrstvwxyz';
+const SAFE_PREFIX_RE = /^[a-z][a-z0-9_-]{0,15}$/;
+
+/**
+ * Derive a deterministic one-way Zero-PII entity identifier (`<prefix>-<14 consonants>`)
+ * from external IDs (e.g. 18-digit Meta campaign IDs, CRM lead UUIDs, POS shop IDs).
+ * Guaranteed digit-free suffix so it NEVER leaks raw external IDs or triggers 9-digit PII false positives.
+ */
+export function opaqueEventEntityId(prefix: string, ...parts: readonly string[]): string {
+  const safePrefix = SAFE_PREFIX_RE.test(prefix) ? prefix : 'ent';
+  const digest = createHash('sha256').update(`${safePrefix}\0${parts.join('\0')}`, 'utf8').digest();
+  let suffix = '';
+  for (let i = 0; i < 14; i++) {
+    suffix += OPAQUE_ID_ALPHABET[digest[i]! % OPAQUE_ID_ALPHABET.length];
+  }
+  return `${safePrefix}-${suffix}`;
+}
+
+export interface DepartmentEventPublisher {
+  publish<T extends DepartmentEventTopic>(
+    topic: T,
+    payload: DepartmentEventPayloadMap[T],
+  ): DepartmentEventEnvelope<T>;
+}
 
 export class ZeroPiiEventValidationError extends Error {
   constructor(message: string) {

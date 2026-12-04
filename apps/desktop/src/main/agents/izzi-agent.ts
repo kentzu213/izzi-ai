@@ -424,11 +424,13 @@ export class IzziAgent {
           : {
               briefing: await this.recallProvider.getBriefing(recallOpts),
               hadExternalContext: true,
+              hadTaintedLocal: false,
               injectedProcedureIds: [],
               injectedProcedures: [],
             };
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, recallMeta.hadExternalContext || hasPriorHistory);
+          this.rememberTurnTaintedLocal(turnId, Boolean(recallMeta.hadTaintedLocal));
           this.rememberTurnInjectedProcedures(
             turnId,
             recallMeta.injectedProcedures ??
@@ -442,11 +444,13 @@ export class IzziAgent {
         // Recall is strictly best-effort and must never fail a chat turn.
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, true);
+          this.rememberTurnTaintedLocal(turnId, false);
           this.rememberTurnInjectedProcedures(turnId, []);
         }
       }
     } else if (turnId) {
       this.rememberTurnExternalTaint(turnId, hasPriorHistory);
+      this.rememberTurnTaintedLocal(turnId, false);
       this.rememberTurnInjectedProcedures(turnId, []);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
@@ -618,6 +622,7 @@ export class IzziAgent {
   }
 
   private turnExternalTaint = new Map<string, boolean>();
+  private turnTaintedLocal = new Map<string, boolean>();
   private turnInjectedProcedures = new Map<string, InjectedProcedureRef[]>();
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
@@ -627,6 +632,15 @@ export class IzziAgent {
       if (oldest !== undefined) this.turnExternalTaint.delete(oldest);
     }
     this.turnExternalTaint.set(turnId, hadExternal);
+  }
+
+  private rememberTurnTaintedLocal(turnId: string, hadTaintedLocal: boolean): void {
+    this.turnTaintedLocal.delete(turnId);
+    if (this.turnTaintedLocal.size >= 256) {
+      const oldest = this.turnTaintedLocal.keys().next().value;
+      if (oldest !== undefined) this.turnTaintedLocal.delete(oldest);
+    }
+    this.turnTaintedLocal.set(turnId, hadTaintedLocal);
   }
 
   private rememberTurnInjectedProcedures(turnId: string, procedures: readonly InjectedProcedureRef[]): void {
@@ -659,6 +673,14 @@ export class IzziAgent {
     if (!turnId || !this.turnExternalTaint.has(turnId)) return true;
     const val = this.turnExternalTaint.get(turnId)!;
     this.turnExternalTaint.delete(turnId);
+    return val;
+  }
+
+  /** Race-free per-turn lookup of whether `turnId`'s briefing recalled tainted local knowledge. */
+  consumeTurnBriefingTaintedLocal(turnId: string): boolean {
+    if (!turnId || !this.turnTaintedLocal.has(turnId)) return false;
+    const val = this.turnTaintedLocal.get(turnId)!;
+    this.turnTaintedLocal.delete(turnId);
     return val;
   }
 
@@ -710,6 +732,10 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
       typeof agent.consumeTurnBriefingExternalTaint === 'function'
         ? agent.consumeTurnBriefingExternalTaint(turnId)
         : undefined;
+    const briefingHadTaintedLocal =
+      typeof agent.consumeTurnBriefingTaintedLocal === 'function'
+        ? agent.consumeTurnBriefingTaintedLocal(turnId)
+        : false;
     const usedProcedures =
       typeof agent.consumeTurnInjectedProcedures === 'function'
         ? agent.consumeTurnInjectedProcedures(turnId)
@@ -731,6 +757,7 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
         ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
         ...(briefingHadExternalContext !== undefined ? { briefingHadExternalContext } : {}),
+        ...(briefingHadTaintedLocal ? { tainted: true } : {}),
         ...(usedProcedureIds.length > 0 ? { usedProcedureIds, usedProcedures } : {}),
         ...(skipProcedureFeedback ? { skipProcedureFeedback: true } : {}),
         startedAt,

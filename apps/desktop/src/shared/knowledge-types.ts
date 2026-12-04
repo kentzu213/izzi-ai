@@ -83,6 +83,8 @@ export interface KnowledgeCaptureInput {
   sensitivity?: KnowledgeSensitivity;
   reviewAfter?: string;
   relations?: KnowledgeRelation[];
+  /** Sticky taint provenance: true when derived from untrusted external inputs (never auto-promoted or synced to cloud). */
+  tainted?: boolean;
 }
 
 export interface KnowledgeRecord {
@@ -100,6 +102,7 @@ export interface KnowledgeRecord {
   evidence: KnowledgeEvidenceType;
   confidence: number;
   sensitivity: KnowledgeSensitivity;
+  tainted: boolean;
   reviewAfter: string;
   relations: KnowledgeRelation[];
   state: KnowledgeState;

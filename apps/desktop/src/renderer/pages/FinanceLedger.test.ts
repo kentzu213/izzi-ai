@@ -12,6 +12,11 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     const html = renderToStaticMarkup(React.createElement(FinanceLedgerPage));
 
     expect(html).toContain('aria-label="Sổ Quản Trị Dòng Tiền"');
+    // WCAG 2.1: Page mounts inside AppShell's <main>; must NOT render a nested <main> landmark!
+    expect(html).not.toContain('<main');
+    expect(html).toContain('aria-label="Mã đơn hàng kỳ vọng"');
+    expect(html).toContain('aria-label="Số tiền đơn kỳ vọng (VND)"');
+    expect(html).toContain('aria-label="Mã SKU đơn kỳ vọng"');
     expect(html).toContain('Sổ Quản Trị Dòng Tiền');
     expect(html).toContain(MANAGEMENT_LEDGER_COMPLIANCE_NOTICE.replace(/&/g, '&amp;'));
     expect(html).toContain('Ghi Bút Toán Kép (Append-Only)');

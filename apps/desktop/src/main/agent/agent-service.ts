@@ -356,18 +356,30 @@ export class AgentService extends EventEmitter {
           content: message.content,
         }));
 
+      let briefingHadExternalContext = history.length > 0;
+      let briefingHadTaintedLocal = false;
       if (this.recallProvider) {
         try {
-          const briefing = await this.recallProvider.getBriefing({
+          const recallOpts = {
             scopeKey: input.sessionId,
             queryText: input.message,
             agentId: 'izzi-main',
             sessionId: input.sessionId,
-          });
-          if (briefing) {
-            history.unshift({ role: 'system', content: briefing });
+          };
+          const recallMeta = this.recallProvider.getBriefingWithMeta
+            ? await this.recallProvider.getBriefingWithMeta(recallOpts)
+            : {
+                briefing: await this.recallProvider.getBriefing(recallOpts),
+                hadExternalContext: true,
+                hadTaintedLocal: false,
+              };
+          briefingHadExternalContext = briefingHadExternalContext || recallMeta.hadExternalContext;
+          briefingHadTaintedLocal = Boolean(recallMeta.hadTaintedLocal);
+          if (recallMeta.briefing) {
+            history.unshift({ role: 'system', content: recallMeta.briefing });
           }
         } catch {
+          briefingHadExternalContext = true;
           // Best-effort L4–L5 recall; never block chat.
         }
       }
@@ -484,6 +496,8 @@ export class AgentService extends EventEmitter {
               sessionId: input.sessionId,
               request: input.message,
               reply: assistantReplyText,
+              briefingHadExternalContext,
+              ...(briefingHadTaintedLocal ? { tainted: true } : {}),
               startedAt,
               finishedAt: new Date().toISOString(),
               turnId: input.assistantMessage.id,
@@ -519,6 +533,8 @@ export class AgentService extends EventEmitter {
             sessionId: input.sessionId,
             request: input.message,
             reply: assistantReplyText,
+            briefingHadExternalContext,
+            ...(briefingHadTaintedLocal ? { tainted: true } : {}),
             startedAt,
             finishedAt: new Date().toISOString(),
             turnId: input.assistantMessage.id,

@@ -93,6 +93,10 @@ import { carePageState, countCareFacts, type CareCrmSegmentSummary, type CareGra
 import { summarizeCareCrmSegments } from '../../shared/customer-crm-enterprise';
 import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN } from '../marketing/native-marketing-client';
 import {
+  opaqueEventEntityId,
+  type DepartmentEventPublisher,
+} from '../work/department-event-bus';
+import {
   CUSTOMER_CARE_ACCESS_CHANGED_ERROR,
   CUSTOMER_CARE_AUTH_ERROR,
   CUSTOMER_CARE_ENCRYPTION_ERROR,
@@ -147,6 +151,8 @@ export interface CustomerCareServiceOptions {
   onCareChanged?: () => void;
   /** Care CRM S2 routes. Absent ⇒ every CRM call answers `unsupported`. CRM data never reaches the store. */
   crm?: CareCrmGateway;
+  /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for opaque hashed `crm.deal_lost` telemetry (0% PII). */
+  eventBus?: DepartmentEventPublisher;
 }
 
 /** Main-only result of starting a connect: the state never reaches the renderer. */
@@ -736,6 +742,7 @@ export class CustomerCareService {
   private readonly autoReply?: CareAutoReplyGateway;
   private readonly onCareChanged?: () => void;
   private readonly crm?: CareCrmGateway;
+  private readonly eventBus?: DepartmentEventPublisher;
   private readonly currentWorkspaceId?: () => string | null;
   private readonly authorityReadCacheMs: number;
   private readonly monotonicNowMs: () => number;
@@ -765,6 +772,7 @@ export class CustomerCareService {
     this.autoReply = options.autoReply;
     this.onCareChanged = options.onCareChanged;
     this.crm = options.crm;
+    this.eventBus = options.eventBus;
   }
 
   /** Drops any cached read authority and prevents in-flight lookups from populating the cache. */
@@ -1397,6 +1405,44 @@ export class CustomerCareService {
     const profile = copyCareCrmProfile(result.value.profile);
     if (result.value.kind === 'conflict') {
       return { ok: false, error: 'profile_conflict', workspaceId: authority.workspaceId, leadId, profile };
+    }
+    if (this.eventBus) {
+      try {
+        const dedupKey = `crm_lost_event_dedup:v1:${authority.workspaceId}`;
+        const opaqueDealId = opaqueEventEntityId('lead', authority.workspaceId, leadId);
+        let storedIds: string[] = [];
+        const rawStored = this.store.getSetting(dedupKey);
+        if (rawStored) {
+          try {
+            const parsedIds = JSON.parse(rawStored) as unknown;
+            if (Array.isArray(parsedIds)) {
+              storedIds = parsedIds.filter((v): v is string => typeof v === 'string').slice(-500);
+            }
+          } catch {
+            storedIds = [];
+          }
+        }
+        const seen = new Set(storedIds);
+        if (profile.stage === 'lost') {
+          if (!seen.has(opaqueDealId)) {
+            this.eventBus.publish('crm.deal_lost', {
+              dealId: opaqueDealId,
+              lostReasonCode: profile.lostReason ?? 'other',
+              channel: 'facebook-care',
+              department: 'sales',
+            });
+            storedIds.push(opaqueDealId);
+            this.store.setSetting(dedupKey, JSON.stringify(storedIds.slice(-500)));
+          }
+        } else if (seen.has(opaqueDealId)) {
+          this.store.setSetting(
+            dedupKey,
+            JSON.stringify(storedIds.filter((id) => id !== opaqueDealId)),
+          );
+        }
+      } catch {
+        // Event bus telemetry never fails a committed CRM profile save.
+      }
     }
     return { ok: true, workspaceId: authority.workspaceId, leadId, profile };
   }

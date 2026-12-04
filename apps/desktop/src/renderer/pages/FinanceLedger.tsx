@@ -273,7 +273,7 @@ export function FinanceLedgerPage() {
   }
 
   return (
-    <main className="fl-page" aria-label="Sổ Quản Trị Dòng Tiền">
+    <section className="fl-page" aria-label="Sổ Quản Trị Dòng Tiền">
       <header className="fl-header">
         <div>
           <div className="fl-header__eyebrow">Phase 4 · One-Person Company OS</div>
@@ -450,14 +450,35 @@ export function FinanceLedgerPage() {
               <span className="fl-field__label">Mã tài khoản ngân hàng</span>
               <input className="fl-input" type="text" value={bankAccount} onChange={(e) => setBankAccount(e.target.value)} />
             </label>
-            <label className="fl-field">
-              <span className="fl-field__label">Đơn kỳ vọng đối chiếu (Mã · VND · SKU)</span>
+            <div className="fl-field" role="group" aria-labelledby="fl-expected-order-group">
+              <span id="fl-expected-order-group" className="fl-field__label">Đơn kỳ vọng đối chiếu (Mã · VND · SKU)</span>
               <div className="fl-row-actions">
-                <input className="fl-input" type="text" value={candidateOrderRef} onChange={(e) => setCandidateOrderRef(e.target.value)} placeholder="DH-1024" />
-                <input className="fl-input" type="text" value={candidateAmountInput} onChange={(e) => setCandidateAmountInput(e.target.value)} placeholder="1500000" />
-                <input className="fl-input" type="text" value={candidateSku} onChange={(e) => setCandidateSku(e.target.value)} placeholder="SKU" />
+                <input
+                  className="fl-input"
+                  type="text"
+                  aria-label="Mã đơn hàng kỳ vọng"
+                  value={candidateOrderRef}
+                  onChange={(e) => setCandidateOrderRef(e.target.value)}
+                  placeholder="DH-1024"
+                />
+                <input
+                  className="fl-input"
+                  type="text"
+                  aria-label="Số tiền đơn kỳ vọng (VND)"
+                  value={candidateAmountInput}
+                  onChange={(e) => setCandidateAmountInput(e.target.value)}
+                  placeholder="1500000"
+                />
+                <input
+                  className="fl-input"
+                  type="text"
+                  aria-label="Mã SKU đơn kỳ vọng"
+                  value={candidateSku}
+                  onChange={(e) => setCandidateSku(e.target.value)}
+                  placeholder="SKU"
+                />
               </div>
-            </label>
+            </div>
           </div>
           <label className="fl-field">
             <span className="fl-field__label">Dán nội dung sao kê CSV (tự động lọc SĐT/Email/CCCD)</span>
@@ -649,6 +670,6 @@ export function FinanceLedgerPage() {
           </div>
         )}
       </section>
-    </main>
+    </section>
   );
 }

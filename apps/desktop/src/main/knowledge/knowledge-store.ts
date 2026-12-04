@@ -25,7 +25,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { WorkDb } from '../work/work-sqlite';
+import { tableColumns, type WorkDb } from '../work/work-sqlite';
 import {
   KNOWLEDGE_EVIDENCE_TYPES,
   KNOWLEDGE_KINDS,
@@ -103,6 +103,7 @@ interface KnowledgeRow {
   evidence: KnowledgeEvidenceType;
   confidence: number;
   sensitivity: KnowledgeSensitivity;
+  tainted?: number;
   review_after: string;
   relations_json: string;
   state: KnowledgeState;
@@ -158,6 +159,7 @@ export function ensureKnowledgeSchema(db: WorkDb): void {
       evidence TEXT NOT NULL,
       confidence REAL NOT NULL,
       sensitivity TEXT NOT NULL DEFAULT 'local',
+      tainted INTEGER NOT NULL DEFAULT 0 CHECK (tainted IN (0, 1)),
       review_after TEXT NOT NULL,
       relations_json TEXT NOT NULL DEFAULT '[]',
       state TEXT NOT NULL DEFAULT 'candidate',
@@ -242,6 +244,21 @@ export function ensureKnowledgeSchema(db: WorkDb): void {
       renewed_by TEXT NOT NULL,
       renewed_at TEXT NOT NULL
     );
+  `);
+
+  // Additive migration for pre-existing openclaw.db profiles without touching legacy triggers.
+  const knowledgeCols = tableColumns(db, 'knowledge_records');
+  if (!knowledgeCols.has('tainted')) {
+    db.exec(`ALTER TABLE knowledge_records ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0`);
+  }
+  // Sticky monotonic taint trigger: once tainted (<> 0), neither 0 nor NULL (UPDATE OR REPLACE) can clear it.
+  // Re-create safely if older non-monotonic trigger definition exists on an upgraded DB.
+  db.exec(`
+    DROP TRIGGER IF EXISTS knowledge_taint_immutable;
+    CREATE TRIGGER knowledge_taint_immutable
+    BEFORE UPDATE ON knowledge_records
+    WHEN COALESCE(OLD.tainted, 0) <> 0 AND COALESCE(NEW.tainted, 0) <> 1
+    BEGIN SELECT RAISE(ABORT, 'knowledge record taint provenance is immutable'); END;
   `);
 }
 
@@ -845,6 +862,7 @@ export class KnowledgeStore implements SessionCandidateHook {
       evidence: row.evidence,
       confidence: row.confidence,
       sensitivity: row.sensitivity,
+      tainted: row.tainted === 1,
       reviewAfter: effectiveReviewAfter,
       relations,
       state: row.state,
@@ -881,6 +899,13 @@ export class KnowledgeStore implements SessionCandidateHook {
     if (!EVIDENCE_SET.has(input.evidence)) throw new KnowledgeValidationError('invalid evidence');
     const sensitivity: KnowledgeSensitivity = input.sensitivity ?? 'local';
     if (!SENSITIVITY_SET.has(sensitivity)) throw new KnowledgeValidationError('invalid sensitivity');
+    if (input.tainted !== undefined && typeof input.tainted !== 'boolean') {
+      throw new KnowledgeValidationError('invalid tainted flag');
+    }
+    const tainted = input.tainted === true;
+    if (tainted && sensitivity === 'shareable') {
+      throw new KnowledgeValidationError('cannot capture tainted content as shareable');
+    }
 
     const title = requiredText(input.title, 'title', 160);
     const summary = requiredText(input.summary, 'summary', 1200);
@@ -947,6 +972,8 @@ export class KnowledgeStore implements SessionCandidateHook {
           this.nowFn().getTime() + (input.scope === 'task' ? 7 : 90) * 24 * 60 * 60 * 1000,
         ).toISOString();
 
+    // Content-addressed digest WITHOUT `tainted` so a byte-identical clean re-capture NEVER
+    // creates an untainted twin of an already-tainted record (sticky taint inheritance!).
     const digestPayload = JSON.stringify({
       scope: input.scope,
       workspaceId,
@@ -966,15 +993,35 @@ export class KnowledgeStore implements SessionCandidateHook {
       }
 
       const existing = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE digest = ?', digest);
-      if (existing) return this.toRecord(existing);
+      if (existing) {
+        // Sticky monotonic taint: if an unreviewed clean candidate is re-captured as tainted,
+        // escalate it in-place to tainted + local (never downgrade 1 -> 0!).
+        if (tainted && existing.tainted !== 1 && existing.state === 'candidate') {
+          const now = this.nowIso();
+          this.db.run(
+            `UPDATE knowledge_records SET tainted = 1, sensitivity = 'local', updated_at = ? WHERE id = ?`,
+            now,
+            existing.id,
+          );
+          this.insertEvent('taint_escalated', {
+            actor: author,
+            recordId: existing.id,
+            workspaceId: existing.workspace_id,
+            detail: { tainted: true, sensitivity: 'local' },
+          });
+          const escalated = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', existing.id)!;
+          return this.toRecord(escalated);
+        }
+        return this.toRecord(existing);
+      }
 
       const now = this.nowIso();
       this.db.run(
         `INSERT INTO knowledge_records(
           id, digest, scope, workspace_id, agent, kind, title, summary, topic_key,
           source_type, source_uri, source_sha256, author, evidence, confidence,
-          sensitivity, review_after, relations_json, state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?)`,
+          sensitivity, tainted, review_after, relations_json, state, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', ?, ?)`,
         id,
         digest,
         input.scope,
@@ -991,6 +1038,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         input.evidence,
         input.confidence,
         sensitivity,
+        tainted ? 1 : 0,
         reviewAfter,
         JSON.stringify(relations),
         now,
@@ -1012,7 +1060,7 @@ export class KnowledgeStore implements SessionCandidateHook {
         actor: author,
         recordId: id,
         workspaceId,
-        detail: { digest, state: 'candidate', sensitivity },
+        detail: { digest, state: 'candidate', sensitivity, tainted },
       });
 
       const created = this.db.get<KnowledgeRow>('SELECT * FROM knowledge_records WHERE id = ?', id)!;
@@ -1051,12 +1099,21 @@ export class KnowledgeStore implements SessionCandidateHook {
           matchingFileSha256(resolveLocalFilePath(row.source_uri), row.source_sha256);
       }
 
+      // Tainted knowledge derived from untrusted external inputs can NEVER be auto-promoted
+      // by agents (`root`/`orchestrator`) — explicit human `user_approval` is strictly required.
+      if (row.tainted === 1 && !(input.reviewer === 'user' && input.basis === 'user_approval')) {
+        throw new KnowledgeAuthorityError('tainted knowledge record requires explicit user approval');
+      }
+
       if (!authorized || (input.reviewer !== 'user' && row.source_type === 'inference')) {
         throw new KnowledgeAuthorityError('promotion evidence or authority is insufficient');
       }
 
       let nextSensitivity: KnowledgeSensitivity = row.sensitivity;
       if (input.reviewer === 'user' && input.sensitivity && SENSITIVITY_SET.has(input.sensitivity)) {
+        if (input.sensitivity === 'shareable' && row.tainted === 1) {
+          throw new KnowledgeValidationError('cannot mark tainted content as shareable');
+        }
         if (input.sensitivity === 'shareable' && containsSensitiveMaterial({ t: row.title, s: row.summary })) {
           throw new KnowledgeValidationError('cannot mark sensitive content as shareable');
         }
@@ -1093,6 +1150,9 @@ export class KnowledgeStore implements SessionCandidateHook {
     sensitivity: KnowledgeSensitivity,
     actor: string,
   ): KnowledgeRecord {
+    if (sensitivity === 'shareable' && row.tainted === 1) {
+      throw new KnowledgeValidationError('cannot mark tainted content as shareable');
+    }
     if (sensitivity === 'shareable' && containsSensitiveMaterial({ t: row.title, s: row.summary })) {
       throw new KnowledgeValidationError('cannot mark sensitive content as shareable');
     }
@@ -1602,6 +1662,7 @@ export class KnowledgeStore implements SessionCandidateHook {
     const candidates = this.db.all<KnowledgeRow>(
       `SELECT * FROM knowledge_records
        WHERE state = 'candidate' AND sensitivity = 'local' AND source_type IN ('inference', 'user')
+         AND COALESCE(tainted, 0) = 0
        ORDER BY created_at DESC, id ASC LIMIT 200`,
     );
 
@@ -1794,22 +1855,33 @@ export class KnowledgeStore implements SessionCandidateHook {
     );
   }
 
-  /** Local FTS5 search over active/candidate knowledge records (works 100% offline). */
-  search(query: string, limit = 20): KnowledgeRecord[] {
+  /** Local FTS5 search over active/candidate knowledge records (works 100% offline, with optional tenant scoping). */
+  search(
+    query: string,
+    limit = 20,
+    opts?: { workspaceId?: string; activeOnly?: boolean },
+  ): KnowledgeRecord[] {
     const terms = Array.from(tokenize(query)).slice(0, 6);
     if (terms.length === 0) return [];
     const matchExpr = terms.map((t) => `"${t.replace(/"/g, '')}"*`).join(' OR ');
     const lim = Math.max(1, Math.min(Math.trunc(limit), 100));
+    const stateClause = opts?.activeOnly ? `r.state = 'active'` : `r.state IN ('candidate', 'active')`;
+    const params: Array<string | number> = [matchExpr];
+    let wsClause = '';
+    if (opts?.workspaceId) {
+      wsClause = ` AND (r.workspace_id = ? OR r.workspace_id IS NULL)`;
+      params.push(opts.workspaceId);
+    }
+    params.push(lim);
 
     try {
       const rows = this.db.all<KnowledgeRow>(
         `SELECT r.* FROM knowledge_fts f
          JOIN knowledge_records r ON r.id = f.record_id
-         WHERE knowledge_fts MATCH ? AND r.state IN ('candidate', 'active')
+         WHERE knowledge_fts MATCH ? AND ${stateClause}${wsClause}
          ORDER BY bm25(knowledge_fts) ASC
          LIMIT ?`,
-        matchExpr,
-        lim,
+        ...params,
       );
       return this.toRecordsBatch(rows);
     } catch {
@@ -1817,10 +1889,10 @@ export class KnowledgeStore implements SessionCandidateHook {
     }
   }
 
-  /** Publishable subset eligible for cloud MyGraph sync (exact Obsidian gate). */
+  /** Publishable subset eligible for cloud MyGraph sync (exact Obsidian gate + never tainted). */
   listShareableActive(): KnowledgeRecord[] {
     return this.list({ state: 'active', sensitivity: 'shareable' }).filter(
-      (r) => r.sourceCurrent && !r.expired && r.conflicts.length === 0,
+      (r) => r.sourceCurrent && !r.expired && !r.tainted && r.conflicts.length === 0,
     );
   }
 
@@ -2168,8 +2240,9 @@ export class KnowledgeStore implements SessionCandidateHook {
       const norm = normalizeStepLabel(rawLabel);
       return norm.length > 0 && SAFE_LOCAL_ONLY_STEPS.has(norm);
     });
+    const isTaintedTurn = raw.tainted === true;
     const derivedConfidence =
-      block.outcome === 'success' && allStepsLocallySafe && raw.briefingHadExternalContext === false
+      !isTaintedTurn && block.outcome === 'success' && allStepsLocallySafe && raw.briefingHadExternalContext === false
         ? 0.75
         : 0.45;
 
@@ -2206,6 +2279,7 @@ export class KnowledgeStore implements SessionCandidateHook {
           evidence: 'derived',
           confidence: derivedConfidence,
           sensitivity: 'local',
+          ...(isTaintedTurn ? { tainted: true } : {}),
         });
         knownTitles.add(titleKey);
         liveTitles.push(title);

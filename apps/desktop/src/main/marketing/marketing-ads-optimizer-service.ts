@@ -62,6 +62,10 @@ import {
 import { containsSensitiveMaterial, redactSensitiveText } from '../../shared/secret-pii-gate';
 import type { KnowledgeStore } from '../knowledge/knowledge-store';
 import {
+  opaqueEventEntityId,
+  type DepartmentEventPublisher,
+} from '../work/department-event-bus';
+import {
   AGENT_PROFILE_FALLBACK_MODEL,
   AGENT_PROFILE_MODEL,
   type AgentProfileChat,
@@ -98,6 +102,8 @@ export interface MarketingAdsOptimizerServiceOptions {
   pancakeClient?: PancakePosClient;
   pancakeCrypto?: PancakeSafeStorage;
   onKnowledgeMutated?: () => void;
+  /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for `crm.deal_won` on Pancake POS delivered revenue deltas. */
+  eventBus?: DepartmentEventPublisher;
   now?: () => number;
 }
 
@@ -116,6 +122,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function configStorageKey(workspaceId: string): string {
   return `ads_optimizer_config:${workspaceId}`;
+}
+
+function dealWonWatermarkKey(workspaceId: string): string {
+  return `pancake_deal_won_watermark:v1:${workspaceId}`;
+}
+
+/** Vietnam local business date (UTC+7) so Pancake POS daily watermarks never reset at 00:00 UTC. */
+function localVnBusinessDateIso(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  return new Date(safeMs + 7 * 3_600_000).toISOString().slice(0, 10);
+}
+
+interface DealWonWatermarkState {
+  shopId: string;
+  date: string;
+  maxEmittedGrossVnd: number;
+  maxEmittedCogsVnd: number | null;
+  seq: number;
 }
 
 const VALID_HEALTH = new Set<AdsHealthStatus>(['good', 'high_frequency', 'high_cost', 'paused', 'learning']);
@@ -780,9 +804,29 @@ export class MarketingAdsOptimizerService {
     }
 
     const snapshot = res.value;
+    const current = this.readWorkspaceConfig(workspaceId);
+    // P1-2: Reject out-of-order stale snapshots (concurrent sync vs apply flights) so an older
+    // response NEVER overwrites a newer snapshot or causes double-counted deal_won deltas.
+    const existingPresetSnap = current.pancakeSnapshotsByPreset?.[datePreset];
+    const incomingSyncedMs = Date.parse(snapshot.syncedAt);
+    const existingSyncedMs = existingPresetSnap ? Date.parse(existingPresetSnap.syncedAt) : NaN;
+    if (
+      existingPresetSnap
+      && existingPresetSnap.shopId === snapshot.shopId
+      && Number.isFinite(incomingSyncedMs)
+      && Number.isFinite(existingSyncedMs)
+      && incomingSyncedMs < existingSyncedMs
+    ) {
+      return {
+        ok: true,
+        summary: this.pancakeStore.getSummary(workspaceId),
+        snapshot: existingPresetSnap,
+        config: current,
+      };
+    }
+
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
-    const current = this.readWorkspaceConfig(workspaceId);
     // F7/R2-H1: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
     // and enforce BOTH COD maturity window AND >=85% settled order ratio (`isPancakeReturnRateMature`)
     // before persisting returnRatePct so immature windows full of in-transit COD orders never inflate POAS.
@@ -821,6 +865,104 @@ export class MarketingAdsOptimizerService {
       updatedAt: new Date(this.now()).toISOString(),
     };
     this.options.settingsStore.setSetting(configStorageKey(workspaceId), JSON.stringify(updatedConfig));
+
+    // P1-2 & P2-3: Emit strictly Zero-PII `crm.deal_won` using a durable per-(shop, VN local date)
+    // emitted high-water mark so COD return dips/recoveries, UTC rollovers, and 7d/14d windows NEVER
+    // overcount revenue, and COGS is only emitted when 100% of delivered orders have COGS coverage.
+    if (this.options.eventBus && datePreset === 'today') {
+      try {
+        const syncedMs = Date.parse(snapshot.syncedAt);
+        const businessDay = localVnBusinessDateIso(Number.isFinite(syncedMs) ? syncedMs : this.now());
+        const grossTotal = Math.trunc(snapshot.deliveredRevenueVnd);
+        let wm: DealWonWatermarkState = {
+          shopId: cred.shopId,
+          date: businessDay,
+          maxEmittedGrossVnd: 0,
+          maxEmittedCogsVnd: null,
+          seq: 0,
+        };
+        const rawWm = this.options.settingsStore.getSetting(dealWonWatermarkKey(workspaceId));
+        if (rawWm) {
+          try {
+            const parsed = JSON.parse(rawWm) as unknown;
+            if (
+              isPlainRecord(parsed)
+              && parsed.shopId === cred.shopId
+              && parsed.date === businessDay
+              && typeof parsed.maxEmittedGrossVnd === 'number'
+              && Number.isSafeInteger(parsed.maxEmittedGrossVnd)
+              && parsed.maxEmittedGrossVnd >= 0
+              && typeof parsed.seq === 'number'
+              && Number.isSafeInteger(parsed.seq)
+              && parsed.seq >= 0
+            ) {
+              const cogsWm =
+                parsed.maxEmittedCogsVnd === null
+                  ? null
+                  : typeof parsed.maxEmittedCogsVnd === 'number'
+                      && Number.isSafeInteger(parsed.maxEmittedCogsVnd)
+                      && parsed.maxEmittedCogsVnd >= 0
+                    ? parsed.maxEmittedCogsVnd
+                    : null;
+              wm = {
+                shopId: cred.shopId,
+                date: businessDay,
+                maxEmittedGrossVnd: parsed.maxEmittedGrossVnd,
+                maxEmittedCogsVnd: cogsWm,
+                seq: parsed.seq,
+              };
+            }
+          } catch {
+            // Corrupt watermark resets cleanly for this date.
+          }
+        }
+
+        const deltaGrossVnd = Math.max(0, grossTotal - wm.maxEmittedGrossVnd);
+        if (Number.isSafeInteger(deltaGrossVnd) && deltaGrossVnd > 0) {
+          // P2-3: Require 100% delivered-order COGS coverage before emitting `cogsVnd`!
+          const fullCogsCovered =
+            snapshot.deliveredOrders > 0
+            && snapshot.cogsCoveredOrders >= snapshot.deliveredOrders
+            && typeof snapshot.totalCogsVnd === 'number'
+            && Number.isFinite(snapshot.totalCogsVnd)
+            && Math.trunc(snapshot.totalCogsVnd) >= 0;
+          const totalCogsInt = fullCogsCovered ? Math.trunc(snapshot.totalCogsVnd!) : null;
+          let safeCogsVnd: number | undefined;
+          let nextCogsWatermark: number | null = wm.maxEmittedCogsVnd;
+          if (totalCogsInt !== null && (wm.maxEmittedGrossVnd === 0 || wm.maxEmittedCogsVnd !== null)) {
+            const deltaCogs = Math.max(0, totalCogsInt - (wm.maxEmittedCogsVnd ?? 0));
+            if (Number.isSafeInteger(deltaCogs) && deltaCogs >= 0) {
+              safeCogsVnd = deltaCogs;
+              nextCogsWatermark = Math.max(wm.maxEmittedCogsVnd ?? 0, totalCogsInt);
+            }
+          } else {
+            // Partial or missing COGS invalidates incremental COGS tracking for the remainder of the day.
+            nextCogsWatermark = null;
+          }
+
+          const nextSeq = wm.seq + 1;
+          this.options.eventBus.publish('crm.deal_won', {
+            dealId: opaqueEventEntityId('pos', workspaceId, cred.shopId, businessDay, String(nextSeq)),
+            grossAmountVnd: deltaGrossVnd,
+            ...(safeCogsVnd !== undefined ? { cogsVnd: safeCogsVnd } : {}),
+            channel: 'pancake-pos',
+            department: 'sales',
+          });
+          this.options.settingsStore.setSetting(
+            dealWonWatermarkKey(workspaceId),
+            JSON.stringify({
+              shopId: cred.shopId,
+              date: businessDay,
+              maxEmittedGrossVnd: grossTotal,
+              maxEmittedCogsVnd: nextCogsWatermark,
+              seq: nextSeq,
+            }),
+          );
+        }
+      } catch {
+        // Zero-PII event telemetry must never fail a committed POS sync.
+      }
+    }
 
     return {
       ok: true,

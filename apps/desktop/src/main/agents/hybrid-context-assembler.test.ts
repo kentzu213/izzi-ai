@@ -26,6 +26,7 @@ function makeRecord(overrides: Partial<KnowledgeRecord> = {}): KnowledgeRecord {
     evidence: 'direct',
     confidence: 0.95,
     sensitivity: 'local',
+    tainted: false,
     reviewAfter: '2027-01-01T00:00:00.000Z',
     relations: [],
     state: 'active',
