@@ -11,7 +11,7 @@
  *
  * @module main/marketing/marketing-ads-watchdog
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   CustomerCareAuthority,
   CustomerCareAuthorityLookup,
@@ -397,9 +397,15 @@ export class AdsWatchdogService {
             (a) => a.category !== 'tracking' && (a.priority === 'critical' || a.priority === 'high'),
           );
           const hasAlert = redCount > 0 || actionableCriticalDrafts.length > 0;
-          // L2: Track exact red campaign IDs + actionable draft IDs so different failing campaigns don't collide on `r=<count>`.
+          // L2/R2-L2: Hash exact sorted red campaign IDs + actionable draft IDs with SHA-256
+          // so different failing campaigns never collide on count OR truncate past 256 chars (>12 campaigns).
           nextAlertSignature = hasAlert
-            ? `r=${redCampaignIds.join(',')}|d=${actionableCriticalDrafts.map((a) => a.id).sort().join(',')}`.slice(0, 256)
+            ? createHash('sha256')
+              .update(
+                `r=${redCampaignIds.join(',')}|d=${actionableCriticalDrafts.map((a) => a.id).sort().join(',')}`,
+                'utf8',
+              )
+              .digest('hex')
             : null;
 
           const alerts: string[] = [];

@@ -41,7 +41,7 @@ import {
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
   isPancakeObservedMarginCovered,
-  isPancakeWindowMature,
+  isPancakeReturnRateMature,
   validateAdsOptimizerConfig,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerConfigResult,
@@ -783,20 +783,25 @@ export class MarketingAdsOptimizerService {
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     const current = this.readWorkspaceConfig(workspaceId);
-    // F7: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
-    // and enforce COD maturity window (`DATE_PRESET_MIN_DAYS >= codMaturityDays`) before
-    // persisting returnRatePct so immature windows like `today` (~0% returns) never inflate POAS.
+    // F7/R2-H1: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
+    // and enforce BOTH COD maturity window AND >=85% settled order ratio (`isPancakeReturnRateMature`)
+    // before persisting returnRatePct so immature windows full of in-transit COD orders never inflate POAS.
     const validObservedMargin = isPancakeObservedMarginCovered(snapshot)
       ? snapshot.observedGrossMarginPct
       : null;
-    const windowIsMature = isPancakeWindowMature(datePreset, current.economics.codMaturityDays, this.now());
+    const returnRateIsMature = isPancakeReturnRateMature(
+      snapshot,
+      datePreset,
+      current.economics.codMaturityDays,
+      this.now(),
+    );
     const nextEconomics = applyToEconomics
       ? {
         ...current.economics,
         avgOrderValueVnd: snapshot.avgOrderValueVnd && snapshot.avgOrderValueVnd > 0
           ? Math.min(500_000_000, snapshot.avgOrderValueVnd)
           : current.economics.avgOrderValueVnd,
-        returnRatePct: windowIsMature && snapshot.observedReturnRatePct !== null
+        returnRatePct: returnRateIsMature && snapshot.observedReturnRatePct !== null
           ? Math.min(80, Math.max(0, snapshot.observedReturnRatePct))
           : current.economics.returnRatePct,
         grossMarginPct: validObservedMargin !== null

@@ -262,4 +262,58 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
     expect(await service.tick()).toBe(1);
     expect(notifyDesktop).toHaveBeenCalledTimes(2);
   });
+
+  it('closes R2-L2: hashes full alert signature with SHA-256 so changes beyond 12+ red campaigns are never silently truncated', async () => {
+    const store = new Map<string, string>();
+    let nowMs = new Date(2026, 11, 2, 10, 5, 0).getTime();
+    const baseCamp = buildAlertingOverview().campaigns[0];
+    const makeManyRed = (tailId: string): AdsOverviewPayload => ({
+      ...buildAlertingOverview(),
+      campaigns: [
+        ...Array.from({ length: 14 }, (_, i) => ({
+          ...baseCamp,
+          id: `1202491717166800${String(i + 10)}`,
+          name: `Red Camp ${i + 1}`,
+        })),
+        {
+          ...baseCamp,
+          id: tailId,
+          name: 'Tail Red Camp',
+        },
+      ],
+    });
+
+    let currentOverview = makeManyRed('120249171716680091');
+    const notifyDesktop = vi.fn();
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: currentOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop,
+      now: () => nowMs,
+    });
+    await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false });
+
+    // Slot 1: fires initial notification (raw signature > 300 chars, hashed to 64-char SHA-256)
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+    const snap = await service.getSnapshot();
+    expect(snap.ok && snap.snapshot.rules[0]?.lastAlertSignature?.length).toBe(64);
+
+    // Slot 2: same 15 red campaigns -> deduplicated
+    nowMs = new Date(2026, 11, 2, 15, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(1);
+
+    // Slot 3: ONLY the 15th campaign ID at the tail changes -> SHA-256 changes -> fires notification #2!
+    currentOverview = makeManyRed('120249171716680099');
+    nowMs = new Date(2026, 11, 2, 21, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyDesktop).toHaveBeenCalledTimes(2);
+  });
 });

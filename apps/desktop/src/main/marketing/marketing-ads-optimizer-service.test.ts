@@ -999,4 +999,111 @@ describe('MarketingAdsOptimizerService', () => {
     failSetSetting = true;
     expect(await service.disconnectPancakePos()).toMatchObject({ ok: false, error: 'unavailable' });
   });
+
+  it('closes R2-H1: applyToEconomics leaves persisted returnRatePct unchanged on last_7d when settled COD ratio is <85%', async () => {
+    const store = new Map<string, string>();
+    const orders = [
+      ...Array.from({ length: 40 }, (_, i) => ({
+        id: `d-${i}`,
+        status: 3,
+        status_name: 'delivered',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+      ...Array.from({ length: 2 }, (_, i) => ({
+        id: `r-${i}`,
+        status: 4,
+        status_name: 'returning',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+      ...Array.from({ length: 58 }, (_, i) => ({
+        id: `t-${i}`,
+        status: 2,
+        status_name: 'confirmed',
+        total_price: 1_000_000,
+        items: [{ quantity: 1, variation_info: { last_imported_price: 550_000 } }],
+      })),
+    ];
+
+    const pancakeFetch = vi.fn(async (input: string) => {
+      if (input.includes('/shops?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shops: [{ id: 6036602, name: 'Shop R2H1', currency: 'VND' }] }),
+        };
+      }
+      if (input.includes('/api/v1/shops/6036602?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, shop: { id: 6036602, currency: 'VND' } }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          total_pages: 1,
+          data: orders,
+        }),
+      };
+    });
+
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-r2h1' })) } as never,
+      chat: vi.fn(),
+      pancakeClient: new PancakePosClient({ fetchImpl: pancakeFetch, now: () => Date.parse('2026-12-02T03:00:00.000Z') }),
+      pancakeCrypto: fakeCrypto,
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    // Configure codMaturityDays = 7 and returnRatePct = 8
+    const initCfg = await service.getConfig();
+    expect(initCfg.ok).toBe(true);
+    if (initCfg.ok) {
+      const saved = await service.saveConfig({
+        ...initCfg.config,
+        economics: {
+          ...initCfg.config.economics,
+          codMaturityDays: 7,
+          returnRatePct: 8,
+        },
+      });
+      expect(saved.ok).toBe(true);
+    }
+
+    const conn = await service.connectPancakePos({
+      apiKey: 'pk_live_1234567890abcdef',
+      shopId: '6036602',
+      datePreset: 'last_7d',
+    });
+    expect(conn.ok).toBe(true);
+
+    // Sync last_7d with applyToEconomics=true: 42/100 settled (42% < 85%) -> returnRatePct MUST remain 8 (NOT 4.8!)
+    const syncRes = await service.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: true });
+    expect(syncRes.ok).toBe(true);
+    if (syncRes.ok) {
+      expect(syncRes.snapshot.confirmedOrders).toBe(100);
+      expect(syncRes.snapshot.deliveredOrders).toBe(40);
+      expect(syncRes.snapshot.returningOrReturnedOrders).toBe(2);
+      expect(syncRes.snapshot.observedReturnRatePct).toBe(4.8);
+      expect(syncRes.config.economics.returnRatePct).toBe(8);
+    }
+  });
 });

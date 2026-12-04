@@ -15,6 +15,7 @@ import {
   formatNextAdsScheduleRun,
   getDefaultAdsOptimizerConfig,
   getDefaultAdsWatchScheduleRules,
+  isPancakeReturnRateMature,
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
@@ -1153,5 +1154,92 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     const m1Diag = diagnoseAdsSnapshot(m1Overview, [], cfg, nowMs);
     const worstDraft = m1Diag.draftActions.find((d) => d.id.startsWith('draft-throttle-'));
     expect(worstDraft?.targetCampaignId).toBe('100000301');
+  });
+
+  it('closes R2-H1 & R2-L1: requires >=85% settled COD orders on last_7d before trusting observed return rate and scopes CTR-paradox finding to messaging campaigns', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z');
+    const economicsWithCod7 = {
+      ...cfg.economics,
+      grossMarginPct: 45,
+      returnRatePct: 8,
+      codMaturityDays: 7,
+      avgOrderValueVnd: 1_000_000,
+    };
+    const immatureLast7dSnap = {
+      shopId: '6036602',
+      shopName: 'Xưởng Đồng',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      totalOrdersFetched: 100,
+      truncated: false,
+      confirmedOrders: 100,
+      deliveredOrders: 40,
+      returningOrReturnedOrders: 2,
+      canceledOrders: 0,
+      grossRevenueVnd: 100_000_000,
+      deliveredRevenueVnd: 40_000_000,
+      totalCogsVnd: 55_000_000,
+      cogsCoveredOrders: 100,
+      avgOrderValueVnd: 1_000_000,
+      observedReturnRatePct: 4.8,
+      observedGrossMarginPct: 45,
+    };
+    const last7dOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      platform: 'all',
+      datePreset: 'last_7d',
+      syncedAt: '2026-12-02T03:00:00.000Z',
+    };
+
+    // R2-H1: 42/100 settled (42% < 85%) on last_7d (codMaturityDays=7) MUST NOT trust 4.8% observed return rate
+    expect(isPancakeReturnRateMature(immatureLast7dSnap, 'last_7d', 7, nowMs)).toBe(false);
+    const liveEcon = computeAdsUnitEconomics(last7dOverview, economicsWithCod7, immatureLast7dSnap, nowMs);
+    const baselineEcon = computeAdsUnitEconomics(
+      last7dOverview,
+      economicsWithCod7,
+      { ...immatureLast7dSnap, observedReturnRatePct: null },
+      nowMs,
+    );
+    expect(liveEcon.netContributionMarginPct).toBe(baselineEcon.netContributionMarginPct);
+    expect(liveEcon.breakEvenRoas).toBe(baselineEcon.breakEvenRoas);
+    expect(liveEcon.assumptions.some((a) => a.includes('42% đơn đã chín') && a.includes('tỷ lệ hoàn cấu hình (8%)'))).toBe(true);
+    expect(liveEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 8%'))).toBe(true);
+
+    // Once >=85% of confirmed orders have settled (80 delivered + 5 returning = 85%), observed return rate IS accepted
+    const matureLast7dSnap = {
+      ...immatureLast7dSnap,
+      deliveredOrders: 80,
+      returningOrReturnedOrders: 5,
+      observedReturnRatePct: 5.9,
+    };
+    expect(isPancakeReturnRateMature(matureLast7dSnap, 'last_7d', 7, nowMs)).toBe(true);
+    const matureEcon = computeAdsUnitEconomics(last7dOverview, economicsWithCod7, matureLast7dSnap, nowMs);
+    expect(matureEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 5.9%'))).toBe(true);
+
+    // R2-L1: Non-messaging OUTCOME_SALES campaign with high CTR & 1 stray message must NOT emit CTR-paradox message finding
+    const salesHighCtrOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000401',
+          name: 'Sales High CTR',
+          objective: 'OUTCOME_SALES',
+          spend: 1_500_000,
+          impressions: 20_000,
+          clicks: 840,
+          ctr: 4.2,
+          frequency: 1.4,
+          messagingConversations: 1,
+          costPerMessagingConversation: 1_500_000,
+        },
+      ],
+    };
+    const salesDiag = diagnoseAdsSnapshot(salesHighCtrOverview, [], cfg, nowMs);
+    const creativeFinding = salesDiag.findings.find((f) => f.layer === 'creative_attention');
+    expect(creativeFinding?.title).not.toContain('Giá/Tin nhắn đắt');
+    expect(creativeFinding?.state).toBe('pass');
   });
 });

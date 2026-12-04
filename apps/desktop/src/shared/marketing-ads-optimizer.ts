@@ -924,6 +924,35 @@ export function isPancakeWindowMature(
   return DATE_PRESET_MIN_DAYS[datePreset] >= codMaturityDays;
 }
 
+export const PANCAKE_COD_MATURED_RATIO_MIN = 0.85;
+
+/**
+ * Shared R2-H1 gate: Pancake POS observed return rate is eligible for live unit economics
+ * AND persisted `applyToEconomics` ONLY when BOTH:
+ * 1. The reporting window covers at least `codMaturityDays` (`isPancakeWindowMature`), AND
+ * 2. At least 85% of confirmed orders in the snapshot have actually settled
+ *    (`(deliveredOrders + returningOrReturnedOrders) / confirmedOrders >= 0.85`).
+ * Prevents immature `last_7d` / `last_14d` / `this_month` windows full of in-transit COD orders
+ * from understating return rate and inflating live or persisted POAS.
+ */
+export function isPancakeReturnRateMature(
+  snapshot: Pick<
+    AdsPancakePosSnapshot,
+    'confirmedOrders' | 'deliveredOrders' | 'returningOrReturnedOrders' | 'observedReturnRatePct'
+  > | null | undefined,
+  datePreset: AdsDatePreset,
+  codMaturityDays: number,
+  referenceNowMs?: number,
+): boolean {
+  if (!snapshot || snapshot.confirmedOrders <= 0 || snapshot.observedReturnRatePct === null) return false;
+  const maturedRatio =
+    (snapshot.deliveredOrders + snapshot.returningOrReturnedOrders) / snapshot.confirmedOrders;
+  return (
+    isPancakeWindowMature(datePreset, codMaturityDays, referenceNowMs)
+    && maturedRatio >= PANCAKE_COD_MATURED_RATIO_MIN
+  );
+}
+
 function vnCalendarDayKey(ms: number): string {
   const vn = new Date(ms + VN_TZ_OFFSET_MS);
   const y = vn.getUTCFullYear();
@@ -1029,16 +1058,29 @@ export function computeAdsUnitEconomics(
     );
   }
   const baseUnitMarginPct = effectiveGrossMarginPct - variablePctDeductions;
-  // H2/M4: Gate observed Pancake return rate on COD window maturity so immature windows like `today` (~0% returns)
-  // NEVER inflate live break-even ROAS / blended POAS or unblock scale/enable drafts.
+  // H2/M4/R2-H1: Gate observed Pancake return rate on BOTH window length (`codMaturityDays`)
+  // AND actual order maturity (`maturedRatio >= 0.85`) so immature `today`/`last_7d`/`last_14d`/`this_month`
+  // snapshots full of in-transit COD orders NEVER understate return rate or inflate break-even ROAS / POAS.
   const windowMeetsCodMaturity = isPancakeWindowMature(overview.datePreset, economics.codMaturityDays, nowMs);
-  const effectiveReturnRateForMargin =
-    usablePancake && usablePancake.observedReturnRatePct !== null && windowMeetsCodMaturity
-      ? usablePancake.observedReturnRatePct
-      : economics.returnRatePct;
-  if (usablePancake && usablePancake.observedReturnRatePct !== null && !windowMeetsCodMaturity) {
+  const returnRateMeetsCodMaturity = isPancakeReturnRateMature(
+    usablePancake,
+    overview.datePreset,
+    economics.codMaturityDays,
+    nowMs,
+  );
+  const effectiveReturnRateForMargin = returnRateMeetsCodMaturity
+    ? usablePancake!.observedReturnRatePct!
+    : economics.returnRatePct;
+  if (usablePancake && usablePancake.observedReturnRatePct !== null && !returnRateMeetsCodMaturity) {
+    const maturedRatioPct = usablePancake.confirmedOrders > 0
+      ? Math.round(
+        ((usablePancake.deliveredOrders + usablePancake.returningOrReturnedOrders) / usablePancake.confirmedOrders) * 100,
+      )
+      : 0;
     assumptions.push(
-      `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" chưa đủ độ chín COD (${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`,
+      !windowMeetsCodMaturity
+        ? `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" chưa đủ độ chín COD (${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`
+        : `Kỳ "${ADS_DATE_PRESET_LABELS[overview.datePreset]}" mới có ${maturedRatioPct}% đơn đã chín (< ${Math.round(PANCAKE_COD_MATURED_RATIO_MIN * 100)}%, độ trễ COD ${economics.codMaturityDays} ngày) nên tạm giữ tỷ lệ hoàn cấu hình (${economics.returnRatePct}%) thay vì tỷ lệ hoàn tạm thời (${usablePancake.observedReturnRatePct}%) để tránh thổi phồng POAS.`,
     );
   }
   const aov =
@@ -1134,11 +1176,11 @@ export function computeAdsUnitEconomics(
       // Charge outbound shipping strictly on matured orders (delivered + returned) so in-transit orders
       // whose revenue has not settled yet do not distort realized contribution margin.
       shippingOrdersCharged = maturedOrders;
-      pancakePartial = usablePancake.truncated || maturedRatio < 0.85 || !windowMeetsCodMaturity;
+      pancakePartial = usablePancake.truncated || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN || !windowMeetsCodMaturity;
       assumptions.push(
         `Đồng bộ trực tiếp toàn shop từ Pancake POS (${usablePancake.shopName}, kỳ ${ADS_DATE_PRESET_LABELS[overview.datePreset]}): ${confirmedOrdersUsed} đơn đã xác nhận, ${deliveredOrdersUsed} đơn giao thành công, ${usablePancake.returningOrReturnedOrders} đơn hoàn${inTransitOrders > 0 ? `, ${inTransitOrders} đơn đang giao (chưa tính vào doanh thu thực & phí ship đã chín)` : ''}. Chỉ số phản ánh toàn shop (Blended MER / Blended POAS), không tách riêng đơn Ads.`,
       );
-      if (!windowMeetsCodMaturity || maturedRatio < 0.85) {
+      if (!windowMeetsCodMaturity || maturedRatio < PANCAKE_COD_MATURED_RATIO_MIN) {
         assumptions.push(
           `Độ chín đơn COD đạt ${Math.round(maturedRatio * 100)}% (cửa sổ độ trễ ${economics.codMaturityDays} ngày) nên dữ liệu lợi nhuận đang ở mức một phần.`,
         );
@@ -1886,7 +1928,8 @@ export function diagnoseAdsSnapshot(
   const highCtrHighCostCamps = vndMult !== null
     ? targetCampaigns.filter(
       (c) =>
-        c.ctr >= 2.8
+        isMessagingOptimizedCampaign(c)
+        && c.ctr >= 2.8
         && c.costPerMessagingConversation !== null
         && (c.costPerMessagingConversation * vndMult) > config.kpi.targetCostPerMessageVnd * 1.25,
     )
