@@ -1,7 +1,9 @@
 /**
  * Shared Unified Multi-Platform Ads Hub contract (`GET/POST /api/marketing/ads/*`).
- * Read-only `ads_read` + campaign-to-Page attribution mapping only; never executes budget or
- * ad-delivery mutations (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
+ * Read-only reporting + campaign-to-Page attribution mapping + strictly guarded,
+ * human-approved campaign mutations (`pause_campaign`, `enable_campaign`, `update_daily_budget`
+ * with cumulative 24h +30% cap and zero delete). Autonomous background loops remain strictly
+ * read-only (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
  */
 
 export const META_AD_ACCOUNT_ID_PATTERN = /^act_[0-9]{5,30}$/;
@@ -191,6 +193,7 @@ export interface AdsProviderConnectionStatus {
   label: string;
   connected: boolean;
   status: 'connected' | 'ready_to_connect' | 'needs_reauth';
+  canMutate?: boolean;
   connectedAt: string | null;
   tokenExpiresAt: string | null;
   scopes: string[];
@@ -282,4 +285,87 @@ export interface MarketingAdsOverviewInput {
 
 export type MarketingAdsOverviewResult =
   | { ok: true; overview: AdsOverviewPayload }
+  | MarketingAdsFailure;
+
+export const ADS_CAMPAIGN_MUTATION_ACTIONS = [
+  'pause_campaign',
+  'enable_campaign',
+  'update_daily_budget',
+] as const;
+
+export type AdsCampaignMutationAction = (typeof ADS_CAMPAIGN_MUTATION_ACTIONS)[number];
+
+export const ADS_MAX_BUDGET_INCREASE_PCT = 30;
+export const ADS_MAX_BUDGET_INCREASE_RATIO = 1.3;
+export const ADS_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{16,128}$/;
+
+export const ADS_ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  'BIF', 'CLP', 'COP', 'CRC', 'DJF', 'GNF', 'HUF', 'IDR', 'ISK', 'JPY',
+  'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'TWD', 'UGX', 'VND', 'VUV', 'XAF',
+  'XOF', 'XPF',
+]);
+
+export function quantizeAdsBudgetAmount(amount: number, currency: string): number {
+  const upper = currency.trim().toUpperCase();
+  if (ADS_ZERO_DECIMAL_CURRENCIES.has(upper)) {
+    return Math.max(1, Math.round(amount));
+  }
+  return Math.max(0.01, Math.round(amount * 100) / 100);
+}
+
+export function maxAllowedAdsDailyBudget(currentDailyBudget: number, currency: string): number {
+  const upper = currency.trim().toUpperCase();
+  const raw = currentDailyBudget * ADS_MAX_BUDGET_INCREASE_RATIO;
+  if (ADS_ZERO_DECIMAL_CURRENCIES.has(upper)) {
+    return Math.max(1, Math.floor(raw + 1e-9));
+  }
+  return Math.max(0.01, Math.floor(raw * 100 + 1e-9) / 100);
+}
+
+export interface AdsCampaignMutationValue {
+  status?: string | null;
+  dailyBudget?: number | null;
+}
+
+export interface AdsCampaignActionAuditEntry {
+  id: string;
+  workspaceId: string;
+  actorUserId: string;
+  idempotencyKey: string;
+  provider: AdsProvider;
+  accountId: string;
+  campaignId: string;
+  campaignName: string;
+  action: AdsCampaignMutationAction;
+  status: 'pending' | 'succeeded' | 'failed' | 'unknown';
+  previousValue: AdsCampaignMutationValue;
+  newValue: AdsCampaignMutationValue;
+  currency: string | null;
+  reason: string;
+  failureReason: string | null;
+  revertsAuditId: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface MarketingAdsExecuteActionInput {
+  provider: AdsProvider;
+  accountId: string;
+  campaignId: string;
+  action: AdsCampaignMutationAction;
+  confirm: true;
+  idempotencyKey: string;
+  reason: string;
+  expectedCurrentStatus?: 'ACTIVE' | 'PAUSED';
+  expectedCurrentDailyBudget?: number;
+  nextDailyBudget?: number;
+  revertsAuditId?: string | null;
+}
+
+export type MarketingAdsExecuteActionResult =
+  | { ok: true; replayed: boolean; audit: AdsCampaignActionAuditEntry }
+  | MarketingAdsFailure;
+
+export type MarketingAdsAuditListResult =
+  | { ok: true; audits: AdsCampaignActionAuditEntry[] }
   | MarketingAdsFailure;

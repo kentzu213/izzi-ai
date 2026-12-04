@@ -21,14 +21,19 @@ import {
 } from './native-marketing-client';
 import {
   AD_ACCOUNT_ID_PATTERN,
+  ADS_CAMPAIGN_MUTATION_ACTIONS,
   ADS_DATE_PRESETS,
   ADS_HEALTH_STATUSES,
+  ADS_IDEMPOTENCY_KEY_PATTERN,
   ADS_PROVIDERS,
   ADS_PROVIDER_LABELS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
   META_AD_ACCOUNT_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
   type AdsBlendedKpis,
+  type AdsCampaignActionAuditEntry,
+  type AdsCampaignMutationAction,
+  type AdsCampaignMutationValue,
   type AdsDailyPoint,
   type AdsDatePreset,
   type AdsHealthStatus,
@@ -38,6 +43,7 @@ import {
   type AdsProviderConnectionStatus,
   type AdsStatusPayload,
   type MarketingAdsErrorCode,
+  type MarketingAdsExecuteActionInput,
   type MarketingAdsOverviewInput,
   type MarketingAdsSaveMetaAccountInput,
   type MarketingAdsSaveMetaAccountsInput,
@@ -66,6 +72,7 @@ const SCOPE_PATTERN = /^[a-z0-9._-]{3,64}$/i;
 const GOOGLE_AUTH_SCOPE_PREFIX = 'https://www.googleapis.com/auth/';
 const ALLOWED_FAILURE_REASONS = new Set<string>([
   'permission_missing',
+  'write_permission_missing',
   'not_configured',
   'invalid_state',
   'invalid_code',
@@ -74,10 +81,18 @@ const ALLOWED_FAILURE_REASONS = new Set<string>([
   'provider_timeout',
   'workspace_not_found',
   'account_not_found',
+  'campaign_not_found',
   'invalid_request',
   'token_expired',
   'reauth_required',
   'rate_limited',
+  'refresh_too_soon',
+  'budget_cap_exceeded',
+  'budget_not_editable',
+  'shared_budget_unsupported',
+  'state_changed',
+  'action_in_progress',
+  'idempotency_conflict',
   'developer_token_not_approved',
 ]);
 const CAMPAIGN_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -295,6 +310,7 @@ function parseProviderConnectionStatus(provider: AdsProvider, raw: unknown): Ads
     label,
     connected: item.connected,
     status: item.status,
+    ...(typeof item.canMutate === 'boolean' ? { canMutate: item.canMutate } : {}),
     connectedAt: (item.connectedAt as string | null | undefined) ?? null,
     tokenExpiresAt: (item.tokenExpiresAt as string | null | undefined) ?? null,
     scopes,
@@ -688,6 +704,87 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
   };
 }
 
+function parseMutationValue(raw: unknown): AdsCampaignMutationValue {
+  const rec = asRecord(raw);
+  if (!rec) return {};
+  const out: AdsCampaignMutationValue = {};
+  if (rec.status === null) {
+    out.status = null;
+  } else {
+    const st = sanitizeText(rec.status, 32);
+    if (st) out.status = st;
+  }
+  if (rec.dailyBudget === null) {
+    out.dailyBudget = null;
+  } else if (isFiniteNumber(rec.dailyBudget) && rec.dailyBudget >= 0) {
+    out.dailyBudget = rec.dailyBudget;
+  }
+  return out;
+}
+
+function parseMutationAuditEntry(raw: unknown, expectedWorkspaceId: string): AdsCampaignActionAuditEntry | null {
+  const item = asRecord(raw);
+  if (!item) return null;
+  if (
+    typeof item.id !== 'string' || !UUID_PATTERN.test(item.id)
+    || item.workspaceId !== expectedWorkspaceId
+    || typeof item.actorUserId !== 'string' || !UUID_PATTERN.test(item.actorUserId)
+    || typeof item.idempotencyKey !== 'string' || !ADS_IDEMPOTENCY_KEY_PATTERN.test(item.idempotencyKey)
+  ) {
+    return null;
+  }
+  const provider = parseProvider(item.provider);
+  const accountId = typeof item.accountId === 'string' && AD_ACCOUNT_ID_PATTERN.test(item.accountId)
+    ? item.accountId
+    : null;
+  const campaignId = typeof item.campaignId === 'string' && CAMPAIGN_ID_PATTERN.test(item.campaignId)
+    ? item.campaignId
+    : null;
+  const action = typeof item.action === 'string'
+    && (ADS_CAMPAIGN_MUTATION_ACTIONS as readonly string[]).includes(item.action)
+    ? item.action as AdsCampaignMutationAction
+    : null;
+  const status = item.status === 'pending' || item.status === 'succeeded' || item.status === 'failed' || item.status === 'unknown'
+    ? item.status
+    : null;
+  if (!provider || !accountId || !matchesProviderAccountId(provider, accountId) || !campaignId || !action || !status) {
+    return null;
+  }
+  if (!isIso(item.createdAt) || !isIsoOrNull(item.completedAt ?? null)) return null;
+  const campaignName = sanitizeText(item.campaignName, 240) ?? campaignId;
+  const reason = sanitizeText(item.reason, 300) ?? '';
+  const currency = typeof item.currency === 'string' && CURRENCY_CODE_PATTERN.test(item.currency.trim().toUpperCase())
+    ? item.currency.trim().toUpperCase()
+    : null;
+  const failureReason = item.failureReason === null || item.failureReason === undefined
+    ? null
+    : sanitizeText(item.failureReason, 64);
+  const revertsAuditId = item.revertsAuditId === null || item.revertsAuditId === undefined
+    ? null
+    : (typeof item.revertsAuditId === 'string' && UUID_PATTERN.test(item.revertsAuditId) ? item.revertsAuditId : null);
+
+  return {
+    id: item.id,
+    workspaceId: expectedWorkspaceId,
+    actorUserId: item.actorUserId,
+    idempotencyKey: item.idempotencyKey,
+    provider,
+    accountId,
+    campaignId,
+    campaignName,
+    action,
+    status,
+    previousValue: parseMutationValue(item.previousValue),
+    newValue: parseMutationValue(item.newValue),
+    currency,
+    reason,
+    failureReason,
+    revertsAuditId,
+    createdAt: item.createdAt,
+    completedAt: (item.completedAt as string | null | undefined) ?? null,
+  };
+}
+
 function mapHttpFailure(status: number, body: unknown): MarketingAdsClientFailure {
   const record = asRecord(body);
   const rawReason = typeof record?.reason === 'string' ? record.reason.trim() : '';
@@ -963,6 +1060,72 @@ export class MarketingAdsClient {
     if (!res.ok) return res;
     const parsed = parseOverviewPayload(res.body, workspaceId);
     return parsed ? { ok: true, value: parsed } : INVALID_RESPONSE;
+  }
+
+  async executeCampaignAction(
+    workspaceId: string,
+    input: MarketingAdsExecuteActionInput,
+  ): Promise<MarketingAdsClientResult<{ replayed: boolean; audit: AdsCampaignActionAuditEntry }>> {
+    if (!UUID_PATTERN.test(workspaceId) || input.confirm !== true) return INVALID_REQUEST;
+    const res = await this.request(
+      'action-execute',
+      '/actions/execute',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          workspaceId,
+          provider: input.provider,
+          accountId: input.accountId,
+          campaignId: input.campaignId,
+          action: input.action,
+          confirm: true,
+          idempotencyKey: input.idempotencyKey,
+          reason: input.reason,
+          ...(input.expectedCurrentStatus ? { expectedCurrentStatus: input.expectedCurrentStatus } : {}),
+          ...(input.expectedCurrentDailyBudget !== undefined
+            ? { expectedCurrentDailyBudget: input.expectedCurrentDailyBudget }
+            : {}),
+          ...(input.nextDailyBudget !== undefined ? { nextDailyBudget: input.nextDailyBudget } : {}),
+          ...(input.revertsAuditId ? { revertsAuditId: input.revertsAuditId } : {}),
+        }),
+      },
+      Math.max(this.timeoutMs, MARKETING_ADS_SYNC_TIMEOUT_MS),
+    );
+    if (!res.ok) return res;
+    const envelope = asRecord(res.body);
+    if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId) {
+      return INVALID_RESPONSE;
+    }
+    const audit = parseMutationAuditEntry(envelope.audit, workspaceId);
+    if (!audit) return INVALID_RESPONSE;
+    return {
+      ok: true,
+      value: {
+        replayed: envelope.replayed === true,
+        audit,
+      },
+    };
+  }
+
+  async listCampaignActionAudits(
+    workspaceId: string,
+    limit = 25,
+  ): Promise<MarketingAdsClientResult<AdsCampaignActionAuditEntry[]>> {
+    if (!UUID_PATTERN.test(workspaceId)) return INVALID_REQUEST;
+    const bounded = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const params = new URLSearchParams({ workspaceId, limit: String(bounded) });
+    const res = await this.request('action-audit', `/actions/audit?${params.toString()}`);
+    if (!res.ok) return res;
+    const envelope = asRecord(res.body);
+    if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId || !Array.isArray(envelope.audits)) {
+      return INVALID_RESPONSE;
+    }
+    const audits: AdsCampaignActionAuditEntry[] = [];
+    for (const raw of envelope.audits.slice(0, 50)) {
+      const parsed = parseMutationAuditEntry(raw, workspaceId);
+      if (parsed) audits.push(parsed);
+    }
+    return { ok: true, value: audits };
   }
 
   private async request(

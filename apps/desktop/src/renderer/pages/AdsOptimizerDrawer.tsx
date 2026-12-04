@@ -4,18 +4,21 @@ import {
   ADS_PRESET_LABELS,
   ADS_SCHEDULE_TEMPLATE_PREVIEWS,
   diagnoseAdsSnapshot,
+  type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
-import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
+import type { AdsOverviewPayload, AdsProvider } from '../../shared/marketing-ads-types';
 import { CloseIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
 
 export interface AdsOptimizerDrawerProps {
   open: boolean;
   suppressEscape?: boolean;
   canAnalyze: boolean;
+  canManage?: boolean;
+  canMutateByProvider?: Partial<Record<AdsProvider, boolean>>;
   overview: AdsOverviewPayload | null;
   selectedCampaignIds: string[];
   config: AdsWorkspaceOptimizerConfig;
@@ -28,6 +31,8 @@ export interface AdsOptimizerDrawerProps {
   onClose: () => void;
   onRunPrompt: (prompt: string) => Promise<void>;
   onSaveLesson: (card: AdsDraftActionCard) => Promise<void>;
+  onExecuteProposal?: (proposal: AdsCampaignMutationProposal) => void;
+  onReconnectProvider?: (provider: AdsProvider) => void;
   onOpenKpiConfig: () => void;
 }
 
@@ -61,6 +66,8 @@ export function AdsOptimizerDrawer({
   open,
   suppressEscape = false,
   canAnalyze,
+  canManage = false,
+  canMutateByProvider = {},
   overview,
   selectedCampaignIds,
   config,
@@ -73,6 +80,8 @@ export function AdsOptimizerDrawer({
   onClose,
   onRunPrompt,
   onSaveLesson,
+  onExecuteProposal,
+  onReconnectProvider,
   onOpenKpiConfig,
 }: AdsOptimizerDrawerProps) {
   const [promptText, setPromptText] = useState<string>('');
@@ -133,9 +142,11 @@ export function AdsOptimizerDrawer({
           <div className="v2-ads__drawer-title-wrap">
             <div className="v2-ads__title-row">
               <h3 id="v2-ads-drawer-title">
-                <SparkIcon className="v2-ads__btn-icon" /> Agent Tối ưu Facebook Ads
+                <SparkIcon className="v2-ads__btn-icon" /> Agent Tối ưu Quảng cáo Đa kênh
               </h3>
-              <span className="v2-ads__meta-chip">Bản nháp · Chỉ đọc (Pha 1)</span>
+              <span className="v2-ads__meta-chip">
+                {canManage ? 'AI đề xuất · Duyệt 1 chạm (+30%)' : 'Chỉ xem'}
+              </span>
             </div>
             <p className="v2-ads__subtitle">{activeScopeLabel}</p>
           </div>
@@ -274,11 +285,11 @@ export function AdsOptimizerDrawer({
             </section>
           )}
 
-          {/* Draft Action Cards (Madgicx + Claude Ads pattern) */}
-          <section className="v2-ads__drawer-section" aria-label="Thẻ đề xuất hành động bản nháp">
+          {/* Action Proposal Cards (AI drafts + 1-click Human-Approved Execution) */}
+          <section className="v2-ads__drawer-section" aria-label="Thẻ đề xuất hành động AI">
             <div className="v2-ads__drawer-section-head">
-              <span className="v2-ads__kpi-label">Đề xuất hành động bản nháp ({activeDrafts.length})</span>
-              <span className="v2-ads__sync-meta">Chưa sửa tài khoản Ads thật</span>
+              <span className="v2-ads__kpi-label">Đề xuất hành động AI ({activeDrafts.length})</span>
+              <span className="v2-ads__sync-meta">Chỉ sửa thật sau khi bạn xác nhận</span>
             </div>
             {activeDrafts.length === 0 ? (
               <div className="v2-ads__empty-inline">
@@ -289,11 +300,17 @@ export function AdsOptimizerDrawer({
                 {activeDrafts.map((card) => {
                   const pMeta = priorityMeta(card.priority);
                   const isSaved = savedLessonIds.has(card.id);
+                  const proposal = card.executableAction ?? null;
+                  const needsMetaScope = Boolean(
+                    proposal && proposal.provider === 'facebook_ads' && canMutateByProvider.facebook_ads === false,
+                  );
                   return (
                     <article key={card.id} className="v2-ads__action-card">
                       <div className="v2-ads__action-card-head">
                         <span className={`v2-ads__pill v2-ads__pill--${pMeta.tone}`}>{pMeta.label}</span>
-                        <span className="v2-ads__pill">Bản nháp (--draft)</span>
+                        <span className="v2-ads__pill">
+                          {proposal ? 'Sẵn sàng duyệt 1 chạm' : 'Bản nháp (--draft)'}
+                        </span>
                       </div>
                       <h4 className="v2-ads__action-title">{card.title}</h4>
                       <p className="v2-ads__action-line"><strong>Quan sát:</strong> {card.observation}</p>
@@ -302,16 +319,38 @@ export function AdsOptimizerDrawer({
                       <p className="v2-ads__action-line"><strong>Tác động dự kiến:</strong> {card.expectedImpact}</p>
                       <div className="v2-ads__action-card-foot">
                         <small>{learningRiskLabel(card.learningPhaseRisk)} · Hoàn tác: {card.rollbackNote}</small>
-                        {canAnalyze && (
-                          <button
-                            type="button"
-                            className="v2-button v2-button--ghost v2-ads__reset-btn"
-                            disabled={savingLessonId === card.id || isSaved}
-                            onClick={() => { void onSaveLesson(card); }}
-                          >
-                            {isSaved ? 'Đã lưu Hộp duyệt' : savingLessonId === card.id ? 'Đang lưu...' : 'Lưu bài học'}
-                          </button>
-                        )}
+                        <div className="v2-ads__row-actions">
+                          {proposal && canManage && onExecuteProposal && (
+                            needsMetaScope && onReconnectProvider ? (
+                              <button
+                                type="button"
+                                className="v2-button v2-button--primary v2-ads__reset-btn"
+                                onClick={() => onReconnectProvider('facebook_ads')}
+                              >
+                                Cấp quyền sửa (Meta)
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="v2-button v2-button--primary v2-ads__reset-btn"
+                                onClick={() => onExecuteProposal(proposal)}
+                              >
+                                <SparkIcon className="v2-ads__btn-icon" />
+                                Duyệt &amp; Áp dụng
+                              </button>
+                            )
+                          )}
+                          {canAnalyze && (
+                            <button
+                              type="button"
+                              className="v2-button v2-button--ghost v2-ads__reset-btn"
+                              disabled={savingLessonId === card.id || isSaved}
+                              onClick={() => { void onSaveLesson(card); }}
+                            >
+                              {isSaved ? 'Đã lưu Hộp duyệt' : savingLessonId === card.id ? 'Đang lưu...' : 'Lưu bài học'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </article>
                   );

@@ -35,8 +35,11 @@ import type { AgentProfileActionInput, AgentProfilesResult } from '../../shared/
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../../shared/customer-care-types';
 import type {
   AdsDatePreset,
+  MarketingAdsAuditListResult,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
+  MarketingAdsExecuteActionInput,
+  MarketingAdsExecuteActionResult,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -857,6 +860,8 @@ declare global {
       saveTikTokAccounts?(input: MarketingAdsSaveProviderAccountsInput): Promise<MarketingAdsSaveProviderAccountsResult>;
       disconnectTikTokAds?(): Promise<MarketingAdsDisconnectResult>;
       getOverview(input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult>;
+      executeCampaignAction?(input: MarketingAdsExecuteActionInput): Promise<MarketingAdsExecuteActionResult>;
+      listCampaignActionAudits?(input?: { limit?: number }): Promise<MarketingAdsAuditListResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
       getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;

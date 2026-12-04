@@ -3,13 +3,18 @@ import type { CustomerRole } from '../../shared/customer-marketing-types';
 import {
   ADS_DATE_PRESETS,
   ADS_DATE_PRESET_LABELS,
+  quantizeAdsBudgetAmount,
+  type AdsCampaignActionAuditEntry,
+  type AdsCampaignMutationAction,
   type AdsDatePreset,
   type AdsHealthStatus,
   type AdsOverviewPayload,
   type AdsPageBreakdown,
   type AdsProvider,
   type AdsStatusPayload,
+  type MarketingAdsExecuteActionInput,
   type UnifiedAdAccount,
+  type UnifiedAdCampaign,
 } from '../../shared/marketing-ads-types';
 import {
   ADS_KPI_STATUS_META,
@@ -17,6 +22,7 @@ import {
   evaluateAccountKpiSummary,
   getDefaultAdsOptimizerConfig,
   resolveVndMultiplier,
+  type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
@@ -38,6 +44,7 @@ import {
   TrendUpIcon,
 } from '../components/AppIcons';
 import { AdsAiCommandView, isSpendingCampaign } from './AdsAiCommandView';
+import { AdsCampaignExecuteModal, type AdsCampaignExecuteDraft } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
@@ -247,6 +254,39 @@ function formatAdsErrorMessage(error: string, reason?: string, provider?: AdsPro
     }
     return 'Tài khoản Meta chưa cấp quyền đọc quảng cáo (ads_read). Vui lòng kết nối lại.';
   }
+  if (reason === 'write_permission_missing') {
+    if (provider === 'facebook_ads') {
+      return 'Tài khoản Facebook Ads hiện chỉ có quyền đọc (ads_read). Vui lòng kết nối lại để cấp quyền chỉnh sửa (ads_management).';
+    }
+    if (provider === 'tiktok_ads') {
+      return 'Ứng dụng TikTok Ads chưa được duyệt quyền chỉnh sửa chiến dịch (Create and update campaigns) hoặc tài khoản chưa cấp quyền.';
+    }
+    return `Tài khoản ${label} chưa có quyền chỉnh sửa chiến dịch. Vui lòng kết nối lại.`;
+  }
+  if (reason === 'budget_cap_exceeded') {
+    return 'Mức tăng ngân sách vượt trần bảo vệ +30% trong 24 giờ cho chiến dịch này.';
+  }
+  if (reason === 'budget_not_editable') {
+    return 'Chiến dịch này không dùng ngân sách ngày cấp chiến dịch (ABO hoặc ngân sách trọn đời) nên không chỉnh trực tiếp tại đây.';
+  }
+  if (reason === 'shared_budget_unsupported') {
+    return 'Chiến dịch Google Ads dùng ngân sách chung (Shared Budget) nên bị chặn chỉnh để tránh ảnh hưởng chiến dịch khác.';
+  }
+  if (reason === 'state_changed') {
+    return 'Trạng thái hoặc ngân sách chiến dịch vừa thay đổi trên nền tảng. Đã làm mới số liệu, vui lòng kiểm tra lại trước khi áp dụng.';
+  }
+  if (reason === 'action_in_progress') {
+    return 'Chiến dịch này đang có một lệnh thay đổi khác đang xử lý. Vui lòng đợi vài giây.';
+  }
+  if (reason === 'idempotency_conflict') {
+    return 'Yêu cầu trùng mã giao dịch với nội dung khác. Hãy đóng và mở lại hộp xác nhận.';
+  }
+  if (reason === 'campaign_not_found') {
+    return `Không tìm thấy chiến dịch trên tài khoản ${label}.`;
+  }
+  if (reason === 'refresh_too_soon') {
+    return 'Bạn vừa làm mới dữ liệu. Vui lòng đợi 30 giây trước khi bấm Làm mới lại.';
+  }
   if (reason === 'developer_token_not_approved') {
     return 'Google Ads Developer Token đang ở chế độ Test Account (chỉ đọc được tài khoản thử nghiệm). Cần nâng lên Basic Access trong Google Ads API Center để đọc tài khoản thật.';
   }
@@ -386,6 +426,11 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
   const [watchSnapshot, setWatchSnapshot] = useState<AdsWatchSchedulerSnapshot | null>(null);
   const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
+  // Phase 3: Guarded human-approved campaign mutations + audit history.
+  const [actionAudits, setActionAudits] = useState<AdsCampaignActionAuditEntry[]>([]);
+  const [execDraft, setExecDraft] = useState<AdsCampaignExecuteDraft | null>(null);
+  const [execSubmitting, setExecSubmitting] = useState<boolean>(false);
+  const [execError, setExecError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
   const analysisSeqRef = useRef(0);
@@ -433,6 +478,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setWatchSnapshot(null);
     setWatchBusyId(null);
     setWatchError(null);
+    setActionAudits([]);
+    setExecDraft(null);
+    setExecSubmitting(false);
+    setExecError(null);
     setActiveSubView('ai_home');
     setShowTechColumns(false);
     setShowInactivePages(false);
@@ -465,7 +514,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setError(null);
 
     try {
-      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes] = await Promise.all([
+      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes, auditsRes] = await Promise.all([
         adsApi.getStatus(),
         adsApi.getOverview({
           datePreset,
@@ -479,6 +528,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         adsApi.listOptimizerSkills?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.getPancakePosStatus?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.getWatchSchedules?.().catch(() => null) ?? Promise.resolve(null),
+        adsApi.listCampaignActionAudits?.({ limit: 25 }).catch(() => null) ?? Promise.resolve(null),
       ]);
       if (seq !== seqRef.current) return;
 
@@ -498,6 +548,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       if (watchRes && watchRes.ok) {
         setWatchSnapshot(watchRes.snapshot);
+      }
+      if (auditsRes && auditsRes.ok) {
+        setActionAudits(auditsRes.audits);
       }
       if (overviewRes.ok) {
         setOverview(overviewRes.overview);
@@ -541,8 +594,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     setError(null);
     setNotice(
       targetProvider === 'facebook_ads'
-        ? 'Đã kết nối Meta Ads (chế độ chỉ đọc ads_read). Hãy chọn các TKQC muốn theo dõi.'
-        : `Đã kết nối ${PROVIDER_DISPLAY_LABEL[targetProvider]} (chỉ đọc qua IzziAPI). Hãy chọn các TKQC muốn theo dõi.`,
+        ? 'Đã kết nối Meta Ads (đọc báo cáo + duyệt chỉnh chiến dịch an toàn). Hãy chọn các TKQC muốn theo dõi.'
+        : `Đã kết nối ${PROVIDER_DISPLAY_LABEL[targetProvider]} qua IzziAPI. Hãy chọn các TKQC muốn theo dõi.`,
     );
     if (Array.isArray(event.adAccounts)) {
       setModalProvider(targetProvider);
@@ -634,10 +687,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
       }
       const browserLabel =
         target === 'facebook_ads'
-          ? 'Facebook (ads_read)'
+          ? 'Facebook Ads (ads_read + ads_management)'
           : target === 'youtube_ads'
-            ? 'Google Ads (IzziAPI chỉ đọc báo cáo)'
-            : 'TikTok for Business (IzziAPI chỉ đọc báo cáo)';
+            ? 'Google & YouTube Ads (API v26)'
+            : 'TikTok for Business (API v1.3)';
       setNotice(`Đã mở trình duyệt ${browserLabel} để xác thực kết nối Quảng cáo. Hoàn tất trong trình duyệt rồi quay lại đây.`);
     } catch {
       setConnectingProvider(null);
@@ -1063,6 +1116,174 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
     }
   }, [canAnalyze]);
 
+  const canMutateByProvider = useMemo<Partial<Record<AdsProvider, boolean>>>(() => {
+    const fb = status?.providers.facebook_ads;
+    const gg = status?.providers.youtube_ads;
+    const tt = status?.providers.tiktok_ads;
+    return {
+      facebook_ads: fb ? (fb.canMutate ?? fb.scopes.includes('ads_management')) : false,
+      youtube_ads: gg ? (gg.canMutate ?? (gg.connected && gg.status === 'connected')) : false,
+      tiktok_ads: tt ? (tt.canMutate ?? (tt.connected && tt.status === 'connected')) : false,
+    };
+  }, [status]);
+
+  const makeClientIdempotencyKey = useCallback((): string => {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `ads-${crypto.randomUUID()}`;
+      }
+    } catch {
+      // Fallback below
+    }
+    const rand = `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
+    return `ads-${Date.now().toString(36)}-${rand}`.slice(0, 64);
+  }, []);
+
+  const openProposalExecuteModal = useCallback((proposal: AdsCampaignMutationProposal) => {
+    if (!canManage) return;
+    setExecError(null);
+    setExecDraft({
+      provider: proposal.provider,
+      accountId: proposal.accountId,
+      campaignId: proposal.campaignId,
+      campaignName: proposal.campaignName,
+      action: proposal.action,
+      currency: proposal.currency,
+      currentStatus: proposal.currentStatus,
+      currentDailyBudget: proposal.currentDailyBudget,
+      suggestedDailyBudget: proposal.suggestedDailyBudget ?? null,
+      defaultReason: proposal.defaultReason,
+      revertsAuditId: null,
+      idempotencyKey: makeClientIdempotencyKey(),
+      sourceLabel: 'Đề xuất AI',
+      canMutateProvider: canMutateByProvider[proposal.provider] ?? true,
+    });
+  }, [canManage, canMutateByProvider, makeClientIdempotencyKey]);
+
+  const openQuickCampaignExecuteModal = useCallback((camp: UnifiedAdCampaign, action: AdsCampaignMutationAction) => {
+    if (!canManage) return;
+    const upper = camp.effectiveStatus.trim().toUpperCase();
+    const currentStatus: 'ACTIVE' | 'PAUSED' = upper === 'ACTIVE' || upper === 'ENABLED' ? 'ACTIVE' : 'PAUSED';
+    const cur = (
+      camp.currency
+      ?? overview?.accounts.find((a) => a.id === camp.adAccountId)?.currency
+      ?? overview?.reportingCurrency
+      ?? 'VND'
+    ).trim().toUpperCase();
+    const defaultReason =
+      action === 'pause_campaign'
+        ? `Tạm dừng chiến dịch "${camp.name}" theo quyết định quản trị`
+        : action === 'enable_campaign'
+          ? `Bật lại chiến dịch "${camp.name}" theo quyết định quản trị`
+          : `Điều chỉnh ngân sách ngày chiến dịch "${camp.name}"`;
+    setExecError(null);
+    setExecDraft({
+      provider: camp.provider,
+      accountId: camp.adAccountId,
+      campaignId: camp.id,
+      campaignName: camp.name,
+      action,
+      currency: cur,
+      currentStatus,
+      currentDailyBudget: camp.dailyBudget,
+      suggestedDailyBudget: action === 'update_daily_budget' && camp.dailyBudget && camp.dailyBudget > 0
+        ? quantizeAdsBudgetAmount(camp.dailyBudget * 1.15, cur)
+        : null,
+      defaultReason,
+      revertsAuditId: null,
+      idempotencyKey: makeClientIdempotencyKey(),
+      sourceLabel: 'Thao tác nhanh',
+      canMutateProvider: canMutateByProvider[camp.provider] ?? true,
+    });
+  }, [canManage, canMutateByProvider, makeClientIdempotencyKey, overview]);
+
+  const openUndoAuditModal = useCallback((audit: AdsCampaignActionAuditEntry) => {
+    if (!canManage || audit.status !== 'succeeded' || audit.revertsAuditId) return;
+    const cur = (audit.currency ?? 'VND').trim().toUpperCase();
+    const liveCamp = overview?.campaigns.find((c) => c.provider === audit.provider && c.id === audit.campaignId);
+    const reverseAction: AdsCampaignMutationAction =
+      audit.action === 'pause_campaign'
+        ? 'enable_campaign'
+        : audit.action === 'enable_campaign'
+          ? 'pause_campaign'
+          : 'update_daily_budget';
+    const liveUpper = liveCamp?.effectiveStatus.trim().toUpperCase();
+    const currentStatus: 'ACTIVE' | 'PAUSED' = liveUpper
+      ? (liveUpper === 'ACTIVE' || liveUpper === 'ENABLED' ? 'ACTIVE' : 'PAUSED')
+      : (audit.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE');
+    const currentDailyBudget =
+      typeof liveCamp?.dailyBudget === 'number' && liveCamp.dailyBudget > 0
+        ? liveCamp.dailyBudget
+        : (typeof audit.newValue.dailyBudget === 'number' ? audit.newValue.dailyBudget : null);
+    const priorDailyBudget =
+      typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0
+        ? audit.previousValue.dailyBudget
+        : null;
+    if (reverseAction === 'update_daily_budget' && priorDailyBudget === null) return;
+
+    setExecError(null);
+    setExecDraft({
+      provider: audit.provider,
+      accountId: audit.accountId,
+      campaignId: audit.campaignId,
+      campaignName: audit.campaignName,
+      action: reverseAction,
+      currency: cur,
+      currentStatus,
+      currentDailyBudget,
+      suggestedDailyBudget: priorDailyBudget,
+      defaultReason: `Hoàn tác thao tác trước (${audit.reason.slice(0, 120)})`,
+      revertsAuditId: audit.id,
+      idempotencyKey: makeClientIdempotencyKey(),
+      sourceLabel: 'Hoàn tác 1 chạm',
+      canMutateProvider: canMutateByProvider[audit.provider] ?? true,
+    });
+  }, [canManage, canMutateByProvider, makeClientIdempotencyKey, overview?.campaigns]);
+
+  const handleConfirmCampaignExecute = useCallback(async (payload: MarketingAdsExecuteActionInput) => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.executeCampaignAction || !canManage) {
+      setExecError('Bản Desktop hiện tại chưa kích hoạt API áp dụng chiến dịch.');
+      return;
+    }
+    setExecSubmitting(true);
+    setExecError(null);
+    try {
+      const res = await adsApi.executeCampaignAction(payload);
+      if (!res.ok) {
+        setExecError(formatAdsErrorMessage(res.error, res.reason, payload.provider));
+        // Rotate idempotencyKey after deterministic business rejections so edited retries
+        // do not collide with a prior failed claim; keep the same key on transport/timeout uncertainty.
+        const isAmbiguousTransport =
+          res.error === 'unavailable'
+          || res.reason === 'provider_timeout'
+          || res.reason === 'provider_unavailable'
+          || res.reason === 'mutation_in_progress';
+        if (!isAmbiguousTransport) {
+          setExecDraft((prev) => (prev ? { ...prev, idempotencyKey: makeClientIdempotencyKey() } : prev));
+        }
+        if (res.reason === 'state_changed') {
+          void loadData(true);
+        }
+        return;
+      }
+      setActionAudits((prev) => [res.audit, ...prev.filter((a) => a.id !== res.audit.id)].slice(0, 25));
+      setExecDraft(null);
+      setExecError(null);
+      const label = PROVIDER_DISPLAY_LABEL[payload.provider];
+      setNotice(
+        payload.revertsAuditId
+          ? `Đã hoàn tác thay đổi thật trên ${label} và ghi nhật ký kiểm toán.`
+          : `Đã áp dụng thay đổi thật trên ${label} (${res.audit.campaignName}) và ghi nhật ký kiểm toán.`,
+      );
+      void loadData(true);
+    } catch {
+      setExecError(formatAdsErrorMessage('unavailable', undefined, payload.provider));
+    } finally {
+      setExecSubmitting(false);
+    }
+  }, [canManage, loadData]);
+
   const toggleCampaignSelected = useCallback((id: string) => {
     setSelectedCampaignIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
@@ -1235,9 +1456,14 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         <div className="v2-ads__command-left">
           <div className="v2-ads__title-row">
             <h2 id="v2-ads-title" className="v2-ads__title">Quảng cáo Ads &amp; Đối soát SĐT CRM</h2>
-            <span className="v2-ads__meta-chip" title="IzziAPI chỉ đọc dữ liệu báo cáo quảng cáo, không tự sửa ngân sách hay tắt chiến dịch">
+            <span
+              className="v2-ads__meta-chip"
+              title={canManage
+                ? 'AI đề xuất tối ưu, chỉ áp dụng thật sau khi bạn bấm xác nhận (+30% tối đa/24h, không bao giờ xóa chiến dịch)'
+                : 'Vai trò hiện tại chỉ được xem số liệu quảng cáo'}
+            >
               <StatusIcon className="v2-ads__chip-icon" />
-              Chỉ đọc
+              {canManage ? 'AI đề xuất · Duyệt 1 chạm (+30%)' : 'Chỉ xem'}
             </span>
             {fxBadge && (
               <span className="v2-ads__meta-chip v2-ads__meta-chip--info" title="Tỷ giá quy đổi tài khoản ngoại tệ sang VND">
@@ -1586,7 +1812,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         : 'Skill AI chỉ đọc: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset.'}
                     </li>
                     <li>
-                      Chế độ an toàn: máy chủ IzziAPI chỉ chạy truy vấn đọc báo cáo GAQL SELECT (Google Ads API v19), token mã hóa AES-256-GCM trên máy chủ.
+                      Chế độ an toàn: kết nối Google Ads API v26, hỗ trợ đọc báo cáo GAQL SELECT và duyệt sửa chiến dịch 1 chạm (+30% tối đa/24h), token mã hóa AES-256-GCM trên máy chủ.
                     </li>
                   </ul>
                 );
@@ -1646,6 +1872,8 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           reportingCurrency={reportingCurrency}
           canAnalyze={canAnalyze}
           canManage={canManage}
+          canMutateByProvider={canMutateByProvider}
+          recentAudits={actionAudits}
           connectingProvider={connectingProvider}
           skills={optimizerSkills}
           analyzingAi={analyzingAi}
@@ -1662,6 +1890,9 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
           onOpenDrawerForCampaigns={openOptimizerFor}
           onOpenDrawerFullAnalysis={openDrawerWithCurrentResult}
           onSaveLesson={saveOptimizerLesson}
+          onExecuteProposal={openProposalExecuteModal}
+          onQuickCampaignAction={openQuickCampaignExecuteModal}
+          onUndoAudit={openUndoAuditModal}
           onGoToGoals={() => setActiveSubView('goals')}
           onGoToCampaigns={(nextFilter) => {
             if (nextFilter) setHealthFilter(nextFilter);
@@ -2033,15 +2264,46 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                               </span>
                             </td>
                             <td>
-                              <button
-                                type="button"
-                                className="v2-button v2-button--ghost v2-ads__row-ai-btn"
-                                disabled={analyzingAi}
-                                onClick={() => openOptimizerFor([camp.id])}
-                              >
-                                <SparkIcon className="v2-ads__btn-icon" />
-                                Tối ưu
-                              </button>
+                              <div className="v2-ads__row-actions">
+                                {canManage && (() => {
+                                  const upper = camp.effectiveStatus.trim().toUpperCase();
+                                  const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
+                                  const isPaused = upper === 'PAUSED' || upper === 'CAMPAIGN_PAUSED';
+                                  return (
+                                    <>
+                                      {(isActive || isPaused) && (
+                                        <button
+                                          type="button"
+                                          className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                                          aria-label={isActive ? `Tạm dừng ${camp.name}` : `Bật lại ${camp.name}`}
+                                          onClick={() => openQuickCampaignExecuteModal(camp, isActive ? 'pause_campaign' : 'enable_campaign')}
+                                        >
+                                          {isActive ? 'Tạm dừng' : 'Bật lại'}
+                                        </button>
+                                      )}
+                                      {camp.dailyBudget !== null && camp.dailyBudget > 0 && (
+                                        <button
+                                          type="button"
+                                          className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                                          aria-label={`Sửa ngân sách ${camp.name}`}
+                                          onClick={() => openQuickCampaignExecuteModal(camp, 'update_daily_budget')}
+                                        >
+                                          Sửa NS
+                                        </button>
+                                      )}
+                                    </>
+                                  );
+                                })()}
+                                <button
+                                  type="button"
+                                  className="v2-button v2-button--ghost v2-ads__row-ai-btn"
+                                  disabled={analyzingAi}
+                                  onClick={() => openOptimizerFor([camp.id])}
+                                >
+                                  <SparkIcon className="v2-ads__btn-icon" />
+                                  Tối ưu
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -2558,8 +2820,10 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
 
       <AdsOptimizerDrawer
         open={drawerOpen}
-        suppressEscape={kpiModalOpen}
+        suppressEscape={kpiModalOpen || execDraft !== null}
         canAnalyze={canAnalyze}
+        canManage={canManage}
+        canMutateByProvider={canMutateByProvider}
         overview={overview}
         selectedCampaignIds={drawerCampaignIds}
         config={optimizerConfig}
@@ -2572,7 +2836,29 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
         onClose={closeOptimizerDrawer}
         onRunPrompt={async (prompt) => { await runOptimizerPrompt(prompt); }}
         onSaveLesson={saveOptimizerLesson}
+        onExecuteProposal={openProposalExecuteModal}
+        onReconnectProvider={(target) => { void connectProviderAds(target); }}
         onOpenKpiConfig={() => setKpiModalOpen(true)}
+      />
+
+      <AdsCampaignExecuteModal
+        open={execDraft !== null}
+        draft={execDraft}
+        submitting={execSubmitting}
+        error={execError}
+        formatCurrency={formatAdsCurrency}
+        onClose={() => {
+          if (!execSubmitting) {
+            setExecDraft(null);
+            setExecError(null);
+          }
+        }}
+        onReconnectProvider={(target) => {
+          setExecDraft(null);
+          setExecError(null);
+          void connectProviderAds(target);
+        }}
+        onConfirm={handleConfirmCampaignExecute}
       />
     </section>
   );

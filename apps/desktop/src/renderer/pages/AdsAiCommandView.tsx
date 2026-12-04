@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   ADS_KPI_STATUS_META,
   ADS_ONE_CLICK_PROMPTS,
+  type AdsCampaignMutationProposal,
   type AdsDraftActionCard,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerSkillSummary,
@@ -11,6 +12,8 @@ import {
 } from '../../shared/marketing-ads-optimizer';
 import {
   ADS_DATE_PRESET_LABELS,
+  type AdsCampaignActionAuditEntry,
+  type AdsCampaignMutationAction,
   type AdsOverviewPayload,
   type AdsProvider,
   type UnifiedAdCampaign,
@@ -35,6 +38,8 @@ export interface AdsAiCommandViewProps {
   reportingCurrency: string;
   canAnalyze: boolean;
   canManage?: boolean;
+  canMutateByProvider?: Partial<Record<AdsProvider, boolean>>;
+  recentAudits?: AdsCampaignActionAuditEntry[];
   connectingProvider?: AdsProvider | null;
   skills: AdsOptimizerSkillSummary[];
   analyzingAi: boolean;
@@ -51,6 +56,9 @@ export interface AdsAiCommandViewProps {
   onOpenDrawerForCampaigns: (campaignIds: string[]) => void;
   onOpenDrawerFullAnalysis: () => void;
   onSaveLesson: (card: AdsDraftActionCard) => Promise<void>;
+  onExecuteProposal?: (proposal: AdsCampaignMutationProposal) => void;
+  onQuickCampaignAction?: (campaign: UnifiedAdCampaign, action: AdsCampaignMutationAction) => void;
+  onUndoAudit?: (audit: AdsCampaignActionAuditEntry) => void;
   onGoToGoals: () => void;
   onGoToCampaigns: (filter?: 'all' | 'kpi_not_met' | 'unmapped') => void;
   onClearAnalysis: () => void;
@@ -152,6 +160,8 @@ export function AdsAiCommandView({
   reportingCurrency,
   canAnalyze,
   canManage = false,
+  canMutateByProvider = {},
+  recentAudits = [],
   connectingProvider = null,
   skills,
   analyzingAi,
@@ -168,6 +178,9 @@ export function AdsAiCommandView({
   onOpenDrawerForCampaigns,
   onOpenDrawerFullAnalysis,
   onSaveLesson,
+  onExecuteProposal,
+  onQuickCampaignAction,
+  onUndoAudit,
   onGoToGoals,
   onGoToCampaigns,
   onClearAnalysis,
@@ -1162,16 +1175,47 @@ export function AdsAiCommandView({
                         </span>
                       </td>
                       <td className="is-num">
-                        <button
-                          type="button"
-                          className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
-                          disabled={!canAnalyze || analyzingAi}
-                          aria-label={`AI tối ưu chiến dịch ${camp.name}`}
-                          onClick={() => onOpenDrawerForCampaigns([camp.id])}
-                        >
-                          <SparkIcon className="v2-ads__btn-icon" />
-                          Tối ưu AI
-                        </button>
+                        <div className="v2-ads__row-actions">
+                          {canManage && onQuickCampaignAction && (() => {
+                            const upper = camp.effectiveStatus.trim().toUpperCase();
+                            const isActive = upper === 'ACTIVE' || upper === 'ENABLED';
+                            const isPaused = upper === 'PAUSED' || upper === 'CAMPAIGN_PAUSED';
+                            return (
+                              <>
+                                {(isActive || isPaused) && (
+                                  <button
+                                    type="button"
+                                    className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                                    aria-label={isActive ? `Tạm dừng ${camp.name}` : `Bật lại ${camp.name}`}
+                                    onClick={() => onQuickCampaignAction(camp, isActive ? 'pause_campaign' : 'enable_campaign')}
+                                  >
+                                    {isActive ? 'Tạm dừng' : 'Bật lại'}
+                                  </button>
+                                )}
+                                {camp.dailyBudget !== null && camp.dailyBudget > 0 && (
+                                  <button
+                                    type="button"
+                                    className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                                    aria-label={`Sửa ngân sách ${camp.name}`}
+                                    onClick={() => onQuickCampaignAction(camp, 'update_daily_budget')}
+                                  >
+                                    Sửa NS
+                                  </button>
+                                )}
+                              </>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                            disabled={!canAnalyze || analyzingAi}
+                            aria-label={`AI tối ưu chiến dịch ${camp.name}`}
+                            onClick={() => onOpenDrawerForCampaigns([camp.id])}
+                          >
+                            <SparkIcon className="v2-ads__btn-icon" />
+                            Tối ưu AI
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1193,7 +1237,9 @@ export function AdsAiCommandView({
               Trung tâm Can thiệp AI ({activeCards.length} đề xuất cần xử lý)
             </h3>
             <p className="v2-ads__panel-hint">
-              Ra lệnh trực tiếp để AI chẩn đoán, soạn phương án chỉnh ngân sách/tạm dừng bản nháp hoặc viết 3 hook chống mỏi dựa trên {skills.length} skill SHA-256 chỉ đọc.
+              {canManage
+                ? `AI chẩn đoán theo ${skills.length} skill SHA-256 và đề xuất chỉnh ngân sách / tạm dừng an toàn (+30% tối đa/24h). Thay đổi chỉ áp dụng thật sau khi bạn bấm Duyệt & Áp dụng.`
+                : `AI chẩn đoán theo ${skills.length} skill SHA-256 ở chế độ chỉ xem. Chỉ Chủ workspace hoặc Quản trị mới có quyền áp dụng thay đổi lên chiến dịch.`}
             </p>
           </div>
           <div className="v2-ads__header-actions">
@@ -1346,6 +1392,17 @@ export function AdsAiCommandView({
                 const prio = PRIORITY_META[card.priority];
                 const isSaved = savedLessonIds.has(card.id);
                 const isDismissed = dismissedIds.has(card.id);
+                const proposal = card.executableAction ?? null;
+                const needsMetaScope = Boolean(
+                  proposal && proposal.provider === 'facebook_ads' && canMutateByProvider.facebook_ads === false,
+                );
+                const proposalSummary = proposal
+                  ? (proposal.action === 'pause_campaign'
+                    ? 'Đề xuất: Tạm dừng'
+                    : proposal.action === 'enable_campaign'
+                      ? 'Đề xuất: Bật lại'
+                      : `Đề xuất: NS ngày ${proposal.deltaPct !== null && proposal.deltaPct !== undefined ? `${proposal.deltaPct > 0 ? `+${proposal.deltaPct}` : proposal.deltaPct}%` : ''}`)
+                  : null;
                 return (
                   <article key={card.id} className="v2-ads__queue-row">
                     <div className="v2-ads__queue-main">
@@ -1355,7 +1412,9 @@ export function AdsAiCommandView({
                         {card.targetCampaignName && (
                           <span className="v2-ads__pill">{card.targetCampaignName}</span>
                         )}
-                        <span className="v2-ads__draft-tag">Chỉ bản nháp</span>
+                        <span className="v2-ads__draft-tag">
+                          {proposalSummary ?? 'Chỉ bản nháp'}
+                        </span>
                       </div>
                       <p className="v2-ads__queue-obs">{card.observation}</p>
                       <p className="v2-ads__queue-rec">
@@ -1364,9 +1423,29 @@ export function AdsAiCommandView({
                     </div>
 
                     <div className="v2-ads__queue-actions">
+                      {proposal && canManage && onExecuteProposal && (
+                        needsMetaScope && onConnectProvider ? (
+                          <button
+                            type="button"
+                            className="v2-button v2-button--primary v2-ads__reset-btn"
+                            onClick={() => onConnectProvider('facebook_ads')}
+                          >
+                            Cấp quyền sửa (Meta)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="v2-button v2-button--primary v2-ads__reset-btn"
+                            onClick={() => onExecuteProposal(proposal)}
+                          >
+                            <SparkIcon className="v2-ads__btn-icon" />
+                            Duyệt &amp; Áp dụng
+                          </button>
+                        )
+                      )}
                       <button
                         type="button"
-                        className="v2-button v2-button--primary v2-ads__reset-btn"
+                        className={`v2-button ${proposal && canManage && onExecuteProposal ? 'v2-button--ghost' : 'v2-button--primary'} v2-ads__reset-btn`}
                         disabled={analyzingAi}
                         onClick={() => onOpenDrawerForCampaigns(card.targetCampaignId ? [card.targetCampaignId] : [])}
                       >
@@ -1398,6 +1477,95 @@ export function AdsAiCommandView({
           )}
         </div>
       </section>
+
+      {recentAudits.length > 0 && (
+        <section className="v2-ads__panel v2-ads__audit-panel" aria-label="Lịch sử áp dụng AI và hoàn tác">
+          <div className="v2-ads__panel-head">
+            <div>
+              <h3 className="v2-ads__panel-title">Lịch sử áp dụng AI &amp; Hoàn tác ({recentAudits.length})</h3>
+              <p className="v2-ads__panel-hint">
+                Nhật ký bất biến mọi thao tác duyệt chỉnh chiến dịch. Hỗ trợ Hoàn tác 1 chạm trong 24 giờ.
+              </p>
+            </div>
+          </div>
+          <div className="v2-ads__audit-list">
+            {(() => {
+              const revertedAuditIds = new Set(
+                recentAudits
+                  .filter((a) => a.status === 'succeeded' && a.revertsAuditId)
+                  .map((a) => a.revertsAuditId!),
+              );
+              return recentAudits.slice(0, 8).map((audit) => {
+                const cur = audit.currency ?? 'VND';
+                const actionText =
+                  audit.action === 'pause_campaign'
+                    ? 'Tạm dừng'
+                    : audit.action === 'enable_campaign'
+                      ? 'Bật lại'
+                      : 'Chỉnh NS ngày';
+                const valueDiff =
+                  audit.action === 'update_daily_budget'
+                    ? `${typeof audit.previousValue.dailyBudget === 'number' ? formatCurrency(audit.previousValue.dailyBudget, cur) : '-'} -> ${typeof audit.newValue.dailyBudget === 'number' ? formatCurrency(audit.newValue.dailyBudget, cur) : '-'}`
+                    : `${audit.previousValue.status ?? '-'} -> ${audit.newValue.status ?? '-'}`;
+                const statusTone =
+                  audit.status === 'succeeded'
+                    ? 'good'
+                    : audit.status === 'failed'
+                      ? 'danger'
+                      : 'warn';
+                const statusLabel =
+                  audit.status === 'succeeded'
+                    ? 'Đã áp dụng'
+                    : audit.status === 'failed'
+                      ? 'Thất bại'
+                      : audit.status === 'unknown'
+                        ? 'Cần đối chiếu'
+                        : 'Đang xử lý';
+                const within24h = Number.isFinite(Date.parse(audit.createdAt))
+                  && (Date.now() - Date.parse(audit.createdAt) <= 24 * 60 * 60_000);
+                const alreadyReverted = revertedAuditIds.has(audit.id);
+                const hasBudgetPrior = audit.action !== 'update_daily_budget'
+                  || (typeof audit.previousValue.dailyBudget === 'number' && audit.previousValue.dailyBudget > 0);
+                const canUndo = Boolean(
+                  canManage
+                  && onUndoAudit
+                  && audit.status === 'succeeded'
+                  && within24h
+                  && !alreadyReverted
+                  && !audit.revertsAuditId
+                  && hasBudgetPrior,
+                );
+                return (
+                  <div key={audit.id} className="v2-ads__audit-row">
+                    <div className="v2-ads__audit-main">
+                      <div className="v2-ads__queue-title-line">
+                        <span className={`v2-ads__pill v2-ads__pill--${statusTone}`}>{statusLabel}</span>
+                        <span className="v2-ads__pill">{CHANNEL_SHORT_LABEL[audit.provider]}</span>
+                        <strong>{audit.campaignName}</strong>
+                        <span className="v2-ads__draft-tag">{actionText}: {valueDiff}</span>
+                        {audit.revertsAuditId && <span className="v2-ads__pill">Hoàn tác</span>}
+                        {alreadyReverted && <span className="v2-ads__pill">Đã hoàn tác</span>}
+                      </div>
+                      <p className="v2-ads__queue-obs">
+                        {audit.reason} · {new Date(audit.createdAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })}
+                      </p>
+                    </div>
+                    {canUndo && (
+                      <button
+                        type="button"
+                        className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                        onClick={() => onUndoAudit!(audit)}
+                      >
+                        Hoàn tác
+                      </button>
+                    )}
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

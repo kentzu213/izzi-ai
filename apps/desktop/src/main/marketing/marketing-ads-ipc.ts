@@ -19,6 +19,8 @@ const METHODS = [
   'saveTikTokAccounts',
   'disconnectTikTokAds',
   'getOverview',
+  'executeCampaignAction',
+  'listCampaignActionAudits',
   'takeOAuthEvent',
 ] as const;
 
@@ -51,7 +53,7 @@ export function registerMarketingAdsIpc(
     | 'saveTikTokAccounts'
     | 'disconnectTikTokAds'
     | 'getOverview'
-  >,
+  > & Partial<Pick<MarketingAdsService, 'executeCampaignAction' | 'listCampaignActionAudits'>>,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
   optimizer?: Pick<
     MarketingAdsOptimizerService,
@@ -85,6 +87,14 @@ export function registerMarketingAdsIpc(
         if (method === 'saveTikTokAccounts') return await service.saveTikTokAccounts(input);
         if (method === 'disconnectTikTokAds') return await service.disconnectTikTokAds();
         if (method === 'getOverview') return await service.getOverview(input);
+        if (method === 'executeCampaignAction') {
+          if (!service.executeCampaignAction) return { ok: false, error: 'unsupported' };
+          return await service.executeCampaignAction(input);
+        }
+        if (method === 'listCampaignActionAudits') {
+          if (!service.listCampaignActionAudits) return { ok: true, audits: [] };
+          return await service.listCampaignActionAudits(input);
+        }
         return oauth.takeOAuthEvent();
       } catch {
         throw new Error(PUBLIC_ERROR);

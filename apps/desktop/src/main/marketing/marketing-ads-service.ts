@@ -8,15 +8,22 @@
 import type { CustomerCareAuthority, CustomerCareAuthorityLookup, CustomerCareRole } from '../../shared/customer-care-types';
 import {
   AD_ACCOUNT_ID_PATTERN,
+  ADS_CAMPAIGN_MUTATION_ACTIONS,
   ADS_DATE_PRESETS,
+  ADS_IDEMPOTENCY_KEY_PATTERN,
+  ADS_MAX_BUDGET_INCREASE_RATIO,
   ADS_PROVIDERS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
   META_AD_ACCOUNT_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
+  type AdsCampaignMutationAction,
   type AdsDatePreset,
   type AdsProvider,
+  type MarketingAdsAuditListResult,
   type MarketingAdsConnectResult,
   type MarketingAdsDisconnectResult,
+  type MarketingAdsExecuteActionInput,
+  type MarketingAdsExecuteActionResult,
   type MarketingAdsFailure,
   type MarketingAdsOAuthEvent,
   type MarketingAdsOverviewInput,
@@ -27,13 +34,16 @@ import {
   type MarketingAdsSaveProviderAccountsResult,
   type MarketingAdsStatusResult,
 } from '../../shared/marketing-ads-types';
-import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN } from './native-marketing-client';
+import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN, UUID_PATTERN } from './native-marketing-client';
 import { CARE_FACEBOOK_PAGE_ID_PATTERN } from '../customer-care/care-facebook-client';
 import type { MarketingAdsClient, MarketingAdsClientFailure, MarketingAdsClientResult } from './marketing-ads-client';
 
 const ADS_READ_ROLES: readonly CustomerCareRole[] = ['owner', 'manager', 'editor'];
 const ADS_MANAGE_ROLES: readonly CustomerCareRole[] = ['owner', 'manager'];
 const CAMPAIGN_ID_PATTERN = /^[0-9]{5,30}$/;
+const GOOGLE_CAMPAIGN_ID_PATTERN = /^gads_[0-9]{1,30}$/;
+const TIKTOK_CAMPAIGN_ID_PATTERN = /^tt_[0-9]{1,30}$/;
+const UNSAFE_REASON_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 export interface MarketingAdsBeginConnectResult {
   ok: true;
@@ -60,6 +70,8 @@ export interface MarketingAdsServiceOptions {
         | 'completeTikTokCallback'
         | 'saveTikTokAccounts'
         | 'disconnectTikTokAds'
+        | 'executeCampaignAction'
+        | 'listCampaignActionAudits'
       >
     >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
@@ -183,6 +195,132 @@ function parseSaveProviderAccountsInput(
     accounts.push({ id: item.id, enabled: item.enabled });
   }
   return { accounts };
+}
+
+function parseExecuteActionInput(raw: unknown): MarketingAdsExecuteActionInput | null {
+  if (!isPlainRecord(raw)) return null;
+  const allowedKeys = new Set([
+    'provider',
+    'accountId',
+    'campaignId',
+    'action',
+    'confirm',
+    'idempotencyKey',
+    'reason',
+    'expectedCurrentStatus',
+    'expectedCurrentDailyBudget',
+    'nextDailyBudget',
+    'revertsAuditId',
+  ]);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) return null;
+  }
+  if (raw.confirm !== true) return null;
+  if (typeof raw.provider !== 'string' || !(ADS_PROVIDERS as readonly string[]).includes(raw.provider)) {
+    return null;
+  }
+  const provider = raw.provider as AdsProvider;
+  if (typeof raw.accountId !== 'string') return null;
+  const accountOk =
+    provider === 'facebook_ads'
+      ? META_AD_ACCOUNT_ID_PATTERN.test(raw.accountId)
+      : provider === 'youtube_ads'
+        ? GOOGLE_AD_ACCOUNT_ID_PATTERN.test(raw.accountId)
+        : TIKTOK_AD_ACCOUNT_ID_PATTERN.test(raw.accountId);
+  if (!accountOk) return null;
+
+  if (typeof raw.campaignId !== 'string') return null;
+  const campaignOk =
+    provider === 'facebook_ads'
+      ? CAMPAIGN_ID_PATTERN.test(raw.campaignId)
+      : provider === 'youtube_ads'
+        ? GOOGLE_CAMPAIGN_ID_PATTERN.test(raw.campaignId)
+        : TIKTOK_CAMPAIGN_ID_PATTERN.test(raw.campaignId);
+  if (!campaignOk) return null;
+
+  if (
+    typeof raw.action !== 'string'
+    || !(ADS_CAMPAIGN_MUTATION_ACTIONS as readonly string[]).includes(raw.action)
+  ) {
+    return null;
+  }
+  const action = raw.action as AdsCampaignMutationAction;
+  if (typeof raw.idempotencyKey !== 'string' || !ADS_IDEMPOTENCY_KEY_PATTERN.test(raw.idempotencyKey)) {
+    return null;
+  }
+  const reason = typeof raw.reason === 'string'
+    ? raw.reason.replace(UNSAFE_REASON_CHARS, ' ').replace(/\s+/g, ' ').trim()
+    : '';
+  if (reason.length < 4 || reason.length > 300) return null;
+
+  let revertsAuditId: string | null = null;
+  if (raw.revertsAuditId !== undefined && raw.revertsAuditId !== null) {
+    if (typeof raw.revertsAuditId !== 'string' || !UUID_PATTERN.test(raw.revertsAuditId)) return null;
+    revertsAuditId = raw.revertsAuditId;
+  }
+
+  if (action === 'pause_campaign' || action === 'enable_campaign') {
+    if (raw.expectedCurrentStatus !== 'ACTIVE' && raw.expectedCurrentStatus !== 'PAUSED') return null;
+    return {
+      provider,
+      accountId: raw.accountId,
+      campaignId: raw.campaignId,
+      action,
+      confirm: true,
+      idempotencyKey: raw.idempotencyKey,
+      reason,
+      expectedCurrentStatus: raw.expectedCurrentStatus,
+      ...(revertsAuditId ? { revertsAuditId } : {}),
+    };
+  }
+
+  if (
+    typeof raw.expectedCurrentDailyBudget !== 'number'
+    || !Number.isFinite(raw.expectedCurrentDailyBudget)
+    || raw.expectedCurrentDailyBudget <= 0
+    || typeof raw.nextDailyBudget !== 'number'
+    || !Number.isFinite(raw.nextDailyBudget)
+    || raw.nextDailyBudget <= 0
+  ) {
+    return null;
+  }
+  const nextDailyBudget = Math.round(raw.nextDailyBudget * 100) / 100;
+  const expectedCurrentDailyBudget = Math.round(raw.expectedCurrentDailyBudget * 100) / 100;
+  if (Math.abs(nextDailyBudget - expectedCurrentDailyBudget) < 0.01) return null;
+  if (!revertsAuditId && nextDailyBudget > expectedCurrentDailyBudget * ADS_MAX_BUDGET_INCREASE_RATIO + 0.0001) {
+    return null;
+  }
+  return {
+    provider,
+    accountId: raw.accountId,
+    campaignId: raw.campaignId,
+    action,
+    confirm: true,
+    idempotencyKey: raw.idempotencyKey,
+    reason,
+    expectedCurrentDailyBudget,
+    nextDailyBudget,
+    ...(revertsAuditId ? { revertsAuditId } : {}),
+  };
+}
+
+function parseAuditListLimit(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return 25;
+  if (isPlainRecord(raw)) {
+    const keys = Object.keys(raw);
+    if (keys.length === 0) return 25;
+    if (keys.length === 1 && 'limit' in raw) {
+      if (typeof raw.limit !== 'number' || !Number.isSafeInteger(raw.limit) || raw.limit < 1 || raw.limit > 50) {
+        return null;
+      }
+      return raw.limit;
+    }
+    return null;
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1 && raw <= 50) {
+    return raw;
+  }
+  return null;
 }
 
 export class MarketingAdsService {
@@ -449,6 +587,30 @@ export class MarketingAdsService {
     );
     if (!res.ok) return res;
     return { ok: true, overview: res.value };
+  }
+
+  async executeCampaignAction(input: unknown): Promise<MarketingAdsExecuteActionResult> {
+    const parsed = parseExecuteActionInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_MANAGE_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
+    const exec = this.options.client.executeCampaignAction.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => exec(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, replayed: res.value.replayed, audit: res.value.audit };
+  }
+
+  async listCampaignActionAudits(input?: unknown): Promise<MarketingAdsAuditListResult> {
+    const limit = parseAuditListLimit(input);
+    if (limit === null) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.listCampaignActionAudits) return { ok: true, audits: [] };
+    const list = this.options.client.listCampaignActionAudits.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => list(g.authority.workspaceId, limit));
+    if (!res.ok) return res;
+    return { ok: true, audits: res.value };
   }
 }
 

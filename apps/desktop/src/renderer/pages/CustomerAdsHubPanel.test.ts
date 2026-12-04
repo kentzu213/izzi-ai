@@ -19,9 +19,10 @@ import {
   formatChannelSharePct,
   isSpendingCampaign,
 } from './AdsAiCommandView';
+import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
-import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
+import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import {
   diagnoseAdsSnapshot,
   getDefaultAdsOptimizerConfig,
@@ -40,7 +41,7 @@ describe('CustomerAdsHubPanel', () => {
     );
 
     expect(html).toContain('Quảng cáo Ads &amp; Đối soát SĐT CRM');
-    expect(html).toContain('Chỉ đọc');
+    expect(html).toContain('AI đề xuất · Duyệt 1 chạm (+30%)');
     expect(html).toContain('Tất cả kênh');
     expect(html).toContain('Tổng quan &amp; AI');
     expect(html).toContain('Chiến dịch &amp; Chi tiết');
@@ -349,6 +350,8 @@ describe('CustomerAdsHubPanel', () => {
       }),
     );
 
+    expect(html).toContain('Chỉ xem');
+    expect(html).not.toContain('AI đề xuất · Duyệt 1 chạm (+30%)');
     expect(html).not.toContain('Kết nối Facebook Ads');
   });
 
@@ -444,6 +447,7 @@ describe('CustomerAdsHubPanel', () => {
     const goalsViewSource = readFileSync(fileURLToPath(new URL('./AdsGoalsScheduleView.tsx', import.meta.url)), 'utf8');
     const drawerSource = readFileSync(fileURLToPath(new URL('./AdsOptimizerDrawer.tsx', import.meta.url)), 'utf8');
     const modalSource = readFileSync(fileURLToPath(new URL('./AdsKpiConfigModal.tsx', import.meta.url)), 'utf8');
+    const execModalSource = readFileSync(fileURLToPath(new URL('./AdsCampaignExecuteModal.tsx', import.meta.url)), 'utf8');
     const cssSource = readFileSync(fileURLToPath(new URL('../styles/v2/customer-ads.css', import.meta.url)), 'utf8');
     expect(source).toContain("import '../styles/v2/customer-ads.css';");
     expect(source).toContain('ads_read');
@@ -459,7 +463,7 @@ describe('CustomerAdsHubPanel', () => {
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-warn");
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__kpi-tile-num.v2-ads__text-danger");
     expect(cssSource).toContain(".izzi-v2[data-theme='light'] .v2-ads__chart-unpin:hover");
-    for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, cssSource]) {
+    for (const fileSrc of [source, aiViewSource, chartSource, goalsViewSource, drawerSource, modalSource, execModalSource, cssSource]) {
       expect(fileSrc).not.toContain('—');
       expect(fileSrc).not.toMatch(/CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED\s*=\s*true/);
       expect(fileSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign|deleteCampaign|mutateCampaign|setBudget/);
@@ -1163,5 +1167,346 @@ describe('CustomerAdsHubPanel', () => {
     );
     expect(viewerHtml).not.toContain('aria-label="Kết nối Google &amp; YouTube Ads"');
     expect(viewerHtml).not.toContain('aria-label="Kết nối TikTok Ads"');
+  });
+
+  it('renders AdsCampaignExecuteModal (Before -> After, Meta scope gate, 24h Undo) and AdsAiCommandView approval/audit controls without em-dashes', () => {
+    const budgetModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'youtube_ads',
+          accountId: 'gads_1317776474',
+          campaignId: '2345678901',
+          campaignName: 'Google Search Brand',
+          action: 'update_daily_budget',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 1_000_000,
+          suggestedDailyBudget: 1_150_000,
+          defaultReason: 'Scale +15% dat KPI Tot',
+          revertsAuditId: null,
+          idempotencyKey: 'ads-key-0123456789abcdef',
+          sourceLabel: 'Đề xuất AI',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(budgetModalHtml).toContain('Xác nhận chỉnh ngân sách ngày');
+    expect(budgetModalHtml).toContain('1.000.000');
+    expect(budgetModalHtml).toContain('1.150.000');
+    expect(budgetModalHtml).toContain('+15%');
+    expect(budgetModalHtml).toContain('+30% (Trần)');
+    expect(budgetModalHtml).toContain('Xác nhận áp dụng thật');
+    expect(budgetModalHtml).not.toContain('—');
+
+    const metaScopeGateHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'facebook_ads',
+          accountId: 'act_11111',
+          campaignId: '120201',
+          campaignName: 'FB Camp 1',
+          action: 'pause_campaign',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 500_000,
+          defaultReason: 'Tam dung cat lo vuot KPI',
+          revertsAuditId: null,
+          idempotencyKey: 'ads-key-0123456789abcde2',
+          sourceLabel: 'Đề xuất AI',
+          canMutateProvider: false,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onReconnectProvider: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(metaScopeGateHtml).toContain('Cần cấp thêm quyền chỉnh sửa Meta (ads_management)');
+    expect(metaScopeGateHtml).toContain('Cấp quyền sửa (Meta)');
+    expect(metaScopeGateHtml).not.toContain('—');
+
+    const undoModalHtml = renderToStaticMarkup(
+      createElement(AdsCampaignExecuteModal, {
+        open: true,
+        draft: {
+          provider: 'facebook_ads',
+          accountId: 'act_11111',
+          campaignId: '120201',
+          campaignName: 'FB Camp 1',
+          action: 'update_daily_budget',
+          currency: 'VND',
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: 500_000,
+          suggestedDailyBudget: 1_000_000,
+          defaultReason: 'Hoan tac thao tac truoc',
+          revertsAuditId: '33333333-3333-4333-8333-333333333333',
+          idempotencyKey: 'ads-key-0123456789abcde3',
+          sourceLabel: 'Hoàn tác 1 chạm',
+          canMutateProvider: true,
+        },
+        submitting: false,
+        error: null,
+        formatCurrency: formatAdsCurrency,
+        onClose: () => undefined,
+        onConfirm: async () => undefined,
+      }),
+    );
+    expect(undoModalHtml).toContain('Xác nhận hoàn tác thay đổi chiến dịch');
+    expect(undoModalHtml).toContain('Xác nhận hoàn tác thật');
+    expect(undoModalHtml).not.toContain('+30% (Trần)');
+    expect(undoModalHtml).not.toContain('—');
+
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowIso = new Date().toISOString();
+    const overviewWithWinner: AdsOverviewPayload = {
+      workspaceId: '11111111-1111-4111-8111-111111111111',
+      datePreset: 'last_7d',
+      platform: 'facebook_ads',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      syncedAt: nowIso,
+      cached: false,
+      connectedProviders: ['facebook_ads'],
+      blended: {
+        spend: 2_000_000,
+        impressions: 50_000,
+        clicks: 1_000,
+        reach: 30_000,
+        ctr: 2.0,
+        cpc: 2_000,
+        cpm: 40_000,
+        messagingConversations: 80,
+        costPerMessagingConversation: 25_000,
+        crmPhoneLeads: 24,
+        costPerPhoneLead: 83_333,
+        phoneCaptureRate: 30,
+        attributedCrmPhoneLeads: 24,
+        unattributedCrmPhoneLeads: 0,
+        attributedCostPerPhoneLead: 83_333,
+        attributedPhoneCaptureRate: 30,
+        crmDeposits: 4,
+        costPerDeposit: 500_000,
+      },
+      channels: [{
+        provider: 'facebook_ads',
+        label: 'Facebook Ads',
+        status: 'connected',
+        adAccountsCount: 1,
+        activeCampaignsCount: 1,
+        spend: 2_000_000,
+        impressions: 50_000,
+        clicks: 1_000,
+        reach: 30_000,
+        ctr: 2.0,
+        cpc: 2_000,
+        cpm: 40_000,
+        messagingConversations: 80,
+        costPerMessagingConversation: 25_000,
+        crmPhoneLeads: 24,
+        costPerPhoneLead: 83_333,
+      }],
+      accounts: [{
+        id: 'act_11111',
+        accountId: '11111',
+        provider: 'facebook_ads',
+        name: 'TK Meta',
+        accountStatus: 1,
+        currency: 'VND',
+        amountSpent: 2_000_000,
+        timezoneName: null,
+        businessName: null,
+        enabled: true,
+        defaultPageId: 'page_1',
+      }],
+      pages: [{
+        pageId: 'page_1',
+        pageName: 'Page Chinh',
+        spend: 2_000_000,
+        impressions: 50_000,
+        clicks: 1_000,
+        messagingConversations: 80,
+        costPerMessagingConversation: 25_000,
+        crmPhoneLeads: 24,
+        costPerPhoneLead: 83_333,
+        phoneCaptureRate: 30,
+        crmDeposits: 4,
+        costPerDeposit: 500_000,
+        campaignsCount: 1,
+      }],
+      campaigns: [{
+        id: '120201',
+        provider: 'facebook_ads',
+        adAccountId: 'act_11111',
+        adAccountName: 'TK Meta',
+        name: 'Winner Camp',
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 1_000_000,
+        lifetimeBudget: null,
+        pageId: 'page_1',
+        pageName: 'Page Chinh',
+        spend: 2_000_000,
+        impressions: 50_000,
+        clicks: 1_000,
+        reach: 30_000,
+        ctr: 2.0,
+        cpc: 2_000,
+        cpm: 40_000,
+        frequency: 1.5,
+        messagingConversations: 80,
+        costPerMessagingConversation: 25_000,
+        health: 'good',
+        healthReasons: [],
+      }],
+      daily: [],
+    };
+    const audits: AdsCampaignActionAuditEntry[] = [
+      {
+        id: '44444444-4444-4444-8444-444444444444',
+        workspaceId: '11111111-1111-4111-8111-111111111111',
+        actorUserId: 'u1',
+        idempotencyKey: 'ads-audit-0123456789abcdef',
+        provider: 'facebook_ads',
+        accountId: 'act_11111',
+        campaignId: '120201',
+        campaignName: 'Winner Camp',
+        action: 'update_daily_budget',
+        status: 'succeeded',
+        previousValue: { dailyBudget: 1_000_000 },
+        newValue: { dailyBudget: 1_150_000 },
+        currency: 'VND',
+        reason: 'Scale +15% dat KPI Tot',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: nowIso,
+        completedAt: nowIso,
+      },
+      {
+        id: '55555555-5555-4555-8555-555555555555',
+        workspaceId: '11111111-1111-4111-8111-111111111111',
+        actorUserId: 'u1',
+        idempotencyKey: 'ads-audit-old123456789abcd',
+        provider: 'facebook_ads',
+        accountId: 'act_11111',
+        campaignId: '120201',
+        campaignName: 'Winner Camp',
+        action: 'pause_campaign',
+        status: 'succeeded',
+        previousValue: { status: 'ACTIVE' },
+        newValue: { status: 'PAUSED' },
+        currency: 'VND',
+        reason: 'Tam dung thu nghiem',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: nowIso,
+        completedAt: nowIso,
+      },
+      {
+        id: '66666666-6666-4666-8666-666666666666',
+        workspaceId: '11111111-1111-4111-8111-111111111111',
+        actorUserId: 'u1',
+        idempotencyKey: 'ads-audit-rev123456789abcd',
+        provider: 'facebook_ads',
+        accountId: 'act_11111',
+        campaignId: '120201',
+        campaignName: 'Winner Camp',
+        action: 'enable_campaign',
+        status: 'succeeded',
+        previousValue: { status: 'PAUSED' },
+        newValue: { status: 'ACTIVE' },
+        currency: 'VND',
+        reason: 'Hoan tac tam dung',
+        failureReason: null,
+        revertsAuditId: '55555555-5555-4555-8555-555555555555',
+        createdAt: nowIso,
+        completedAt: nowIso,
+      },
+    ];
+
+    const ownerCommandHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: overviewWithWinner,
+        config: cfg,
+        platform: 'facebook_ads',
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: true,
+        canManage: true,
+        canMutateByProvider: { facebook_ads: true },
+        recentAudits: audits,
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onExecuteProposal: () => undefined,
+        onQuickCampaignAction: () => undefined,
+        onUndoAudit: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(ownerCommandHtml).toContain('Duyệt &amp; Áp dụng');
+    expect(ownerCommandHtml).toContain('Lịch sử áp dụng AI &amp; Hoàn tác (3)');
+    expect(ownerCommandHtml).toContain('Đã hoàn tác');
+    expect(ownerCommandHtml).toContain('>Hoàn tác</button>');
+    expect(ownerCommandHtml).toContain('Sửa NS');
+    expect(ownerCommandHtml).not.toContain('—');
+
+    const viewerCommandHtml = renderToStaticMarkup(
+      createElement(AdsAiCommandView, {
+        overview: overviewWithWinner,
+        config: cfg,
+        platform: 'facebook_ads',
+        vndMultiplier: 1,
+        reportingCurrency: 'VND',
+        canAnalyze: false,
+        canManage: false,
+        canMutateByProvider: { facebook_ads: true },
+        recentAudits: audits,
+        skills: [],
+        analyzingAi: false,
+        analysisResult: null,
+        analysisError: null,
+        savingLessonId: null,
+        savedLessonIds: new Set<string>(),
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onSelectPlatform: () => undefined,
+        onExecuteProposal: () => undefined,
+        onQuickCampaignAction: () => undefined,
+        onUndoAudit: () => undefined,
+        onRunInlinePrompt: async () => true,
+        onOpenDrawerForCampaigns: () => undefined,
+        onOpenDrawerFullAnalysis: () => undefined,
+        onSaveLesson: async () => undefined,
+        onGoToGoals: () => undefined,
+        onGoToCampaigns: () => undefined,
+        onClearAnalysis: () => undefined,
+      }),
+    );
+    expect(viewerCommandHtml).not.toContain('Duyệt &amp; Áp dụng');
+    expect(viewerCommandHtml).not.toContain('>Hoàn tác</button>');
+    expect(viewerCommandHtml).not.toContain('Sửa NS');
   });
 });

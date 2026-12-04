@@ -13,9 +13,12 @@
 import {
   ADS_DATE_PRESETS,
   ADS_DATE_PRESET_LABELS,
+  quantizeAdsBudgetAmount,
+  type AdsCampaignMutationAction,
   type AdsDatePreset,
   type AdsOverviewPayload,
   type AdsPageBreakdown,
+  type AdsProvider,
   type UnifiedAdCampaign,
 } from './marketing-ads-types';
 
@@ -303,6 +306,21 @@ export interface AdsDiagnosticFinding {
   affectedCampaignIds: string[];
 }
 
+export interface AdsCampaignMutationProposal {
+  provider: AdsProvider;
+  accountId: string;
+  campaignId: string;
+  campaignName: string;
+  action: AdsCampaignMutationAction;
+  currency: string;
+  currentStatus: 'ACTIVE' | 'PAUSED';
+  nextStatus?: 'ACTIVE' | 'PAUSED';
+  currentDailyBudget: number | null;
+  suggestedDailyBudget?: number | null;
+  deltaPct?: number | null;
+  defaultReason: string;
+}
+
 export interface AdsDraftActionCard {
   id: string;
   title: string;
@@ -317,6 +335,8 @@ export interface AdsDraftActionCard {
   learningPhaseRisk: 'none' | 'low' | 'medium' | 'high';
   rollbackNote: string;
   executionMode: 'draft_only';
+  /** Optional structured campaign edit ready for explicit 1-click Owner/Manager approval modal. */
+  executableAction?: AdsCampaignMutationProposal | null;
 }
 
 export interface AdsScheduleTemplatePreview {
@@ -1840,10 +1860,46 @@ export function diagnoseAdsSnapshot(
       && accountSummary.evaluationsById[c.id]?.status === 'good',
   );
 
+  const roundProposalBudget = (amount: number, currency: string): number =>
+    quantizeAdsBudgetAmount(amount, currency);
+  const resolveCampaignCurrency = (camp: UnifiedAdCampaign): string => (
+    (camp.currency ?? overview.accounts.find((a) => a.id === camp.adAccountId)?.currency ?? overview.reportingCurrency ?? 'VND')
+      .trim()
+      .toUpperCase()
+  );
+
   if (activeNotMetCamps.length > 0 && vndMult !== null) {
     const worst = [...activeNotMetCamps].sort((a, b) => b.spend - a.spend)[0];
     const worstSpendVnd = worst.spend * vndMult;
     const worstCostVnd = (worst.costPerMessagingConversation ?? 0) * vndMult;
+    const worstCurrency = resolveCampaignCurrency(worst);
+    const hasEditableDailyBudget = worst.dailyBudget !== null && Number.isFinite(worst.dailyBudget) && worst.dailyBudget > 0;
+    const throttleProposal: AdsCampaignMutationProposal = hasEditableDailyBudget
+      ? {
+          provider: worst.provider,
+          accountId: worst.adAccountId,
+          campaignId: worst.id,
+          campaignName: worst.name,
+          action: 'update_daily_budget',
+          currency: worstCurrency,
+          currentStatus: 'ACTIVE',
+          currentDailyBudget: worst.dailyBudget,
+          suggestedDailyBudget: roundProposalBudget(worst.dailyBudget! * 0.8, worstCurrency),
+          deltaPct: -20,
+          defaultReason: `Giảm 20% ngân sách do vượt KPI (Giá/Tin ${fmtVnd(worstCostVnd)})`,
+        }
+      : {
+          provider: worst.provider,
+          accountId: worst.adAccountId,
+          campaignId: worst.id,
+          campaignName: worst.name,
+          action: 'pause_campaign',
+          currency: worstCurrency,
+          currentStatus: 'ACTIVE',
+          nextStatus: 'PAUSED',
+          currentDailyBudget: worst.dailyBudget,
+          defaultReason: `Tạm dừng cắt lỗ do vượt KPI (Giá/Tin ${fmtVnd(worstCostVnd)})`,
+        };
     findings.push({
       layer: 'auction_targeting',
       layerLabel: LAYER_LABELS.auction_targeting,
@@ -1858,7 +1914,9 @@ export function diagnoseAdsSnapshot(
 
     draftActions.push({
       id: `draft-throttle-${worst.id}`,
-      title: `Giảm 20% ngân sách (nháp) cho chiến dịch vượt KPI "${worst.name}"`,
+      title: hasEditableDailyBudget
+        ? `Giảm 20% ngân sách cho chiến dịch vượt KPI "${worst.name}"`
+        : `Tạm dừng cắt lỗ chiến dịch vượt KPI "${worst.name}"`,
       category: 'budget',
       priority: 'high',
       targetCampaignId: worst.id,
@@ -1870,6 +1928,7 @@ export function diagnoseAdsSnapshot(
       learningPhaseRisk: 'low',
       rollbackNote: 'Ghi lại mức ngân sách hiện tại để tăng lại +15% sau 48h nếu Giá/SĐT về dưới mục tiêu.',
       executionMode: 'draft_only',
+      executableAction: throttleProposal,
     });
   }
 
@@ -1878,6 +1937,7 @@ export function diagnoseAdsSnapshot(
       (a, b) => (a.costPerMessagingConversation ?? Infinity) - (b.costPerMessagingConversation ?? Infinity),
     )[0];
     const bestPausedCostVnd = (bestPaused.costPerMessagingConversation ?? 0) * vndMult;
+    const bestPausedCurrency = resolveCampaignCurrency(bestPaused);
     findings.push({
       layer: 'auction_targeting',
       layerLabel: LAYER_LABELS.auction_targeting,
@@ -1904,6 +1964,18 @@ export function diagnoseAdsSnapshot(
       learningPhaseRisk: 'low',
       rollbackNote: 'Tạm dừng lại ngay sau 48h nếu Giá/Tin vượt ngưỡng mục tiêu khi mở lại.',
       executionMode: 'draft_only',
+      executableAction: {
+        provider: bestPaused.provider,
+        accountId: bestPaused.adAccountId,
+        campaignId: bestPaused.id,
+        campaignName: bestPaused.name,
+        action: 'enable_campaign',
+        currency: bestPausedCurrency,
+        currentStatus: 'PAUSED',
+        nextStatus: 'ACTIVE',
+        currentDailyBudget: bestPaused.dailyBudget,
+        defaultReason: `Bật lại chiến dịch hiệu quả cao (Giá/Tin ${fmtVnd(bestPausedCostVnd)})`,
+      },
     });
   }
 
@@ -1912,6 +1984,8 @@ export function diagnoseAdsSnapshot(
       (a, b) => (a.costPerMessagingConversation ?? Infinity) - (b.costPerMessagingConversation ?? Infinity),
     )[0];
     const bestActiveCostVnd = (bestActive.costPerMessagingConversation ?? 0) * vndMult;
+    const bestActiveCurrency = resolveCampaignCurrency(bestActive);
+    const canScaleBudget = bestActive.dailyBudget !== null && Number.isFinite(bestActive.dailyBudget) && bestActive.dailyBudget > 0;
     draftActions.push({
       id: `draft-scale-${bestActive.id}`,
       title: `Scale an toàn +15% ngân sách cho chiến dịch Tốt "${bestActive.name}"`,
@@ -1926,6 +2000,21 @@ export function diagnoseAdsSnapshot(
       learningPhaseRisk: 'low',
       rollbackNote: 'Hạ ngân sách về mức cũ ngay nếu Giá/SĐT tăng >20% sau 48h.',
       executionMode: 'draft_only',
+      executableAction: canScaleBudget
+        ? {
+            provider: bestActive.provider,
+            accountId: bestActive.adAccountId,
+            campaignId: bestActive.id,
+            campaignName: bestActive.name,
+            action: 'update_daily_budget',
+            currency: bestActiveCurrency,
+            currentStatus: 'ACTIVE',
+            currentDailyBudget: bestActive.dailyBudget,
+            suggestedDailyBudget: roundProposalBudget(bestActive.dailyBudget! * 1.15, bestActiveCurrency),
+            deltaPct: 15,
+            defaultReason: `Scale an toàn +15% chiến dịch đạt KPI Tốt (Giá/Tin ${fmtVnd(bestActiveCostVnd)})`,
+          }
+        : null,
     });
   }
 

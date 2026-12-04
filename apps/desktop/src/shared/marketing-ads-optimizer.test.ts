@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { AdsOverviewPayload } from './marketing-ads-types';
+import {
+  maxAllowedAdsDailyBudget,
+  quantizeAdsBudgetAmount,
+  type AdsOverviewPayload,
+} from './marketing-ads-types';
 import {
   buildAdsOptimizerLlmPrompt,
   computeAdsUnitEconomics,
@@ -705,5 +709,35 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       scheduledHour: '09:00',
     });
     expect(formatNextAdsScheduleRun({ ...morning, enabled: false }, t1005)).toBe('Đang tắt');
+  });
+
+  it('attaches structured guarded executableAction proposals while preserving draft_only mode and floor-bounded +30% currency caps', () => {
+    const overview = buildRealisticOverview();
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const result = diagnoseAdsSnapshot(overview, [], cfg);
+
+    // Every card remains draft_only (autonomous loop never executes) and never proposes delete
+    expect(result.draftActions.every((c) => c.executionMode === 'draft_only')).toBe(true);
+    const proposals = result.draftActions.map((c) => c.executableAction).filter(Boolean);
+    expect(proposals.length).toBeGreaterThanOrEqual(2);
+    expect(proposals.some((p) => p!.action === 'update_daily_budget' && p!.deltaPct === -20)).toBe(true);
+    expect(proposals.some((p) => p!.action === 'enable_campaign')).toBe(true);
+    expect(proposals.every((p) => ['pause_campaign', 'enable_campaign', 'update_daily_budget'].includes(p!.action))).toBe(true);
+
+    // ABO/no-daily-budget over-KPI campaign proposes pause_campaign instead of broken budget edit
+    const noBudgetOverview: AdsOverviewPayload = {
+      ...overview,
+      campaigns: overview.campaigns.map((c) => ({ ...c, dailyBudget: null })),
+    };
+    const noBudgetDiag = diagnoseAdsSnapshot(noBudgetOverview, [], cfg);
+    expect(noBudgetDiag.draftActions.some((c) => c.executableAction?.action === 'pause_campaign')).toBe(true);
+
+    // Currency-aware quantization and floor-bounded +30% cap never overshoot 1.3x
+    expect(quantizeAdsBudgetAmount(10.156, 'USD')).toBe(10.16);
+    expect(quantizeAdsBudgetAmount(100_000.6, 'VND')).toBe(100_001);
+    expect(maxAllowedAdsDailyBudget(100_003, 'VND')).toBe(130_003);
+    expect(maxAllowedAdsDailyBudget(100_003, 'VND')).toBeLessThanOrEqual(100_003 * 1.3);
+    expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBe(13.03);
+    expect(maxAllowedAdsDailyBudget(10.03, 'USD')).toBeLessThanOrEqual(10.03 * 1.3 + 1e-9);
   });
 });

@@ -590,4 +590,200 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       reason: 'developer_token_not_approved',
     });
   });
+
+  it('supports guarded human-approved campaign mutations, refresh_too_soon allowlist, canMutate flag, and strict RBAC/cap validation', async () => {
+    const auditId = '22222222-2222-4222-8222-222222222222';
+    const actorUuid = '99999999-9999-4999-8999-999999999999';
+    const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/status?')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          providers: {
+            facebook_ads: {
+              provider: 'facebook_ads',
+              label: 'Facebook Ads',
+              connected: true,
+              status: 'connected',
+              connectedAt: '2026-12-04T08:00:00.000Z',
+              tokenExpiresAt: null,
+              scopes: ['ads_read', 'ads_management'],
+              canMutate: true,
+              adAccounts: [],
+            },
+            youtube_ads: {
+              provider: 'youtube_ads',
+              label: 'Google & YouTube Ads',
+              connected: true,
+              status: 'connected',
+              connectedAt: '2026-12-04T08:00:00.000Z',
+              tokenExpiresAt: null,
+              scopes: ['adwords'],
+              canMutate: true,
+              adAccounts: [],
+            },
+          },
+          campaignPageMap: {},
+        });
+      }
+      if (url.includes('/overview?') && url.includes('refresh=1')) {
+        return json({ success: false, reason: 'refresh_too_soon' }, 429);
+      }
+      if (url.endsWith('/actions/execute') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        if (body.campaignId === '99999999') {
+          return json({ success: false, reason: 'budget_cap_exceeded' }, 422);
+        }
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          replayed: false,
+          audit: {
+            id: auditId,
+            workspaceId: WORKSPACE,
+            actorUserId: actorUuid,
+            idempotencyKey: body.idempotencyKey,
+            provider: body.provider,
+            accountId: body.accountId,
+            campaignId: body.campaignId,
+            campaignName: 'Camp Test',
+            action: body.action,
+            status: 'succeeded',
+            previousValue: { dailyBudget: 1_000_000 },
+            newValue: { dailyBudget: body.nextDailyBudget ?? 1_150_000 },
+            currency: 'VND',
+            reason: body.reason,
+            failureReason: null,
+            revertsAuditId: body.revertsAuditId ?? null,
+            createdAt: '2026-12-04T08:10:00.000Z',
+            completedAt: '2026-12-04T08:10:01.000Z',
+            secretToken: 'SHOULD-NEVER-SURVIVE',
+          },
+        });
+      }
+      if (url.includes('/actions/audit?')) {
+        return json({
+          success: true,
+          workspaceId: WORKSPACE,
+          audits: [{
+            id: auditId,
+            workspaceId: WORKSPACE,
+            actorUserId: actorUuid,
+            idempotencyKey: 'ads-key-0123456789abcdef',
+            provider: 'facebook_ads',
+            accountId: ACCOUNT_ID,
+            campaignId: '12345678',
+            campaignName: 'Camp Test',
+            action: 'update_daily_budget',
+            status: 'succeeded',
+            previousValue: { dailyBudget: 1_000_000 },
+            newValue: { dailyBudget: 1_150_000 },
+            currency: 'VND',
+            reason: 'Scale +15% dat KPI Tot',
+            failureReason: null,
+            revertsAuditId: null,
+            createdAt: '2026-12-04T08:10:00.000Z',
+            completedAt: '2026-12-04T08:10:01.000Z',
+          }],
+        });
+      }
+      return json({ success: false }, 404);
+    });
+
+    const client = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    const statusRes = await client.getStatus(WORKSPACE);
+    expect(statusRes.ok).toBe(true);
+    if (statusRes.ok) {
+      expect(statusRes.value.providers.facebook_ads.canMutate).toBe(true);
+      expect(statusRes.value.providers.youtube_ads.canMutate).toBe(true);
+    }
+
+    // 429 refresh_too_soon survives allowlist cleanly (HTTP 429 -> unavailable + reason)
+    expect(await client.getOverview(WORKSPACE, { refresh: true })).toEqual({
+      ok: false,
+      error: 'unavailable',
+      reason: 'refresh_too_soon',
+    });
+
+    const ownerService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+    });
+    const editorService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'editor' }),
+      currentIdentityId: () => 'u1',
+    });
+    const viewerService = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'viewer' }),
+      currentIdentityId: () => 'u1',
+    });
+
+    const validInput = {
+      provider: 'facebook_ads' as const,
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget' as const,
+      confirm: true as const,
+      idempotencyKey: 'ads-key-0123456789abcdef',
+      reason: 'Scale +15% dat KPI Tot',
+      expectedCurrentDailyBudget: 1_000_000,
+      nextDailyBudget: 1_150_000,
+    };
+
+    // Strict RBAC: editor & viewer blocked from mutating
+    expect(await editorService.executeCampaignAction(validInput)).toEqual({ ok: false, error: 'forbidden' });
+    expect(await viewerService.executeCampaignAction(validInput)).toEqual({ ok: false, error: 'forbidden' });
+
+    // Strict validation: confirm must be true, delete forbidden, >+30% blocked without revertsAuditId
+    expect(await ownerService.executeCampaignAction({ ...validInput, confirm: false }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+    expect(await ownerService.executeCampaignAction({ ...validInput, action: 'delete_campaign' }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+    expect(await ownerService.executeCampaignAction({ ...validInput, nextDailyBudget: 1_350_000 }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+    expect(await ownerService.executeCampaignAction({ ...validInput, extraField: 'nope' }))
+      .toEqual({ ok: false, error: 'invalid_input' });
+
+    // Owner valid mutation succeeds and strips unknown audit fields
+    const execRes = await ownerService.executeCampaignAction(validInput);
+    expect(execRes.ok).toBe(true);
+    if (execRes.ok) {
+      expect(execRes.audit.id).toBe(auditId);
+      expect(JSON.stringify(execRes.audit)).not.toContain('SHOULD-NEVER-SURVIVE');
+    }
+
+    // Undo with valid revertsAuditId UUID can restore >+30% back to original budget
+    const undoRes = await ownerService.executeCampaignAction({
+      ...validInput,
+      idempotencyKey: 'ads-undo-0123456789abcdef',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 1_000_000,
+      revertsAuditId: auditId,
+    });
+    expect(undoRes.ok).toBe(true);
+
+    // Backend allowlisted rejection reason survives cleanly
+    expect(await ownerService.executeCampaignAction({
+      ...validInput,
+      campaignId: '99999999',
+      idempotencyKey: 'ads-cap-0123456789abcdef',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'budget_cap_exceeded' });
+
+    // Audit history: editor allowed, viewer forbidden
+    const editorAudits = await editorService.listCampaignActionAudits({ limit: 10 });
+    expect(editorAudits.ok).toBe(true);
+    if (editorAudits.ok) {
+      expect(editorAudits.audits).toHaveLength(1);
+      expect(editorAudits.audits[0]?.id).toBe(auditId);
+    }
+    expect(await viewerService.listCampaignActionAudits({ limit: 10 })).toEqual({ ok: false, error: 'forbidden' });
+  });
 });

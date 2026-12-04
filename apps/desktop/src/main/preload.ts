@@ -3,8 +3,11 @@ import type { AgentProfileActionInput, AgentProfilesResult } from '../shared/age
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../shared/customer-care-types';
 import type {
   AdsDatePreset,
+  MarketingAdsAuditListResult,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
+  MarketingAdsExecuteActionInput,
+  MarketingAdsExecuteActionResult,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -843,6 +846,10 @@ const electronAPI = {
       ipcRenderer.invoke('marketingAds:disconnectTikTokAds'),
     getOverview: (input?: MarketingAdsOverviewInput): Promise<MarketingAdsOverviewResult> =>
       ipcRenderer.invoke('marketingAds:getOverview', input),
+    executeCampaignAction: (input: MarketingAdsExecuteActionInput): Promise<MarketingAdsExecuteActionResult> =>
+      ipcRenderer.invoke('marketingAds:executeCampaignAction', input),
+    listCampaignActionAudits: (input?: { limit?: number }): Promise<MarketingAdsAuditListResult> =>
+      ipcRenderer.invoke('marketingAds:listCampaignActionAudits', input),
     takeOAuthEvent: (): Promise<MarketingAdsOAuthEvent | null> =>
       ipcRenderer.invoke('marketingAds:takeOAuthEvent'),
     onOAuthEvent: (listener: (event: MarketingAdsOAuthEvent) => void) => {
