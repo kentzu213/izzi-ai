@@ -593,6 +593,7 @@ describe('Final Roadmap v2 Conformance — Routing, Role Enforcement & Budget Ma
           wfEngine.runWorkflow({ workflowId: liveWf.id, runId: missingWsRunId }),
         ).rejects.toThrow(/workflow_workspace_id_required/);
         expect(kernel.getRun(missingWsRunId)).toBeNull();
+        expect(wfEngine.getRunResult(missingWsRunId)).toBeNull();
 
         // R4d P3-2: Workspace isolation clean twin (`ws-other` sees 0 hits -> untainted, sensitivity stays 'internal')!
         const isolatedRun = await wfEngine.runWorkflow({ workflowId: liveWf.id, workspaceId: 'ws-other' });

@@ -397,6 +397,8 @@ export class AgentRecallContextProvider {
       neuralModelKey && effectiveQuery && this.localKnowledge
         ? neuralEmbedder!.embedQuery(effectiveQuery).catch(() => null)
         : Promise.resolve(null);
+    // Accepted personal-MyGraph design: Cloud L4-L5 recall is account-scoped (cross-project user knowledge)
+    // and ALWAYS flags `hadExternalContext = true` whenever any insight, procedure, or session is returned.
     const cloudRecallPromise = this.transport
       .recallMemory({
         queryText: safeQueryText,

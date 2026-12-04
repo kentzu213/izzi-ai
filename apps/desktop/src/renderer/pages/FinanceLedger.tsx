@@ -564,14 +564,12 @@ export function FinanceLedgerPage() {
           <div className="fl-status-banner">
             <div className="fl-row-actions">
               <label id="fl-reversal-reason-label" htmlFor="fl-reversal-reason-input">
-                Đảo bút toán {reversingEntryId}:
+                Lý do đảo bút toán {reversingEntryId}:
               </label>
               <input
                 id="fl-reversal-reason-input"
                 className="fl-input"
                 type="text"
-                aria-label="Lý do đảo bút toán"
-                aria-describedby="fl-reversal-reason-label"
                 placeholder="Nhập lý do đảo bút toán..."
                 value={reversalReason}
                 onChange={(e) => setReversalReason(e.target.value)}

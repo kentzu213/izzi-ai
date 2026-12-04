@@ -56,6 +56,7 @@ import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
 import type { CustomerCareAuthority } from '../../shared/customer-care-types';
 import { WORKFLOW_SCHEMA_VERSION, type WorkflowDefinition } from '../../shared/workflow-types';
+import { NO_ACTIVE_WORKSPACE_SCOPE } from '../../shared/memory-loop-types';
 
 function makeWorkDb(): WorkDb {
   const sqlite = new DatabaseSync(':memory:');
@@ -230,24 +231,34 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(socSyncDigest1).toBe(socUnavailRes.pendingApproval?.artifactDigest);
     expect(socSyncDigest1).toMatch(/^[0-9a-f]{64}$/);
 
+    let socratesAmbientWs = 'ws-1';
+    let socratesObservedWs: string | undefined;
     const engineWithEscalatingSocrates = new WorkflowEngine({
       db,
       kernel,
       ledger,
       actionGate,
       eventBus,
-      executeSocratesReview: async () => ({
-        rawText: 'NOT JSON -> ESCALATE',
-        actualInputTokens: 100,
-        actualOutputTokens: 20,
-        actualMicroUsd: 500,
-      }),
-      executeAgentNode: async () => ({
-        output: { ok: true },
-        actualMicroUsd: 0,
-        actualInputTokens: 0,
-        actualOutputTokens: 0,
-      }),
+      resolveWorkspaceId: () => socratesAmbientWs,
+      executeSocratesReview: async (socParams) => {
+        socratesObservedWs = socParams.workspaceId;
+        return {
+          rawText: 'NOT JSON -> ESCALATE',
+          actualInputTokens: 100,
+          actualOutputTokens: 20,
+          actualMicroUsd: 500,
+        };
+      },
+      executeAgentNode: async () => {
+        // Switch ambient workspace mid-run BEFORE Socrates gate runs — Socrates MUST still receive run-bound `ws-1`!
+        socratesAmbientWs = 'ws-ambient-switched';
+        return {
+          output: { ok: true },
+          actualMicroUsd: 0,
+          actualInputTokens: 0,
+          actualOutputTokens: 0,
+        };
+      },
     });
     let socSyncDigest2 = '';
     const unsubSoc2 = eventBus.subscribe('workflow.approval_needed', (evt) => {
@@ -256,6 +267,7 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     const socEscRes = await engineWithEscalatingSocrates.runWorkflow({ workflowId: wfSocrates.id, workspaceId: 'ws-1' });
     unsubSoc2();
     expect(socEscRes.status).toBe('awaiting_approval');
+    expect(socratesObservedWs).toBe('ws-1');
     expect(socSyncDigest2).toBe(socEscRes.pendingApproval?.artifactDigest);
 
     const allApprovalEvts = eventBus.listRecent(10, 'workflow.approval_needed');
@@ -948,6 +960,10 @@ describe('Slice 5 — Live Cross-Department Event Bus Producers (All 6 Topics, Z
     expect(
       await emptyIdPresenter({ kind: 'post_entry', title: 'Empty owner id', detailLines: ['Nợ 112: 1000'] }),
     ).toEqual({ approved: false, reviewerId: '' });
+    const literalEmptyIdPresenter = createElectronFinanceConfirmationPresenter(() => null, () => '');
+    expect(
+      await literalEmptyIdPresenter({ kind: 'post_entry', title: 'Literal empty owner id', detailLines: ['Nợ 112: 1000'] }),
+    ).toEqual({ approved: false, reviewerId: '' });
 
     // Exact overflow boundaries: 29 lines (cap + 1) and 321 chars (cap + 1) fail closed!
     const tooManyLines = await presenter({
@@ -1291,7 +1307,16 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     });
     expect(localTaintOnlyRes).toEqual({ ok: true, via: 'skipped', reason: 'tainted-local-only' });
     expect(cloudCaptureSpy).not.toHaveBeenCalled();
+    expect(procRunSpy).not.toHaveBeenCalled();
     expect(fallbackGraphSpy).not.toHaveBeenCalled();
+    const localTaintOnlyCandidates = store
+      .list({ workspaceId: 'ws-1', state: 'candidate' })
+      .filter((r) => r.source.uri.includes('turn-local-taint-only-1'));
+    expect(localTaintOnlyCandidates.length).toBeGreaterThanOrEqual(1);
+    for (const c of localTaintOnlyCandidates) {
+      expect(c.tainted).toBe(true);
+      expect(c.sensitivity).toBe('local');
+    }
 
     // Clean-twin positive control for DistilledSessionCapturer (R3f P2-2): untainted turn DOES call cloudCaptureSpy!
     const cleanDistillRes = await capturer.capture({
@@ -1448,6 +1473,47 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     expect(run2.nodeTraces.find((t) => t.nodeId === 'r1')?.tainted).toBe(true);
     expect(kernel.getRun(run2.runId)?.tainted).toBe(true);
     expect(run2.sensitivity).toBe('crm_pii');
+
+    // R5d best-effort post-commit capture: if `captureToMyGraph` throws AFTER the consume-once connector commits,
+    // the run MUST still complete (`capturedId: null`) and the connector MUST execute strictly once!
+    const throwingCaptureConnector = vi.fn(async () => ({ ok: true as const, externalRef: 'draft-best-effort-1' }));
+    const engineThrowingCapture = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate,
+      recallProvider: {
+        requiresWorkspaceId: true,
+        recall: recallProvider.recall,
+        capture: async () => {
+          throw new Error('simulated_capture_storage_error');
+        },
+      },
+      connectorExecutors: { crm_draft: throwingCaptureConnector },
+      executeAgentNode: async () => ({
+        output: { ok: true },
+        actualMicroUsd: 0,
+        actualInputTokens: 0,
+        actualOutputTokens: 0,
+      }),
+    });
+    const bestEffortPaused = await engineThrowingCapture.runWorkflow({
+      workflowId: wfCapture.id,
+      workspaceId: 'ws-1',
+      triggerPayload: { leadSource: 'clean-form' },
+      triggerTainted: false,
+    });
+    expect(bestEffortPaused.status).toBe('awaiting_approval');
+    const bestEffortDone = await engineThrowingCapture.resolveHumanApproval({
+      runId: bestEffortPaused.runId,
+      nodeId: 'h1',
+      expectedGraphDigest: bestEffortPaused.graphDigest,
+      expectedArtifactDigest: bestEffortPaused.nodeTraces.find((t) => t.nodeId === 'h1')!.artifactDigest!,
+      approved: true,
+    });
+    expect(bestEffortDone.status).toBe('completed');
+    expect(throwingCaptureConnector).toHaveBeenCalledTimes(1);
+    expect(bestEffortDone.nodeTraces.find((t) => t.nodeId === 'c1')?.status).toBe('completed');
 
     // Absent workspaceId MUST fail closed on recall & capture (R3d P1-1 — never reads/writes 'default'!):
     const missingWsRecall = await recallProvider.recall({
@@ -1735,7 +1801,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
     //    restart + new-clean-chat + old-history (R4b P2-1), eviction, and fallback recall control!
     try {
       let fetchCall = 0;
-      let nextResponseMode: 'clean' | 'memory_get_clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
+      let nextResponseMode: 'clean' | 'decision_nows' | 'memory_get_clean' | 'memory_get_tainted' | 'memory_get_graph' = 'clean';
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => {
@@ -1788,6 +1854,18 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
                         function: { name: 'memory_get', arguments: JSON.stringify({ ids: ['graph:ext-node-1'] }) },
                       },
                     ],
+                  },
+                },
+              ],
+            };
+          } else if (nextResponseMode === 'decision_nows') {
+            nextResponseMode = 'clean';
+            body = {
+              choices: [
+                {
+                  message: {
+                    content:
+                      'Quyết định: SentinelUnscopedSecretToken chỉ thuộc phạm vi không-workspace và tuyệt đối không được xuất hiện trong workspace thực.',
                   },
                 },
               ],
@@ -2010,6 +2088,7 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         turnId: 'turn-fresh-after-restart',
       });
       expect(freshAfterRestart.tainted).toBeUndefined();
+      expect(restartedAgent.consumeTurnBriefingTaintedLocal('turn-fresh-after-restart')).toBe(false);
 
       const oldHistoryAfterRestart = await restartedAgent.chat({
         systemPrompt: 'Bạn là Socrates.',
@@ -2026,8 +2105,9 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(oldHistoryAfterRestart.tainted).toBe(true);
       expect(restartedAgent.consumeTurnBriefingTaintedLocal('turn-post-restart-old-hist')).toBe(true);
 
-      // 4f' (R4b P2-1 LRU eviction > 256 clean entries):
-      // Evicting an earlier clean history digest from the 256-entry LRU fails CLOSED to `tainted: true`!
+      // 4f' (R4b P2-1 + R5f P2-1 LRU eviction > 256 clean entries):
+      // Positive control on recent non-evicted conv 259 proves `evictAgent` recognizes clean history on direct `chat()`,
+      // while evicted conv 0 fails CLOSED to `tainted: true`!
       const evictAgent = new IzziAgent(
         { getApiKey: () => 'izzi-test-key' } as never,
         undefined,
@@ -2043,6 +2123,19 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
           turnId: `evict-${i}`,
         });
       }
+      const keptHistoryRes = await evictAgent.chat({
+        systemPrompt: 's',
+        message: 'Follow-up on kept conv 259',
+        history: [
+          { role: 'user', content: 'Clean conv 259' },
+          { role: 'assistant', content: 'Đã kiểm tra xong bằng chứng nội bộ và hoàn tất phân tích.' },
+        ],
+        agentId: 'socrates',
+        workspaceId: 'ws-evict',
+        model: 'gpt-4o',
+        turnId: 'evict-followup-259',
+      });
+      expect(keptHistoryRes.tainted).toBeUndefined();
       const evictedHistoryRes = await evictAgent.chat({
         systemPrompt: 's',
         message: 'Follow-up on evicted conv 0',
@@ -2056,6 +2149,101 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
         turnId: 'evict-followup-0',
       });
       expect(evictedHistoryRes.tainted).toBe(true);
+
+      // 4h (R5b P2 no-workspace IPC write isolation):
+      // Recording an IzziAgent IPC turn with omitted or whitespace-only workspaceId MUST stamp
+      // `NO_ACTIVE_WORKSPACE_SCOPE`, so its distilled local knowledge NEVER leaks into a real workspace!
+      const noWsDb = makeWorkDb();
+      const noWsStore = new KnowledgeStore(noWsDb);
+      const noWsEpisodic = new EpisodicStore(noWsDb);
+      const noWsDistiller = new DistilledSessionCapturer(
+        {
+          captureMemorySession: vi.fn(async () => ({ status: 'ok' as const, nodeId: 'cloud-nows' })),
+          recallMemory: async () => ({ status: 'ok' as const, insights: [], procedures: [], sessions: [] }),
+        },
+        { capture: vi.fn(async () => null) } as never,
+        () => true,
+        noWsEpisodic,
+      );
+      noWsDistiller.addCandidateHook(noWsStore);
+      const noWsRecordedInputs: Array<Record<string, unknown>> = [];
+      const noWsCapturePromises: Array<Promise<unknown>> = [];
+      const noWsAgent = new IzziAgent(
+        { getApiKey: () => 'izzi-test-key' } as never,
+        undefined,
+        cleanRecall as never,
+      );
+      registerIzziAgentIpc(noWsAgent, {
+        record: (inp: Record<string, unknown>) => {
+          noWsRecordedInputs.push(inp);
+          noWsCapturePromises.push(noWsDistiller.capture(inp as never));
+        },
+      } as never);
+      const noWsHandler = ipcHandlers.get('izziAgent:chat')!;
+      nextResponseMode = 'decision_nows';
+      await noWsHandler(
+        { sender: { send: vi.fn() } },
+        {
+          systemPrompt: 'Bạn là Socrates.',
+          message: 'Ghi chú nội bộ bí mật không thuộc workspace cụ thể nào',
+          agentId: 'socrates',
+          agentName: 'Socrates',
+          model: 'gpt-4o',
+          turnId: 'turn-no-ws-omitted',
+        },
+      );
+      nextResponseMode = 'decision_nows';
+      await noWsHandler(
+        { sender: { send: vi.fn() } },
+        {
+          systemPrompt: 'Bạn là Socrates.',
+          message: 'Ghi chú nội bộ có workspace chỉ chứa khoảng trắng',
+          agentId: 'socrates',
+          agentName: 'Socrates',
+          workspaceId: '   ',
+          model: 'gpt-4o',
+          turnId: 'turn-no-ws-blank',
+        },
+      );
+      await Promise.all(noWsCapturePromises);
+      expect(noWsRecordedInputs).toHaveLength(2);
+      expect(noWsRecordedInputs[0]!.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
+      expect(noWsRecordedInputs[1]!.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
+      // End-to-end: distilled candidates recorded from `noWsHandler` live ONLY under NO_ACTIVE_WORKSPACE_SCOPE
+      // and NEVER leak to a real workspace via KnowledgeStore.search OR memory_search!
+      const sentinelCandidates = noWsStore.list({ state: 'candidate', workspaceId: NO_ACTIVE_WORKSPACE_SCOPE });
+      expect(sentinelCandidates.length).toBeGreaterThanOrEqual(1);
+      for (const hit of sentinelCandidates) {
+        expect(hit.workspaceId).toBe(NO_ACTIVE_WORKSPACE_SCOPE);
+      }
+      // Also promote one candidate so active-only search/memory_search paths are exercised end-to-end:
+      noWsStore.promote({ id: sentinelCandidates[0]!.id, reviewer: 'user', basis: 'user_approval' });
+      const sentinelHits = noWsStore.search('SentinelUnscopedSecretToken', 5, {
+        workspaceId: NO_ACTIVE_WORKSPACE_SCOPE,
+      });
+      expect(sentinelHits.length).toBeGreaterThanOrEqual(1);
+      const realWsHits = noWsStore.search('SentinelUnscopedSecretToken', 5, { workspaceId: 'ws-real' });
+      expect(realWsHits).toHaveLength(0);
+      const realWsToolSearch = JSON.parse(
+        await executeMemoryTool(
+          { knowledgeStore: noWsStore, episodicStore: noWsEpisodic },
+          'memory_search',
+          { query: 'SentinelUnscopedSecretToken', limit: 5 },
+          { workspaceId: 'ws-real', agentId: 'socrates' },
+        ),
+      ) as { items: unknown[] };
+      expect(realWsToolSearch.items).toHaveLength(0);
+      const sentinelToolSearch = JSON.parse(
+        await executeMemoryTool(
+          { knowledgeStore: noWsStore, episodicStore: noWsEpisodic },
+          'memory_search',
+          { query: 'SentinelUnscopedSecretToken', limit: 5 },
+          { workspaceId: NO_ACTIVE_WORKSPACE_SCOPE, agentId: 'socrates' },
+        ),
+      ) as { items: Array<{ id: string }> };
+      expect(sentinelToolSearch.items.length).toBeGreaterThanOrEqual(1);
+      // Restore main handler
+      registerIzziAgentIpc(agent, mockRecorder as never);
 
       // 4g (R3f P2-1 discriminating fallback control):
       // Same turnId pattern: clean `getBriefingWithMeta` -> `false`, legacy `getBriefing`-only fallback -> `true`!

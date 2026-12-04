@@ -1502,7 +1502,10 @@ export class WorkflowEngine {
             });
             if (!socReserve.ok) throw new Error(`socrates_budget_denied:${socReserve.reason}`);
             try {
-              const out = await this.deps.executeSocratesReview!(socParams);
+              const out = await this.deps.executeSocratesReview!({
+                ...socParams,
+                workspaceId: state.branchState.workspaceId,
+              });
               this.deps.ledger.settle(socReserve.reservationId, {
                 actualMicroUsd: out.actualMicroUsd,
                 actualInputTokens: out.actualInputTokens,
@@ -1768,9 +1771,9 @@ export class WorkflowEngine {
           throw new Error(`${gateRes.code}:${gateRes.reason}`);
         }
 
-        // R4d P2-A: Record the committed connector receipt & complete trace BEFORE post-commit memory capture,
-        // and keep post-commit capture strictly best-effort so a capture failure NEVER marks a committed
-        // external connector as failed or triggers duplicate re-execution!
+        // R4d P2-A: After `gateRes.ok` commits the consume-once grant, run optional memory capture
+        // strictly best-effort (before writing trace/completing step) so a capture error NEVER marks
+        // the committed external connector as failed or triggers duplicate re-execution!
         let capturedId: string | null = null;
         if (cfg.captureToMyGraph && this.deps.recallProvider?.capture) {
           try {

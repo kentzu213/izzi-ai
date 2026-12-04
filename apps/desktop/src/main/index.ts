@@ -1000,7 +1000,7 @@ function setupIPC() {
         maxTokens: params.maxOutputTokens,
         enableTools: false,
         agentId: 'socrates',
-        workspaceId: resolveActiveWorkspaceId() ?? NO_ACTIVE_WORKSPACE_SCOPE,
+        workspaceId: params.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
       }, undefined, { signal: params.signal });
       if (chatRes.error) {
         throw new Error(`socrates_model_error:${chatRes.error}`);
@@ -1910,13 +1910,16 @@ function setupIPC() {
     messages: ReadonlyArray<{ role: string; content: string }>,
   ): string => {
     const h = createHash('sha256');
-    h.update(scopeKey, 'utf8');
-    h.update('\0', 'utf8');
+    const feed = (s: string): void => {
+      const buf = Buffer.from(s, 'utf8');
+      h.update(`${buf.byteLength}:`, 'utf8');
+      h.update(buf);
+      h.update('\n', 'utf8');
+    };
+    feed(scopeKey);
     for (const m of messages) {
-      h.update(m.role, 'utf8');
-      h.update('\x1f', 'utf8');
-      h.update(m.content.trim(), 'utf8');
-      h.update('\x1e', 'utf8');
+      feed(m.role);
+      feed(m.content.trim());
     }
     return h.digest('hex');
   };
@@ -2567,7 +2570,10 @@ function setupIPC() {
           memoryBriefing: memoryBriefing || undefined,
           initiallyTainted: hostBriefingTaintedLocal || hostBriefingExternal,
           onTaintChanged: (isTainted) => {
-            if (isTainted) hostBriefingExternal = true;
+            if (isTainted) {
+              hostBriefingExternal = true;
+              hostBriefingTaintedLocal = true;
+            }
           },
           extraTools,
           executeExtra: async (name, args) => {

@@ -72,10 +72,10 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(flTsx).toContain('role="group"');
     expect(flTsx).toContain('aria-labelledby="fl-expected-order-group"');
     expect(flTsx).toContain('id="fl-expected-order-group"');
-    expect(flTsx).toContain('aria-label="Lý do đảo bút toán"');
-    expect(flTsx).toContain('aria-describedby="fl-reversal-reason-label"');
     expect(flTsx).toContain('htmlFor="fl-reversal-reason-input"');
     expect(flTsx).toContain('id="fl-reversal-reason-input"');
     expect(flTsx).toContain('id="fl-reversal-reason-label"');
+    expect(flTsx).toContain('Lý do đảo bút toán {reversingEntryId}:');
+    expect(flTsx).not.toContain('aria-label="Lý do đảo bút toán"');
   });
 });
