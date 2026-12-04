@@ -936,7 +936,15 @@ export class MarketingAdsOptimizerService {
     const selectedSet = new Set(selectedCampaignIds);
     const selectedCampaigns = selectedSet.size > 0
       ? overview.campaigns.filter((c) => selectedSet.has(c.id))
-      : overview.campaigns.filter((c) => c.spend > 0 || c.messagingConversations > 0 || c.clicks > 0 || c.impressions > 0);
+      : overview.campaigns.filter(
+        (c) =>
+          c.spend > 0
+          || c.messagingConversations > 0
+          || c.clicks > 0
+          || c.impressions > 0
+          || c.effectiveStatus.toUpperCase() === 'ACTIVE'
+          || c.effectiveStatus.toUpperCase() === 'ENABLED',
+      );
     const effectiveSkillPlatform = resolveEffectiveAdsPlatform(overview.platform, selectedCampaigns);
 
     const safePrompt = redactSensitiveText(rawPrompt).text;

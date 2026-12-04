@@ -2153,7 +2153,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
               </div>
               <p>
                 {platform === 'youtube_ads'
-                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. AI chỉ đề xuất phương án tối ưu; mọi thay đổi ngân sách (+30% tối đa/24h) hoặc bật/tắt chiến dịch chỉ thực thi sau khi bạn bấm xác nhận trước/sau (tuyệt đối không xóa chiến dịch).'
+                  ? 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho Google Search, Performance Max và YouTube Ads. Pha 0 chạy ở chế độ chỉ đọc an toàn (AI chỉ chẩn đoán và đề xuất bản nháp, tạm khóa chỉnh trực tiếp chiến dịch cho tới khi hoàn tất đo lường Conversion & Video v26).'
                   : 'Áp dụng chung mốc chi phí Marketing % và nạp sẵn Skill AI ghim SHA-256 riêng cho video ngắn, Hook 3s và Spark Ads trên TikTok. AI chỉ đề xuất phương án tối ưu; mọi thay đổi ngân sách (+30% tối đa/24h) hoặc bật/tắt chiến dịch chỉ thực thi sau khi bạn bấm xác nhận trước/sau (tuyệt đối không xóa chiến dịch).'}
               </p>
             </div>
@@ -2184,7 +2184,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                         : 'Skill AI chỉ đọc: lọc Search Terms lãng phí, từ khóa phủ định và PMax Asset.'}
                     </li>
                     <li>
-                      Chế độ an toàn: kết nối Google Ads API v26, hỗ trợ đọc báo cáo GAQL SELECT và duyệt sửa chiến dịch 1 chạm (+30% tối đa/24h), token mã hóa AES-256-GCM trên máy chủ.
+                      Chế độ an toàn (Pha 0): kết nối Google Ads API v26 chỉ đọc báo cáo GAQL SELECT, tạm khóa chỉnh trực tiếp chiến dịch để tránh cắt nhầm trước khi có dữ liệu Conversion &amp; Video v26, token mã hóa AES-256-GCM trên máy chủ.
                     </li>
                   </ul>
                 );
@@ -3048,7 +3048,7 @@ export function CustomerAdsHubPanel({ workspaceId, role }: CustomerAdsHubPanelPr
                   {modalProvider === 'facebook_ads'
                     ? 'Kết nối Meta Ads với quyền ads_read + ads_management để lấy chi tiêu, đối soát SĐT CRM theo Page và chỉ chỉnh chiến dịch sau khi bạn bấm xác nhận trước/sau (trần +30%/24h, không bao giờ xóa).'
                     : modalProvider === 'youtube_ads'
-                      ? 'Kết nối Google & YouTube Ads API v26 để tổng hợp chi tiêu, click, CPC đa kênh và chỉ chỉnh ngân sách/tạm dừng chiến dịch sau khi bạn bấm xác nhận trước/sau.'
+                      ? 'Kết nối Google & YouTube Ads API v26 ở chế độ chỉ đọc an toàn (Pha 0) để tổng hợp chi tiêu, click, CPC, phân loại Search/PMax/YouTube Video và chạy chẩn đoán AI bản nháp.'
                       : 'Kết nối TikTok Marketing API v1.3 để theo dõi chi tiêu, lượt hiển thị, độ mỏi video và duyệt chỉnh chiến dịch an toàn sau khi bạn bấm xác nhận trước/sau.'}
                 </p>
                 {canManage && (

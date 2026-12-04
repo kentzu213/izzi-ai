@@ -2344,14 +2344,27 @@ export function diagnoseAdsSnapshot(
   const findings: AdsDiagnosticFinding[] = [];
   const draftActions: AdsDraftActionCard[] = [];
 
-  // LAYER 0: Tracking & CRM/Pancake Attribution (Facebook Ads only)
+  // LAYER 0: Tracking & CRM/Pancake Attribution (strictly scoped to Facebook Ads presence)
+  const hasMetaSurface = metaTargetCampaigns.length > 0 || overview.pages.length > 0;
   const unmappedCamps = metaTargetCampaigns.filter((c) => c.spend > 0 && !c.pageId);
   const unnamedPages = overview.pages.filter((p) => !p.pageName && (p.spend > 0 || p.crmPhoneLeads > 0));
   const hasHighUnattributed =
     accountSummary.unattributedRatioPct !== null && accountSummary.unattributedRatioPct >= 40;
   const missingSales = accountSummary.economics.dataCoverageStatus === 'missing_sales_data';
 
-  if (unmappedCamps.length > 0 || hasHighUnattributed || missingSales || unnamedPages.length > 0) {
+  if (!hasMetaSurface) {
+    findings.push({
+      layer: 'tracking_attribution',
+      layerLabel: 'Tầng 0 - Đo lường Chuyển đổi Đa kênh (Ngoài Meta)',
+      state: 'unknown',
+      title: 'Đang theo dõi đa kênh Google & TikTok ở chế độ chỉ đọc an toàn',
+      observation: `${nonMetaTargetCampaigns.length} chiến dịch Google/YouTube & TikTok đang hoạt động. Chưa đồng bộ chuyển đổi thực theo từng kênh.`,
+      diagnosis: 'Không áp dụng tiêu chí Page đối soát hay Tin nhắn Facebook cho workspace không có chiến dịch Meta.',
+      recommendation: 'Mở riêng tab Google & YouTube Ads hoặc TikTok Ads để xem chẩn đoán chuyên biệt theo kênh và đối chiếu Blended MER toàn shop.',
+      confidence: 'high',
+      affectedCampaignIds: nonMetaTargetCampaigns.map((c) => c.id),
+    });
+  } else if (unmappedCamps.length > 0 || hasHighUnattributed || missingSales || unnamedPages.length > 0) {
     const gapBits: string[] = [];
     if (hasHighUnattributed) {
       gapBits.push(`${accountSummary.unattributedLeads}/${overview.blended.crmPhoneLeads} SĐT CRM (${accountSummary.unattributedRatioPct}%) chưa gắn nguồn Ads`);

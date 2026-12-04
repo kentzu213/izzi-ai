@@ -264,5 +264,49 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
       expect(snap.snapshot.recentRuns[0]?.status).toBe('ok');
       expect(snap.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
     }
+
+    // R2 follow-up: non-Meta multi-channel workspace (Google + TikTok, zero Facebook) in 'all' mode
+    // must NEVER fall into Meta Page/Pancake critical draft-tracking-repair and spam desktop alerts.
+    const nonMetaMultiOverview: AdsOverviewPayload = {
+      ...ytOverview,
+      platform: 'all',
+      connectedProviders: ['youtube_ads', 'tiktok_ads'],
+      campaigns: [
+        ...ytOverview.campaigns,
+        {
+          ...ytOverview.campaigns[0]!,
+          id: 'tt_9012345',
+          adAccountId: 'tt_7123456789',
+          adAccountName: 'TikTok Ads VN',
+          provider: 'tiktok_ads',
+          channelType: undefined,
+          name: 'TikTok Video Awareness',
+          objective: 'VIDEO_VIEWS',
+        },
+      ],
+    };
+    const multiNotify = vi.fn();
+    const multiStore = new Map<string, string>();
+    const multiService = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => multiStore.get(k) ?? null,
+        setSetting: (k, v) => { multiStore.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: nonMetaMultiOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      notifyDesktop: multiNotify,
+      now: () => new Date(2026, 11, 4, 10, 5, 0).getTime(),
+    });
+    expect((await multiService.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: false })).ok).toBe(true);
+    expect(await multiService.tick()).toBe(1);
+    expect(multiNotify).not.toHaveBeenCalled();
+    const multiSnap = await multiService.getSnapshot();
+    expect(multiSnap.ok).toBe(true);
+    if (multiSnap.ok) {
+      expect(multiSnap.snapshot.recentRuns[0]?.status).toBe('ok');
+      expect(multiSnap.snapshot.recentRuns[0]?.redCampaignsCount).toBe(0);
+    }
   });
 });
