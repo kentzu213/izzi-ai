@@ -30,8 +30,14 @@ describe('MKT-04 packaged Customer Marketing safety suite contract', () => {
     expect(core).toContain('evaluateCustomerMarketingActionGate');
     expect(core).toContain('runAdsMutationSafetyChecks');
     expect(core).toContain('adsMutationSafety');
+    expect(core).toContain('delete_campaign');
+    expect(core).toContain('forbidden');
+    expect(core).toContain('owner_cancelled');
     expect(core).toContain('kill_switch_engaged');
     expect(core).toContain('confirmation_unavailable');
+    expect(core).toContain('confirmCallsPre');
+    expect(core).toContain('confirmCallsPostConfirm');
+    expect(core).toContain('clientDispatchCalls');
     expect(core).toContain('parseNativeMarketingProviderRoutes');
     expect(core).toContain('recoverStaleJobs');
     expect(core).toContain('billingQuotaReconciled');

@@ -763,26 +763,29 @@ export function validateAdsOptimizerConfig(raw: unknown): AdsWorkspaceOptimizerC
   ) return null;
 
   const updatedAt = typeof raw.updatedAt === 'string' && raw.updatedAt.length <= 64 ? raw.updatedAt : null;
+  // M2: Drop malformed/legacy-incompatible Pancake snapshots rather than rejecting the entire
+  // workspace config so owner KPI & economics settings are never silently reset to defaults.
   let pancakeSync: AdsPancakePosSnapshot | null | undefined;
   if (raw.pancakeSync === null) {
     pancakeSync = null;
   } else if (raw.pancakeSync !== undefined) {
-    const validatedPancake = validatePancakePosSnapshot(raw.pancakeSync);
-    if (!validatedPancake) return null;
-    pancakeSync = validatedPancake;
+    pancakeSync = validatePancakePosSnapshot(raw.pancakeSync);
   }
   let pancakeSnapshotsByPreset: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> | undefined;
   if (raw.pancakeSnapshotsByPreset !== undefined) {
-    if (!isPlainRecord(raw.pancakeSnapshotsByPreset)) return null;
-    const map: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> = {};
-    for (const [key, val] of Object.entries(raw.pancakeSnapshotsByPreset)) {
-      if (!(ADS_DATE_PRESETS as readonly string[]).includes(key)) return null;
-      if (val === null || val === undefined) continue;
-      const validSnap = validatePancakePosSnapshot(val);
-      if (!validSnap || validSnap.datePreset !== key) return null;
-      map[key as AdsDatePreset] = validSnap;
+    if (isPlainRecord(raw.pancakeSnapshotsByPreset)) {
+      const map: Partial<Record<AdsDatePreset, AdsPancakePosSnapshot>> = {};
+      for (const [key, val] of Object.entries(raw.pancakeSnapshotsByPreset)) {
+        if (!(ADS_DATE_PRESETS as readonly string[]).includes(key)) continue;
+        if (val === null || val === undefined) continue;
+        const validSnap = validatePancakePosSnapshot(val);
+        if (!validSnap || validSnap.datePreset !== key) continue;
+        map[key as AdsDatePreset] = validSnap;
+      }
+      pancakeSnapshotsByPreset = map;
+    } else {
+      pancakeSnapshotsByPreset = {};
     }
-    pancakeSnapshotsByPreset = map;
   }
 
   return {
@@ -1604,13 +1607,14 @@ export const NON_MESSAGING_DESTINATION_TYPES: ReadonlySet<string> = new Set([
  * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3/R2-M1).
  * - Google/YouTube & TikTok: NEVER messaging-optimized.
  * - Explicit non-messaging Facebook objectives: NEVER messaging-optimized (even if incidental messages occurred - M3).
- * - Ad set `optimizationGoal` / `destinationType` (when provided by backend - R2-M1):
- *   explicit messaging (`CONVERSATIONS`, `MESSENGER`, `WHATSAPP`, `INSTAGRAM_DIRECT`, `MESSAGING_*`) -> `true`;
- *   explicit non-messaging (`THRUPLAY`, `ON_VIDEO`, `POST_ENGAGEMENT`, `ON_POST`, `WEBSITE`, etc.) -> `false`
- *   even on ODAX `OUTCOME_ENGAGEMENT` with incidental stray messages!
- * - Explicit `MESSAGES` objective: ALWAYS messaging-optimized.
+ * - When backend ad set metadata (`optimizationGoal` or `destinationType`) is present (R2-M1/M1):
+ *   STRICT ALLOWLIST ONLY — returns `true` ONLY for explicit messaging signals (`CONVERSATIONS`, `MESSENGER`,
+ *   `WHATSAPP`, `INSTAGRAM_DIRECT`, `MESSAGING_*`); ALL other ad set goals/destinations (including unlisted
+ *   or future Meta enums such as `PROFILE_AND_PAGE_ENGAGEMENT`, `FACEBOOK_PAGE`, `THRUPLAY`, `ON_VIDEO`)
+ *   fail closed to `false` (`insufficient_data`) even with incidental stray messages.
+ * - Explicit `MESSAGES` objective (when no non-messaging ad set signal overrides it): ALWAYS messaging-optimized.
  * - Legacy payloads lacking ad set metadata with ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`):
- *   ONLY messaging-optimized when `messagingConversations > 0`; at 0 messages, fail-closed to `false` (`insufficient_data`).
+ *   ONLY messaging-optimized when `messagingConversations > 0`; at 0 messages, fail-closed to `false`.
  */
 export function isMessagingOptimizedCampaign(
   campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'> & {
@@ -1631,17 +1635,14 @@ export function isMessagingOptimizedCampaign(
   const normalizedDest = typeof campaign.destinationType === 'string'
     ? campaign.destinationType.trim().toUpperCase()
     : '';
-  if (
-    (normalizedGoal && EXPLICIT_MESSAGING_OPTIMIZATION_GOALS.has(normalizedGoal))
-    || (normalizedDest && (EXPLICIT_MESSAGING_DESTINATION_TYPES.has(normalizedDest) || normalizedDest.startsWith('MESSAGING_')))
-  ) {
-    return true;
-  }
-  if (
-    (normalizedGoal && NON_MESSAGING_OPTIMIZATION_GOALS.has(normalizedGoal))
-    || (normalizedDest && NON_MESSAGING_DESTINATION_TYPES.has(normalizedDest))
-  ) {
-    return false;
+  if (normalizedGoal || normalizedDest) {
+    return (
+      (normalizedGoal.length > 0 && EXPLICIT_MESSAGING_OPTIMIZATION_GOALS.has(normalizedGoal))
+      || (normalizedDest.length > 0 && (
+        EXPLICIT_MESSAGING_DESTINATION_TYPES.has(normalizedDest)
+        || normalizedDest.startsWith('MESSAGING_')
+      ))
+    );
   }
   if (normalizedObj && EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
     return true;
@@ -1689,7 +1690,12 @@ export function evaluateCampaignKpi(
   // must NEVER be marked `not_met` due to `messagingConversations === 0`.
   if (!isMessagingOptimizedCampaign(campaign)) {
     if (campaign.provider === 'facebook_ads') {
-      const objLabel = (campaign.objective ?? '').trim().toUpperCase() || 'không tối ưu Tin nhắn';
+      const signalParts = [
+        (campaign.objective ?? '').trim().toUpperCase(),
+        (campaign.optimizationGoal ?? '').trim().toUpperCase(),
+        (campaign.destinationType ?? '').trim().toUpperCase(),
+      ].filter(Boolean);
+      const objLabel = signalParts.length > 0 ? signalParts.join(' / ') : 'không tối ưu Tin nhắn';
       reasons.push(
         `Chiến dịch Facebook dùng mục tiêu ${objLabel} nên không áp dụng ngưỡng Giá/Tin nhắn Messenger.`,
       );

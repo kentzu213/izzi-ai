@@ -44,6 +44,7 @@ import {
   isPancakeObservedMarginCovered,
   isPancakeReturnRateMature,
   validateAdsOptimizerConfig,
+  validatePancakePosSnapshot,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerConfigResult,
   type AdsOptimizerFailure,
@@ -786,7 +787,16 @@ export class MarketingAdsOptimizerService {
       };
     }
 
-    const snapshot = res.value;
+    const snapshot = validatePancakePosSnapshot(res.value);
+    if (!snapshot) {
+      const invalidMsg = 'Dữ liệu đồng bộ Pancake POS không hợp lệ (đơn giao/hoàn vượt đơn xác nhận hoặc sai phạm vi).';
+      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: invalidMsg });
+      return {
+        ok: false,
+        error: 'invalid_input',
+        message: invalidMsg,
+      };
+    }
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     const current = this.readWorkspaceConfig(workspaceId);

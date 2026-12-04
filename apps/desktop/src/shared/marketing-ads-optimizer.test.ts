@@ -19,6 +19,7 @@ import {
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
+  validatePancakePosSnapshot,
 } from './marketing-ads-optimizer';
 
 function buildRealisticOverview(): AdsOverviewPayload {
@@ -1282,16 +1283,36 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
           messagingConversations: 0, // true Messenger campaign spending heavily with 0 msgs -> properly flagged not_met!
           costPerMessagingConversation: null,
         },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000503',
+          name: 'ODAX Unlisted Meta Enum With Stray Msgs',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'PROFILE_AND_PAGE_ENGAGEMENT', // unlisted non-messaging enum MUST fail closed!
+          destinationType: 'FACEBOOK_PAGE',
+          spend: 1_800_000,
+          impressions: 50_000,
+          clicks: 1_500,
+          ctr: 3.0,
+          frequency: 1.4,
+          messagingConversations: 2,
+          costPerMessagingConversation: 900_000,
+        },
       ],
     };
     const r2m1Diag = diagnoseAdsSnapshot(r2m1Overview, [], cfg, nowMs);
     expect(r2m1Diag.accountSummary.evaluationsById['100000501']?.status).toBe('insufficient_data');
+    expect(r2m1Diag.accountSummary.evaluationsById['100000501']?.reasons.some((r) => r.includes('THRUPLAY') && r.includes('ON_VIDEO'))).toBe(true);
     expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000501' && Boolean(d.executableAction))).toBe(false);
     expect(r2m1Diag.accountSummary.evaluationsById['100000502']?.status).toBe('not_met');
     expect(r2m1Diag.accountSummary.evaluationsById['100000502']?.costPerMessageRedFlag).toBe(true);
     expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000502' && Boolean(d.executableAction))).toBe(true);
+    // M1: Unlisted Meta enum fails closed to insufficient_data (allowlist semantics), zero executableAction
+    expect(r2m1Diag.accountSummary.evaluationsById['100000503']?.status).toBe('insufficient_data');
+    expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000503' && Boolean(d.executableAction))).toBe(false);
 
-    // R3 INFO #2: validateAdsOptimizerConfig rejects malformed Pancake snapshot where delivered + returning > confirmed
+    // R3 INFO #2 + M2: validatePancakePosSnapshot rejects delivered + returning > confirmed,
+    // while validateAdsOptimizerConfig drops invalid snapshots WITHOUT resetting owner's custom KPI/economics config!
     const malformedSnap = {
       shopId: '6036602',
       shopName: 'Bad Snap',
@@ -1311,8 +1332,20 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
       observedReturnRatePct: 33.3,
       observedGrossMarginPct: 50,
     };
-    const validatedWithBad = validateAdsOptimizerConfig({ ...cfg, pancakeSync: malformedSnap });
-    expect(validatedWithBad).toBeNull();
+    expect(validatePancakePosSnapshot(malformedSnap)).toBeNull();
+    const customCfg = {
+      ...cfg,
+      kpi: { ...cfg.kpi, targetCostPerMessageVnd: 77_000 },
+      economics: { ...cfg.economics, returnRatePct: 14 },
+      pancakeSync: malformedSnap,
+      pancakeSnapshotsByPreset: { last_7d: malformedSnap },
+    };
+    const validatedWithBad = validateAdsOptimizerConfig(customCfg);
+    expect(validatedWithBad).not.toBeNull();
+    expect(validatedWithBad?.kpi.targetCostPerMessageVnd).toBe(77_000);
+    expect(validatedWithBad?.economics.returnRatePct).toBe(14);
+    expect(validatedWithBad?.pancakeSync).toBeNull();
+    expect(validatedWithBad?.pancakeSnapshotsByPreset).toEqual({});
 
     // R3 INFO #3: Immature ratio on last_7d emits ONLY ONE COD-maturity assumption note (no duplicate second note)
     const last7dOv: AdsOverviewPayload = {

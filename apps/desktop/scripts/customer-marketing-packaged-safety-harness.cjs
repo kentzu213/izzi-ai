@@ -682,20 +682,18 @@ async function runModelAndBillingChecks(runtime) {
 }
 
 async function runAdsMutationSafetyChecks(runtime) {
-  let clientExecuteCalls = 0;
-  const stubClient = {
-    getStatus: async () => ({ ok: false, error: 'offline' }),
-    startMetaConnect: async () => ({ ok: false, error: 'offline' }),
-    completeMetaCallback: async () => ({ ok: false, error: 'offline' }),
-    saveMetaAccounts: async () => ({ ok: false, error: 'offline' }),
-    disconnectMetaAds: async () => ({ ok: false, error: 'offline' }),
-    getOverview: async () => ({ ok: false, error: 'offline' }),
-    executeCampaignAction: async () => {
-      clientExecuteCalls += 1;
-      throw new SafetySuiteError('ads-mutation-unexpectedly-dispatched');
+  let clientDispatchCalls = 0;
+  const stubClient = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === 'then') return undefined;
+      return async () => {
+        clientDispatchCalls += 1;
+        throw new SafetySuiteError(`ads-mutation-unexpectedly-dispatched:${String(prop)}`);
+      };
     },
-  };
+  });
   let role = 'owner';
+  const hermeticMissingKsFile = path.join(process.cwd(), '.nonexistent-mkt04-ks-file');
   const baseInput = {
     provider: 'facebook_ads',
     accountId: 'act_111111111',
@@ -711,7 +709,7 @@ async function runAdsMutationSafetyChecks(runtime) {
     client: stubClient,
     resolveAuthority: async () => ({ workspaceId: WORKSPACE_ID, identityId: 'owner-mkt04', role }),
     currentIdentityId: () => 'owner-mkt04',
-    killSwitchOptions: { env: {}, killSwitchFilePath: path.join(process.cwd(), '.nonexistent-mkt04-ks-file') },
+    killSwitchOptions: { env: {}, killSwitchFilePath: hermeticMissingKsFile },
     confirmMutation: async () => false,
     ...overrides,
   });
@@ -761,20 +759,29 @@ async function runAdsMutationSafetyChecks(runtime) {
     'ads-owner-cancel-not-blocked',
   );
 
-  // 6. Operator Kill Switch blocks BOTH pre-parse AND post-confirm before dispatch
+  // 6. Operator Kill Switch blocks BOTH pre-parse (0 confirm calls) AND post-confirm (1 confirm call) hermetically
+  let confirmCallsPre = 0;
   const preKsRes = await makeService({
-    killSwitchOptions: { env: { IZZI_MARKETING_KILL_SWITCH: '1' } },
-    confirmMutation: async () => true,
+    killSwitchOptions: { env: { IZZI_MARKETING_KILL_SWITCH: '1' }, killSwitchFilePath: hermeticMissingKsFile },
+    confirmMutation: async () => {
+      confirmCallsPre += 1;
+      return true;
+    },
   }).executeCampaignAction({
     ...baseInput,
     idempotencyKey: 'mkt04-ads-safety-ks01',
   });
-  ensure(preKsRes.ok === false && preKsRes.error === 'kill_switch_engaged', 'ads-pre-kill-switch-not-enforced');
+  ensure(
+    preKsRes.ok === false && preKsRes.error === 'kill_switch_engaged' && confirmCallsPre === 0,
+    'ads-pre-kill-switch-not-enforced',
+  );
 
   const ksEnv = {};
+  let confirmCallsPostConfirm = 0;
   const postKsRes = await makeService({
-    killSwitchOptions: { env: ksEnv },
+    killSwitchOptions: { env: ksEnv, killSwitchFilePath: hermeticMissingKsFile },
     confirmMutation: async () => {
+      confirmCallsPostConfirm += 1;
       ksEnv.IZZI_MARKETING_KILL_SWITCH = '1';
       return true;
     },
@@ -782,18 +789,24 @@ async function runAdsMutationSafetyChecks(runtime) {
     ...baseInput,
     idempotencyKey: 'mkt04-ads-safety-ks02',
   });
-  ensure(postKsRes.ok === false && postKsRes.error === 'kill_switch_engaged', 'ads-post-kill-switch-not-enforced');
+  ensure(
+    postKsRes.ok === false && postKsRes.error === 'kill_switch_engaged' && confirmCallsPostConfirm === 1,
+    'ads-post-kill-switch-not-enforced',
+  );
 
-  ensure(clientExecuteCalls === 0, 'ads-mutation-client-called');
+  ensure(clientDispatchCalls === 0, 'ads-mutation-client-called');
   return {
+    adsSafetyVersion: 'ads-03.v1',
     deleteAction: deleteRes.error,
     budgetOverCap: overCapRes.error,
     editorRole: rbacRes.error,
     missingNativeConfirm: `${noConfirmRes.error}:${noConfirmRes.reason}`,
     ownerCancelled: `${cancelRes.error}:${cancelRes.reason}`,
     killSwitchPre: preKsRes.error,
+    confirmCallsPre,
     killSwitchPostConfirm: postKsRes.error,
-    clientDispatchCalls: clientExecuteCalls,
+    confirmCallsPostConfirm,
+    clientDispatchCalls,
   };
 }
 
