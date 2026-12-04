@@ -13,10 +13,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseManager, ScheduledSessionRow, ScheduledSessionRunRow } from '../db/database.js';
+import { validateWorkingDir } from '../agent/agent-permissions.js';
 import {
   BUILTIN_PLAYBOOKS,
   findPlaybook,
@@ -98,6 +99,10 @@ export class ScheduleService {
     if (!input.workingDir.trim() || !existsSync(input.workingDir)) {
       return { ok: false, error: 'Thư mục pipeline không tồn tại' };
     }
+    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(input.workingDir);
+    if (!verifiedWorkingDir.ok) {
+      return { ok: false, error: verifiedWorkingDir.error };
+    }
     if (!input.name.trim()) return { ok: false, error: 'Chưa đặt tên phiên' };
 
     const now = new Date().toISOString();
@@ -108,7 +113,7 @@ export class ScheduleService {
       id,
       name: input.name.trim(),
       playbook_id: playbook.id,
-      working_dir: input.workingDir,
+      working_dir: verifiedWorkingDir.realDir,
       time_of_day: normalizeTimeOfDay(input.timeOfDay)!,
       recurrence: JSON.stringify(input.recurrence),
       machine_policy: JSON.stringify(policy),
@@ -161,6 +166,12 @@ export class ScheduleService {
     const playbook = findPlaybook(row.playbook_id);
     if (!playbook) return { ok: false, error: `Playbook "${row.playbook_id}" không còn tồn tại` };
 
+    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(row.working_dir);
+    if (!verifiedWorkingDir.ok) {
+      return { ok: false, error: verifiedWorkingDir.error };
+    }
+    const canonicalBaseDir = verifiedWorkingDir.realDir;
+
     const runId = randomUUID();
     const startedAt = new Date().toISOString();
     const runRow: ScheduledSessionRunRow = {
@@ -182,7 +193,20 @@ export class ScheduleService {
 
     try {
       for (const step of playbook.steps) {
-        const cwd = step.cwd ? path.resolve(row.working_dir, step.cwd) : row.working_dir;
+        const verifiedCwd = this.verifyRuntimeStepCwd(canonicalBaseDir, step.cwd);
+        if (!verifiedCwd.ok) {
+          steps.push({
+            stepId: step.id,
+            label: step.label,
+            exitCode: 1,
+            startedAt: new Date().toISOString(),
+            endedAt: new Date().toISOString(),
+            output: `[từ chối bảo mật: ${verifiedCwd.error}]`,
+          });
+          failedStepId = step.id;
+          break;
+        }
+        const cwd = verifiedCwd.realCwd;
         const stepStarted = new Date().toISOString();
         const exec = await this.spawnStep({
           sessionId,
@@ -279,6 +303,47 @@ export class ScheduleService {
   }
 
   // ── internals ──
+
+  /** Re-verify workingDir canonically via fs.realpathSync + validateWorkingDir (closes R3 P2-4). */
+  private verifyRuntimeWorkingDir(rawDir: string): { ok: true; realDir: string } | { ok: false; error: string } {
+    const lexical = validateWorkingDir(rawDir);
+    if (!lexical.ok) {
+      return { ok: false, error: `Thư mục pipeline không hợp lệ (${lexical.reason})` };
+    }
+    let realDir: string;
+    try {
+      realDir = realpathSync(lexical.normalized);
+    } catch {
+      return { ok: false, error: 'Thư mục pipeline không tồn tại' };
+    }
+    const canonical = validateWorkingDir(realDir);
+    if (!canonical.ok) {
+      return { ok: false, error: `Thư mục pipeline không hợp lệ sau khi chuẩn hóa (${canonical.reason})` };
+    }
+    return { ok: true, realDir: canonical.normalized };
+  }
+
+  /** Ensure step.cwd resolves canonically inside canonicalBaseDir before spawn. */
+  private verifyRuntimeStepCwd(
+    canonicalBaseDir: string,
+    stepCwd: string | undefined,
+  ): { ok: true; realCwd: string } | { ok: false; error: string } {
+    if (!stepCwd || !stepCwd.trim()) return { ok: true, realCwd: canonicalBaseDir };
+    const candidate = path.resolve(canonicalBaseDir, stepCwd.trim());
+    let realCwd: string;
+    try {
+      realCwd = realpathSync(candidate);
+    } catch {
+      return { ok: false, error: 'step cwd không tồn tại' };
+    }
+    const cmpBase = process.platform === 'win32' ? canonicalBaseDir.toLowerCase() : canonicalBaseDir;
+    const cmpCwd = process.platform === 'win32' ? realCwd.toLowerCase() : realCwd;
+    const prefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+    if (cmpCwd !== cmpBase && !cmpCwd.startsWith(prefix)) {
+      return { ok: false, error: 'step cwd vượt ra ngoài thư mục pipeline cho phép' };
+    }
+    return { ok: true, realCwd };
+  }
 
   private toSummary(row: ScheduledSessionRow): ScheduleSummary {
     const playbook = findPlaybook(row.playbook_id);

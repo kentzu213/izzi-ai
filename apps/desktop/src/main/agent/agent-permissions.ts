@@ -318,13 +318,19 @@ export interface ToolAuthorizationResult {
   argsDigest: string;
 }
 
+const READ_ONLY_AUTOPOST_TOOLS = new Set(['autopost_list_accounts', 'autopost_list_posts', 'autopost_create_draft']);
+
 /**
  * Central Enforcement Kernel decision point.
  * Evaluates role contract (host + extra tools), live mode ceiling, sticky
  * taint, and consume-once approval receipts fail-closed.
  */
 export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizationResult {
-  const risk: ToolRisk = input.riskOverride ?? classifyFallbackRisk(input.tool);
+  const isExternalPublishTool =
+    classifyExtraToolGroup(input.tool) === 'autopost' && !READ_ONLY_AUTOPOST_TOOLS.has(input.tool);
+  // External publish tools (e.g. autopost_schedule_post) are ALWAYS forced 'risky'
+  // BEFORE any safe short-circuit, regardless of an out-of-scope classifier.
+  const risk: ToolRisk = isExternalPublishTool ? 'risky' : (input.riskOverride ?? classifyFallbackRisk(input.tool));
   const role = getAgentRoleContract(input.roleId);
   if (!role) {
     return {
@@ -398,11 +404,8 @@ export function authorizeToolCall(input: ToolAuthorizationInput): ToolAuthorizat
     };
   }
 
-  // Irreversible external-publishing tools (e.g. autopost_schedule_post) ALWAYS require
-  // fresh explicit human approval — NEVER auto-allowed by agent-full or untainted "allow all".
-  const isExternalPublishTool = classifyExtraToolGroup(input.tool) === 'autopost';
-
   // Risky tool: untainted local workspace calls in agent-full may proceed without a fresh receipt.
+  // Irreversible external-publishing tools (e.g. autopost_schedule_post) NEVER auto-allow.
   const taintedBlocked = role.taintBlocksAutoRisky && input.tainted;
   if (!isExternalPublishTool && !taintedBlocked && effectiveMode === 'agent-full') {
     return {
