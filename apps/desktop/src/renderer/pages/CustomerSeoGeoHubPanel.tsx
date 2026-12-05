@@ -224,11 +224,21 @@ function formatWilson(interval: GeoWilsonInterval): { primary: string; ci: strin
   };
 }
 
-function formatDeltaBadge(entry: GeoStateDeltaEntry): { text: string; tone: 'good' | 'danger' | 'info'; title: string } | null {
+function formatDeltaBadge(
+  entry: GeoStateDeltaEntry,
+  querySetsDiffer = false,
+): { text: string; tone: 'good' | 'danger' | 'info'; title: string } | null {
   if (entry.deltaPctPoints === null) return null;
   const sign = entry.deltaPctPoints > 0 ? '+' : '';
   const text = `${sign}${entry.deltaPctPoints.toFixed(1)} đpt`;
-  // Only color green/red when Wilson 95% confidence intervals do not overlap; keep neutral when overlapping.
+  // Only color green/red when prompt panels match AND Wilson 95% confidence intervals do not overlap.
+  if (querySetsDiffer) {
+    return {
+      text,
+      tone: 'info',
+      title: 'Hai kỳ đo không cùng bộ Prompt/Engine nên chỉ hiển thị trung tính để tham khảo.',
+    };
+  }
   if (!entry.ciNonOverlapping) {
     return {
       text,
@@ -757,7 +767,7 @@ export function CustomerSeoGeoHubPanel({
     }
     const now = new Date();
     const fallbackLabel = `Kỳ đo ${now.toISOString().slice(0, 16).replace('T', ' ')}`;
-    const cleanedLabel = scrubGeoSnapshotLabel(sanitizePromptDataCell(geoSnapshotLabel.trim(), 80)) || fallbackLabel;
+    const cleanedLabel = sanitizePromptDataCell(scrubGeoSnapshotLabel(geoSnapshotLabel.trim()), 80) || fallbackLabel;
     const record: GeoSavedSnapshotRecord = {
       id: `geo-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
       label: cleanedLabel,
@@ -767,9 +777,9 @@ export function CustomerSeoGeoHubPanel({
       rows: geoRows,
     };
     const previousLatestId = geoHistory[0]?.id ?? '';
-    const candidateHistory = [record, ...geoHistory].slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
-    const saveReport = saveGeoHistoryToStorage(workspaceId, candidateHistory);
-    const finalHistory = saveReport.ok ? saveReport.kept : candidateHistory;
+    const allCandidates = [record, ...geoHistory];
+    const saveReport = saveGeoHistoryToStorage(workspaceId, allCandidates);
+    const finalHistory = saveReport.ok ? saveReport.kept : allCandidates.slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
     setGeoHistory(finalHistory);
     setActiveGeoSnapshotId(finalHistory.some((item) => item.id === record.id) ? record.id : (finalHistory[0]?.id ?? ''));
     if (previousLatestId && finalHistory.some((item) => item.id === previousLatestId)) {
@@ -796,6 +806,7 @@ export function CustomerSeoGeoHubPanel({
     const found = geoHistory.find((item) => item.id === snapshotId);
     if (!found) return;
     setGeoRows(found.rows);
+    setGeoJsonDraft('');
     setGeoIsSamplePreview(false);
     setGeoRowFilter('all');
     if (compareGeoSnapshotId === snapshotId) {
@@ -817,6 +828,7 @@ export function CustomerSeoGeoHubPanel({
     setActiveGeoSnapshotId(nextActive?.id ?? '');
     setCompareGeoSnapshotId(saveReport.kept[1]?.id ?? '');
     setGeoRows(nextActive?.rows ?? []);
+    setGeoJsonDraft('');
     setGeoIsSamplePreview(false);
     setGeoRowFilter('all');
     setGeoImportError(null);
@@ -1652,7 +1664,9 @@ export function CustomerSeoGeoHubPanel({
             <div className="v2-seo__kpi-grid v2-seo__kpi-grid--five">
               {GEO_STATE_CARDS.map((card) => {
                 const stats = formatWilson(geoSummary.states[card.key]);
-                const delta = geoDelta.hasBaseline ? formatDeltaBadge(geoDelta.states[card.key]) : null;
+                const delta = geoDelta.hasBaseline
+                  ? formatDeltaBadge(geoDelta.states[card.key], geoDelta.querySetsDiffer)
+                  : null;
                 return (
                   <article key={card.key} className="v2-seo__kpi-card" title={card.hint}>
                     <span className="v2-seo__kpi-label">{card.label}</span>
