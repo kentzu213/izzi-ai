@@ -2245,6 +2245,12 @@ describe('Slice 5 — Taint Propagation Across Local KnowledgeStore, WorkflowEng
       expect(sentinelHits.length).toBeGreaterThanOrEqual(1);
       const realWsHits = noWsStore.search('SentinelUnscopedSecretToken', 5, { workspaceId: 'ws-real' });
       expect(realWsHits).toHaveLength(0);
+      // R7f P3-A: Verify BOTH omitted-ws AND blank-ws tokens stay isolated under NO_ACTIVE_WORKSPACE_SCOPE!
+      const sentinelBlankHits = noWsStore.search('SentinelBlankWsSecretToken', 5, {
+        workspaceId: NO_ACTIVE_WORKSPACE_SCOPE,
+      });
+      expect(sentinelBlankHits.length).toBeGreaterThanOrEqual(1);
+      expect(noWsStore.search('SentinelBlankWsSecretToken', 5, { workspaceId: 'ws-real' })).toHaveLength(0);
       const realWsToolSearch = JSON.parse(
         await executeMemoryTool(
           { knowledgeStore: noWsStore, episodicStore: noWsEpisodic },
