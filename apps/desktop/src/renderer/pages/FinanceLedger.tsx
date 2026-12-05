@@ -38,7 +38,7 @@ export function FinanceLedgerPage() {
   const [fromDate, setFromDate] = useState(defaultWindow.fromDate);
   const [toDate, setToDate] = useState(defaultWindow.toDate);
   const [fxRate, setFxRate] = useState('25450');
-  const [fxSource, setFxSource] = useState('vietcombank_sell');
+  const [fxSource, setFxSource] = useState('owner_manual');
   const [fxDate, setFxDate] = useState(defaultWindow.toDate);
 
   const [overview, setOverview] = useState<TrueUnitEconomicsSummary | null>(null);
@@ -79,11 +79,17 @@ export function FinanceLedgerPage() {
     const seq = ++loadSeqRef.current;
     setBusy(true);
     try {
-      const parsedFx = Number.parseInt(fxRate, 10);
+      const parsedFx = parseStrictVndInteger(fxRate);
       const fx =
-        Number.isSafeInteger(parsedFx) && parsedFx >= 1_000 && parsedFx <= 1_000_000
+        parsedFx !== null && parsedFx >= 1_000 && parsedFx <= 1_000_000
           ? { fxRateVndPerUsd: parsedFx, fxRateSource: fxSource.trim() || 'owner_manual', fxRateDate: fxDate }
           : undefined;
+      if (fxRate.trim() !== '' && !fx) {
+        setStatusMsg({
+          kind: 'error',
+          text: 'Tỷ giá FX không hợp lệ (cần số nguyên 1.000..1.000.000); đang dùng tỷ giá tham chiếu mặc định từ hệ thống.',
+        });
+      }
       const [ovRes, listEntries, listBank, listDrafts, listEvents, integ] = await Promise.all([
         api.getOverview({ fromDate, toDate, fx }),
         api.listEntries(50),
@@ -98,7 +104,7 @@ export function FinanceLedgerPage() {
         setOverview(ovRes.overview);
       } else {
         setOverview(null);
-        if (ovRes.error) setStatusMsg({ kind: 'error', text: ovRes.error });
+        setStatusMsg({ kind: 'error', text: ovRes.error || 'Không tải được tổng quan P&L.' });
       }
       setEntries(Array.isArray(listEntries) ? listEntries : []);
       setBankTxs(Array.isArray(listBank) ? listBank : []);
@@ -108,6 +114,7 @@ export function FinanceLedgerPage() {
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setOverview(null);
+      setIntegrity(null);
       setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Không tải được dữ liệu sổ quản trị' });
     } finally {
       if (seq === loadSeqRef.current) {
@@ -376,32 +383,42 @@ export function FinanceLedgerPage() {
       <section className="fl-kpi-grid" aria-label="Chỉ số P&L và True Unit Economics">
         <article className="fl-kpi-card">
           <span className="fl-kpi-card__label">Doanh thu thực thu</span>
-          <strong className="fl-kpi-card__value">{formatVnd(overview?.deliveredRevenueVnd ?? 0)}</strong>
+          <strong className="fl-kpi-card__value">{overview ? formatVnd(overview.deliveredRevenueVnd) : '—'}</strong>
           <span className="fl-kpi-card__meta">
-            {overview?.posSnapshotApplied ? 'Nguồn: Snapshot Pancake POS (chỉ đọc)' : 'Nguồn: Sổ quản trị nội bộ'}
+            {!overview
+              ? 'Chưa tải được số liệu doanh thu'
+              : overview.posSnapshotApplied
+                ? 'Nguồn: Snapshot Pancake POS (chỉ đọc)'
+                : 'Nguồn: Sổ quản trị nội bộ'}
           </span>
         </article>
         <article className="fl-kpi-card">
           <span className="fl-kpi-card__label">Lợi nhuận gộp (Gross Profit)</span>
-          <strong className="fl-kpi-card__value">{formatVnd(overview?.grossProfitVnd ?? 0)}</strong>
+          <strong className="fl-kpi-card__value">{overview ? formatVnd(overview.grossProfitVnd) : '—'}</strong>
           <span className="fl-kpi-card__meta">
-            COGS: {formatVnd(overview?.cogsVnd ?? 0)} · Biên gộp: {(overview?.grossMarginPct ?? 0).toFixed(1)}%
+            {overview
+              ? `COGS: ${formatVnd(overview.cogsVnd)} · Biên gộp: ${overview.grossMarginPct.toFixed(1)}%`
+              : 'Chưa tải được số liệu giá vốn'}
           </span>
         </article>
         <article className="fl-kpi-card">
           <span className="fl-kpi-card__label">Chi phí Ads &amp; AI Ops</span>
           <strong className="fl-kpi-card__value">
-            {formatVnd((overview?.adsSpendVnd ?? 0) + (overview?.aiOpsSpendVnd ?? 0))}
+            {overview ? formatVnd(overview.adsSpendVnd + overview.aiOpsSpendVnd) : '—'}
           </strong>
           <span className="fl-kpi-card__meta">
-            Ads: {formatVnd(overview?.adsSpendVnd ?? 0)} (CIR {(overview?.cirPct ?? 0).toFixed(1)}%) · AI: {formatMicroUsd(overview?.aiOpsSpendMicroUsd ?? 0)} ({formatVnd(overview?.aiOpsSpendVnd ?? 0)})
+            {overview
+              ? `Ads: ${formatVnd(overview.adsSpendVnd)} (CIR ${overview.cirPct.toFixed(1)}%) · AI: ${formatMicroUsd(overview.aiOpsSpendMicroUsd)} (${formatVnd(overview.aiOpsSpendVnd)})`
+              : 'Chưa tải được chi phí Ads & AI Ops'}
           </span>
         </article>
         <article className="fl-kpi-card fl-kpi-card--highlight">
           <span className="fl-kpi-card__label">Lợi nhuận ròng (Net Profit)</span>
-          <strong className="fl-kpi-card__value">{formatVnd(overview?.netProfitVnd ?? 0)}</strong>
+          <strong className="fl-kpi-card__value">{overview ? formatVnd(overview.netProfitVnd) : '—'}</strong>
           <span className="fl-kpi-card__meta">
-            Biên ròng: {(overview?.netMarginPct ?? 0).toFixed(1)}% · Tiền mặt/NH: {formatVnd(overview?.cashBankBalanceVnd ?? 0)}
+            {overview
+              ? `Biên ròng: ${overview.netMarginPct.toFixed(1)}% · Tiền mặt/NH: ${formatVnd(overview.cashBankBalanceVnd)}`
+              : 'Chưa tải được lợi nhuận ròng'}
           </span>
         </article>
       </section>
@@ -621,7 +638,7 @@ export function FinanceLedgerPage() {
                 onClick={() => void handleReverseConfirm()}
                 disabled={busy || !reversalReason.trim()}
               >
-                Xác nhận đảo (Dialog)
+                Xác nhận đảo bút toán
               </button>
               <button type="button" className="fl-btn" onClick={() => { setReversingEntryId(null); setReversalReason(''); }}>
                 Hủy

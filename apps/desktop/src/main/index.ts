@@ -742,11 +742,13 @@ function setupIPC() {
     ],
   });
   let recoveredInDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
+  let recoveredFailedGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
   try {
     // At fresh process boot, zero grants are actively executing in this process — pass staleAfterMs=0
     // so even a crash < 2 minutes ago transitions interrupted `reserved` grants immediately!
     const recovered = unifiedActionGate.recoverInterruptedReservedGrants(0);
     recoveredInDoubtGrants = recovered.inDoubtGrants;
+    recoveredFailedGrants = recovered.failedGrants;
     if (recovered.movedToInDoubt > 0 || recovered.movedToFailed > 0) {
       console.warn('[UnifiedActionGate] Recovered interrupted reserved grants on boot:', recovered);
     }
@@ -1043,11 +1045,11 @@ function setupIPC() {
       };
     },
   });
-  if (recoveredInDoubtGrants.length > 0) {
+  if (recoveredInDoubtGrants.length > 0 || recoveredFailedGrants.length > 0) {
     try {
-      workflowEngine.syncInterruptedInDoubtGrants(recoveredInDoubtGrants);
+      workflowEngine.syncInterruptedInDoubtGrants(recoveredInDoubtGrants, recoveredFailedGrants);
     } catch (err) {
-      console.warn('[WorkflowEngine] Failed syncing boot-recovered in_doubt grants:', err);
+      console.warn('[WorkflowEngine] Failed syncing boot-recovered interrupted grants:', err);
     }
   }
   registerWorkflowIpc(workflowEngine, unifiedActionGate, {
@@ -1659,8 +1661,12 @@ function setupIPC() {
     getOwnerId: () => authManager.getCurrentUser()?.id ?? null,
     getPendingApprovals: () =>
       workflowEngine.listPendingApprovals({ workspaceId: resolveActiveWorkspaceId() }),
+    getPendingApprovalCount: () =>
+      workflowEngine.countPendingApprovals({ workspaceId: resolveActiveWorkspaceId() }),
     getInDoubtGrants: () =>
       workflowEngine.listInDoubtGrants({ workspaceId: resolveActiveWorkspaceId() }),
+    getInDoubtGrantCount: () =>
+      workflowEngine.countInDoubtGrants({ workspaceId: resolveActiveWorkspaceId() }),
     getSavedWorkflowCount: () => workflowEngine.listSavedWorkflows().length,
     getLatestPancakePosSnapshot: async () => {
       const cfg = await marketingAdsOptimizerService.getConfig();

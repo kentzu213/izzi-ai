@@ -164,9 +164,14 @@ export function createElectronFinanceConfirmationPresenter(
     const res = win
       ? await dialog.showMessageBox(win, dialogOpts)
       : await dialog.showMessageBox(dialogOpts);
+    // Re-verify owner identity AFTER native modal closes to eliminate sign-out/switch TOCTOU!
+    const postOwnerId = (getOwnerId() ?? '').trim();
+    if (!postOwnerId || postOwnerId !== ownerId) {
+      return { approved: false, reviewerId: '' };
+    }
     return {
       approved: res.response === 1,
-      reviewerId: ownerId,
+      reviewerId: postOwnerId,
     };
   };
 }
@@ -178,7 +183,9 @@ export interface RegisterFinanceIpcDeps {
   getOwnerId: () => string | null | undefined;
   getActionGateAlertCounts?: () => { pendingApprovalCount: number; inDoubtGrantCount: number };
   getPendingApprovals?: () => WorkflowPendingApprovalSummary[];
+  getPendingApprovalCount?: () => number;
   getInDoubtGrants?: () => FounderInDoubtGrantItem[];
+  getInDoubtGrantCount?: () => number;
   getSavedWorkflowCount: () => number;
   getLatestPancakePosSnapshot?: () => Promise<Pick<AdsPancakePosSnapshot, 'deliveredRevenueVnd' | 'totalCogsVnd'> | null>;
 }
@@ -368,17 +375,30 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     if (!isSafePlainRecord(rawInput) || typeof rawInput.draftId !== 'string' || typeof rawInput.approve !== 'boolean') {
       return { ok: false, error: 'Tham số xác nhận đối chiếu không hợp lệ' };
     }
+    if (
+      rawInput.productSku !== undefined &&
+      rawInput.productSku !== null &&
+      typeof rawInput.productSku !== 'string'
+    ) {
+      return { ok: false, error: 'productSku phải là chuỗi hoặc null' };
+    }
+    if (
+      rawInput.cogsVnd !== undefined &&
+      (typeof rawInput.cogsVnd !== 'number' || !Number.isSafeInteger(rawInput.cogsVnd) || rawInput.cogsVnd < 0)
+    ) {
+      return { ok: false, error: 'cogsVnd phải là số nguyên không âm' };
+    }
     try {
       const productSku =
         rawInput.productSku === undefined
           ? undefined
-          : typeof rawInput.productSku === 'string'
-            ? rawInput.productSku.trim() || null
-            : null;
+          : rawInput.productSku === null
+            ? null
+            : rawInput.productSku.trim() || null;
       const result = await ledger.confirmReconciliationDraft(rawInput.draftId.trim(), {
         approve: rawInput.approve,
         productSku,
-        cogsVnd: typeof rawInput.cogsVnd === 'number' ? rawInput.cogsVnd : undefined,
+        cogsVnd: rawInput.cogsVnd,
       });
       return { ok: true, ...result };
     } catch (err) {
@@ -428,13 +448,17 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
         const pendingApprovals = deps.getPendingApprovals ? deps.getPendingApprovals() : [];
         const inDoubtGrants = deps.getInDoubtGrants ? deps.getInDoubtGrants() : [];
         const fallbackAlerts = deps.getActionGateAlertCounts ? deps.getActionGateAlertCounts() : null;
-        const pendingApprovalCount = deps.getPendingApprovals
-          ? pendingApprovals.length
-          : (fallbackAlerts?.pendingApprovalCount ?? 0);
-        const inDoubtGrantCount = deps.getInDoubtGrants
-          ? inDoubtGrants.length
-          : (fallbackAlerts?.inDoubtGrantCount ?? 0);
-        const pendingReconciliationDraftCount = ledger.listReconciliationDrafts('draft').length;
+        const pendingApprovalCount = deps.getPendingApprovalCount
+          ? deps.getPendingApprovalCount()
+          : deps.getPendingApprovals
+            ? pendingApprovals.length
+            : (fallbackAlerts?.pendingApprovalCount ?? 0);
+        const inDoubtGrantCount = deps.getInDoubtGrantCount
+          ? deps.getInDoubtGrantCount()
+          : deps.getInDoubtGrants
+            ? inDoubtGrants.length
+            : (fallbackAlerts?.inDoubtGrantCount ?? 0);
+        const pendingReconciliationDraftCount = ledger.countReconciliationDrafts('draft');
         const recentEvents = eventBus.listRecent(20);
         // Perform fresh SHA-256 hash-chain + double-entry balance verification (never trust stale cache).
         const ledgerIntegrityOk = ledger.verifyLedgerIntegrity().ok;

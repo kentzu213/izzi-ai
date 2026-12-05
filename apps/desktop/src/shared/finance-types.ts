@@ -374,7 +374,7 @@ export function containsInlinePii(value: string): boolean {
  */
 export function sanitizeBankMemoNoPii(raw: string): string {
   return raw
-    .replace(/[\r\n\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/g, ' ')
     .replace(EMAIL_RE, '[REDACTED_EMAIL]')
     .replace(VN_MOBILE_PHONE_RE, '[REDACTED_PHONE]')
     .replace(VN_LANDLINE_PHONE_RE, '[REDACTED_PHONE]')

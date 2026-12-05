@@ -81,9 +81,18 @@ export function createElectronNativeConfirmationPresenter(
     const res = win
       ? await dialog.showMessageBox(win, dialogOpts)
       : await dialog.showMessageBox(dialogOpts);
+    // Re-verify owner identity AFTER native modal closes to eliminate sign-out/switch TOCTOU!
+    const postOwnerId = (getOwnerId() ?? '').trim();
+    if (!postOwnerId || postOwnerId !== ownerId) {
+      return {
+        approved: false,
+        reviewerId: '',
+        note: 'owner_identity_changed_during_dialog',
+      };
+    }
     return {
       approved: res.response === 1,
-      reviewerId: ownerId,
+      reviewerId: postOwnerId,
       note: res.response === 1 ? 'native_main_dialog_confirmed' : 'native_main_dialog_denied',
     };
   };
@@ -129,32 +138,35 @@ export function createElectronReconcileConfirmer(
     const res = win
       ? await dialog.showMessageBox(win, dialogOpts)
       : await dialog.showMessageBox(dialogOpts);
+    const postOwnerId = (getOwnerId() ?? '').trim();
+    if (!postOwnerId || postOwnerId !== ownerId) {
+      return false;
+    }
     return res.response === 1;
   };
 }
 
 export interface RegisterWorkflowIpcOptions {
-  getOwnerId?: () => string | null | undefined;
-  resolveActiveWorkspaceId?: () => string | null | undefined;
+  /** Required fail-closed owner identity getter (G1 P2-D). */
+  getOwnerId: () => string | null | undefined;
+  /** Required active workspace resolver for strict cross-workspace isolation (G1 P2-D). */
+  resolveActiveWorkspaceId: () => string | null | undefined;
 }
 
 export function registerWorkflowIpc(
   engine: WorkflowEngine,
   actionGate: UnifiedActionGate,
-  opts?: RegisterWorkflowIpcOptions,
+  opts: RegisterWorkflowIpcOptions,
 ): void {
   const requireAuthenticatedOwner = (): string | null => {
-    if (!opts?.getOwnerId) return null;
     const ownerId = (opts.getOwnerId() ?? '').trim();
     return ownerId ? null : 'Chưa xác thực danh tính chủ sở hữu (owner_not_authenticated)';
   };
-  const resolveWorkspaceFilter = (): string | null | undefined => {
-    if (!opts?.resolveActiveWorkspaceId) return undefined;
+  const resolveWorkspaceFilter = (): string | null => {
     return opts.resolveActiveWorkspaceId()?.trim() || null;
   };
   const assertRunWorkspaceMatch = (runId: string): boolean => {
     const filterWs = resolveWorkspaceFilter();
-    if (filterWs === undefined) return true;
     const runWs = engine.getRunWorkspaceId(runId);
     if (runWs === undefined) return false;
     return runWs === filterWs;
@@ -173,7 +185,7 @@ export function registerWorkflowIpc(
   ipcMain.handle('workflow:listPendingApprovals', (event) => {
     if (!assertTrustedWorkflowSender(event)) return [];
     const workspaceId = resolveWorkspaceFilter();
-    return engine.listPendingApprovals(workspaceId === undefined ? undefined : { workspaceId });
+    return engine.listPendingApprovals({ workspaceId });
   });
 
   ipcMain.handle('workflow:getRun', (event, runId: unknown) => {

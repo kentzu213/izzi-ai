@@ -261,6 +261,30 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(dialogArg.detail).not.toContain('\u202e');
     expect(dialogArg.detail).toContain('Đích mạng (Origin): https://hooks.example.com SPOOFED: click yes');
 
+    // Post-dialog TOCTOU guard: owner signs out/switches while modal is open -> deny cleanly!
+    let liveOwner: string | null = 'owner-A';
+    mockShowMessageBox.mockImplementationOnce(async () => {
+      liveOwner = 'owner-B';
+      return { response: 1 };
+    });
+    const toctouPresenter = createElectronNativeConfirmationPresenter(() => null, () => liveOwner);
+    const toctouRes = await toctouPresenter({
+      workflowId: 'wf-1',
+      runId: 'run-1',
+      stepId: 'c1',
+      connector: 'social_draft_sandbox',
+      action: 'social_draft_sandbox',
+      destinationOrigin: null,
+      sensitivity: 'internal',
+      payloadPreview: '{"ok":true}',
+      graphDigest: 'a'.repeat(64),
+      payloadDigest: 'b'.repeat(64),
+      limits: { maxSpendVnd: 0, maxItems: 1, maxRecipients: 0 },
+      supportsIdempotencyKey: true,
+    });
+    expect(toctouRes.approved).toBe(false);
+    expect(toctouRes.note).toBe('owner_identity_changed_during_dialog');
+
     // Structural guard: ZERO synthetic `'desktop-owner'` fallback literals in main index, workflow-ipc, finance-ipc, management-ledger!
     const rootMain = path.resolve(__dirname, '..');
     for (const rel of [
@@ -352,7 +376,10 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
         actualOutputTokens: 10,
       }),
     });
-    registerWorkflowIpc(engine, gate, { getOwnerId: () => currentOwner });
+    registerWorkflowIpc(engine, gate, {
+      getOwnerId: () => currentOwner,
+      resolveActiveWorkspaceId: () => null,
+    });
 
     const wfApproveRes = (await mockHandlers.get('workflow:resolveApproval')!({}, {
       runId: 'r1',
@@ -421,7 +448,8 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(paused.status).toBe('awaiting_approval');
     sqlite1.close();
 
-    // Boot 2: fresh process opening the same file-backed SQLite DB
+    // Boot 2: fresh process opening the same file-backed SQLite DB **2 hours later (> 10 min maxWallMs!)**
+    let boot2NowMs = Date.now() + 2 * 60 * 60 * 1_000;
     const sqlite2 = new DatabaseSync(dbPath);
     sqlite2.exec('PRAGMA foreign_keys = ON;');
     const db2 = new WorkDb(sqlite2 as unknown as WorkSqliteDatabase);
@@ -437,6 +465,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
       kernel: kernel2,
       ledger: budget2,
       actionGate: gate2,
+      nowMs: () => boot2NowMs,
       executeAgentNode: async () => ({
         output: { draft: 'unused' },
         actualMicroUsd: 0,
@@ -445,12 +474,17 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
       }),
     });
 
-    // Strict cross-workspace isolation
+    // Strict cross-workspace isolation + SQL filter BEFORE LIMIT (zero starvation by newer runs in other workspaces!)
+    await engine2.runWorkflow({ workflowId: wf.id, workspaceId: 'ws-noise' });
+    boot2NowMs += 1_000;
+    await engine2.runWorkflow({ workflowId: wf.id, workspaceId: 'ws-noise' });
+    boot2NowMs += 1_000;
     expect(engine2.listPendingApprovals({ workspaceId: 'ws-beta' })).toHaveLength(0);
     expect(engine2.listPendingApprovals({ workspaceId: null })).toHaveLength(0);
 
-    const pendingAlpha = engine2.listPendingApprovals({ workspaceId: 'ws-alpha' });
+    const pendingAlpha = engine2.listPendingApprovals({ workspaceId: 'ws-alpha', limit: 1 });
     expect(pendingAlpha).toHaveLength(1);
+    expect(engine2.countPendingApprovals({ workspaceId: 'ws-alpha' })).toBe(1);
     const item = pendingAlpha[0]!;
     expect(item.runId).toBe(paused.runId);
     expect(item.nodeId).toBe('h1');
@@ -462,7 +496,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(item.artifactPreview).not.toContain('sk-proj-1234567890abcdef1234567890');
     expect(item.artifactPreview).not.toContain('0912345678');
 
-    // Resolve cleanly using persisted digests from listPendingApprovals()!
+    // G1 P1-A: Resolve cleanly 2 hours AFTER pause (> 10 min DEFAULT_WORK_MAX_WALL_MS) — must complete, NOT wall_clock_exceeded!
     const finished = await engine2.resolveHumanApproval({
       runId: item.runId,
       nodeId: item.nodeId,
@@ -504,6 +538,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
       killSwitchOptions: { env: {} },
     });
 
+    let simNowMs = Date.parse('2026-12-05T08:00:00.000Z');
     let afterNodeRanCount = 0;
     const engine = new WorkflowEngine({
       db,
@@ -511,6 +546,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
       ledger: budget,
       actionGate: gate,
       eventBus: bus,
+      nowMs: () => simNowMs,
       ssrfOptions: {
         lookup: async () => [{ address: '93.184.216.34', family: 4 }],
         transport: async () => {
@@ -532,7 +568,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     const wf = makeWebhookFollowupWorkflow();
     expect(engine.saveWorkflow(wf).ok).toBe(true);
 
-    // Case 1: confirmed_applied -> commits grant, completes step w1, unblocks & runs downstream `after1` to `completed`!
+    // Case 1: confirmed_applied **2 hours later (> 10 min maxWallMs!)** -> commits grant atomically with kernel+trace, unblocks & runs `after1` to `completed`!
     const p1 = await engine.runWorkflow({ workflowId: wf.id, workspaceId: 'ws-ops' });
     expect(p1.status).toBe('awaiting_approval');
     const inDoubt1 = await engine.resolveHumanApproval({
@@ -545,10 +581,25 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(inDoubt1.status).toBe('in_doubt');
     expect(afterNodeRanCount).toBe(0);
 
+    // G1 P2-A: If atomic callback throws inside reconcileInDoubt, grant rolls back to `in_doubt` cleanly (zero split-brain!)
     const listed1 = engine.listInDoubtGrants({ workspaceId: 'ws-ops' });
     expect(listed1).toHaveLength(1);
+    expect(engine.countInDoubtGrants({ workspaceId: 'ws-ops' })).toBe(1);
     expect(engine.listInDoubtGrants({ workspaceId: 'ws-other' })).toHaveLength(0);
+    await expect(
+      gate.reconcileInDoubt(listed1[0]!.grantId, {
+        outcome: 'confirmed_applied',
+        reconciliationMarker: 'sim-crash-before-commit',
+        nowMs: simNowMs,
+        afterGrantUpdatedInTx: () => {
+          throw new Error('simulated_tx_failure');
+        },
+      }),
+    ).rejects.toThrow('simulated_tx_failure');
+    expect(gate.getGrant(listed1[0]!.grantId)?.status).toBe('in_doubt');
 
+    // Advance wall clock by +2 hours (> 10 min maxWallMs) before reconciling confirmed_applied!
+    simNowMs += 2 * 60 * 60 * 1_000;
     const recApplied = await engine.reconcileInDoubtGrant({
       grantId: listed1[0]!.grantId,
       outcome: 'confirmed_applied',
@@ -606,9 +657,11 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(sweep.inDoubtGrants).toHaveLength(1);
     expect(sweep.inDoubtGrants[0]!.grantId).toBe(g3Id);
 
-    engine.syncInterruptedInDoubtGrants(sweep.inDoubtGrants);
+    engine.syncInterruptedInDoubtGrants(sweep.inDoubtGrants, sweep.failedGrants);
     expect(bus.listRecent(50, 'workflow.approval_needed').length).toBe(eventsBefore + 1);
     expect(engine.getRunResult(p3.runId)?.status).toBe('in_doubt');
+    // Step w1 MUST be terminal `failed` (NOT re-claimable `retry_scheduled`) until owner reconciles!
+    expect(kernel.getSteps(p3.runId).find((s) => s.id === 'w1')?.status).toBe('failed');
   });
 
   it('Finance G1: preserves per-draft productSku & cogsVnd through SQLite & IPC (never leaks form input) and runs fresh SHA-256 integrity on commandCenterSnapshot', async () => {

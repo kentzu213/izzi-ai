@@ -28,6 +28,11 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).not.toContain('value="DH-1024"');
     expect(html).not.toContain('value="1500000"');
     expect(html).not.toContain('value="GIFT-SET-A"');
+    // G1 P2-2 & P2-4: unloaded overview shows em-dash (never fake "0 ₫"), and FX source defaults to owner_manual (never fabricated bank feed)
+    expect(html).not.toContain('0 ₫');
+    expect(html).not.toContain('value="vietcombank_sell"');
+    expect(html).toContain('value="owner_manual"');
+    expect(html).toContain('Chưa tải được số liệu doanh thu');
 
     // ZERO payment / transfer CTA buttons
     expect(html).not.toContain('Chuyển tiền ngay');
@@ -57,9 +62,14 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).toContain('Workflow Studio');
     expect(html).toContain('Sổ Quản Trị');
     expect(html).toContain('Sự kiện liên phòng ban (Zero-PII Event Bus)');
-    // G1 honesty: MUST NOT fail open to "Hợp lệ" when snapshot is unloaded/null, and ZERO fake static activity!
+    // G1 P1-1 & P2-1 honesty: when snapshot is unloaded/null, NEVER fail open to "Hợp lệ",
+    // NEVER claim "Không có yêu cầu phê duyệt", NEVER render fake "0 duyệt" or "$0.0000", and ZERO fake static activity!
     expect(html).toContain('Sổ quản trị SHA-256: Chưa kiểm tra được');
+    expect(html).toContain('Chưa tải được dữ liệu hàng chờ');
     expect(html).not.toContain('Sổ quản trị SHA-256: Hợp lệ');
+    expect(html).not.toContain('Không có yêu cầu phê duyệt workflow');
+    expect(html).not.toContain('0 duyệt');
+    expect(html).not.toContain('$0.0000');
     expect(html).not.toContain('Marketplace data đã được đồng bộ');
     expect(html).not.toContain('5 phút trước');
     expect(html).not.toContain('Bạn là Socrates');

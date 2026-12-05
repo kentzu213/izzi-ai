@@ -1293,6 +1293,14 @@ export class WorkKernel {
             cleanStepId,
           );
         }
+        // Re-anchor active wall-clock start on human-approved resume so waiting hours/days
+        // in `awaiting_approval` (or across app restarts) never trips `wall_clock_exceeded` (G1 P1-A)!
+        this.db.run(
+          `UPDATE work_kernel_runs SET started_at = ?, updated_at = ? WHERE id = ?`,
+          timestamp,
+          timestamp,
+          cleanRunId,
+        );
       } else {
         const reason = note || 'approval_denied_by_human';
         this.db.run(
@@ -1430,11 +1438,14 @@ export class WorkKernel {
             );
           }
 
-          if (run.status === 'failed' || run.status === 'blocked') {
+          if (run.status === 'failed' || run.status === 'blocked' || run.status === 'running') {
+            // Re-anchor active wall-clock start on human-confirmed resume so waiting in `in_doubt`
+            // never trips `wall_clock_exceeded` when unblocked downstream steps resume (G1 P1-A)!
             this.db.run(
               `UPDATE work_kernel_runs
-               SET status = 'running', ended_at = NULL, updated_at = ?
+               SET status = 'running', started_at = ?, ended_at = NULL, updated_at = ?
                WHERE id = ?`,
+              timestamp,
               timestamp,
               cleanRunId,
             );
@@ -1478,6 +1489,69 @@ export class WorkKernel {
         }, timestamp);
       }
 
+      return this.requireStepInTx(cleanRunId, cleanStepId);
+    });
+  }
+
+  /**
+   * Crash-recovery helper called on boot when `UnifiedActionGate` sweeps an interrupted `reserved`
+   * grant into `in_doubt` or `failed`. Marks the owning step terminally `failed` (NO `retry_scheduled`!)
+   * and cascades `blocked` to dependents so neither a re-claim nor a stalled `running` run can occur (G1 P2-B).
+   */
+  markStepInterruptedAfterCrash(
+    runId: string,
+    stepId: string,
+    reason: string,
+    nowMs?: number,
+  ): WorkStepRecord | null {
+    const cleanRunId = assertId(runId, 'Run id');
+    const cleanStepId = assertId(stepId, 'Step id');
+    const errMsg = typeof reason === 'string' && reason.trim()
+      ? reason.trim().slice(0, 500)
+      : 'process_crashed_during_reserve';
+    const timestamp = isoNow(nowMs);
+
+    return this.db.transaction(() => {
+      const runRow = this.db.get<RawRunRow>('SELECT * FROM work_kernel_runs WHERE id = ?', cleanRunId);
+      if (!runRow) return null;
+      const stepRow = this.db.get<RawStepRow>(
+        'SELECT * FROM work_kernel_steps WHERE run_id = ? AND id = ?',
+        cleanRunId,
+        cleanStepId,
+      );
+      if (!stepRow) return null;
+      const step = mapStep(stepRow);
+      if (step.status === 'completed' || step.status === 'cancelled') {
+        return step;
+      }
+
+      this.db.run(
+        `UPDATE work_kernel_steps
+         SET status = 'failed',
+             lease_token = NULL,
+             lease_worker_id = NULL,
+             lease_expires_at = NULL,
+             next_attempt_at = NULL,
+             last_error = ?,
+             updated_at = ?
+         WHERE run_id = ? AND id = ?`,
+        errMsg,
+        timestamp,
+        cleanRunId,
+        cleanStepId,
+      );
+      if (runRow.status !== 'cancelled') {
+        this.cascadeBlockDependentsInTx(
+          cleanRunId,
+          cleanStepId,
+          `Blocked by failed dependency "${cleanStepId}"`,
+          timestamp,
+        );
+        this.recomputeRunStatusInTx(cleanRunId, timestamp);
+      }
+      this.appendEventInTx(cleanRunId, cleanStepId, 'step.crash_recovered', 'orchestrator', {
+        reason: errMsg,
+      }, timestamp);
       return this.requireStepInTx(cleanRunId, cleanStepId);
     });
   }

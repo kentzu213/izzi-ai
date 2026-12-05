@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   MANAGEMENT_LEDGER_COMPLIANCE_NOTICE,
   type FounderCommandCenterSnapshot,
@@ -36,14 +36,25 @@ export function DashboardPage({
   const [commandSnapshot, setCommandSnapshot] = useState<FounderCommandCenterSnapshot | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
-  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [reconcileMarkers, setReconcileMarkers] = useState<Record<string, string>>({});
+  const loadSeqRef = useRef(0);
+
+  const setItemBusy = (key: string, value: boolean) => {
+    setBusyIds((prev) => {
+      if (value) return { ...prev, [key]: true };
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
 
   useEffect(() => {
     void loadData();
   }, []);
 
   async function loadData() {
+    const seq = ++loadSeqRef.current;
     try {
       if (!window.electronAPI) {
         return;
@@ -53,6 +64,7 @@ export function DashboardPage({
         window.electronAPI.extensions.list().catch(() => []),
         window.electronAPI.sync.status().catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
       setExtensionCount(Array.isArray(extensions) ? extensions.length : 0);
       setLastSynced(status?.lastSynced || null);
@@ -60,6 +72,7 @@ export function DashboardPage({
       if (window.electronAPI.finance?.commandCenterSnapshot) {
         try {
           const snapshotRes = await window.electronAPI.finance.commandCenterSnapshot();
+          if (seq !== loadSeqRef.current) return;
           if (snapshotRes && snapshotRes.ok && snapshotRes.snapshot) {
             setCommandSnapshot(snapshotRes.snapshot);
             setSnapshotError(null);
@@ -68,11 +81,16 @@ export function DashboardPage({
             setSnapshotError(snapshotRes?.error || 'Không tải được dữ liệu Founder Command Center.');
           }
         } catch (err) {
+          if (seq !== loadSeqRef.current) return;
           setCommandSnapshot(null);
           setSnapshotError(err instanceof Error ? err.message : 'Lỗi kết nối IPC Founder Command Center.');
         }
+      } else {
+        setCommandSnapshot(null);
+        setSnapshotError('Kênh dữ liệu Founder Command Center chưa sẵn sàng.');
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setExtensionCount(0);
       setCommandSnapshot(null);
       setSnapshotError(err instanceof Error ? err.message : 'Không tải được dữ liệu tổng quan.');
@@ -99,8 +117,12 @@ export function DashboardPage({
 
   async function handleResolvePendingApproval(item: WorkflowPendingApprovalSummary, approved: boolean) {
     const wfApi = window.electronAPI?.workflows;
-    if (!wfApi) return;
-    setActionBusyId(`appr:${item.runId}:${item.nodeId}`);
+    if (!wfApi) {
+      setActionStatus({ kind: 'error', text: 'Kênh IPC phê duyệt workflow chưa sẵn sàng.' });
+      return;
+    }
+    const busyKey = `appr:${item.runId}:${item.nodeId}`;
+    setItemBusy(busyKey, true);
     setActionStatus(null);
     try {
       const res = await wfApi.resolveApproval({
@@ -125,14 +147,18 @@ export function DashboardPage({
     } catch (err) {
       setActionStatus({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi khi xử lý phê duyệt.' });
     } finally {
-      setActionBusyId(null);
+      setItemBusy(busyKey, false);
     }
   }
 
   async function handleCancelStaleRun(item: WorkflowPendingApprovalSummary) {
     const wfApi = window.electronAPI?.workflows;
-    if (!wfApi) return;
-    setActionBusyId(`cancel:${item.runId}`);
+    if (!wfApi) {
+      setActionStatus({ kind: 'error', text: 'Kênh IPC hủy lượt chạy workflow chưa sẵn sàng.' });
+      return;
+    }
+    const busyKey = `cancel:${item.runId}`;
+    setItemBusy(busyKey, true);
     setActionStatus(null);
     try {
       const res = await wfApi.cancelRun(item.runId, 'cancelled_stale_graph_from_command_center');
@@ -145,7 +171,7 @@ export function DashboardPage({
     } catch (err) {
       setActionStatus({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi khi hủy lượt chạy.' });
     } finally {
-      setActionBusyId(null);
+      setItemBusy(busyKey, false);
     }
   }
 
@@ -154,7 +180,10 @@ export function DashboardPage({
     outcome: 'confirmed_applied' | 'confirmed_not_applied',
   ) {
     const wfApi = window.electronAPI?.workflows;
-    if (!wfApi) return;
+    if (!wfApi) {
+      setActionStatus({ kind: 'error', text: 'Kênh IPC đối chiếu in_doubt chưa sẵn sàng.' });
+      return;
+    }
     const marker = (reconcileMarkers[grant.grantId] ?? '').trim();
     if (!marker) {
       setActionStatus({
@@ -163,7 +192,8 @@ export function DashboardPage({
       });
       return;
     }
-    setActionBusyId(`rec:${grant.grantId}`);
+    const busyKey = `rec:${grant.grantId}`;
+    setItemBusy(busyKey, true);
     setActionStatus(null);
     try {
       const res = await wfApi.reconcileInDoubt({
@@ -191,7 +221,7 @@ export function DashboardPage({
     } catch (err) {
       setActionStatus({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi khi đối chiếu in_doubt.' });
     } finally {
-      setActionBusyId(null);
+      setItemBusy(busyKey, false);
     }
   }
 
@@ -242,7 +272,7 @@ export function DashboardPage({
       {actionStatus && (
         <div
           className={`fcc-banner ${actionStatus.kind === 'error' ? 'fcc-banner--error' : 'fcc-banner--ok'}`}
-          role="status"
+          role={actionStatus.kind === 'error' ? 'alert' : 'status'}
         >
           <span>{actionStatus.text}</span>
         </div>
@@ -253,8 +283,9 @@ export function DashboardPage({
           <span className="fcc-kpi__label">Lợi nhuận ròng kỳ này (Net Profit)</span>
           <strong className="fcc-kpi__value">{commandSnapshot ? formatVnd(ue?.netProfitVnd ?? 0) : '—'}</strong>
           <span className="fcc-kpi__meta">
-            Doanh thu: {commandSnapshot ? formatVnd(ue?.deliveredRevenueVnd ?? 0) : '—'} · Tiền mặt/NH:{' '}
-            {commandSnapshot ? formatVnd(ue?.cashBankBalanceVnd ?? 0) : '—'}
+            {commandSnapshot
+              ? `Doanh thu: ${formatVnd(ue?.deliveredRevenueVnd ?? 0)} · Tiền mặt/NH: ${formatVnd(ue?.cashBankBalanceVnd ?? 0)}`
+              : 'Chưa tải được số liệu dòng tiền'}
           </span>
         </article>
         <article className="fcc-kpi">
@@ -263,14 +294,18 @@ export function DashboardPage({
             {commandSnapshot ? formatVnd((ue?.aiOpsSpendVnd ?? 0) + (ue?.adsSpendVnd ?? 0)) : '—'}
           </strong>
           <span className="fcc-kpi__meta">
-            AI: ${((ue?.aiOpsSpendMicroUsd ?? 0) / 1_000_000).toFixed(4)} · Ads CIR: {(ue?.cirPct ?? 0).toFixed(1)}%
+            {commandSnapshot
+              ? `AI: $${((ue?.aiOpsSpendMicroUsd ?? 0) / 1_000_000).toFixed(4)} · Ads CIR: ${(ue?.cirPct ?? 0).toFixed(1)}%`
+              : 'Chưa tải được số liệu AI/Ads'}
           </span>
         </article>
         <article className={`fcc-kpi ${totalAlerts > 0 ? 'fcc-kpi--alert' : ''}`}>
           <span className="fcc-kpi__label">Hàng chờ duyệt &amp; Cảnh báo</span>
           <strong className="fcc-kpi__value">{commandSnapshot ? `${totalAlerts} mục cần xem` : '—'}</strong>
           <span className="fcc-kpi__meta">
-            ActionGate: {commandSnapshot?.pendingApprovalCount ?? 0} duyệt · {commandSnapshot?.inDoubtGrantCount ?? 0} in_doubt · {commandSnapshot?.pendingReconciliationDraftCount ?? 0} sao kê
+            {commandSnapshot
+              ? `ActionGate: ${commandSnapshot.pendingApprovalCount} duyệt · ${commandSnapshot.inDoubtGrantCount} in_doubt · ${commandSnapshot.pendingReconciliationDraftCount} sao kê`
+              : 'Chưa tải được trạng thái hàng chờ'}
           </span>
         </article>
         <article className={`fcc-kpi ${integrityBroken ? 'fcc-kpi--danger' : ''}`}>
@@ -289,7 +324,11 @@ export function DashboardPage({
             Làm mới
           </button>
         </div>
-        {pendingApprovals.length === 0 && inDoubtGrants.length === 0 && (commandSnapshot?.pendingReconciliationDraftCount ?? 0) === 0 ? (
+        {!commandSnapshot ? (
+          <p className="card__body-copy">
+            Chưa tải được dữ liệu hàng chờ — không thể xác nhận là trống. Hãy bấm &quot;Làm mới&quot; hoặc kiểm tra kết nối ứng dụng.
+          </p>
+        ) : pendingApprovals.length === 0 && inDoubtGrants.length === 0 && commandSnapshot.pendingReconciliationDraftCount === 0 ? (
           <p className="card__body-copy">
             Không có yêu cầu phê duyệt workflow hay giao dịch in_doubt nào đang chờ chủ doanh nghiệp xử lý.
           </p>
@@ -297,7 +336,7 @@ export function DashboardPage({
           <div className="fcc-inbox-list">
             {pendingApprovals.map((item) => {
               const busyKey = `appr:${item.runId}:${item.nodeId}`;
-              const isBusy = actionBusyId === busyKey || actionBusyId === `cancel:${item.runId}`;
+              const isBusy = Boolean(busyIds[busyKey] || busyIds[`cancel:${item.runId}`]);
               return (
                 <article key={`${item.runId}:${item.nodeId}`} className="fcc-inbox-item">
                   <div className="fcc-inbox-item__top">
@@ -333,7 +372,7 @@ export function DashboardPage({
                         onClick={() => void handleResolvePendingApproval(item, true)}
                         disabled={isBusy}
                       >
-                        Phê duyệt (Dialog)
+                        Phê duyệt
                       </button>
                       <button
                         type="button"
@@ -350,7 +389,7 @@ export function DashboardPage({
             })}
 
             {inDoubtGrants.map((grant) => {
-              const isBusy = actionBusyId === `rec:${grant.grantId}`;
+              const isBusy = Boolean(busyIds[`rec:${grant.grantId}`]);
               const inputId = `fcc-reconcile-marker-${grant.grantId}`;
               return (
                 <article key={grant.grantId} className="fcc-inbox-item fcc-inbox-item--warn">
@@ -364,6 +403,9 @@ export function DashboardPage({
                     </span>
                   </div>
                   {grant.lastError && <div className="fcc-inbox-item__preview">Lỗi ghi nhận: {grant.lastError}</div>}
+                  <div className="fcc-inbox-item__meta">
+                    Mỗi thao tác đối chiếu sẽ mở hộp thoại xác nhận hệ điều hành trong main process trước khi ghi nhận.
+                  </div>
                   <div className="fcc-inbox-item__actions">
                     <label className="fcc-label" htmlFor={inputId}>
                       Mã đối chiếu:
@@ -399,15 +441,17 @@ export function DashboardPage({
               );
             })}
 
-            {(commandSnapshot?.pendingReconciliationDraftCount ?? 0) > 0 && onGoFinance && (
+            {commandSnapshot.pendingReconciliationDraftCount > 0 && (
               <div className="fcc-inbox-item">
                 <div className="fcc-inbox-item__top">
                   <span className="fcc-inbox-item__title">
-                    {commandSnapshot?.pendingReconciliationDraftCount} bản nháp đối chiếu sao kê ngân hàng chờ xác nhận
+                    {commandSnapshot.pendingReconciliationDraftCount} bản nháp đối chiếu sao kê ngân hàng chờ xác nhận
                   </span>
-                  <button type="button" className="btn btn--secondary btn--sm" onClick={onGoFinance}>
-                    Mở Sổ Quản Trị
-                  </button>
+                  {onGoFinance && (
+                    <button type="button" className="btn btn--secondary btn--sm" onClick={onGoFinance}>
+                      Mở Sổ Quản Trị
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -440,6 +484,16 @@ export function DashboardPage({
             {syncStatus === 'syncing' ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}
           </button>
         </div>
+        {syncStatus === 'error' && (
+          <div className="fcc-banner fcc-banner--error" role="alert">
+            <span>Đồng bộ thất bại — vui lòng kiểm tra kết nối và thử lại.</span>
+          </div>
+        )}
+        {syncStatus === 'success' && (
+          <div className="fcc-banner fcc-banner--ok" role="status">
+            <span>Đồng bộ dữ liệu thành công.</span>
+          </div>
+        )}
         {lastSynced && (
           <div className="meta-caption">
             Lần đồng bộ cuối: {new Date(lastSynced).toLocaleString('vi-VN')}
@@ -455,7 +509,11 @@ export function DashboardPage({
             Làm mới
           </button>
         </div>
-        {commandSnapshot && commandSnapshot.recentEvents.length > 0 ? (
+        {!commandSnapshot ? (
+          <p className="card__body-copy">
+            Chưa tải được dòng sự kiện liên phòng ban.
+          </p>
+        ) : commandSnapshot.recentEvents.length > 0 ? (
           <div className="fcc-events-list">
             {commandSnapshot.recentEvents.slice(0, 8).map((evt) => (
               <div key={evt.id} className="fcc-event-row">

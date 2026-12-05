@@ -1540,6 +1540,17 @@ export class ManagementLedger {
     return rows.map((r) => this.mapDraft(r));
   }
 
+  /** Uncapped SQL count of reconciliation drafts (optionally filtered by status) for Command Center honesty. */
+  countReconciliationDrafts(status?: ReconciliationDraftRecord['status']): number {
+    const row = status
+      ? this.db.get<{ cnt: number }>(
+          'SELECT COUNT(*) AS cnt FROM mgmt_reconciliation_drafts WHERE status = ?',
+          status,
+        )
+      : this.db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM mgmt_reconciliation_drafts');
+    return Number(row?.cnt ?? 0);
+  }
+
   private mapEntry(row: RawEntryRow, lines: RawLineRow[]): JournalEntryRecord {
     return {
       id: row.id,
