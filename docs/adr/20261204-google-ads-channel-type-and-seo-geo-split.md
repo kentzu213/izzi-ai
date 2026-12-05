@@ -1,6 +1,6 @@
 # ADR 2026-12-04: Chuẩn hóa Provider `google_ads` + `channelType` và Tách Bề mặt `SEO & GEO`
 
-- **Trạng thái:** Accepted (Phase 0 Foundation)
+- **Trạng thái:** Accepted (Phase 0–2 Shipped in `v1.14.0-beta.166`, commit `5758400`)
 - **Phạm vi:** `apps/desktop/src/shared/marketing-ads-types.ts`, `apps/desktop/src/shared/marketing-ads-optimizer.ts`, `apps/desktop/src/main/marketing/marketing-ads-optimizer-service.ts`, `apps/desktop/src/main/marketing/marketing-ads-skills.ts`, `apps/desktop/src/renderer/pages/CustomerAdsHubPanel.tsx`
 - **Bối cảnh:** Trong thiết kế trước đó (`f10c5fe`), union `AdsProvider` dùng định danh `youtube_ads` để đại diện cho toàn bộ Google Ads (bao gồm Search, Performance Max, Shopping, Display và YouTube Video), trong khi động cơ chẩn đoán (`marketing-ads-optimizer.ts`) và giao diện `CustomerAdsHubPanel` áp dụng cứng mô hình Facebook Messenger + Pancake POS lên mọi nền tảng.
 
@@ -19,6 +19,6 @@
 
 ## Quyết định 3: Ranh giới An toàn & Cổng Chuyển pha (Security Gate)
 
-1. **Khóa tạm quyền ghi Google Ads ở Phase 0 (`canMutate = false` ở lớp điều phối UI):** Chặn toàn bộ đề xuất 1-click tạm dừng/giảm ngân sách trên Google Ads cho tới khi đóng dứt điểm lỗi cờ đỏ giả (`H1`), lỗi cắt mất chiến dịch `gads_*` (`H5`), và hoàn tất telemetry Google Ads API v26 ở Phase 1.
+1. **Khóa quyền ghi ngân sách/trạng thái Google Ads (`google_phase0_readonly_lock`):** Ngân sách và tạm dừng/bật chiến dịch Google Ads giữ trạng thái khóa fail-closed ở main process; từ Phase 2 (`v1.14.0-beta.166`), chỉ mở riêng 4 thao tác loại trừ cấp chiến dịch có thể hoàn tác 1-click (`add_campaign_negative_keyword`, `remove_campaign_negative_keyword`, `exclude_youtube_placement`, `remove_youtube_placement_exclusion`) đi qua `canMutateExclusions`, kiểm tra audit và xác nhận gốc.
 2. **Ranh giới loại trừ ở Phase 2:** Mọi đề xuất thêm Negative Keyword hoặc loại trừ YouTube Placement chỉ được phép thao tác ở cấp chiến dịch (`campaign`), cấm đụng Shared List, bắt buộc lưu `criterionResourceName` để hỗ trợ hoàn tác 1-click và đặt trần số lượng thao tác mỗi ngày.
 3. **Ranh giới dữ liệu & chuỗi cung ứng:** Mọi chuỗi truy vấn GAQL chỉ sinh từ template whitelist với ID số đã kiểm tra regex; mọi chuỗi search term phải đi qua `secret-pii-gate` trước khi lưu cache hoặc gửi LLM; mọi thư viện/repo bên ngoài chỉ tham khảo và port logic có pin SHA, không chạy trực tiếp với OAuth token người dùng.

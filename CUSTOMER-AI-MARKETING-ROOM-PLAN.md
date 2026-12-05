@@ -1,18 +1,11 @@
-# Customer AI Marketing Room Plan
+# Customer AI Marketing Room Plan (Historical Archive)
 
-Product status: in_progress (historical weighted rubric retained; current execution state is in `MASTER_PLAN.md`)
-Vertical slice status: verified_public_beta53_channel_connection_ux
-Backend foundation status: verified_local_not_deployed
-Quality gate status: verified_beta52_full_desktop_suite_lint_build_release_and_installer
-Last verified: 2026-08-21 ICT. Izzi AI beta.53 is public, installed, and smoke-tested. The bounded channel-connection UX correction is released at commit `ba57eac`; the public installer hash is `4bf2b11d88d5913c1791ed5c884389a7f6858ac44c85c5ed0a56f777ece27d1c`. The tenant-safe backend, rate limit, local two-device profile sync, capability registry, quota reconciliation, aggregate real-billing-ledger reconciliation, backend-owned seven-day workflow API, desktop bridge, retry recovery, per-run billing linkage, hard plan entitlement, and the channel connection center are public/local verified. No remote migration or deployment occurred. Video/F5 work is deferred by user decision; the active scope is integration authority, workflow execution, safety gates, and remote staging readiness.
+> **Historical Notice (2026-12-05):** This document is retained as the historical 2026-08 product rubric for Customer AI Marketing Room (`MKT-00`–`MKT-04`). Current live delivery state across `MKT-00`–`MKT-08`, Guarded Multi-Platform Ads Hub (`ADS-00`–`ADS-04`), Izzi OS Phases 1–5, and SEO/GEO Hub is maintained exclusively in `MASTER_PLAN.md`. Ungrounded percentage scores have been retired in favor of verified status labels (`[done]`, `[partial]`, `[planned]`, `[pending_external]`, `[pending_user_approval]`).
+
+Product status: superseded_by_MASTER_PLAN (see `MASTER_PLAN.md` for live `v1.14.0-beta.168` state)
+Vertical slice status: verified_public_beta53_channel_connection_ux (historical 2026-08 checkpoint)
+Quality gate status: verified_beta52_full_desktop_suite_lint_build_release_and_installer (superseded by `v1.14.0-beta.168`)
 Scope: first production-shaped customer slice on the existing Starizzi / IzziAPI core.
-
-The weighted delivery score is intentionally not a raw checkbox count. The
-source rubric is this plan, `CUSTOMER-AI-MARKETING-ROOM-PLAN.md`: 20% complete
-foundation/auth/tenant guardrails, 20% complete customer UX/context/approvals,
-16% of the 20% local content/media allocation, 15% of the 20%
-backend-sync/billing allocation, and 7% of the 20%
-integrations/staging/production-E2E allocation: 78% total.
 
 ## Product boundary
 
@@ -282,9 +275,9 @@ integrations/staging/production-E2E allocation: 78% total.
    and local packaged staging proof are complete. Voice Studio local preview
    and HyperFrames plus Voice Studio local MP4 generation are verified, while direct F5
    generation, commercial rendering, and every external publish action remain gated.
-10. [ ] Add integration token vaulting, scoped grants, revocation, audit records, and real campaign/content/assets/knowledge routes.
-11. [ ] Add end-to-end tests for publish gates, spend gates, integrations, billing, recovery, console/network health, and Internal Marketing Room regression.
-12. [ ] Deploy a staging environment, complete security review, and obtain reviewer approval.
+10. [x] Add integration token vaulting, scoped grants, revocation, audit records, and real campaign/content/assets/knowledge routes. (Completed in `MKT-02` / `v1.14.0-beta.59`–`v1.14.0-beta.62`; see `MASTER_PLAN.md`.)
+11. [x] Add end-to-end tests for publish gates, spend gates, integrations, billing, recovery, console/network health, and Internal Marketing Room regression. (Completed in `MKT-04` / `v1.14.0-beta.64` and extended with `adsMutationSafety` in `v1.14.0-beta.164`; see `MASTER_PLAN.md`.)
+12. [ ] Deploy a staging environment, complete security review, and obtain reviewer approval. (`MKT-05`, `[pending_external]`.)
 13. [x] Finish the production Voice Studio image and managed runtime: resolve the `perth`
     dependency, preserve Docker connection variables, rebuild, publish, and run end-to-end TTS
     smoke tests.
@@ -296,22 +289,8 @@ integrations/staging/production-E2E allocation: 78% total.
     production-renderer smoke measured 890 ms after Chat settled and 1,826 ms for immediate
     fresh-process navigation, with optional media readiness refreshed in the background.
 
-## Explicitly not claimed complete
+## Explicitly not claimed complete (reconciled 2026-12-05)
 
-- Production deployment of the local multi-tenant backend migration, RLS policies, or feature gate.
-- Production deployment of team invitations, server-authoritative roles, and member role administration; the local implementation is complete and verified against a mocked backend, but no deployed IzziAPI instance has served these routes.
-- Remote cross-device onboarding, run, approval, media job, and artifact persistence. Local
-  packaged cross-device customer-profile synchronization is verified through revision 4.
-- Production hard plan entitlement enforcement and deployed billing authority. Aggregate real-ledger
-  reconciliation and per-run provenance are verified locally, but no remote migration is claimed.
-- Installed Izzi AI UI and live model/agent execution for the public seven-day workflow API; the
-  desktop bridge is verified against local staging, but the production remote flag remains disabled;
-  the current backend creates deterministic campaign/content drafts and stops for approval.
-- Fully wired publishing, ads, email, CRM, commercial rendering, or direct F5-TTS generation.
-- A commercially enabled advertising render on the installed app. The audited VieNeu chain is
-  available, but the runtime gate remains closed until its operator license evidence is configured.
-- A recorded consent artifact bound to the reference voice used by a media job.
-- A complete end-to-end marketing campaign with external actions.
-- Staging URL, release branch, or deployment approval.
-- Windows Authenticode signing and SmartScreen reputation; beta31 remains unsigned even though its
-  installer SHA-256 matches the digest published by the verified GitHub release workflow.
+- Customer Marketing Room autonomous publishing (`MKT-05`–`MKT-07`): `CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED` remains `false`; staging deployment, two-device remote staging proof, and the first bounded sandbox post (`0 VND`) remain pending external inputs and user approval. *(Note: Multi-platform Ads reporting and guarded human-approved Ads mutations are governed separately under `ADS-00`–`ADS-04` in `MASTER_PLAN.md` and are live on `api.izziapi.com` and `v1.14.0-beta.168`.)*
+- Commercial video rendering and direct F5-TTS generation: remain gated pending commercial voice license and recorded reference-voice consent artifacts.
+- Windows Authenticode signing and SmartScreen reputation: the Windows installer remains unsigned (`[pending_user_approval]`) even though its SHA-512 digest matches the published GitHub release metadata.

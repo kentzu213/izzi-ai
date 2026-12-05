@@ -1,27 +1,42 @@
 # Izzi AI current state
 
-Timestamp: 2026-08-28 05:48 ICT
+Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 ## Canonical product
 
 - Repository: `kentzu213/izzi-ai`
 - Branch: `main`
-- Released desktop: `v1.14.0-beta.64`
-- Released desktop merge commit: `315c105b047ed816c1bd91e1bdc386cc09b712c4`
-- Released product merge commit: `38e7be0747e04f5aede63e349d47b5f002e3ecb2`
-- Production backend commit: `7c8821bd11f95433d170d8e25ffdd4a1edc676c9`
-- Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe`
+- Released desktop: `v1.14.0-beta.168`
+- Released desktop commit: `e370691efe8c93b6d59014f480ca924f60d7aa49`
+- Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `e0b3d6bcd4673e1f8adbd7a1fe99b11d9aa75871` (descending from `54c7e7c` and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
+- Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.168`, `app.asar=1.14.0-beta.168`, `openclaw.db` `PRAGMA integrity_check=ok`).
 - Stable profile: `%APPDATA%\@openclaw\desktop`
-- Windows installer remains unsigned because a signing certificate is not configured.
+- Windows installer remains unsigned because an EV/OV signing certificate is not yet configured (`[pending_user_approval]`).
 
 ## Goal state
 
-- MKT-01 Channel connection center: complete.
-- MKT-02 Integration authority and provider routes: complete.
-- MKT-03 Live model execution: complete.
-- MKT-04 Packaged end-to-end safety gate suite: complete.
-- MKT-05 through MKT-07: pending in the dependency order in `MASTER_PLAN.md`.
-- Video work is outside the active scope. Technical Marketing Room work has priority.
+- `MKT-00` through `MKT-04`: complete (`[done]`).
+- `MKT-05` through `MKT-07`: pending external staging inputs and explicit user approval (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
+- `MKT-08` (GitNexus): `gitnexus@1.6.9` CLI analysis works on isolated worktrees; host Antigravity MCP binary upgrade/restart pending (`42` vs `40` storage format).
+- `ADS-00` through `ADS-03`: complete (`[done]`) and verified live through `v1.14.0-beta.168`.
+- Izzi OS Phases 1–5 (`v1.14.0-beta.158`–`beta.165`) and Google/YouTube Ads v26 Phase 1–2 + read-only SEO/GEO Hub (`v1.14.0-beta.166`): complete (`[done]`).
+- `ADS-04` (Meta AdSet/Ad drill-down, Telegram Watchdog, Tier 1–2 / Meta CAPI, Level 2 autopilot): `[planned]`.
+- Video/F5-TTS commercial production remains deferred.
+
+## Operating mode
+
+- Active collaboration mode is `conditional_mode` (`C:\Users\NgNghia213\.gemini\config\collaboration-mode.json`): T2/T3 technical and security-sensitive slices route through independent Claude Opus 5.5 (`claude-opus-5-5`, effort `high`, `fallback_used=false`) via the signed JCA queue and completion gate (`assert-gate`), plus `jca_verify`.
+- ChatGPT web remains strictly opt-in (`user_requested_web: true`).
+
+## Current Next Action
+
+1. Ship the bounded `G2`–`G8` Ads defense-in-depth hardening slice (closing Socrates audit `agy-master-plan-socrates-reviewer-20261205` findings: transparent fallback model disclosure, server-cached confirm verification & Meta/TikTok revert audit checks, Google exclusion channel/daily-cap guard, `ads-04.v1` harness, honest missing-FX Watchdog headline, fail-closed `reportingCurrency`) coordinated cleanly with concurrent PRs (`#103`).
+2. Start `ADS-04` (read-only Meta AdSet/Ad drill-down -> Telegram Watchdog delivery).
+3. Keep `MKT-05`–`MKT-07` external publishing disabled until explicit staging inputs and reviewer approval are provided.
+
+---
+
+## Historical 2026-08 Milestone Log (`v1.14.0-beta.57`–`v1.14.0-beta.64`)
 
 ## Released baseline
 
@@ -165,16 +180,7 @@ Timestamp: 2026-08-28 05:48 ICT
   records one quota reservation, one Sol-high call, pending approval, zero
   external marketing actions, and successful temporary-key revocation.
 
-## Operating mode
+## Historical 2026-08 Operating Mode Note
 
-- `relaxed_mode` remains active from the user's authorization because Claude
-  usage is exhausted.
-- Claude and ChatGPT web were not used for this continuation.
-- Codex remains implementation owner, verifier, integrator, and reporter.
-
-## Next action
-
-Prepare MKT-05 staging inputs: disposable host, host allowlist, secret owner,
-rollback command, migration digest, security review, and reviewer approval.
-External provider execution remains disabled, and MKT-04 does not authorize a
-production cutover.
+- At the 2026-08-28 `v1.14.0-beta.64` checkpoint, `relaxed_mode` was temporarily active (superseded by active `conditional_mode` recorded at the top of this file).
+- At that checkpoint, next action was preparing `MKT-05` staging inputs (which remains pending external inputs for Customer Marketing Room workflow publishing).
