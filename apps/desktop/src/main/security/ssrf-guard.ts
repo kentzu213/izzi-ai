@@ -51,7 +51,8 @@ export function buildCustomProviderSsrfBlocklist(
     try {
       const parsed = new URL(baseUrl.trim());
       if (parsed.hostname) {
-        extraBlockedHosts.push(parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase());
+        const cleanedHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+        if (cleanedHost) extraBlockedHosts.push(cleanedHost);
       }
       if (parsed.port) {
         const p = Number.parseInt(parsed.port, 10);
@@ -221,7 +222,7 @@ export function isBlockedIpAddress(ip: string): boolean {
 }
 
 function isBlockedHostname(hostname: string, extraBlocked: ReadonlySet<string>): boolean {
-  const h = hostname.trim().toLowerCase().replace(/\.$/, '');
+  const h = hostname.trim().toLowerCase().replace(/\.+$/, '');
   if (!h) return true;
   if (
     h === 'localhost' ||
@@ -285,9 +286,11 @@ export async function validateAndPinOutboundUrl(
     return { ok: false, code: 'blocked_port', reason: `Cổng ${String(port)} bị chặn bởi SSRF Guard` };
   }
 
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   const extraBlockedHosts = new Set<string>(
-    Array.from(options.extraBlockedHosts ?? [], (h) => h.trim().toLowerCase().replace(/^\[|\]$/g, '')),
+    Array.from(options.extraBlockedHosts ?? [], (h) =>
+      h.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''),
+    ).filter(Boolean),
   );
   if (isBlockedHostname(hostname, extraBlockedHosts)) {
     return { ok: false, code: 'blocked_hostname', reason: `Hostname nội bộ/cấm "${hostname}" bị chặn` };
@@ -395,6 +398,17 @@ const CROSS_ORIGIN_SAFE_REDIRECT_HEADERS = new Set([
 
 const defaultPinnedTransport: PinnedTransportFn = (req) => {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (val: { statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const bareHostname = req.url.hostname.replace(/^\[|\]$/g, '');
     const isIpLiteral = net.isIP(bareHostname) !== 0;
     const request = https.request(
@@ -435,19 +449,24 @@ const defaultPinnedTransport: PinnedTransportFn = (req) => {
           chunks.push(chunk);
         });
         res.on('end', () => {
-          resolve({
+          settleResolve({
             statusCode: res.statusCode ?? 0,
             headers: res.headers as Record<string, string | string[] | undefined>,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
-        res.on('error', reject);
+        res.on('error', settleReject);
+        res.on('close', () => {
+          if (!settled) {
+            settleReject(new Error('HTTPS response stream closed prematurely before end'));
+          }
+        });
       },
     );
     request.on('timeout', () => {
       request.destroy(new Error(`HTTPS request timed out after ${req.timeoutMs}ms`));
     });
-    request.on('error', reject);
+    request.on('error', settleReject);
     if (req.body !== undefined) {
       request.write(req.body);
     }

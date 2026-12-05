@@ -1169,7 +1169,7 @@ const electronAPI = {
     listSaved: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listSaved'),
     listPendingApprovals: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listPendingApprovals'),
     getRun: (runId: string): Promise<unknown> => ipcRenderer.invoke('workflow:getRun', runId),
-    save: (definition: unknown): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
+    save: (definition: unknown): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; strippedHostToolsCount?: number; errors?: string[] }> =>
       ipcRenderer.invoke('workflow:save', definition),
     importJson: (rawJson: string): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; strippedHostToolsCount?: number; errors?: string[] }> =>
       ipcRenderer.invoke('workflow:importJson', rawJson),

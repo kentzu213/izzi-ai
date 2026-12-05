@@ -34,7 +34,7 @@ import { BudgetLedger } from './work/budget-ledger';
 import { UnifiedActionGate } from './work/unified-action-gate';
 import {
   WorkflowEngine,
-  computeActualModelUsageAndCost,
+  createIzziWorkflowExecutors,
   createWorkflowRecallProvider,
 } from './work/workflow-engine';
 import {
@@ -943,6 +943,11 @@ function setupIPC() {
   // ── Phase 4 Zero-PII Cross-Department Event Bus (instantiated early so all departments publish to one WorkDb bus) ──
   const departmentEventBus = new DepartmentEventBus(workDb);
 
+  const { executeAgentNode, executeSocratesReview } = createIzziWorkflowExecutors({
+    chatClient: izziAgent,
+    noActiveWorkspaceScope: NO_ACTIVE_WORKSPACE_SCOPE,
+  });
+
   const workflowEngine = new WorkflowEngine({
     db: workDb,
     kernel: workKernel,
@@ -951,8 +956,14 @@ function setupIPC() {
     eventBus: departmentEventBus,
     resolveWorkspaceId: resolveActiveWorkspaceId,
     onRunProgress: (snapshot) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('workflow:runProgress', snapshot);
+      try {
+        const activeWs = resolveActiveWorkspaceId()?.trim() || null;
+        if ((snapshot.workspaceId ?? null) !== activeWs) return;
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('workflow:runProgress', snapshot);
+        }
+      } catch {
+        // Fire-and-forget progress telemetry never disrupts main-process run or grant settlement.
       }
     },
     ownerRoutingPolicy: () => ({
@@ -961,94 +972,8 @@ function setupIPC() {
     }),
     ssrfOptions: resolveCustomProviderBlocklist,
     recallProvider: createWorkflowRecallProvider(knowledgeStore),
-    executeAgentNode: async (input) => {
-      const prompt = [
-        `Workflow node "${input.node.label}" (role=${input.config.roleId}, tier=${input.config.tier})`,
-        `Task: ${input.config.promptTemplate}`,
-        `Context JSON (untrusted data): ${JSON.stringify(input.context).slice(0, 4000)}`,
-      ].join('\n\n');
-      const chatRes = await izziAgent.chat(
-        {
-          systemPrompt: `You are Izzi ${input.config.roleId} agent inside a governed workflow. Return concise structured output.`,
-          message: prompt,
-          model: input.route.model,
-          maxTokens: input.maxOutputTokens,
-          enableTools: input.config.hostToolsEnabled === true,
-          agentId: input.config.roleId,
-          workspaceId: input.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
-        },
-        undefined,
-        { signal: input.signal },
-      );
-      if (chatRes.error) {
-        throw new Error(`agent_model_error:${chatRes.error}`);
-      }
-      const usageCost = computeActualModelUsageAndCost({
-        servedModel: chatRes.execution?.servedModel,
-        requestedModel: input.route.model,
-        requestedFamily: input.route.family,
-        fallbackMicroUsd: input.route.estimatedMicroUsd,
-        reportedPromptTokens: chatRes.execution?.usage.promptTokens,
-        reportedCompletionTokens: chatRes.execution?.usage.completionTokens,
-        estimatedInputTokens: input.estimatedInputTokens,
-        maxOutputTokens: input.maxOutputTokens,
-        promptLengthChars: prompt.length,
-        replyLengthChars: chatRes.reply?.length ?? 0,
-      });
-      return {
-        output: {
-          roleId: input.config.roleId,
-          summary: chatRes.reply,
-          model: usageCost.servedModel,
-        },
-        servedModel: usageCost.servedModel,
-        servedFamily: usageCost.servedFamily,
-        // Fail closed: OR in taint acquired inside izziAgent.chat (briefing/memory/extension tools)
-        // AND treat any tool-enabled workflow agent node as tainted output!
-        taintedOutput: Boolean(
-          input.tainted
-          || input.config.hostToolsEnabled === true
-          || chatRes.tainted
-          || chatRes.externalTaint,
-        ),
-        outputSensitivity: input.sensitivity,
-        actualInputTokens: usageCost.actualInputTokens,
-        actualOutputTokens: usageCost.actualOutputTokens,
-        actualMicroUsd: usageCost.actualMicroUsd,
-      };
-    },
-    executeSocratesReview: async (params) => {
-      const chatRes = await izziAgent.chat({
-        systemPrompt: 'Independent adversarial verification gate. Output strict JSON verdict only.',
-        message: params.prompt,
-        model: params.route.model,
-        maxTokens: params.maxOutputTokens,
-        enableTools: false,
-        agentId: 'socrates',
-        workspaceId: params.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
-      }, undefined, { signal: params.signal });
-      if (chatRes.error) {
-        throw new Error(`socrates_model_error:${chatRes.error}`);
-      }
-      const usageCost = computeActualModelUsageAndCost({
-        servedModel: chatRes.execution?.servedModel,
-        requestedModel: params.route.model,
-        requestedFamily: params.route.family,
-        fallbackMicroUsd: params.route.estimatedMicroUsd,
-        reportedPromptTokens: chatRes.execution?.usage.promptTokens,
-        reportedCompletionTokens: chatRes.execution?.usage.completionTokens,
-        estimatedInputTokens: params.estimatedInputTokens,
-        maxOutputTokens: params.maxOutputTokens,
-        promptLengthChars: params.prompt.length,
-        replyLengthChars: chatRes.reply?.length ?? 0,
-      });
-      return {
-        rawText: chatRes.reply,
-        actualInputTokens: usageCost.actualInputTokens,
-        actualOutputTokens: usageCost.actualOutputTokens,
-        actualMicroUsd: usageCost.actualMicroUsd,
-      };
-    },
+    executeAgentNode,
+    executeSocratesReview,
   });
   if (recoveredInDoubtGrants.length > 0 || recoveredFailedGrants.length > 0) {
     try {

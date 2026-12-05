@@ -16,7 +16,9 @@ import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electro
 import {
   WORKFLOW_MAX_JSON_BYTES,
   parseAndValidateWorkflowJson,
+  sanitizeWorkflowDefinition,
   serializeWorkflowJson,
+  validateWorkflowDefinition,
   type WorkflowDefinition,
 } from '../../shared/workflow-types';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
@@ -40,16 +42,18 @@ function assertTrustedWorkflowSender(event: IpcMainInvokeEvent): boolean {
 }
 
 /**
- * Recursive fail-closed validation for untrusted renderer IPC `triggerPayload`:
+ * Recursive fail-closed validation for untrusted renderer IPC `triggerPayload` (G2 R2 P2-1):
  *  - Rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ *  - Rejects shared-reference DAG bombs (`Array(200).fill(x)` × N) & circular graphs via `WeakSet`
  *  - Rejects non-finite numbers, symbols, functions, non-plain class instances
- *  - Caps nesting depth (`<= 8`) and total key count (`<= 200`)
+ *  - Caps nesting depth (`<= 8`) and total object keys + array elements (`<= 200`)
  */
 export function isSafeTriggerPayloadRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return false;
-  const state = { totalKeys: 0 };
+  const seen = new WeakSet<object>();
+  const state = { totalItems: 0 };
   const visit = (node: unknown, depth: number): boolean => {
     if (depth > WORKFLOW_MAX_TRIGGER_DEPTH) return false;
     if (node === null || (depth > 0 && node === undefined) || typeof node === 'string' || typeof node === 'boolean') {
@@ -57,18 +61,23 @@ export function isSafeTriggerPayloadRecord(value: unknown): value is Record<stri
     }
     if (typeof node === 'number') return Number.isFinite(node);
     if (Array.isArray(node)) {
-      if (node.length > WORKFLOW_MAX_TRIGGER_KEYS) return false;
+      if (seen.has(node)) return false;
+      seen.add(node);
+      state.totalItems += node.length;
+      if (state.totalItems > WORKFLOW_MAX_TRIGGER_KEYS) return false;
       for (const item of node) {
         if (!visit(item, depth + 1)) return false;
       }
       return true;
     }
     if (typeof node === 'object') {
+      if (seen.has(node)) return false;
+      seen.add(node);
       const p = Object.getPrototypeOf(node);
       if (p !== Object.prototype && p !== null) return false;
       const keys = Object.keys(node as Record<string, unknown>);
-      state.totalKeys += keys.length;
-      if (state.totalKeys > WORKFLOW_MAX_TRIGGER_KEYS) return false;
+      state.totalItems += keys.length;
+      if (state.totalItems > WORKFLOW_MAX_TRIGGER_KEYS) return false;
       for (const k of keys) {
         if (FORBIDDEN_TRIGGER_KEYS.has(k)) return false;
         if (!visit((node as Record<string, unknown>)[k], depth + 1)) return false;
@@ -260,7 +269,21 @@ export function registerWorkflowIpc(
     if (serializedBytes > WORKFLOW_MAX_JSON_BYTES) {
       return { ok: false, errors: [`Định nghĩa workflow vượt giới hạn ${WORKFLOW_MAX_JSON_BYTES} bytes`] };
     }
-    return engine.saveWorkflow(rawDef as WorkflowDefinition);
+    const validation = validateWorkflowDefinition(rawDef);
+    if (!validation.ok) {
+      return { ok: false, errors: validation.errors };
+    }
+    // G2 R2 P2-2 & P1-4: Renderer IPC saves ALWAYS force hostToolsEnabled=false and requireNativeConfirmation=true!
+    const { workflow: safeDef, strippedHostToolsCount } = sanitizeWorkflowDefinition(
+      rawDef as WorkflowDefinition,
+      { forceDisableHostTools: true, forceRequireNativeConfirmation: true },
+    );
+    const savedRes = engine.saveWorkflow(safeDef);
+    if (!savedRes.ok) return savedRes;
+    return {
+      ...savedRes,
+      strippedHostToolsCount,
+    };
   });
 
   ipcMain.handle('workflow:importJson', (event, rawJson: unknown) => {

@@ -19,7 +19,11 @@
  */
 import { randomBytes } from 'node:crypto';
 import { getAgentRoleContract } from '../../shared/agent-role-contracts';
-import type { DataSensitivityClass, ModelFamily } from '../agent/provider-resolver';
+import {
+  classifyModelFamily,
+  type DataSensitivityClass,
+  type ModelFamily,
+} from '../agent/provider-resolver';
 import { sha256CanonicalJson } from '../security/canonical-hash';
 import {
   routeHarnessStep,
@@ -440,6 +444,9 @@ export interface SocratesModelCallResult {
   actualMicroUsd: number;
   actualInputTokens: number;
   actualOutputTokens: number;
+  servedModel?: string | null;
+  servedFamily?: ModelFamily | null;
+  taintedOutput?: boolean;
 }
 
 export type SocratesModelExecutor = (params: {
@@ -598,10 +605,17 @@ export async function runSocratesVerificationGate(
     };
   }
 
+  const effectiveReviewerModel = callRes.servedModel?.trim() || routeRes.route.model;
+  const effectiveReviewerFamily: ModelFamily =
+    callRes.servedFamily
+    ?? (effectiveReviewerModel === routeRes.route.model
+      ? routeRes.route.family
+      : classifyModelFamily(effectiveReviewerModel));
+
   const verdict: SocratesVerdict = {
     ...parseSocratesVerdict(callRes.rawText, {
-      reviewerModel: routeRes.route.model,
-      reviewerFamily: routeRes.route.family,
+      reviewerModel: effectiveReviewerModel,
+      reviewerFamily: effectiveReviewerFamily,
       workerFamily: input.workerFamily,
     }),
     artifactDigest: promptMeta.artifactDigest,
@@ -614,7 +628,11 @@ export async function runSocratesVerificationGate(
 
   return {
     decision,
-    route: routeRes.route,
+    route: {
+      ...routeRes.route,
+      model: effectiveReviewerModel,
+      family: effectiveReviewerFamily,
+    },
     usage: {
       microUsd: callRes.actualMicroUsd,
       inputTokens: callRes.actualInputTokens,

@@ -943,6 +943,7 @@ declare global {
         ok: boolean;
         saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
         revokedGrantsCount?: number;
+        strippedHostToolsCount?: number;
         errors?: string[];
       }>;
       importJson(rawJson: string): Promise<{

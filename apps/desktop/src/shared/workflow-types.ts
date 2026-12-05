@@ -195,6 +195,8 @@ export interface WorkflowNodeTraceRecord {
 export interface WorkflowExecutionResult {
   runId: string;
   workflowId: string;
+  /** Run-bound workspace id used for strict progress stream filtering (null when unbound). */
+  workspaceId?: string | null;
   graphDigest: string;
   status: 'running' | 'completed' | 'awaiting_approval' | 'failed' | 'cancelled' | 'in_doubt';
   totalMicroUsd: number;
@@ -943,26 +945,71 @@ export function serializeWorkflowJson(def: WorkflowDefinition): string {
   return JSON.stringify(def, null, 2);
 }
 
-/** Normalize canonical agent_step roleIds (and optionally strip hostToolsEnabled on import). */
+/** Pure structural Kahn DAG cycle check (never relies on localized error wording). */
+export function hasWorkflowCycle(def: Pick<WorkflowDefinition, 'nodes' | 'edges'>): boolean {
+  const nodeIds = new Set(def.nodes.map((n) => n.id));
+  const outgoing = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  for (const id of nodeIds) {
+    outgoing.set(id, []);
+    inDegree.set(id, 0);
+  }
+  for (const edge of def.edges) {
+    if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) continue;
+    if (edge.source === edge.target) return true;
+    outgoing.get(edge.source)!.push(edge.target);
+    inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
+  }
+  const queue: string[] = [];
+  for (const [id, deg] of inDegree) {
+    if (deg === 0) queue.push(id);
+  }
+  let visited = 0;
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    visited += 1;
+    for (const next of outgoing.get(cur) ?? []) {
+      const nextDeg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, nextDeg);
+      if (nextDeg === 0) queue.push(next);
+    }
+  }
+  return visited !== nodeIds.size;
+}
+
+/** Normalize canonical agent_step roleIds, optionally strip hostToolsEnabled, and lock requireNativeConfirmation. */
 export function sanitizeWorkflowDefinition(
   def: WorkflowDefinition,
-  options: { forceDisableHostTools?: boolean } = {},
+  options: { forceDisableHostTools?: boolean; forceRequireNativeConfirmation?: boolean } = {},
 ): { workflow: WorkflowDefinition; strippedHostToolsCount: number } {
   let strippedHostToolsCount = 0;
+  const forceNative = options.forceRequireNativeConfirmation !== false;
   const nodes = def.nodes.map((node) => {
-    if (node.kind !== 'agent_step') return node;
-    const cfg = node.config as AgentStepNodeConfig;
-    const normalizedRoleId = normalizeAgentRoleId(cfg.roleId);
-    const shouldStrip = options.forceDisableHostTools === true && cfg.hostToolsEnabled === true;
-    if (shouldStrip) strippedHostToolsCount += 1;
-    return {
-      ...node,
-      config: {
-        ...cfg,
-        roleId: normalizedRoleId,
-        hostToolsEnabled: options.forceDisableHostTools ? false : cfg.hostToolsEnabled,
-      },
-    };
+    if (node.kind === 'agent_step') {
+      const cfg = node.config as AgentStepNodeConfig;
+      const normalizedRoleId = normalizeAgentRoleId(cfg.roleId);
+      const shouldStrip = options.forceDisableHostTools === true && cfg.hostToolsEnabled === true;
+      if (shouldStrip) strippedHostToolsCount += 1;
+      return {
+        ...node,
+        config: {
+          ...cfg,
+          roleId: normalizedRoleId,
+          hostToolsEnabled: options.forceDisableHostTools ? false : cfg.hostToolsEnabled,
+        },
+      };
+    }
+    if (node.kind === 'human_approval' && forceNative) {
+      const cfg = node.config as HumanApprovalNodeConfig;
+      return {
+        ...node,
+        config: {
+          ...cfg,
+          requireNativeConfirmation: true,
+        },
+      };
+    }
+    return node;
   });
   return {
     workflow: {
@@ -977,16 +1024,20 @@ export function sanitizeWorkflowDefinition(
 
 /**
  * Schema-validated JSON import for Phase 3b Visual Editor (fail-closed):
- *  - Enforces UTF-8 byte ceiling (`WORKFLOW_MAX_JSON_BYTES`).
+ *  - Enforces fast UTF-16 length guard + exact UTF-8 byte ceiling (`WORKFLOW_MAX_JSON_BYTES`).
  *  - Validates full schema/DAG/port/role/approval invariants BEFORE sanitizing.
- *  - Forces `hostToolsEnabled: false` on every imported `agent_step` and normalizes `roleId`
- *    to canonical lowercase so untrusted imported JSON can never inherit host execution tools (G2).
+ *  - Forces `hostToolsEnabled: false` on every imported `agent_step`, locks `requireNativeConfirmation: true`
+ *    on `human_approval`, and normalizes `roleId` to canonical lowercase (G2).
  */
 export function parseAndValidateWorkflowJson(
   rawJson: string,
 ): { ok: true; workflow: WorkflowDefinition; strippedHostToolsCount: number } | { ok: false; errors: string[] } {
   if (typeof rawJson !== 'string' || !rawJson.trim()) {
     return { ok: false, errors: ['JSON trống'] };
+  }
+  // Fast pre-check before allocating UTF-8 buffer (UTF-8 byte length is always >= UTF-16 code unit length).
+  if (rawJson.length > WORKFLOW_MAX_JSON_BYTES) {
+    return { ok: false, errors: [`Workflow JSON vượt giới hạn ${WORKFLOW_MAX_JSON_BYTES} bytes`] };
   }
   const utf8Bytes = new TextEncoder().encode(rawJson).length;
   if (utf8Bytes > WORKFLOW_MAX_JSON_BYTES) {
@@ -1004,6 +1055,7 @@ export function parseAndValidateWorkflowJson(
   }
   const { workflow, strippedHostToolsCount } = sanitizeWorkflowDefinition(parsed as WorkflowDefinition, {
     forceDisableHostTools: true,
+    forceRequireNativeConfirmation: true,
   });
   return { ok: true, workflow, strippedHostToolsCount };
 }

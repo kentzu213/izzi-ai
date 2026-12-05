@@ -1,7 +1,7 @@
 /**
- * Slice G2 — Workflow IPC Hardening, Import Sanitization, Dynamic SSRF Blocklist,
+ * Slice G2 — Workflow IPC Hardening, Import/Save Sanitization, Dynamic SSRF Blocklist,
  * Live Progress + Kill Switch AbortSignal, Workspace-Scoped Redacted Grants,
- * and Served-Model Fail-High Costing Tests.
+ * createIzziWorkflowExecutors, and Served-Model Fail-High Costing Tests (R2 Hardened).
  */
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,8 +9,17 @@ import {
   WORKFLOW_MAX_JSON_BYTES,
   WORKFLOW_SCHEMA_VERSION,
   parseAndValidateWorkflowJson,
+  validateWorkflowDefinition,
   type WorkflowDefinition,
+  type WorkflowNodeDefinition,
+  type WorkflowEdgeDefinition,
 } from '../../shared/workflow-types';
+import {
+  DEFAULT_HARNESS_MODEL_PROFILES,
+  estimateStepMicroUsd,
+} from '../agents/harness-router';
+import { ProviderSettingsStore } from '../agent/provider-settings-store';
+import type { DatabaseManager } from '../db/database';
 import {
   buildCustomProviderSsrfBlocklist,
   executeSsrfGuardedHttpsRequest,
@@ -22,6 +31,7 @@ import { UnifiedActionGate } from './unified-action-gate';
 import {
   WorkflowEngine,
   computeActualModelUsageAndCost,
+  createIzziWorkflowExecutors,
 } from './workflow-engine';
 import {
   isSafeTriggerPayloadRecord,
@@ -29,6 +39,7 @@ import {
 } from './workflow-ipc';
 
 const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+let mockTrustedSender = true;
 
 vi.mock('electron', () => ({
   ipcMain: {
@@ -43,7 +54,7 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('../marketing/marketing-ipc', () => ({
-  isTrustedMarketingSender: () => true,
+  isTrustedMarketingSender: () => mockTrustedSender,
 }));
 
 function makeMemWorkDb(): WorkDb {
@@ -52,8 +63,87 @@ function makeMemWorkDb(): WorkDb {
   return new WorkDb(sqlite as unknown as WorkSqliteDatabase);
 }
 
-function makeSimpleApprovalWorkflow(id: string, opts?: { webhookUrl?: string }): WorkflowDefinition {
+function makeSimpleApprovalWorkflow(id: string, opts?: { webhookUrl?: string; includeSocrates?: boolean }): WorkflowDefinition {
   const isWebhook = Boolean(opts?.webhookUrl);
+  const nodes: WorkflowNodeDefinition[] = [
+    { id: 't1', kind: 'trigger', label: 'Start', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+    {
+      id: 'a1',
+      kind: 'agent_step',
+      label: 'Draft',
+      position: { x: 120, y: 0 },
+      config: {
+        roleId: 'grower',
+        tier: 'T1',
+        promptTemplate: 'Draft step',
+        sensitivity: 'internal',
+        hostToolsEnabled: false,
+      },
+    },
+  ];
+  const edges: WorkflowEdgeDefinition[] = [
+    { id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' },
+  ];
+
+  let prevId = 'a1';
+  if (opts?.includeSocrates) {
+    nodes.push({
+      id: 's1',
+      kind: 'socrates_gate',
+      label: 'Socrates Review',
+      position: { x: 180, y: 0 },
+      config: {
+        tier: 'T2',
+        sensitivity: 'internal',
+        maxSendBackRounds: 1,
+        downstreamRequiresHumanApproval: true,
+      },
+    });
+    edges.push({ id: 'e-soc', source: prevId, target: 's1', sourceHandle: 'default' });
+    prevId = 's1';
+  }
+
+  nodes.push(
+    {
+      id: 'h1',
+      kind: 'human_approval',
+      label: 'Approve',
+      position: { x: 240, y: 0 },
+      config: {
+        title: 'Owner approve',
+        instructions: 'Confirm',
+        requireNativeConfirmation: true,
+        maxItems: 1,
+      },
+    },
+    {
+      id: 'c1',
+      kind: 'connector_action',
+      label: isWebhook ? 'Webhook' : 'Sandbox',
+      position: { x: 360, y: 0 },
+      config: isWebhook
+        ? {
+            connector: 'webhook_outbound',
+            action: 'webhook_post',
+            endpointUrl: opts!.webhookUrl,
+            supportsIdempotencyKey: false,
+            captureToMyGraph: false,
+            estimatedItems: 1,
+          }
+        : {
+            connector: 'social_draft_sandbox',
+            action: 'social_draft_sandbox',
+            supportsIdempotencyKey: true,
+            captureToMyGraph: false,
+            estimatedItems: 1,
+          },
+    },
+  );
+  edges.push(
+    { id: 'e2', source: prevId, target: 'h1', sourceHandle: 'default' },
+    { id: 'e3', source: 'h1', target: 'c1', sourceHandle: 'approved' },
+  );
+
   return {
     schemaVersion: WORKFLOW_SCHEMA_VERSION,
     id,
@@ -61,66 +151,13 @@ function makeSimpleApprovalWorkflow(id: string, opts?: { webhookUrl?: string }):
     description: 'Slice G2 test workflow',
     department: 'operations',
     version: 1,
-    nodes: [
-      { id: 't1', kind: 'trigger', label: 'Start', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
-      {
-        id: 'a1',
-        kind: 'agent_step',
-        label: 'Draft',
-        position: { x: 120, y: 0 },
-        config: {
-          roleId: 'grower',
-          tier: 'T1',
-          promptTemplate: 'Draft step',
-          sensitivity: 'internal',
-          hostToolsEnabled: false,
-        },
-      },
-      {
-        id: 'h1',
-        kind: 'human_approval',
-        label: 'Approve',
-        position: { x: 240, y: 0 },
-        config: {
-          title: 'Owner approve',
-          instructions: 'Confirm',
-          requireNativeConfirmation: true,
-          maxItems: 1,
-        },
-      },
-      {
-        id: 'c1',
-        kind: 'connector_action',
-        label: isWebhook ? 'Webhook' : 'Sandbox',
-        position: { x: 360, y: 0 },
-        config: isWebhook
-          ? {
-              connector: 'webhook_outbound',
-              action: 'webhook_post',
-              endpointUrl: opts!.webhookUrl,
-              supportsIdempotencyKey: false,
-              captureToMyGraph: false,
-              estimatedItems: 1,
-            }
-          : {
-              connector: 'social_draft_sandbox',
-              action: 'social_draft_sandbox',
-              supportsIdempotencyKey: true,
-              captureToMyGraph: false,
-              estimatedItems: 1,
-            },
-      },
-    ],
-    edges: [
-      { id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' },
-      { id: 'e2', source: 'a1', target: 'h1', sourceHandle: 'default' },
-      { id: 'e3', source: 'h1', target: 'c1', sourceHandle: 'approved' },
-    ],
+    nodes,
+    edges,
   };
 }
 
 describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
-  it('G2-1: parseAndValidateWorkflowJson forces hostToolsEnabled=false, normalizes roleId, rejects read-only escalation & UTF-8 byte overflow', () => {
+  it('G2-1: parseAndValidateWorkflowJson forces hostToolsEnabled=false & requireNativeConfirmation=true, normalizes roleId, rejects read-only escalation & valid multibyte UTF-8 >128KB', () => {
     const importedBuilderWf: WorkflowDefinition = {
       schemaVersion: WORKFLOW_SCHEMA_VERSION,
       id: 'wf-import-builder',
@@ -143,8 +180,22 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
             hostToolsEnabled: true,
           },
         },
+        {
+          id: 'h1',
+          kind: 'human_approval',
+          label: 'Approve',
+          position: { x: 200, y: 0 },
+          config: {
+            title: 'Approve step',
+            instructions: 'Check carefully',
+            requireNativeConfirmation: false,
+          },
+        },
       ],
-      edges: [{ id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' }],
+      edges: [
+        { id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' },
+        { id: 'e2', source: 'a1', target: 'h1', sourceHandle: 'default' },
+      ],
     };
 
     const parsed = parseAndValidateWorkflowJson(JSON.stringify(importedBuilderWf));
@@ -152,8 +203,10 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     if (parsed.ok) {
       expect(parsed.strippedHostToolsCount).toBe(1);
       const agentCfg = parsed.workflow.nodes[1]!.config as { roleId: string; hostToolsEnabled: boolean };
+      const apprCfg = parsed.workflow.nodes[2]!.config as { requireNativeConfirmation: boolean };
       expect(agentCfg.roleId).toBe('builder');
       expect(agentCfg.hostToolsEnabled).toBe(false);
+      expect(apprCfg.requireNativeConfirmation).toBe(true);
       expect(parsed.workflow.name).toBe('Imported Builder Flow');
       expect(parsed.workflow.department).toBe('engineering');
     }
@@ -175,19 +228,62 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
           },
         },
       ],
+      edges: [{ id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' }],
     };
     expect(parseAndValidateWorkflowJson(JSON.stringify(badReadOnlyWf)).ok).toBe(false);
 
-    // Multibyte UTF-8 payload under 128K chars but OVER 128 KB bytes MUST fail closed!
-    const vietnameseChar = 'ệ'; // 3 bytes in UTF-8, 1 UTF-16 code unit
-    const bigMultiByte = `{"x":"${vietnameseChar.repeat(Math.ceil(WORKFLOW_MAX_JSON_BYTES / 2))}"}`;
-    expect(bigMultiByte.length).toBeLessThan(WORKFLOW_MAX_JSON_BYTES);
-    expect(Buffer.byteLength(bigMultiByte, 'utf8')).toBeGreaterThan(WORKFLOW_MAX_JSON_BYTES);
-    expect(parseAndValidateWorkflowJson(bigMultiByte).ok).toBe(false);
+    // P1-1: Construct an OTHERWISE 100% VALID workflow whose UTF-16 length < 128K chars
+    // but UTF-8 byte length > 128 KB (`ệ` = 3 bytes/char), proving the UTF-8 byte cap specifically triggers!
+    const validBigNodes: WorkflowNodeDefinition[] = [
+      { id: 't1', kind: 'trigger', label: 'Start', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+    ];
+    const validBigEdges: WorkflowEdgeDefinition[] = [];
+    const vietChunk = 'ệ'.repeat(1_500); // 1,500 chars <= 2,000 limit, 4,500 UTF-8 bytes
+    for (let i = 1; i <= 35; i++) {
+      validBigNodes.push({
+        id: `a${i}`,
+        kind: 'agent_step',
+        label: `Step ${i}`,
+        position: { x: i * 10, y: 0 },
+        config: {
+          roleId: 'grower',
+          tier: 'T1',
+          promptTemplate: vietChunk,
+          sensitivity: 'internal',
+          hostToolsEnabled: false,
+        },
+      });
+      validBigEdges.push({
+        id: `e${i}`,
+        source: i === 1 ? 't1' : `a${i - 1}`,
+        target: `a${i}`,
+        sourceHandle: 'default',
+      });
+    }
+    const validBigWf: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-valid-big-utf8',
+      name: 'Valid Big UTF8 Workflow',
+      description: 'Valid structure exceeding 128KB UTF-8 bytes',
+      department: 'operations',
+      version: 1,
+      nodes: validBigNodes,
+      edges: validBigEdges,
+    };
+    expect(validateWorkflowDefinition(validBigWf).ok).toBe(true);
+    const bigValidJson = JSON.stringify(validBigWf);
+    expect(bigValidJson.length).toBeLessThan(WORKFLOW_MAX_JSON_BYTES);
+    expect(Buffer.byteLength(bigValidJson, 'utf8')).toBeGreaterThan(WORKFLOW_MAX_JSON_BYTES);
+    const bigRes = parseAndValidateWorkflowJson(bigValidJson);
+    expect(bigRes.ok).toBe(false);
+    if (!bigRes.ok) {
+      expect(bigRes.errors.join(' ')).toContain(String(WORKFLOW_MAX_JSON_BYTES));
+    }
   });
 
-  it('G2-2 & G2-3 & G2-7: workflow:run validates/caps triggerPayload & binds IPC workspaceId; workflow:listGrants enforces workspace isolation & secret/PII redaction; cancelRun clamps reason', async () => {
+  it('G2-2, G2-3, G2-7 & T1..T4: IPC sender check, save hostTools strip, DAG bomb & multibyte >32KB triggerPayload, cross-workspace isolation, redacted HMAC-free grants, clamped cancelRun & json_valid guard', async () => {
     ipcHandlers.clear();
+    mockTrustedSender = true;
     const db = makeMemWorkDb();
     const kernel = new WorkKernel(db);
     const ledger = new BudgetLedger(db);
@@ -228,36 +324,100 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       resolveActiveWorkspaceId: () => activeWorkspace,
     });
 
-    // Reject prototype pollution, excessive nesting, and >32KB triggerPayload!
+    const saveHandler = ipcHandlers.get('workflow:save')!;
+    const importHandler = ipcHandlers.get('workflow:importJson')!;
     const runHandler = ipcHandlers.get('workflow:run')!;
+    const resolveHandler = ipcHandlers.get('workflow:resolveApproval')!;
+    const cancelHandler = ipcHandlers.get('workflow:cancelRun')!;
+    const getRunHandler = ipcHandlers.get('workflow:getRun')!;
+    const listGrantsHandler = ipcHandlers.get('workflow:listGrants')!;
+
+    // T-1: Untrusted sender MUST be rejected across mutating & sensitive read handlers!
+    mockTrustedSender = false;
+    expect((saveHandler({}, wf) as { ok: boolean }).ok).toBe(false);
+    expect((importHandler({}, JSON.stringify(wf)) as { ok: boolean }).ok).toBe(false);
+    expect(((await runHandler({}, { workflowId: wf.id })) as { ok: boolean }).ok).toBe(false);
+    expect(listGrantsHandler({}, wf.id)).toEqual([]);
+    mockTrustedSender = true;
+
+    // Engine-P2-2 & Studio-P1-4: workflow:save strips hostToolsEnabled=true AND forces requireNativeConfirmation=true!
+    const wfWithBuilderTools: WorkflowDefinition = {
+      ...wf,
+      id: 'wf-save-strip',
+      nodes: wf.nodes.map((n) =>
+        n.kind === 'agent_step'
+          ? { ...n, config: { ...(n.config as Record<string, unknown>), roleId: 'builder', hostToolsEnabled: true } as never }
+          : n.kind === 'human_approval'
+            ? { ...n, config: { ...(n.config as Record<string, unknown>), requireNativeConfirmation: false } as never }
+            : n,
+      ),
+    };
+    const saveStripRes = saveHandler({}, wfWithBuilderTools) as {
+      ok: boolean;
+      strippedHostToolsCount?: number;
+      saved?: { definition: WorkflowDefinition };
+    };
+    expect(saveStripRes.ok).toBe(true);
+    expect(saveStripRes.strippedHostToolsCount).toBe(1);
+    const savedAgent = saveStripRes.saved!.definition.nodes.find((n) => n.kind === 'agent_step')!;
+    const savedAppr = saveStripRes.saved!.definition.nodes.find((n) => n.kind === 'human_approval')!;
+    expect((savedAgent.config as { hostToolsEnabled: boolean }).hostToolsEnabled).toBe(false);
+    expect((savedAppr.config as { requireNativeConfirmation: boolean }).requireNativeConfirmation).toBe(true);
+
+    // Engine-P2-1 & T-3: Reject prototype pollution, nesting > 8, shared-reference 200^7 DAG bomb, AND multibyte > 32KB via IPC!
     const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}');
     expect(isSafeTriggerPayloadRecord(protoPayload)).toBe(false);
-    const resProto = (await runHandler({}, { workflowId: wf.id, triggerPayload: protoPayload })) as {
-      ok: boolean;
-      error?: string;
-    };
-    expect(resProto.ok).toBe(false);
+    expect(((await runHandler({}, { workflowId: wf.id, triggerPayload: protoPayload })) as { ok: boolean }).ok).toBe(false);
 
     const deepPayload = { a: { b: { c: { d: { e: { f: { g: { h: { i: 'too-deep' } } } } } } } } };
-    expect(isSafeTriggerPayloadRecord(deepPayload)).toBe(false);
+    expect(((await runHandler({}, { workflowId: wf.id, triggerPayload: deepPayload })) as { ok: boolean }).ok).toBe(false);
 
-    const oversizedPayload = { blob: 'x'.repeat(40 * 1024) };
-    const resBig = (await runHandler({}, { workflowId: wf.id, triggerPayload: oversizedPayload })) as {
+    let dagBomb: unknown = 's';
+    for (let i = 0; i < 7; i++) {
+      dagBomb = Array(200).fill(dagBomb);
+    }
+    const bombStartMs = Date.now();
+    const bombRes = (await runHandler({}, { workflowId: wf.id, triggerPayload: { a: dagBomb } })) as { ok: boolean };
+    expect(bombRes.ok).toBe(false);
+    expect(Date.now() - bombStartMs).toBeLessThan(250); // Instant O(<=200) rejection, never freezes!
+
+    const multibyte32k = { text: 'ệ'.repeat(12_000) }; // 12K chars < 32K, but 36KB UTF-8 bytes > 32768!
+    expect(multibyte32k.text.length).toBeLessThan(32_768);
+    expect(Buffer.byteLength(JSON.stringify(multibyte32k), 'utf8')).toBeGreaterThan(32_768);
+    const resBigUtf8 = (await runHandler({}, { workflowId: wf.id, triggerPayload: multibyte32k })) as {
       ok: boolean;
       error?: string;
     };
-    expect(resBig.ok).toBe(false);
-    expect(resBig.error).toContain('32768');
+    expect(resBigUtf8.ok).toBe(false);
+    expect(resBigUtf8.error).toContain('32768');
 
-    // Valid run in ws-alpha pauses at human_approval -> approve to mint grant with secret/PII in reviewerNote
-    const resRunA = (await runHandler({}, { workflowId: wf.id, triggerPayload: { source: 'studio' } })) as {
+    // T-4: Renderer-spoofed workspaceId in run input is ignored; main process binds activeWorkspace ('ws-alpha')!
+    const resRunA = (await runHandler({}, {
+      workflowId: wf.id,
+      workspaceId: 'ws-spoofed-evil',
+      triggerPayload: { source: 'studio' },
+    })) as {
       ok: boolean;
-      result?: { runId: string; pendingApproval?: { nodeId: string; graphDigest: string; artifactDigest: string } };
+      result?: { runId: string; workspaceId?: string | null; pendingApproval?: { nodeId: string; graphDigest: string; artifactDigest: string } };
     };
     expect(resRunA.ok).toBe(true);
     expect(seenWorkspaces[0]).toBe('ws-alpha');
+    expect(resRunA.result!.workspaceId).toBe('ws-alpha');
 
-    const resolveHandler = ipcHandlers.get('workflow:resolveApproval')!;
+    // Cross-workspace getRun / resolveApproval / cancelRun MUST fail closed after switching to ws-beta!
+    activeWorkspace = 'ws-beta';
+    expect(getRunHandler({}, resRunA.result!.runId)).toBeNull();
+    expect(((await resolveHandler({}, {
+      runId: resRunA.result!.runId,
+      nodeId: resRunA.result!.pendingApproval!.nodeId,
+      expectedGraphDigest: resRunA.result!.pendingApproval!.graphDigest,
+      expectedArtifactDigest: resRunA.result!.pendingApproval!.artifactDigest,
+      approved: true,
+    })) as { ok: boolean }).ok).toBe(false);
+    expect((cancelHandler({}, resRunA.result!.runId, 'cross_ws_attack') as { ok: boolean }).ok).toBe(false);
+
+    // Switch back to ws-alpha and approve -> mint grant with secret/PII in reviewerNote
+    activeWorkspace = 'ws-alpha';
     const resApprA = (await resolveHandler({}, {
       runId: resRunA.result!.runId,
       nodeId: resRunA.result!.pendingApproval!.nodeId,
@@ -267,47 +427,68 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     })) as { ok: boolean };
     expect(resApprA.ok).toBe(true);
 
-    // listGrants in ws-alpha sees grant WITH HMAC stripped AND secret/PII redacted!
-    const listGrantsHandler = ipcHandlers.get('workflow:listGrants')!;
+    // T-2: listGrants in ws-alpha has real HMAC absent from entire JSON, AND redaction marker present!
     const grantsAlpha = listGrantsHandler({}, wf.id) as Array<Record<string, unknown>>;
     expect(grantsAlpha).toHaveLength(1);
-    expect(grantsAlpha[0]!['hmacSignature']).toBeUndefined();
+    const grantId = String(grantsAlpha[0]!['grantId']);
+    const rawInternalGrant = gate.getGrant(grantId)!;
+    expect(rawInternalGrant.hmacSignature.length).toBeGreaterThan(20);
+    const serializedPublic = JSON.stringify(grantsAlpha[0]);
+    expect(serializedPublic).not.toContain(rawInternalGrant.hmacSignature);
+    expect(String(grantsAlpha[0]!['reviewerNote'])).toContain('«redacted»');
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('sk-proj-');
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('0912345678');
 
-    // Switching active workspace to ws-beta MUST return 0 grants from ws-alpha!
+    // Switching to ws-beta OR null workspace returns 0 grants from ws-alpha!
     activeWorkspace = 'ws-beta';
-    const grantsBeta = listGrantsHandler({}, wf.id) as Array<Record<string, unknown>>;
-    expect(grantsBeta).toHaveLength(0);
+    expect(listGrantsHandler({}, wf.id)).toEqual([]);
+    activeWorkspace = null;
+    expect(listGrantsHandler({}, wf.id)).toEqual([]);
 
-    // Verify cancelRun clamps and sanitizes control/Bidi chars in reason
+    // P1-2: Verify cancelRun clamps and sanitizes dirty reason (MUST be non-empty, exact 240 chars, containing 'reason_')!
+    activeWorkspace = 'ws-beta';
     const resRunB = (await runHandler({}, { workflowId: wf.id, triggerPayload: {} })) as {
       ok: boolean;
       result?: { runId: string };
     };
     expect(resRunB.ok).toBe(true);
-    const cancelHandler = ipcHandlers.get('workflow:cancelRun')!;
     const hugeDirtyReason = `bad\u202E\nreason_${'z'.repeat(400)}`;
     const cancelRes = (await cancelHandler({}, resRunB.result!.runId, hugeDirtyReason)) as {
       ok: boolean;
       result?: { nodeTraces: Array<{ error?: string | null }> };
     };
     expect(cancelRes.ok).toBe(true);
-    const errText = cancelRes.result!.nodeTraces.find((t) => t.error)?.error ?? '';
-    expect(errText.length).toBeLessThanOrEqual(240);
+    const errText = cancelRes.result!.nodeTraces.find((t) => typeof t.error === 'string' && t.error.length > 0)?.error ?? '';
+    expect(errText.length).toBe(240);
+    expect(errText).toContain('reason_');
     expect(errText).not.toContain('\n');
     expect(errText).not.toContain('\u202E');
 
-    // Corrupted non-JSON branch_state_json must NOT crash json_extract SQL queries (json_valid guard!)
+    // Corrupted non-JSON branch_state_json must be cleanly excluded from ws-beta queries (json_valid guard!)
     db.run(`UPDATE workflow_run_state SET branch_state_json = '{broken' WHERE run_id = ?`, resRunB.result!.runId);
-    expect(() => engine.listPendingApprovals({ workspaceId: 'ws-beta' })).not.toThrow();
-    expect(() => engine.countPendingApprovals({ workspaceId: 'ws-beta' })).not.toThrow();
-    expect(() => engine.listInDoubtGrants({ workspaceId: 'ws-beta' })).not.toThrow();
-    expect(() => engine.countInDoubtGrants({ workspaceId: 'ws-beta' })).not.toThrow();
-    expect(() => engine.listPublicGrants({ workspaceId: 'ws-beta' })).not.toThrow();
+    expect(engine.listPendingApprovals({ workspaceId: 'ws-beta' })).toEqual([]);
+    expect(engine.countPendingApprovals({ workspaceId: 'ws-beta' })).toBe(0);
+    expect(engine.listInDoubtGrants({ workspaceId: 'ws-beta' })).toEqual([]);
+    expect(engine.countInDoubtGrants({ workspaceId: 'ws-beta' })).toBe(0);
+    expect(engine.listPublicGrants({ workspaceId: 'ws-beta' })).toEqual([]);
   });
 
-  it('G2-4: live ssrfOptions getter dynamically blocks updated custom-provider host without restart', async () => {
+  it('G2-4, T-7 & Main-P2-5: live ssrfOptions getter blocks updated trailing-dot/uppercase custom host via two ProviderSettingsStore instances, and throwing getter fails closed without in_doubt', async () => {
+    // Prove two separate ProviderSettingsStore instances on one DB stay live-synchronized (zero stale cache)!
+    const kv = new Map<string, string>();
+    const fakeDb = {
+      getSetting: (k: string) => kv.get(k) ?? null,
+      setSetting: (k: string, v: string) => { kv.set(k, v); },
+      deleteSetting: (k: string) => { kv.delete(k); },
+    } as unknown as DatabaseManager;
+    const writerStore = new ProviderSettingsStore(fakeDb);
+    const readerStore = new ProviderSettingsStore(fakeDb);
+    writerStore.saveConfig({
+      baseUrl: 'https://router-initial.example.com:8443/v1',
+      authType: 'api-key',
+      selectedModel: 'gpt-5.4',
+    });
+
     const db = makeMemWorkDb();
     const kernel = new WorkKernel(db);
     const ledger = new BudgetLedger(db);
@@ -317,22 +498,25 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       confirmWithOwner: async () => ({ approved: true, reviewerId: 'owner-1', note: 'ok' }),
     });
 
-    let customBaseUrl = 'https://router-initial.example.com:8443/v1';
     let transportCalls = 0;
+    let shouldThrowGetter = false;
 
     const engine = new WorkflowEngine({
       db,
       kernel,
       ledger,
       actionGate: gate,
-      ssrfOptions: () => ({
-        ...buildCustomProviderSsrfBlocklist(customBaseUrl),
-        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
-        transport: async () => {
-          transportCalls += 1;
-          return { statusCode: 200, headers: {}, body: '{"ok":true}' };
-        },
-      }),
+      ssrfOptions: () => {
+        if (shouldThrowGetter) throw new Error('settings_db_corrupt');
+        return {
+          ...buildCustomProviderSsrfBlocklist(readerStore.getConfig()?.baseUrl),
+          lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          transport: async () => {
+            transportCalls += 1;
+            return { statusCode: 200, headers: {}, body: '{"ok":true}' };
+          },
+        };
+      },
       executeAgentNode: async () => ({
         output: { summary: 'payload' },
         actualMicroUsd: 50,
@@ -346,7 +530,7 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     });
     expect(engine.saveWorkflow(wf).ok).toBe(true);
 
-    // Run 1: router-later.example.com is NOT the current custom provider -> allowed!
+    // Run 1: router-later.example.com is not blocked -> succeeds!
     const run1 = await engine.runWorkflow({ workflowId: wf.id, triggerTainted: false });
     const done1 = await engine.resolveHumanApproval({
       runId: run1.runId,
@@ -358,10 +542,12 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     expect(done1.status).toBe('completed');
     expect(transportCalls).toBe(1);
 
-    // User updates custom provider settings at runtime to router-later.example.com!
-    customBaseUrl = 'https://router-later.example.com/v1';
-
-    // Run 2: SAME WorkflowEngine instance MUST immediately block router-later.example.com!
+    // Writer store updates custom provider to UPPERCASE + TRAILING DOT variant -> readerStore immediately blocks!
+    writerStore.saveConfig({
+      baseUrl: 'https://ROUTER-LATER.EXAMPLE.COM./v1',
+      authType: 'api-key',
+      selectedModel: 'gpt-5.4',
+    });
     const run2 = await engine.runWorkflow({ workflowId: wf.id, triggerTainted: false });
     const done2 = await engine.resolveHumanApproval({
       runId: run2.runId,
@@ -371,29 +557,41 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       approved: true,
     });
     expect(done2.status).toBe('failed');
-    expect(transportCalls).toBe(1); // Blocked BEFORE opening any socket!
-    const connTrace = done2.nodeTraces.find((t) => t.nodeId === 'c1');
-    expect(connTrace?.error).toContain('blocked_hostname');
+    expect(transportCalls).toBe(1);
+    expect(done2.nodeTraces.find((t) => t.nodeId === 'c1')?.error).toContain('blocked_hostname');
+
+    // T-7 & Engine-P3-1: Throwing ssrfOptions getter fails cleanly BEFORE reserving grant -> NOT in_doubt!
+    shouldThrowGetter = true;
+    const run3 = await engine.runWorkflow({ workflowId: wf.id, triggerTainted: false });
+    const done3 = await engine.resolveHumanApproval({
+      runId: run3.runId,
+      nodeId: run3.pendingApproval!.nodeId,
+      expectedGraphDigest: run3.pendingApproval!.graphDigest,
+      expectedArtifactDigest: run3.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    expect(done3.status).toBe('failed');
+    expect(engine.listInDoubtGrants()).toHaveLength(0);
   });
 
-  it('G2-5: active Kill Switch immediately aborts in-flight executeAgentNode AbortSignal and streams progress snapshots', async () => {
+  it('G2-5 & T-5: Kill Switch aborts in-flight Agent, Socrates & Webhook (preserving in_doubt on mid-flight webhook) and settles budget ledger cleanly', async () => {
     const db = makeMemWorkDb();
     const kernel = new WorkKernel(db);
     const ledger = new BudgetLedger(db);
     const gate = new UnifiedActionGate(db, {
       hmacSecret: Buffer.alloc(32, 0x66),
+      enabledConnectorActions: ['webhook_outbound:webhook_post'],
       confirmWithOwner: async () => ({ approved: true, reviewerId: 'owner-1', note: 'ok' }),
     });
 
+    // Part A: Abort in-flight Agent -> signal aborted + budget settled (no open reservation leak!)
     const progressStatuses: string[] = [];
     let observedRunId: string | null = null;
-    let signalAborted = false;
+    let agentSignalAborted = false;
     let agentEntered!: () => void;
-    const agentEnteredPromise = new Promise<void>((resolve) => {
-      agentEntered = resolve;
-    });
+    const agentEnteredPromise = new Promise<void>((resolve) => { agentEntered = resolve; });
 
-    const engine = new WorkflowEngine({
+    const engineAgent = new WorkflowEngine({
       db,
       kernel,
       ledger,
@@ -405,42 +603,107 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       executeAgentNode: async (input) => {
         agentEntered();
         return await new Promise((_resolve, reject) => {
-          if (input.signal.aborted) {
-            signalAborted = true;
-            reject(new Error('aborted_before_wait'));
-            return;
-          }
-          input.signal.addEventListener(
-            'abort',
-            () => {
-              signalAborted = true;
-              reject(new Error('aborted_by_kill_switch'));
-            },
-            { once: true },
-          );
+          input.signal.addEventListener('abort', () => {
+            agentSignalAborted = true;
+            reject(new Error('aborted_by_kill_switch'));
+          }, { once: true });
         });
       },
     });
-
-    const wf = makeSimpleApprovalWorkflow('wf-kill-switch');
-    expect(engine.saveWorkflow(wf).ok).toBe(true);
-
-    const runPromise = engine.runWorkflow({ workflowId: wf.id, triggerTainted: false });
+    const wf = makeSimpleApprovalWorkflow('wf-kill-agent');
+    expect(engineAgent.saveWorkflow(wf).ok).toBe(true);
+    const runPromise = engineAgent.runWorkflow({ workflowId: wf.id, triggerTainted: false });
     await agentEnteredPromise;
-
     expect(observedRunId).toBeTruthy();
     expect(progressStatuses).toContain('running');
 
-    // Trigger Kill Switch while executeAgentNode is still in-flight!
-    const cancelled = engine.cancelWorkflowRun(observedRunId!, 'founder_kill_switch');
+    const cancelled = engineAgent.cancelWorkflowRun(observedRunId!, 'founder_kill_switch');
     expect(cancelled.status).toBe('cancelled');
-    expect(signalAborted).toBe(true);
-
+    expect(agentSignalAborted).toBe(true);
     const finalRun = await runPromise;
     expect(finalRun.status).toBe('cancelled');
-    expect(progressStatuses[progressStatuses.length - 1]).toBe('cancelled');
+    // Budget reservation MUST be settled cleanly at estimate (openReservations === 0, netMicroUsd > 0)!
+    const snapAfterAbort = ledger.getRunSnapshot(observedRunId!);
+    expect(snapAfterAbort.openReservations).toBe(0);
+    expect(snapAfterAbort.netMicroUsd).toBeGreaterThan(0);
 
-    // Also verify SSRF guard respects pre-aborted AbortSignal without sending request
+    // Part B: Abort in-flight Socrates review!
+    let socratesAborted = false;
+    let socRunId: string | null = null;
+    let socEntered!: () => void;
+    const socEnteredPromise = new Promise<void>((resolve) => { socEntered = resolve; });
+    const engineSoc = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate: gate,
+      onRunProgress: (snap) => { socRunId = snap.runId; },
+      executeAgentNode: async () => ({
+        output: { summary: 'draft' },
+        actualMicroUsd: 100,
+        actualInputTokens: 100,
+        actualOutputTokens: 50,
+      }),
+      executeSocratesReview: async (params) => {
+        socEntered();
+        return await new Promise((_resolve, reject) => {
+          params.signal?.addEventListener('abort', () => {
+            socratesAborted = true;
+            reject(new Error('socrates_aborted'));
+          }, { once: true });
+        });
+      },
+    });
+    const wfSoc = makeSimpleApprovalWorkflow('wf-kill-socrates', { includeSocrates: true });
+    expect(engineSoc.saveWorkflow(wfSoc).ok).toBe(true);
+    const socPromise = engineSoc.runWorkflow({ workflowId: wfSoc.id, triggerTainted: false });
+    await socEnteredPromise;
+    expect(socRunId).toBeTruthy();
+    engineSoc.cancelWorkflowRun(socRunId!, 'stop_socrates');
+    expect(socratesAborted).toBe(true);
+    expect((await socPromise).status).toBe('cancelled');
+
+    // Part C: Abort mid-flight webhook AFTER requestSent=true -> MUST enter in_doubt (never silently cancelled)!
+    let webhookEntered!: () => void;
+    const webhookEnteredPromise = new Promise<void>((resolve) => { webhookEntered = resolve; });
+    const engineWebhook = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate: gate,
+      ssrfOptions: () => ({
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async (req) => {
+          webhookEntered();
+          return await new Promise((_resolve, reject) => {
+            req.signal?.addEventListener('abort', () => reject(new Error('socket_aborted')), { once: true });
+          });
+        },
+      }),
+      executeAgentNode: async () => ({
+        output: { summary: 'payload' },
+        actualMicroUsd: 50,
+        actualInputTokens: 50,
+        actualOutputTokens: 20,
+      }),
+    });
+    const wfHook = makeSimpleApprovalWorkflow('wf-kill-webhook', { webhookUrl: 'https://hooks.example.com/slow' });
+    expect(engineWebhook.saveWorkflow(wfHook).ok).toBe(true);
+    const pausedHook = await engineWebhook.runWorkflow({ workflowId: wfHook.id, triggerTainted: false });
+    const resumeHookPromise = engineWebhook.resolveHumanApproval({
+      runId: pausedHook.runId,
+      nodeId: pausedHook.pendingApproval!.nodeId,
+      expectedGraphDigest: pausedHook.pendingApproval!.graphDigest,
+      expectedArtifactDigest: pausedHook.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    await webhookEnteredPromise;
+    engineWebhook.cancelWorkflowRun(pausedHook.runId, 'kill_mid_webhook');
+    const hookFinal = await resumeHookPromise;
+    expect(hookFinal.status).toBe('in_doubt');
+    expect(engineWebhook.listInDoubtGrants().some((g) => g.runId === pausedHook.runId)).toBe(true);
+
+    // Pre-aborted AbortSignal on SSRF guard returns aborted with requestSent=false
     const ac = new AbortController();
     ac.abort(new Error('kill'));
     const ssrfAborted = await executeSsrfGuardedHttpsRequest('https://hooks.example.com/test', {
@@ -454,60 +717,202 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     }
   });
 
-  it('G2-6: computeActualModelUsageAndCost prices servedModel accurately and fails HIGH on unknown models & missing token usage', () => {
+  it('G2-6, P1-3 & T-6: computeActualModelUsageAndCost prices servedModel accurately and fails HIGH with identical tokens on unknown models, NaN/negative/missing usage & undefined servedModel', () => {
+    const tokens = { prompt: 2_000, completion: 1_000 };
+    const maxInRate = Math.max(...DEFAULT_HARNESS_MODEL_PROFILES.map((p) => p.inputMicroUsdPerMillion));
+    const maxOutRate = Math.max(...DEFAULT_HARNESS_MODEL_PROFILES.map((p) => p.outputMicroUsdPerMillion));
+    const expectedMaxKnownCost = estimateStepMicroUsd(
+      { inputMicroUsdPerMillion: maxInRate, outputMicroUsdPerMillion: maxOutRate },
+      tokens.prompt,
+      tokens.completion,
+    );
+
     // 1. Cheap requested model served by pricier known profile -> prices against pricier servedModel!
     const servedPricier = computeActualModelUsageAndCost({
       servedModel: 'claude-4-sonnet',
       requestedModel: 'gemini-2.5-flash',
       requestedFamily: 'google',
       fallbackMicroUsd: 900,
-      reportedPromptTokens: 2_000,
-      reportedCompletionTokens: 1_000,
-      estimatedInputTokens: 2_000,
-      maxOutputTokens: 1_000,
+      reportedPromptTokens: tokens.prompt,
+      reportedCompletionTokens: tokens.completion,
+      estimatedInputTokens: tokens.prompt,
+      maxOutputTokens: tokens.completion,
     });
     const cheapSameTokens = computeActualModelUsageAndCost({
       servedModel: 'gemini-2.5-flash',
       requestedModel: 'gemini-2.5-flash',
       requestedFamily: 'google',
       fallbackMicroUsd: 900,
-      reportedPromptTokens: 2_000,
-      reportedCompletionTokens: 1_000,
-      estimatedInputTokens: 2_000,
-      maxOutputTokens: 1_000,
+      reportedPromptTokens: tokens.prompt,
+      reportedCompletionTokens: tokens.completion,
+      estimatedInputTokens: tokens.prompt,
+      maxOutputTokens: tokens.completion,
     });
     expect(servedPricier.servedModel).toBe('claude-4-sonnet');
     expect(servedPricier.servedFamily).toBe('anthropic');
     expect(servedPricier.actualMicroUsd).toBeGreaterThan(cheapSameTokens.actualMicroUsd);
 
-    // 2. Unknown served model / dated alias -> fails HIGH (max known profile rates) & classifies family accurately!
-    const unknownClaudeAlias = computeActualModelUsageAndCost({
-      servedModel: 'claude-sonnet-4-6-20260501',
+    // 2. P1-3: Unknown served model with IDENTICAL tokens (2000, 1000) MUST cost >= max known profile rate!
+    const unknownMystery = computeActualModelUsageAndCost({
+      servedModel: 'mystery-vendor-9000',
       requestedModel: 'gemini-2.5-flash',
       requestedFamily: 'google',
       fallbackMicroUsd: 500,
-      reportedPromptTokens: 10_000,
-      reportedCompletionTokens: 5_000,
-      estimatedInputTokens: 1_000,
-      maxOutputTokens: 500,
+      reportedPromptTokens: tokens.prompt,
+      reportedCompletionTokens: tokens.completion,
+      estimatedInputTokens: tokens.prompt,
+      maxOutputTokens: tokens.completion,
     });
-    expect(unknownClaudeAlias.servedFamily).toBe('anthropic');
-    expect(unknownClaudeAlias.actualMicroUsd).toBeGreaterThan(servedPricier.actualMicroUsd);
+    expect(unknownMystery.actualMicroUsd).toBeGreaterThanOrEqual(expectedMaxKnownCost);
+    expect(unknownMystery.servedFamily).toBe('unknown'); // Never falsely inherits requestedFamily ('google')!
 
-    // 3. Missing/zero usage -> fails HIGH to max(estimated, ceil(chars / 4))!
-    const missingUsage = computeActualModelUsageAndCost({
+    // 3. T-6: servedModel undefined falls back to requestedModel; reported tokens > maxOutputTokens honored!
+    const undefinedServed = computeActualModelUsageAndCost({
+      servedModel: undefined,
+      requestedModel: 'gpt-5.4',
+      requestedFamily: 'openai',
+      fallbackMicroUsd: 500,
+      reportedPromptTokens: 2_500,
+      reportedCompletionTokens: 1_800,
+      estimatedInputTokens: 2_000,
+      maxOutputTokens: 1_000,
+    });
+    expect(undefinedServed.servedModel).toBe('gpt-5.4');
+    expect(undefinedServed.servedFamily).toBe('openai');
+    expect(undefinedServed.actualOutputTokens).toBe(1_800);
+
+    // 4. T-6: NaN / Infinity / negative / null usage fails HIGH using UTF-8 bytes & produces actualMicroUsd > 0!
+    const badTokens = computeActualModelUsageAndCost({
       servedModel: 'gemini-2.5-flash',
       requestedModel: 'gemini-2.5-flash',
       requestedFamily: 'google',
       fallbackMicroUsd: 500,
-      reportedPromptTokens: null,
-      reportedCompletionTokens: 0,
+      reportedPromptTokens: Number.NaN,
+      reportedCompletionTokens: -50,
       estimatedInputTokens: 2_000,
       maxOutputTokens: 1_000,
-      promptLengthChars: 12_000, // 3,000 tokens > 2,000 estimated!
-      replyLengthChars: 400, // 100 tokens < 1,000 maxOutputTokens -> stays 1,000!
+      promptBytes: 15_000, // ceil(15000 / 3) = 5,000 > 2,000
+      replyBytes: 600, // ceil(600 / 3) = 200 < 1,000 -> stays 1,000
     });
-    expect(missingUsage.actualInputTokens).toBe(3_000);
-    expect(missingUsage.actualOutputTokens).toBe(1_000);
+    expect(badTokens.actualInputTokens).toBe(5_000);
+    expect(badTokens.actualOutputTokens).toBe(1_000);
+    expect(badTokens.actualMicroUsd).toBeGreaterThan(0);
+  });
+
+  it('T-8: createIzziWorkflowExecutors forwards AbortSignal, fails closed on truncation, redacts upstream secrets, ORs taint & returns servedModel/servedFamily for Agent & Socrates', async () => {
+    let seenSignal: AbortSignal | undefined;
+    let mode: 'ok' | 'truncated' | 'error' | 'no_usage' = 'ok';
+
+    const { executeAgentNode, executeSocratesReview } = createIzziWorkflowExecutors({
+      noActiveWorkspaceScope: '__no_ws__',
+      chatClient: {
+        chat: async (_payload, _onEvent, opts) => {
+          seenSignal = opts?.signal;
+          if (mode === 'error') {
+            return { reply: '', error: 'upstream 401 with key sk-proj-SECRET123456789012345678901234' };
+          }
+          if (mode === 'truncated') {
+            return { reply: 'half-written...', truncated: true };
+          }
+          if (mode === 'no_usage') {
+            return { reply: 'ok', execution: { servedModel: 'claude-4-sonnet' } };
+          }
+          return {
+            reply: '{"verdict":"APPROVE"}',
+            externalTaint: true,
+            execution: {
+              servedModel: 'claude-4-sonnet',
+              usage: { promptTokens: 1_200, completionTokens: 400 },
+            },
+          };
+        },
+      },
+    });
+
+    const ac = new AbortController();
+    const baseAgentInput = {
+      runId: 'run-exec-1',
+      workspaceId: 'ws-1',
+      node: {
+        id: 'a1',
+        kind: 'agent_step' as const,
+        label: 'Draft',
+        position: { x: 0, y: 0 },
+        config: {
+          roleId: 'grower',
+          tier: 'T1' as const,
+          promptTemplate: 'Analyze',
+          sensitivity: 'internal' as const,
+          hostToolsEnabled: false,
+        },
+      },
+      config: {
+        roleId: 'grower',
+        tier: 'T1' as const,
+        promptTemplate: 'Analyze',
+        sensitivity: 'internal' as const,
+        hostToolsEnabled: false,
+      },
+      route: {
+        provider: 'izzi-managed',
+        source: 'managed' as const,
+        model: 'gemini-2.5-flash',
+        family: 'google' as const,
+        tier: 'fast' as const,
+        reason: 'test',
+        estimatedMicroUsd: 900,
+        distinctFamilyFromExcluded: true,
+      },
+      context: { trigger: {}, nodes: {} },
+      tainted: false,
+      sensitivity: 'internal' as const,
+      estimatedInputTokens: 1_000,
+      maxOutputTokens: 500,
+      signal: ac.signal,
+    };
+
+    const okRes = await executeAgentNode(baseAgentInput);
+    expect(seenSignal).toBe(ac.signal);
+    expect(okRes.servedModel).toBe('claude-4-sonnet');
+    expect(okRes.servedFamily).toBe('anthropic');
+    expect(okRes.taintedOutput).toBe(true); // OR'd from chatRes.externalTaint!
+
+    // Socrates executor also returns servedModel/servedFamily & forwards signal!
+    const socRes = await executeSocratesReview({
+      route: baseAgentInput.route,
+      prompt: 'Verify output',
+      roleId: 'socrates',
+      estimatedInputTokens: 800,
+      maxOutputTokens: 400,
+      signal: ac.signal,
+      workspaceId: 'ws-1',
+    });
+    expect(socRes.servedModel).toBe('claude-4-sonnet');
+    expect(socRes.servedFamily).toBe('anthropic');
+    expect(socRes.taintedOutput).toBe(true);
+
+    // Truncated output MUST fail closed!
+    mode = 'truncated';
+    await expect(executeAgentNode(baseAgentInput)).rejects.toThrow('agent_model_truncated');
+    await expect(
+      executeSocratesReview({
+        route: baseAgentInput.route,
+        prompt: 'Verify',
+        roleId: 'socrates',
+        estimatedInputTokens: 800,
+        maxOutputTokens: 400,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow('socrates_model_truncated');
+
+    // Upstream error MUST redact secrets before throwing!
+    mode = 'error';
+    await expect(executeAgentNode(baseAgentInput)).rejects.toThrow(/«redacted»/);
+
+    // Missing execution.usage MUST NOT crash (optional chaining!)
+    mode = 'no_usage';
+    const noUsageRes = await executeAgentNode(baseAgentInput);
+    expect(noUsageRes.actualInputTokens).toBeGreaterThanOrEqual(1_000);
+    expect(noUsageRes.actualMicroUsd).toBeGreaterThan(0);
   });
 });
