@@ -2702,34 +2702,44 @@ describe('CustomerAdsHubPanel', () => {
     });
   });
 
-  it('keeps Ads Hub heading aligned across every platform, googleSubView, and AdsSubView combination', () => {
-    const searchTabs = ['google_search_terms', 'google_keywords', 'google_paid_organic'] as const;
-    const generalTabs = ['ai_home', 'campaigns', 'goals'] as const;
+  it('keeps Ads Hub heading aligned across all 84 platform x googleSubView x AdsSubView combinations', () => {
+    const platforms = ['all', 'facebook_ads', 'youtube_ads', 'tiktok_ads'] as const;
     const subViews = ['all', 'search_pmax', 'youtube_video'] as const;
+    const allTabs = [
+      'ai_home',
+      'campaigns',
+      'google_search_terms',
+      'google_keywords',
+      'youtube_placements',
+      'google_paid_organic',
+      'goals',
+    ] as const;
+    const searchTabs = new Set(['google_search_terms', 'google_keywords', 'google_paid_organic']);
 
-    for (const gv of subViews) {
-      for (const tab of searchTabs) {
-        expect(resolveAdsHubHeadingTitle('youtube_ads', gv, tab)).toBe(
-          'Google Search & PMax · Từ khóa & Chuyển đổi',
-        );
+    let checked = 0;
+    for (const p of platforms) {
+      for (const gv of subViews) {
+        for (const tab of allTabs) {
+          checked += 1;
+          const actual = resolveAdsHubHeadingTitle(p, gv, tab);
+          if (p === 'facebook_ads') {
+            expect(actual).toBe('Facebook Ads & Đối soát SĐT CRM');
+          } else if (p === 'tiktok_ads') {
+            expect(actual).toBe('TikTok Ads · Video ngắn & Chuyển đổi');
+          } else if (p === 'all') {
+            expect(actual).toBe('Trung tâm Quảng cáo Đa kênh');
+          } else if (searchTabs.has(tab)) {
+            expect(actual).toBe('Google Search & PMax · Từ khóa & Chuyển đổi');
+          } else if (tab === 'youtube_placements' || gv === 'youtube_video') {
+            expect(actual).toBe('YouTube Ads · Hiệu suất Video & Vị trí');
+          } else if (gv === 'search_pmax') {
+            expect(actual).toBe('Google Search & PMax · Từ khóa & Chuyển đổi');
+          } else {
+            expect(actual).toBe('Google & YouTube Ads · Search, PMax & Video');
+          }
+        }
       }
-      expect(resolveAdsHubHeadingTitle('youtube_ads', gv, 'youtube_placements')).toBe(
-        'YouTube Ads · Hiệu suất Video & Vị trí',
-      );
     }
-    for (const tab of generalTabs) {
-      expect(resolveAdsHubHeadingTitle('youtube_ads', 'youtube_video', tab)).toBe(
-        'YouTube Ads · Hiệu suất Video & Vị trí',
-      );
-      expect(resolveAdsHubHeadingTitle('youtube_ads', 'search_pmax', tab)).toBe(
-        'Google Search & PMax · Từ khóa & Chuyển đổi',
-      );
-      expect(resolveAdsHubHeadingTitle('youtube_ads', 'all', tab)).toBe(
-        'Google & YouTube Ads · Search, PMax & Video',
-      );
-      expect(resolveAdsHubHeadingTitle('facebook_ads', 'all', tab)).toBe('Facebook Ads & Đối soát SĐT CRM');
-      expect(resolveAdsHubHeadingTitle('tiktok_ads', 'all', tab)).toBe('TikTok Ads · Video ngắn & Chuyển đổi');
-      expect(resolveAdsHubHeadingTitle('all', 'all', tab)).toBe('Trung tâm Quảng cáo Đa kênh');
-    }
+    expect(checked).toBe(84);
   });
 });

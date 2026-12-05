@@ -15,12 +15,14 @@ import {
   SEO_DATE_PRESET_LABELS,
   GEO_HISTORY_MAX_SNAPSHOTS,
   buildGeoPromptPortfolioTemplateJson,
+  buildGeoSnapshotExportJson,
   computeGeoFiveStateDelta,
   filterGeoCitationRows,
   geoSnapshotStorageKey,
   parseGeoSnapshotHistoryJson,
   parseGeoSnapshotJson,
-  serializeGeoSnapshotHistory,
+  scrubGeoSnapshotLabel,
+  serializeGeoSnapshotHistoryWithReport,
   summarizeGeoCitationSnapshot,
   type GeoCitationObservation,
   type GeoFiveStateSummary,
@@ -222,11 +224,25 @@ function formatWilson(interval: GeoWilsonInterval): { primary: string; ci: strin
   };
 }
 
-function formatDeltaBadge(entry: GeoStateDeltaEntry): { text: string; tone: 'good' | 'danger' | 'info' } | null {
+function formatDeltaBadge(entry: GeoStateDeltaEntry): { text: string; tone: 'good' | 'danger' | 'info'; title: string } | null {
   if (entry.deltaPctPoints === null) return null;
-  if (entry.deltaPctPoints > 0) return { text: `+${entry.deltaPctPoints.toFixed(1)} đpt`, tone: 'good' };
-  if (entry.deltaPctPoints < 0) return { text: `${entry.deltaPctPoints.toFixed(1)} đpt`, tone: 'danger' };
-  return { text: '0.0 đpt', tone: 'info' };
+  const sign = entry.deltaPctPoints > 0 ? '+' : '';
+  const text = `${sign}${entry.deltaPctPoints.toFixed(1)} đpt`;
+  // Only color green/red when Wilson 95% confidence intervals do not overlap; keep neutral when overlapping.
+  if (!entry.ciNonOverlapping) {
+    return {
+      text,
+      tone: 'info',
+      title: 'Khoảng tin cậy Wilson 95% hai kỳ vẫn giao nhau (cần cỡ mẫu lớn hơn để kết luận thay đổi đáng kể).',
+    };
+  }
+  if (entry.deltaPctPoints > 0) {
+    return { text, tone: 'good', title: 'Tăng có ý nghĩa thống kê (khoảng Wilson 95% tách biệt).' };
+  }
+  if (entry.deltaPctPoints < 0) {
+    return { text, tone: 'danger', title: 'Giảm có ý nghĩa thống kê (khoảng Wilson 95% tách biệt).' };
+  }
+  return { text: '0.0 đpt', tone: 'info', title: 'Không đổi so với kỳ trước.' };
 }
 
 function loadGeoHistoryFromStorage(workspaceId: string): GeoSavedSnapshotRecord[] {
@@ -241,19 +257,23 @@ function loadGeoHistoryFromStorage(workspaceId: string): GeoSavedSnapshotRecord[
   }
 }
 
-function saveGeoHistoryToStorage(workspaceId: string, records: readonly GeoSavedSnapshotRecord[]): boolean {
-  if (typeof window === 'undefined') return false;
+function saveGeoHistoryToStorage(
+  workspaceId: string,
+  records: readonly GeoSavedSnapshotRecord[],
+): { ok: boolean; kept: GeoSavedSnapshotRecord[]; droppedCount: number } {
+  if (typeof window === 'undefined') return { ok: false, kept: [...records], droppedCount: 0 };
   const key = geoSnapshotStorageKey(workspaceId);
-  if (!key) return false;
+  if (!key) return { ok: false, kept: [...records], droppedCount: 0 };
   try {
     if (records.length === 0) {
       window.localStorage.removeItem(key);
-      return true;
+      return { ok: true, kept: [], droppedCount: 0 };
     }
-    window.localStorage.setItem(key, serializeGeoSnapshotHistory(records));
-    return true;
+    const report = serializeGeoSnapshotHistoryWithReport(records);
+    window.localStorage.setItem(key, report.json);
+    return { ok: true, kept: report.kept, droppedCount: report.droppedCount };
   } catch {
-    return false;
+    return { ok: false, kept: [...records], droppedCount: 0 };
   }
 }
 
@@ -357,8 +377,8 @@ export function CustomerSeoGeoHubPanel({
     [compareGeoSnapshot],
   );
   const geoDelta = useMemo(
-    () => computeGeoFiveStateDelta(geoSummary, compareGeoSummary),
-    [geoSummary, compareGeoSummary],
+    () => computeGeoFiveStateDelta(geoSummary, compareGeoSummary, geoRows, compareGeoSnapshot?.rows),
+    [geoSummary, compareGeoSummary, geoRows, compareGeoSnapshot],
   );
   const filteredGeoRows = useMemo(
     () => filterGeoCitationRows(geoRows, geoRowFilter),
@@ -731,9 +751,13 @@ export function CustomerSeoGeoHubPanel({
       setGeoImportError('Không lưu dữ liệu mẫu minh họa vào lịch sử đo thật. Hãy nạp file JSON đo thực tế trước khi lưu.');
       return;
     }
+    if (geoSummary.validDenominator === 0) {
+      setGeoImportError('Chưa có dòng quan sát hợp lệ nào (status: "ok"). Hãy điền kết quả đo trước khi lưu vào lịch sử.');
+      return;
+    }
     const now = new Date();
     const fallbackLabel = `Kỳ đo ${now.toISOString().slice(0, 16).replace('T', ' ')}`;
-    const cleanedLabel = sanitizePromptDataCell(geoSnapshotLabel.trim(), 80) || fallbackLabel;
+    const cleanedLabel = scrubGeoSnapshotLabel(sanitizePromptDataCell(geoSnapshotLabel.trim(), 80)) || fallbackLabel;
     const record: GeoSavedSnapshotRecord = {
       id: `geo-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
       label: cleanedLabel,
@@ -743,21 +767,26 @@ export function CustomerSeoGeoHubPanel({
       rows: geoRows,
     };
     const previousLatestId = geoHistory[0]?.id ?? '';
-    const nextHistory = [record, ...geoHistory].slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
-    const persisted = saveGeoHistoryToStorage(workspaceId, nextHistory);
-    setGeoHistory(nextHistory);
-    setActiveGeoSnapshotId(record.id);
-    if (previousLatestId) {
+    const candidateHistory = [record, ...geoHistory].slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
+    const saveReport = saveGeoHistoryToStorage(workspaceId, candidateHistory);
+    const finalHistory = saveReport.ok ? saveReport.kept : candidateHistory;
+    setGeoHistory(finalHistory);
+    setActiveGeoSnapshotId(finalHistory.some((item) => item.id === record.id) ? record.id : (finalHistory[0]?.id ?? ''));
+    if (previousLatestId && finalHistory.some((item) => item.id === previousLatestId)) {
       setCompareGeoSnapshotId(previousLatestId);
+    } else {
+      setCompareGeoSnapshotId('');
     }
     setGeoSnapshotLabel('');
     setGeoImportError(null);
     setGeoStorageNotice(
-      persisted
-        ? `Đã lưu "${record.label}" (${record.rows.length} dòng) vào lịch sử cục bộ của workspace.`
+      saveReport.ok
+        ? (saveReport.droppedCount > 0
+          ? `Đã lưu "${record.label}" (${record.rows.length} dòng) và tự cắt bớt ${saveReport.droppedCount} kỳ cũ nhất để giữ bộ nhớ cục bộ ổn định.`
+          : `Đã lưu "${record.label}" (${record.rows.length} dòng) vào lịch sử cục bộ của workspace.`)
         : 'Đã giữ kỳ đo trong phiên hiện tại nhưng không thể ghi vào localStorage cho workspace này.',
     );
-  }, [geoHistory, geoIsSamplePreview, geoJsonDraft, geoRows, geoSnapshotLabel, workspaceId]);
+  }, [geoHistory, geoIsSamplePreview, geoJsonDraft, geoRows, geoSnapshotLabel, geoSummary.validDenominator, workspaceId]);
 
   const handleSelectSavedGeoSnapshot = useCallback((snapshotId: string) => {
     setActiveGeoSnapshotId(snapshotId);
@@ -778,38 +807,38 @@ export function CustomerSeoGeoHubPanel({
   const handleDeleteActiveGeoSnapshot = useCallback(() => {
     if (!activeGeoSnapshotId) return;
     const nextHistory = geoHistory.filter((item) => item.id !== activeGeoSnapshotId);
-    saveGeoHistoryToStorage(workspaceId, nextHistory);
-    setGeoHistory(nextHistory);
-    const nextActive = nextHistory[0] ?? null;
+    const saveReport = saveGeoHistoryToStorage(workspaceId, nextHistory);
+    if (!saveReport.ok) {
+      setGeoImportError('Không cập nhật được localStorage khi xóa kỳ đo này. Vui lòng thử lại.');
+      return;
+    }
+    setGeoHistory(saveReport.kept);
+    const nextActive = saveReport.kept[0] ?? null;
     setActiveGeoSnapshotId(nextActive?.id ?? '');
-    setCompareGeoSnapshotId(nextHistory[1]?.id ?? '');
+    setCompareGeoSnapshotId(saveReport.kept[1]?.id ?? '');
     setGeoRows(nextActive?.rows ?? []);
     setGeoIsSamplePreview(false);
     setGeoRowFilter('all');
+    setGeoImportError(null);
     setGeoStorageNotice('Đã xóa kỳ đo khỏi lịch sử cục bộ của workspace.');
   }, [activeGeoSnapshotId, geoHistory, workspaceId]);
 
   const handleDownloadGeoTemplate = useCallback(() => {
     const content = buildGeoPromptPortfolioTemplateJson(auditUrlInput || defaultWebsiteUrl);
     triggerJsonDownload(`geo-prompt-template-${new Date().toISOString().slice(0, 10)}.json`, content);
-    setGeoStorageNotice('Đã tải file mẫu bộ Prompt GEO chuẩn vi-VN ($0, tương thích growth.py / Peec / Otterly).');
+    setGeoStorageNotice('Đã tải file mẫu bộ Prompt GEO chuẩn vi-VN ($0, trạng thái ban đầu "pending" chưa tính vào mẫu số cho tới khi điền và đổi sang "ok").');
   }, [auditUrlInput, defaultWebsiteUrl]);
 
   const handleExportActiveGeoJson = useCallback(() => {
-    if (geoRows.length === 0) return;
+    if (geoRows.length === 0 || geoIsSamplePreview) return;
     const activeRecord = geoHistory.find((item) => item.id === activeGeoSnapshotId);
-    const payload = JSON.stringify(
-      {
-        source: activeRecord?.source ?? 'izzi-geo-portfolio-v1',
-        label: activeRecord?.label ?? 'snapshot',
-        exported_at: new Date().toISOString(),
-        rows: geoRows,
-      },
-      null,
-      2,
-    );
+    const payload = buildGeoSnapshotExportJson(geoRows, {
+      isSamplePreview: geoIsSamplePreview,
+      label: activeRecord?.label ?? 'snapshot',
+      source: activeRecord?.source ?? 'izzi-geo-portfolio-v1',
+    });
     triggerJsonDownload(`geo-snapshot-${new Date().toISOString().slice(0, 10)}.json`, payload);
-  }, [activeGeoSnapshotId, geoHistory, geoRows]);
+  }, [activeGeoSnapshotId, geoHistory, geoIsSamplePreview, geoRows]);
 
   const handleGeoFileUpload = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
@@ -1630,7 +1659,7 @@ export function CustomerSeoGeoHubPanel({
                     <div className="v2-seo__kpi-value-row">
                       <strong className="v2-seo__kpi-value">{stats.primary}</strong>
                       {delta && (
-                        <span className={`v2-seo__chip v2-seo__chip--${delta.tone}`}>
+                        <span className={`v2-seo__chip v2-seo__chip--${delta.tone}`} title={delta.title}>
                           {delta.text}
                         </span>
                       )}
@@ -1640,6 +1669,15 @@ export function CustomerSeoGeoHubPanel({
                 );
               })}
             </div>
+
+            {geoDelta.hasBaseline && (
+              <div className="v2-seo__note-box">
+                <strong>Đối chiếu kỳ trước (n = {geoDelta.currentValidDenominator} so với n = {geoDelta.previousValidDenominator}):</strong>{' '}
+                {geoDelta.querySetsDiffer
+                  ? 'Cảnh báo: hai kỳ đo không cùng bộ Prompt/Engine nên mức chênh lệch chỉ mang tính tham khảo; chỉ hiển thị màu xanh/đỏ khi khoảng tin cậy Wilson 95% tách biệt hoàn toàn.'
+                  : 'Chỉ tô màu xanh/đỏ khi hai khoảng tin cậy Wilson 95% không giao nhau; màu trung tính nghĩa là cần cỡ mẫu lớn hơn để khẳng định xu hướng.'}
+              </div>
+            )}
 
             {geoHistory.length > 0 && (
               <div className="v2-seo__history-bar">
@@ -1727,13 +1765,15 @@ export function CustomerSeoGeoHubPanel({
                 </button>
                 {geoRows.length > 0 && (
                   <>
-                    <button
-                      type="button"
-                      className="v2-button v2-button--ghost"
-                      onClick={handleExportActiveGeoJson}
-                    >
-                      Xuất kỳ đo .json
-                    </button>
+                    {!geoIsSamplePreview && (
+                      <button
+                        type="button"
+                        className="v2-button v2-button--ghost"
+                        onClick={handleExportActiveGeoJson}
+                      >
+                        Xuất kỳ đo .json
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="v2-button v2-button--ghost"
@@ -1780,8 +1820,14 @@ export function CustomerSeoGeoHubPanel({
               <button
                 type="button"
                 className="v2-button v2-button--ghost"
-                disabled={geoRows.length === 0 || geoIsSamplePreview}
-                title={geoIsSamplePreview ? 'Không lưu dữ liệu mẫu minh họa vào lịch sử thật' : 'Lưu kỳ đo hiện tại vào lịch sử workspace để so sánh tháng trước'}
+                disabled={geoRows.length === 0 || geoIsSamplePreview || geoSummary.validDenominator === 0}
+                title={
+                  geoIsSamplePreview
+                    ? 'Không lưu dữ liệu mẫu minh họa vào lịch sử thật'
+                    : geoSummary.validDenominator === 0
+                      ? 'Cần ít nhất 1 dòng hợp lệ (status: ok) trước khi lưu'
+                      : 'Lưu kỳ đo hiện tại vào lịch sử workspace để so sánh tháng trước'
+                }
                 onClick={handleSaveGeoSnapshot}
               >
                 Lưu kỳ đo vào lịch sử

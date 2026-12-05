@@ -179,10 +179,15 @@ export interface GeoStateDeltaEntry {
   currentRatePct: number | null;
   previousRatePct: number | null;
   deltaPctPoints: number | null;
+  /** True only when the two Wilson 95% confidence intervals do not overlap. */
+  ciNonOverlapping: boolean;
 }
 
 export interface GeoFiveStateDelta {
   hasBaseline: boolean;
+  currentValidDenominator: number;
+  previousValidDenominator: number;
+  querySetsDiffer: boolean;
   states: {
     mention: GeoStateDeltaEntry;
     linked: GeoStateDeltaEntry;
@@ -420,25 +425,77 @@ function buildStateDelta(
   current: GeoWilsonInterval,
   previous: GeoWilsonInterval | null,
 ): GeoStateDeltaEntry {
-  const curr = current.denominator > 0 ? current.ratePct : null;
-  const prev = previous && previous.denominator > 0 ? previous.ratePct : null;
+  const currValid = current.denominator > 0 && current.ratePct !== null;
+  const prevValid = Boolean(previous && previous.denominator > 0 && previous.ratePct !== null);
+  const curr = currValid ? current.ratePct : null;
+  const prev = prevValid && previous ? previous.ratePct : null;
+  // Compute delta from exact unrounded proportions to avoid +-0.1 pp double-rounding drift.
+  const deltaPctPoints =
+    currValid && prevValid && previous
+      ? round1(((current.count / current.denominator) - (previous.count / previous.denominator)) * 100)
+      : null;
+  const ciNonOverlapping = Boolean(
+    currValid
+    && prevValid
+    && previous
+    && current.ciLowPct !== null
+    && current.ciHighPct !== null
+    && previous.ciLowPct !== null
+    && previous.ciHighPct !== null
+    && (current.ciLowPct > previous.ciHighPct || previous.ciLowPct > current.ciHighPct),
+  );
   return {
     currentRatePct: curr,
     previousRatePct: prev,
-    deltaPctPoints: curr !== null && prev !== null ? round1(curr - prev) : null,
+    deltaPctPoints,
+    ciNonOverlapping,
   };
+}
+
+function geoPromptSetSignature(rows: readonly GeoCitationObservation[]): Set<string> {
+  const keys = new Set<string>();
+  for (const row of rows) {
+    if (row.status !== 'ok') continue;
+    keys.add(`${row.engine.trim().toLowerCase()}\u0000${row.query.trim().toLowerCase()}`);
+  }
+  return keys;
+}
+
+export function doGeoQuerySetsDiffer(
+  currentRows: readonly GeoCitationObservation[],
+  previousRows: readonly GeoCitationObservation[],
+): boolean {
+  const curr = geoPromptSetSignature(currentRows);
+  const prev = geoPromptSetSignature(previousRows);
+  if (curr.size !== prev.size) return true;
+  for (const k of curr) {
+    if (!prev.has(k)) return true;
+  }
+  return false;
 }
 
 /**
  * Period-over-period delta across the 5 independent GEO states (never collapsed into 1 composite score).
- * Returns `deltaPctPoints: null` whenever either period has `denominator === 0`.
+ * - Computes delta from exact unrounded counts/denominators.
+ * - Flags `ciNonOverlapping` so UI avoids overclaiming significance when Wilson 95% intervals overlap.
+ * - Flags `querySetsDiffer` when optional row sets are passed and the prompt/engine panels differ.
  */
 export function computeGeoFiveStateDelta(
   current: GeoFiveStateSummary,
   previous: GeoFiveStateSummary | null,
+  currentRows?: readonly GeoCitationObservation[],
+  previousRows?: readonly GeoCitationObservation[],
 ): GeoFiveStateDelta {
+  const hasBaseline = previous !== null && previous.validDenominator > 0;
+  const querySetsDiffer =
+    hasBaseline && currentRows && previousRows
+      ? doGeoQuerySetsDiffer(currentRows, previousRows)
+      : false;
   return {
-    hasBaseline: previous !== null && previous.validDenominator > 0,
+    hasBaseline,
+    currentValidDenominator: current.validDenominator,
+    previousValidDenominator: previous?.validDenominator ?? 0,
+    querySetsDiffer,
     states: {
       mention: buildStateDelta(current.states.mention, previous?.states.mention ?? null),
       linked: buildStateDelta(current.states.linked, previous?.states.linked ?? null),
@@ -447,6 +504,32 @@ export function computeGeoFiveStateDelta(
       outcome: buildStateDelta(current.states.outcome, previous?.states.outcome ?? null),
     },
   };
+}
+
+/** Scrubs control/bidi chars, email, and phone numbers from a user-provided snapshot label before persistence. */
+export function scrubGeoSnapshotLabel(raw: string): string {
+  return cleanGeoCell(raw, 80, true) ?? '';
+}
+
+/** Builds an exportable JSON snapshot while preserving the sample-preview marker so sample rows cannot be laundered. */
+export function buildGeoSnapshotExportJson(
+  rows: readonly GeoCitationObservation[],
+  options: { isSamplePreview: boolean; label?: string; source?: string },
+): string {
+  const source = options.isSamplePreview
+    ? GEO_SAMPLE_SOURCE_ID
+    : (cleanGeoCell(options.source, 64, true) ?? 'izzi-geo-portfolio-v1');
+  const label = cleanGeoCell(options.label, 80, true) ?? 'snapshot';
+  return JSON.stringify(
+    {
+      source,
+      label,
+      exported_at: new Date().toISOString(),
+      rows,
+    },
+    null,
+    2,
+  );
 }
 
 export function filterGeoCitationRows(
@@ -519,19 +602,31 @@ export function parseGeoSnapshotHistoryJson(raw: string | null | undefined): Geo
   return result;
 }
 
-/** Serializes up to `GEO_HISTORY_MAX_SNAPSHOTS` snapshots while staying within `GEO_HISTORY_MAX_BYTES`. */
-export function serializeGeoSnapshotHistory(records: readonly GeoSavedSnapshotRecord[]): string {
+/** Serializes up to `GEO_HISTORY_MAX_SNAPSHOTS` snapshots while staying within `GEO_HISTORY_MAX_BYTES`, reporting kept records. */
+export function serializeGeoSnapshotHistoryWithReport(
+  records: readonly GeoSavedSnapshotRecord[],
+): { json: string; kept: GeoSavedSnapshotRecord[]; droppedCount: number } {
   const bounded = records.slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
   for (let count = bounded.length; count >= 1; count -= 1) {
-    const serialized = JSON.stringify(bounded.slice(0, count));
+    const kept = bounded.slice(0, count);
+    const serialized = JSON.stringify(kept);
     if (serialized.length <= GEO_HISTORY_MAX_BYTES) {
-      return serialized;
+      return { json: serialized, kept, droppedCount: Math.max(0, records.length - kept.length) };
     }
   }
-  return '[]';
+  return { json: '[]', kept: [], droppedCount: records.length };
 }
 
-/** Builds a $0 local/BYO prompt portfolio JSON template compatible with `growth.py`, Peec AI, and Otterly AI. */
+/** Serializes up to `GEO_HISTORY_MAX_SNAPSHOTS` snapshots while staying within `GEO_HISTORY_MAX_BYTES`. */
+export function serializeGeoSnapshotHistory(records: readonly GeoSavedSnapshotRecord[]): string {
+  return serializeGeoSnapshotHistoryWithReport(records).json;
+}
+
+/**
+ * Builds a $0 local/BYO prompt portfolio JSON template compatible with `growth.py`, Peec AI, and Otterly AI.
+ * Template rows start with `status: "pending"` so an unfilled template is excluded from valid denominator `n`
+ * until the operator fills observed values and marks each tested row `"ok"`.
+ */
 export function buildGeoPromptPortfolioTemplateJson(domainHint?: string): string {
   const cleanDomain = (domainHint ?? '')
     .trim()
@@ -551,7 +646,7 @@ export function buildGeoPromptPortfolioTemplateJson(domainHint?: string): string
           engine: 'ChatGPT Search',
           model: 'gpt-5',
           locale: 'vi-VN',
-          status: 'ok',
+          status: 'pending',
           mention: false,
           linked: false,
           entailed: false,
@@ -565,7 +660,7 @@ export function buildGeoPromptPortfolioTemplateJson(domainHint?: string): string
           engine: 'Perplexity',
           model: 'sonar-pro',
           locale: 'vi-VN',
-          status: 'ok',
+          status: 'pending',
           mention: false,
           linked: false,
           entailed: false,
@@ -579,7 +674,7 @@ export function buildGeoPromptPortfolioTemplateJson(domainHint?: string): string
           engine: 'Claude',
           model: 'claude-sonnet',
           locale: 'vi-VN',
-          status: 'ok',
+          status: 'pending',
           mention: false,
           linked: false,
           entailed: false,

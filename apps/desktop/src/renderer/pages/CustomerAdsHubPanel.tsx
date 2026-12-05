@@ -2149,7 +2149,9 @@ export function CustomerAdsHubPanel({
   const targetCirPct = Math.max(1, Math.min(80, optimizerConfig.economics.targetMarketingCostPct || 15));
   const showPageColumn = platform === 'all' || platform === 'facebook_ads';
   const isNonMetaPlatform = platform === 'youtube_ads' || platform === 'tiktok_ads';
-  const hubHeadingTitle = resolveAdsHubHeadingTitle(platform, googleSubView, activeSubView);
+  const effectiveHeadingSubView: AdsSubView =
+    isFuturePlatformSelected && resolveGoogleTelemetryTab(activeSubView) ? 'ai_home' : activeSubView;
+  const hubHeadingTitle = resolveAdsHubHeadingTitle(platform, googleSubView, effectiveHeadingSubView);
 
   const selectPlatform = useCallback((next: AdsProvider | 'all') => {
     if (next !== platform) {

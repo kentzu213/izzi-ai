@@ -6,12 +6,14 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   GEO_HISTORY_MAX_SNAPSHOTS,
   buildGeoPromptPortfolioTemplateJson,
+  buildGeoSnapshotExportJson,
   computeGeoFiveStateDelta,
   computeGeoWilson95Interval,
   filterGeoCitationRows,
   geoSnapshotStorageKey,
   parseGeoSnapshotHistoryJson,
   parseGeoSnapshotJson,
+  scrubGeoSnapshotLabel,
   serializeGeoSnapshotHistory,
   summarizeGeoCitationSnapshot,
   type GeoSavedSnapshotRecord,
@@ -360,12 +362,17 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
       fileURLToPath(new URL('../../renderer/styles/v2/customer-seo-geo.css', import.meta.url)),
       'utf8',
     );
+    const typesSrc = readFileSync(
+      fileURLToPath(new URL('../../shared/marketing-seo-geo-types.ts', import.meta.url)),
+      'utf8',
+    );
     expect(tsxSrc).not.toContain('—');
     expect(cssSrc).not.toContain('—');
+    expect(typesSrc).not.toContain('—');
     expect(tsxSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign|deleteCampaign|mutateCampaign|setBudget/);
   });
 
-  it('computes 5-state GEO period delta, filters citation gaps, isolates workspace history with PII scrub & caps, and round-trips $0 template (Phase 3)', () => {
+  it('computes 5-state GEO period delta, filters citation gaps, isolates workspace history with PII scrub & caps, and guards sample/template integrity (Phase 3)', () => {
     const prevParsed = parseGeoSnapshotJson(JSON.stringify({
       rows: [
         { query: 'dinh dong ngu su', engine: 'Perplexity', model: 'sonar-pro', locale: 'vi-VN', status: 'ok', mention: true, linked: false, entailed: false, recommended: false, outcome: false },
@@ -385,12 +392,34 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
 
     const prevSummary = summarizeGeoCitationSnapshot(prevParsed.rows);
     const currSummary = summarizeGeoCitationSnapshot(currParsed.rows);
-    const delta = computeGeoFiveStateDelta(currSummary, prevSummary);
+    const delta = computeGeoFiveStateDelta(currSummary, prevSummary, currParsed.rows, prevParsed.rows);
     expect(delta.hasBaseline).toBe(true);
-    // mention: 66.7% - 50.0% = +16.7 pp; linked: 33.3% - 0.0% = +33.3 pp; outcome: 0.0% - 0.0% = 0.0 pp
+    expect(delta.currentValidDenominator).toBe(3);
+    expect(delta.previousValidDenominator).toBe(2);
+    expect(delta.querySetsDiffer).toBe(true);
+    // Unrounded proportion delta: (2/3 - 1/2) * 100 = 16.7 pp; small n means Wilson CIs still overlap!
     expect(delta.states.mention.deltaPctPoints).toBe(16.7);
+    expect(delta.states.mention.ciNonOverlapping).toBe(false);
     expect(delta.states.linked.deltaPctPoints).toBe(33.3);
     expect(delta.states.outcome.deltaPctPoints).toBe(0);
+    // Large-sample non-overlapping Wilson CIs flag ciNonOverlapping=true
+    const bigPrev = summarizeGeoCitationSnapshot(
+      Array.from({ length: 30 }, (_, i) => ({
+        query: `q${i}`, engine: 'Perplexity', status: 'ok' as const,
+        mention: i < 3, linked: false, entailed: false, recommended: false, outcome: false,
+        evidenceRef: null, observedAt: null,
+      })),
+    );
+    const bigCurr = summarizeGeoCitationSnapshot(
+      Array.from({ length: 30 }, (_, i) => ({
+        query: `q${i}`, engine: 'Perplexity', status: 'ok' as const,
+        mention: i < 24, linked: false, entailed: false, recommended: false, outcome: false,
+        evidenceRef: null, observedAt: null,
+      })),
+    );
+    const bigDelta = computeGeoFiveStateDelta(bigCurr, bigPrev);
+    expect(bigDelta.states.mention.deltaPctPoints).toBe(70);
+    expect(bigDelta.states.mention.ciNonOverlapping).toBe(true);
     // Missing baseline returns null deltas without crashing
     expect(computeGeoFiveStateDelta(currSummary, null).hasBaseline).toBe(false);
     expect(computeGeoFiveStateDelta(currSummary, null).states.mention.deltaPctPoints).toBeNull();
@@ -407,7 +436,13 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(geoSnapshotStorageKey('   ')).toBeNull();
     expect(geoSnapshotStorageKey('ws/../../evil')).toBeNull();
 
-    // HIGH-1: Sample preview detected by content (`source: growth-py-format-preview`) even when caller passes isSample=false
+    // LOW-1 pre-save label PII scrubbing
+    const scrubbedLabel = scrubGeoSnapshotLabel('Thang 12 0912345678 sales@dodong.vn');
+    expect(scrubbedLabel).toContain('[redacted:phone]');
+    expect(scrubbedLabel).toContain('[redacted:email]');
+    expect(scrubbedLabel).not.toContain('0912345678');
+
+    // MEDIUM-A (HIGH-1): sample export -> re-parse preserves isSamplePreview === true (no sample laundering!)
     const sampleParsed = parseGeoSnapshotJson(JSON.stringify({
       source: 'growth-py-format-preview',
       rows: [{ query: 'demo prompt', engine: 'Perplexity', status: 'ok', mention: true }],
@@ -415,6 +450,9 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(sampleParsed.ok).toBe(true);
     if (sampleParsed.ok) {
       expect(sampleParsed.isSamplePreview).toBe(true);
+      const exportedSample = buildGeoSnapshotExportJson(sampleParsed.rows, { isSamplePreview: true, label: 'Sample' });
+      const reimported = parseGeoSnapshotJson(exportedSample);
+      expect(reimported.ok && reimported.isSamplePreview).toBe(true);
     }
     // Tampered history containing sample source is also dropped on reload
     expect(parseGeoSnapshotHistoryJson(JSON.stringify([{
@@ -456,7 +494,7 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(reloaded[0]!.rows[0]!.query).not.toContain('0987654321');
     expect(parseGeoSnapshotHistoryJson('not-json')).toEqual([]);
 
-    // $0 template round-trips cleanly through parseGeoSnapshotJson
+    // MEDIUM-B: unfilled $0 template uses status='pending', so validDenominator === 0 (never fabricates 0% CI!)
     const templateJson = buildGeoPromptPortfolioTemplateJson('https://dodongdailong.com/san-pham');
     const templateParsed = parseGeoSnapshotJson(templateJson);
     expect(templateParsed.ok).toBe(true);
@@ -464,5 +502,9 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(templateParsed.rows).toHaveLength(3);
     expect(templateParsed.rows[0]!.evidenceRef).toBe('https://dodongdailong.com/san-pham-chu-luc');
     expect(templateParsed.rows[0]!.locale).toBe('vi-VN');
+    const templateSummary = summarizeGeoCitationSnapshot(templateParsed.rows);
+    expect(templateSummary.validDenominator).toBe(0);
+    expect(templateSummary.errorCount).toBe(3);
+    expect(templateSummary.states.mention.ratePct).toBeNull();
   });
 });
