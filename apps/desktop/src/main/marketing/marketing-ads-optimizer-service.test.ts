@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { AdsOverviewPayload } from '../../shared/marketing-ads-types';
 import { getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
-import { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
+import { MarketingAdsOptimizerService, sanitizeOverviewForOptimizer } from './marketing-ads-optimizer-service';
 import { PancakePosClient } from './marketing-ads-pancake-client';
 
 const WORKSPACE = '11111111-1111-4111-8111-111111111111';
@@ -1104,6 +1104,153 @@ describe('MarketingAdsOptimizerService', () => {
       expect(syncRes.snapshot.returningOrReturnedOrders).toBe(2);
       expect(syncRes.snapshot.observedReturnRatePct).toBe(4.8);
       expect(syncRes.config.economics.returnRatePct).toBe(8);
+    }
+  });
+
+  it('closes R2-M1 in sanitizeOverviewForOptimizer: preserves sanitized Meta optimizationGoal/destinationType and drops malformed enum codes', async () => {
+    const store = new Map<string, string>();
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-r2m1' })) } as never,
+      chat: vi.fn(async () => ({ reply: 'Kết luận nhanh: chiến dịch ThruPlay không đánh giá theo Giá/Tin nhắn.' })),
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    const ov: AdsOverviewPayload = {
+      ...makeOverview(),
+      campaigns: [
+        {
+          ...makeOverview().campaigns[0],
+          id: '100000601',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'thruplay', // normalized to THRUPLAY -> non-messaging even with 1 stray msg!
+          destinationType: 'on_video',
+          spend: 2_000_000,
+          messagingConversations: 1,
+          costPerMessagingConversation: 2_000_000,
+        },
+        {
+          ...makeOverview().campaigns[0],
+          id: '100000602',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'BAD<script>', // rejected to null -> falls back to messagingConversations > 0
+          destinationType: 'INVALID SPACE',
+          spend: 1_500_000,
+          messagingConversations: 0,
+          costPerMessagingConversation: null,
+        },
+      ],
+    };
+    // L2: Direct assertion on exported sanitizeOverviewForOptimizer output
+    const sanitized = sanitizeOverviewForOptimizer(ov, WORKSPACE);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.campaigns.find((c) => c.id === '100000601')).toMatchObject({
+      optimizationGoal: 'THRUPLAY',
+      destinationType: 'ON_VIDEO',
+    });
+    expect(sanitized?.campaigns.find((c) => c.id === '100000602')).toMatchObject({
+      optimizationGoal: null,
+      destinationType: null,
+    });
+
+    const res = await service.analyzeWithPrompt({
+      prompt: 'Kiểm tra chiến dịch ODAX',
+      selectedCampaignIds: [],
+      overview: ov,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.accountSummary.evaluationsById['100000601']?.status).toBe('insufficient_data');
+      expect(res.accountSummary.evaluationsById['100000602']?.status).toBe('insufficient_data');
+      expect(res.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
+    }
+
+    // M2: Stored config containing a legacy snapshot breaking delivered + returning <= confirmed
+    // MUST preserve owner's custom KPI & economics settings instead of resetting to defaults,
+    // and executePancakeSync MUST reject an invalid snapshot before persisting it.
+    const defaultCfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const legacyBadStored = {
+      ...defaultCfg,
+      kpi: { ...defaultCfg.kpi, targetCostPerMessageVnd: 88_000 },
+      economics: { ...defaultCfg.economics, returnRatePct: 17 },
+      pancakeSync: {
+        shopId: '6036602',
+        shopName: 'Legacy Bad Snap',
+        datePreset: 'last_7d',
+        syncedAt: '2026-12-02T02:00:00.000Z',
+        totalOrdersFetched: 20,
+        truncated: false,
+        confirmedOrders: 10,
+        deliveredOrders: 7,
+        returningOrReturnedOrders: 5, // 7 + 5 = 12 > 10!
+        canceledOrders: 0,
+        grossRevenueVnd: 10_000_000,
+        deliveredRevenueVnd: 7_000_000,
+        totalCogsVnd: 5_000_000,
+        cogsCoveredOrders: 10,
+        avgOrderValueVnd: 1_000_000,
+        observedReturnRatePct: 41.7,
+        observedGrossMarginPct: 50,
+      },
+    };
+    store.set(`ads_optimizer_config:${WORKSPACE}`, JSON.stringify(legacyBadStored));
+    const readBack = await service.getConfig();
+    expect(readBack.ok).toBe(true);
+    if (readBack.ok) {
+      expect(readBack.config.kpi.targetCostPerMessageVnd).toBe(88_000);
+      expect(readBack.config.economics.returnRatePct).toBe(17);
+      expect(readBack.config.pancakeSync).toBeNull();
+    }
+
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const badSyncClient = {
+      listShops: vi.fn(async () => ({ ok: true as const, value: [{ id: '6036602', name: 'Bad Sync Shop', currency: 'VND' }] })),
+      getShopCurrency: vi.fn(async () => ({ ok: true as const, value: 'VND' })),
+      syncOrdersAggregate: vi.fn(async () => ({
+        ok: true as const,
+        value: legacyBadStored.pancakeSync as never,
+      })),
+    };
+    const syncSvc = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-m2' })) } as never,
+      chat: vi.fn(),
+      pancakeClient: badSyncClient as never,
+      pancakeCrypto: fakeCrypto,
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+    const badConn = await syncSvc.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', shopId: '6036602', datePreset: 'last_7d' });
+    expect(badConn.ok).toBe(true);
+    if (badConn.ok && badConn.status === 'connected') {
+      expect(badConn.summary.lastSyncError).toContain('không hợp lệ');
+      expect(badConn.config?.pancakeSync).toBeNull();
+    }
+    const badSyncRes = await syncSvc.syncPancakePos({ datePreset: 'last_7d', applyToEconomics: true });
+    expect(badSyncRes).toMatchObject({ ok: false, error: 'invalid_input' });
+    const afterBadSync = await syncSvc.getConfig();
+    expect(afterBadSync.ok).toBe(true);
+    if (afterBadSync.ok) {
+      expect(afterBadSync.config.kpi.targetCostPerMessageVnd).toBe(88_000);
+      expect(afterBadSync.config.economics.returnRatePct).toBe(17);
+      expect(afterBadSync.config.pancakeSync).toBeNull();
     }
   });
 });

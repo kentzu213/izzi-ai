@@ -25,6 +25,7 @@ import {
   ADS_DATE_PRESETS,
   ADS_PROVIDERS,
   isValidAdsCampaignIdForProvider,
+  META_ENUM_CODE_PATTERN,
   UNIFIED_CAMPAIGN_ID_PATTERN,
   type AdsDatePreset,
   type AdsHealthStatus,
@@ -43,6 +44,7 @@ import {
   isPancakeObservedMarginCovered,
   isPancakeReturnRateMature,
   validateAdsOptimizerConfig,
+  validatePancakePosSnapshot,
   type AdsOptimizationAnalysisResult,
   type AdsOptimizerConfigResult,
   type AdsOptimizerFailure,
@@ -257,6 +259,12 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
       status: clampStr(item.status, 32),
       effectiveStatus: clampStr(item.effectiveStatus, 32),
       objective: typeof item.objective === 'string' ? item.objective.trim().slice(0, 64) : null,
+      optimizationGoal: typeof item.optimizationGoal === 'string' && META_ENUM_CODE_PATTERN.test(item.optimizationGoal.trim().toUpperCase())
+        ? item.optimizationGoal.trim().toUpperCase()
+        : null,
+      destinationType: typeof item.destinationType === 'string' && META_ENUM_CODE_PATTERN.test(item.destinationType.trim().toUpperCase())
+        ? item.destinationType.trim().toUpperCase()
+        : null,
       dailyBudget: finiteNullableNonNeg(item.dailyBudget),
       lifetimeBudget: finiteNullableNonNeg(item.lifetimeBudget),
       pageId: typeof item.pageId === 'string' && item.pageId.trim() ? item.pageId.trim().slice(0, 64) : null,
@@ -803,7 +811,17 @@ export class MarketingAdsOptimizerService {
       };
     }
 
-    const snapshot = res.value;
+    const snapshot = validatePancakePosSnapshot(res.value);
+    if (!snapshot) {
+      const invalidMsg = 'Dữ liệu đồng bộ Pancake POS không hợp lệ (đơn giao/hoàn vượt đơn xác nhận hoặc sai phạm vi).';
+      this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: invalidMsg });
+      return {
+        ok: false,
+        error: 'invalid_input',
+        message: invalidMsg,
+      };
+    }
+
     const current = this.readWorkspaceConfig(workspaceId);
     // P1-2 + R3c P2-1: Reject out-of-order stale snapshots (concurrent sync vs apply flights) so an older
     // response NEVER overwrites a newer snapshot or causes double-counted deal_won deltas, while recovering
@@ -828,7 +846,6 @@ export class MarketingAdsOptimizerService {
         config: current,
       };
     }
-
     this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     // F7/R2-H1: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,

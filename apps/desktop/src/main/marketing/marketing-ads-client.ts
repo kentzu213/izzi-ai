@@ -30,6 +30,7 @@ import {
   ADS_PROVIDER_LABELS,
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
   META_AD_ACCOUNT_ID_PATTERN,
+  META_ENUM_CODE_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
   type AdsBlendedKpis,
   type AdsCampaignActionAuditEntry,
@@ -473,6 +474,12 @@ function parseCampaign(raw: unknown): UnifiedAdCampaign | null {
   const status = sanitizeText(item.status, 64);
   const effectiveStatus = sanitizeText(item.effectiveStatus, 64);
   const objective = sanitizeOptionalText(item.objective, 120);
+  const optimizationGoal = typeof item.optimizationGoal === 'string' && META_ENUM_CODE_PATTERN.test(item.optimizationGoal.trim().toUpperCase())
+    ? item.optimizationGoal.trim().toUpperCase()
+    : (item.optimizationGoal === null ? null : undefined);
+  const destinationType = typeof item.destinationType === 'string' && META_ENUM_CODE_PATTERN.test(item.destinationType.trim().toUpperCase())
+    ? item.destinationType.trim().toUpperCase()
+    : (item.destinationType === null ? null : undefined);
   const pageId = item.pageId === null || item.pageId === undefined
     ? null
     : (typeof item.pageId === 'string' && CARE_FACEBOOK_PAGE_ID_PATTERN.test(item.pageId) ? item.pageId : undefined);
@@ -521,6 +528,8 @@ function parseCampaign(raw: unknown): UnifiedAdCampaign | null {
     status,
     effectiveStatus,
     objective,
+    ...(optimizationGoal !== undefined ? { optimizationGoal } : {}),
+    ...(destinationType !== undefined ? { destinationType } : {}),
     dailyBudget: item.dailyBudget,
     lifetimeBudget: item.lifetimeBudget,
     pageId,
