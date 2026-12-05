@@ -482,6 +482,8 @@ export interface RunSocratesGateResult {
   decision: SocratesGateDecision;
   route: HarnessRouteDecision | null;
   usage: { microUsd: number; inputTokens: number; outputTokens: number };
+  /** True when the Socrates model call itself acquired external taint (G2 R3 N-3). */
+  taintedOutput?: boolean;
 }
 
 /**
@@ -638,5 +640,6 @@ export async function runSocratesVerificationGate(
       inputTokens: callRes.actualInputTokens,
       outputTokens: callRes.actualOutputTokens,
     },
+    taintedOutput: Boolean(callRes.taintedOutput),
   };
 }

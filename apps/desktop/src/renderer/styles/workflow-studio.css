@@ -184,7 +184,11 @@
 .wf-studio__palette-btn:focus-visible,
 .wf-studio__mini-btn:focus-visible,
 .wf-studio__title-input:focus-visible,
-.wf-studio__dept-input:focus-visible {
+.wf-studio__dept-input:focus-visible,
+.wf-studio__input:focus-visible,
+.wf-studio__select:focus-visible,
+.wf-studio__textarea:focus-visible,
+.wf-studio__checkbox-row input[type='checkbox']:focus-visible {
   outline: 2px solid var(--accent-primary, #38bdf8);
   outline-offset: 2px;
 }

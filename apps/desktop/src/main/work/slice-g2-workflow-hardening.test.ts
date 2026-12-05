@@ -32,6 +32,7 @@ import {
   WorkflowEngine,
   computeActualModelUsageAndCost,
   createIzziWorkflowExecutors,
+  createWorkspaceScopedProgressSender,
 } from './workflow-engine';
 import {
   isSafeTriggerPayloadRecord,
@@ -326,19 +327,25 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
 
     const saveHandler = ipcHandlers.get('workflow:save')!;
     const importHandler = ipcHandlers.get('workflow:importJson')!;
+    const exportHandler = ipcHandlers.get('workflow:exportJson')!;
     const runHandler = ipcHandlers.get('workflow:run')!;
     const resolveHandler = ipcHandlers.get('workflow:resolveApproval')!;
     const cancelHandler = ipcHandlers.get('workflow:cancelRun')!;
     const getRunHandler = ipcHandlers.get('workflow:getRun')!;
     const listGrantsHandler = ipcHandlers.get('workflow:listGrants')!;
+    const reconcileHandler = ipcHandlers.get('workflow:reconcileInDoubt')!;
 
-    // T-1: Untrusted sender MUST be rejected across mutating & sensitive read handlers!
+    // T-1 (pre-grant): Untrusted sender MUST be rejected across mutating handlers!
     mockTrustedSender = false;
     expect((saveHandler({}, wf) as { ok: boolean }).ok).toBe(false);
     expect((importHandler({}, JSON.stringify(wf)) as { ok: boolean }).ok).toBe(false);
     expect(((await runHandler({}, { workflowId: wf.id })) as { ok: boolean }).ok).toBe(false);
-    expect(listGrantsHandler({}, wf.id)).toEqual([]);
     mockTrustedSender = true;
+
+    // Engine-R2 N-2: Shared-reference DAG bomb on workflow:save MUST reject in O(<=3000) BEFORE JSON.stringify!
+    let saveBomb: unknown = 's';
+    for (let i = 0; i < 8; i++) saveBomb = Array(200).fill(saveBomb);
+    expect((saveHandler({}, { id: 'bomb', nodes: saveBomb }) as { ok: boolean }).ok).toBe(false);
 
     // Engine-P2-2 & Studio-P1-4: workflow:save strips hostToolsEnabled=true AND forces requireNativeConfirmation=true!
     const wfWithBuilderTools: WorkflowDefinition = {
@@ -427,17 +434,42 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     })) as { ok: boolean };
     expect(resApprA.ok).toBe(true);
 
-    // T-2: listGrants in ws-alpha has real HMAC absent from entire JSON, AND redaction marker present!
+    // T-2: listGrants in ws-alpha has real HMAC absent from entire JSON, no `hmac*` key, AND redaction marker present!
     const grantsAlpha = listGrantsHandler({}, wf.id) as Array<Record<string, unknown>>;
     expect(grantsAlpha).toHaveLength(1);
     const grantId = String(grantsAlpha[0]!['grantId']);
     const rawInternalGrant = gate.getGrant(grantId)!;
     expect(rawInternalGrant.hmacSignature.length).toBeGreaterThan(20);
+    expect(Object.keys(grantsAlpha[0]!).some((k) => k.toLowerCase().includes('hmac'))).toBe(false);
     const serializedPublic = JSON.stringify(grantsAlpha[0]);
     expect(serializedPublic).not.toContain(rawInternalGrant.hmacSignature);
     expect(String(grantsAlpha[0]!['reviewerNote'])).toContain('«redacted»');
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('sk-proj-');
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('0912345678');
+
+    // P2-A (T-1 post-grant, mutation-proof!): NOW that real run + grant EXIST in ws-alpha,
+    // an untrusted sender MUST be blocked on EVERY read & mutating handler without altering state!
+    mockTrustedSender = false;
+    expect(listGrantsHandler({}, wf.id)).toEqual([]);
+    expect(getRunHandler({}, resRunA.result!.runId)).toBeNull();
+    expect((exportHandler({}, wf.id) as { ok: boolean }).ok).toBe(false);
+    expect(((await resolveHandler({}, {
+      runId: resRunA.result!.runId,
+      nodeId: resRunA.result!.pendingApproval!.nodeId,
+      expectedGraphDigest: resRunA.result!.pendingApproval!.graphDigest,
+      expectedArtifactDigest: resRunA.result!.pendingApproval!.artifactDigest,
+      approved: true,
+    })) as { ok: boolean }).ok).toBe(false);
+    expect((cancelHandler({}, resRunA.result!.runId, 'untrusted_cancel') as { ok: boolean }).ok).toBe(false);
+    expect(((await reconcileHandler({}, {
+      grantId,
+      outcome: 'confirmed_applied',
+      reconciliationMarker: 'spoof',
+    })) as { ok: boolean }).ok).toBe(false);
+    mockTrustedSender = true;
+    // Trusted state remains intact after rejected untrusted calls
+    expect((listGrantsHandler({}, wf.id) as unknown[]).length).toBe(1);
+    expect(getRunHandler({}, resRunA.result!.runId)).not.toBeNull();
 
     // Switching to ws-beta OR null workspace returns 0 grants from ws-alpha!
     activeWorkspace = 'ws-beta';
@@ -799,23 +831,29 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     expect(badTokens.actualMicroUsd).toBeGreaterThan(0);
   });
 
-  it('T-8: createIzziWorkflowExecutors forwards AbortSignal, fails closed on truncation, redacts upstream secrets, ORs taint & returns servedModel/servedFamily for Agent & Socrates', async () => {
+  it('T-8, P2-B, N-1, N-3, P2-2b & P3-1: createIzziWorkflowExecutors (fresh Socrates AbortSignal, redaction, workspace fallback), legacy hostTools migration/runtime block, trace-error redaction, and workspace-scoped progress sender', async () => {
     let seenSignal: AbortSignal | undefined;
-    let mode: 'ok' | 'truncated' | 'error' | 'no_usage' = 'ok';
+    let seenWorkspaceId: string | undefined;
+    let mode: 'ok' | 'truncated' | 'error' | 'no_usage' | 'no_execution' = 'ok';
+    const rawFakeSecret = 'sk-proj-SECRET123456789012345678901234';
 
     const { executeAgentNode, executeSocratesReview } = createIzziWorkflowExecutors({
       noActiveWorkspaceScope: '__no_ws__',
       chatClient: {
-        chat: async (_payload, _onEvent, opts) => {
+        chat: async (payload, _onEvent, opts) => {
           seenSignal = opts?.signal;
+          seenWorkspaceId = payload.workspaceId;
           if (mode === 'error') {
-            return { reply: '', error: 'upstream 401 with key sk-proj-SECRET123456789012345678901234' };
+            return { reply: '', error: `upstream 401 with key ${rawFakeSecret}` };
           }
           if (mode === 'truncated') {
             return { reply: 'half-written...', truncated: true };
           }
           if (mode === 'no_usage') {
             return { reply: 'ok', execution: { servedModel: 'claude-4-sonnet' } };
+          }
+          if (mode === 'no_execution') {
+            return { reply: 'ok-no-exec' };
           }
           return {
             reply: '{"verdict":"APPROVE"}',
@@ -829,10 +867,10 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       },
     });
 
-    const ac = new AbortController();
+    const ac1 = new AbortController();
     const baseAgentInput = {
       runId: 'run-exec-1',
-      workspaceId: 'ws-1',
+      workspaceId: undefined as string | undefined,
       node: {
         id: 'a1',
         kind: 'agent_step' as const,
@@ -868,30 +906,35 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       sensitivity: 'internal' as const,
       estimatedInputTokens: 1_000,
       maxOutputTokens: 500,
-      signal: ac.signal,
+      signal: ac1.signal,
     };
 
     const okRes = await executeAgentNode(baseAgentInput);
-    expect(seenSignal).toBe(ac.signal);
+    expect(seenSignal).toBe(ac1.signal);
+    expect(seenWorkspaceId).toBe('__no_ws__');
     expect(okRes.servedModel).toBe('claude-4-sonnet');
     expect(okRes.servedFamily).toBe('anthropic');
-    expect(okRes.taintedOutput).toBe(true); // OR'd from chatRes.externalTaint!
+    expect(okRes.taintedOutput).toBe(true);
 
-    // Socrates executor also returns servedModel/servedFamily & forwards signal!
+    // P2-B: Reset seenSignal and pass a FRESH AbortController (ac2) to Socrates executor!
+    seenSignal = undefined;
+    const ac2 = new AbortController();
     const socRes = await executeSocratesReview({
       route: baseAgentInput.route,
       prompt: 'Verify output',
       roleId: 'socrates',
       estimatedInputTokens: 800,
       maxOutputTokens: 400,
-      signal: ac.signal,
+      signal: ac2.signal,
       workspaceId: 'ws-1',
     });
+    expect(seenSignal).toBe(ac2.signal);
+    expect(seenWorkspaceId).toBe('ws-1');
     expect(socRes.servedModel).toBe('claude-4-sonnet');
     expect(socRes.servedFamily).toBe('anthropic');
     expect(socRes.taintedOutput).toBe(true);
 
-    // Truncated output MUST fail closed!
+    // Truncated output MUST fail closed for BOTH Agent and Socrates!
     mode = 'truncated';
     await expect(executeAgentNode(baseAgentInput)).rejects.toThrow('agent_model_truncated');
     await expect(
@@ -901,18 +944,153 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
         roleId: 'socrates',
         estimatedInputTokens: 800,
         maxOutputTokens: 400,
-        signal: ac.signal,
+        signal: ac2.signal,
       }),
     ).rejects.toThrow('socrates_model_truncated');
 
-    // Upstream error MUST redact secrets before throwing!
+    // Upstream errors MUST redact secret AND omit raw secret for BOTH Agent and Socrates!
     mode = 'error';
-    await expect(executeAgentNode(baseAgentInput)).rejects.toThrow(/«redacted»/);
+    const agentErr = await executeAgentNode(baseAgentInput).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    expect(agentErr).toContain('«redacted»');
+    expect(agentErr).not.toContain(rawFakeSecret);
+    const socErr = await executeSocratesReview({
+      route: baseAgentInput.route,
+      prompt: 'Verify',
+      roleId: 'socrates',
+      estimatedInputTokens: 800,
+      maxOutputTokens: 400,
+      signal: ac2.signal,
+    }).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    expect(socErr).toContain('«redacted»');
+    expect(socErr).not.toContain(rawFakeSecret);
 
-    // Missing execution.usage MUST NOT crash (optional chaining!)
+    // Missing execution.usage OR missing execution entirely MUST NOT crash!
     mode = 'no_usage';
     const noUsageRes = await executeAgentNode(baseAgentInput);
     expect(noUsageRes.actualInputTokens).toBeGreaterThanOrEqual(1_000);
     expect(noUsageRes.actualMicroUsd).toBeGreaterThan(0);
+
+    mode = 'no_execution';
+    const noExecRes = await executeAgentNode(baseAgentInput);
+    expect(noExecRes.servedModel).toBe('gemini-2.5-flash');
+    expect(noExecRes.actualMicroUsd).toBeGreaterThan(0);
+
+    // Engine-R2 N-1 & P2-2b: Legacy DB row with hostToolsEnabled=true is sanitized on boot AND forced false at runtime;
+    // raw secret thrown in executor is redacted in BOTH getRunResult AND onRunProgress snapshots!
+    const db = makeMemWorkDb();
+    const kernel = new WorkKernel(db);
+    const ledger = new BudgetLedger(db);
+    const gate = new UnifiedActionGate(db, {
+      hmacSecret: Buffer.alloc(32, 0x77),
+      confirmWithOwner: async () => ({ approved: true, reviewerId: 'owner-1', note: 'ok' }),
+    });
+    // Boot once to create schema, then directly insert a pre-G2 legacy workflow with hostToolsEnabled: true!
+    new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate: gate,
+      executeAgentNode: async () => ({ output: {}, actualMicroUsd: 1, actualInputTokens: 1, actualOutputTokens: 1 }),
+    });
+    const legacyWf: WorkflowDefinition = {
+      schemaVersion: WORKFLOW_SCHEMA_VERSION,
+      id: 'wf-legacy-host-tools',
+      name: 'Legacy Builder Host Tools',
+      description: 'Pre-G2 row',
+      department: 'engineering',
+      version: 1,
+      nodes: [
+        { id: 't1', kind: 'trigger', label: 'Start', position: { x: 0, y: 0 }, config: { mode: 'manual' } },
+        {
+          id: 'a1',
+          kind: 'agent_step',
+          label: 'Builder',
+          position: { x: 100, y: 0 },
+          config: { roleId: 'builder', tier: 'T2', promptTemplate: 'Build', sensitivity: 'internal', hostToolsEnabled: true },
+        },
+      ],
+      edges: [{ id: 'e1', source: 't1', target: 'a1', sourceHandle: 'default' }],
+    };
+    db.run(
+      `INSERT INTO workflow_definitions (id, name, department, version, graph_digest, definition_json, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'legacy-digest', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+      legacyWf.id,
+      legacyWf.name,
+      legacyWf.department,
+      JSON.stringify(legacyWf),
+    );
+
+    const observedHostTools: boolean[] = [];
+    const streamedSnapshots: Array<{ status: string; errors: string[] }> = [];
+    let throwSecretOnAgent = false;
+    const bootedEngine = new WorkflowEngine({
+      db,
+      kernel,
+      ledger,
+      actionGate: gate,
+      onRunProgress: (snap) => {
+        streamedSnapshots.push({
+          status: snap.status,
+          errors: snap.nodeTraces.map((t) => t.error ?? '').filter(Boolean),
+        });
+      },
+      executeAgentNode: async (input) => {
+        observedHostTools.push(input.config.hostToolsEnabled);
+        if (throwSecretOnAgent) {
+          throw new Error(`boom ${rawFakeSecret} phone 0912345678`);
+        }
+        return { output: { ok: true }, actualMicroUsd: 50, actualInputTokens: 50, actualOutputTokens: 20 };
+      },
+    });
+    // Legacy stored row was migrated on boot AND runs with hostToolsEnabled=false!
+    const storedAfterBoot = bootedEngine.getWorkflow(legacyWf.id)!;
+    expect((storedAfterBoot.definition.nodes[1]!.config as { hostToolsEnabled: boolean }).hostToolsEnabled).toBe(false);
+    const legacyRun = await bootedEngine.runWorkflow({ workflowId: legacyWf.id, workspaceId: 'ws-a', triggerTainted: true });
+    expect(legacyRun.status).toBe('completed');
+    expect(observedHostTools).toEqual([false]);
+
+    // P2-2b: Raw secret thrown inside executor is redacted in BOTH getRunResult AND onRunProgress!
+    throwSecretOnAgent = true;
+    const failedRun = await bootedEngine.runWorkflow({ workflowId: legacyWf.id, workspaceId: 'ws-a', triggerTainted: false });
+    expect(failedRun.status).toBe('failed');
+    const persistedFail = bootedEngine.getRunResult(failedRun.runId)!;
+    const persistedErr = persistedFail.nodeTraces.find((t) => t.error)?.error ?? '';
+    expect(persistedErr).toContain('«redacted»');
+    expect(persistedErr).not.toContain(rawFakeSecret);
+    expect(persistedErr).not.toContain('0912345678');
+    const lastStreamErr = streamedSnapshots[streamedSnapshots.length - 1]?.errors.join(' ') ?? '';
+    expect(lastStreamErr).toContain('«redacted»');
+    expect(lastStreamErr).not.toContain(rawFakeSecret);
+
+    // P3-1: createWorkspaceScopedProgressSender filters cross-workspace, checks destroyed window & absorbs throws!
+    let activeWs: string | null = 'ws-a';
+    let winDestroyed = false;
+    let shouldThrowSend = false;
+    const sentPayloads: unknown[] = [];
+    const sender = createWorkspaceScopedProgressSender(
+      () => ({
+        isDestroyed: () => winDestroyed,
+        webContents: {
+          isDestroyed: () => false,
+          send: (_ch, payload) => {
+            if (shouldThrowSend) throw new Error('clone_error');
+            sentPayloads.push(payload);
+          },
+        },
+      }),
+      () => activeWs,
+    );
+    sender({ ...failedRun, workspaceId: 'ws-a' });
+    expect(sentPayloads).toHaveLength(1);
+    activeWs = 'ws-b';
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Cross-workspace MUST be suppressed!
+    expect(sentPayloads).toHaveLength(1);
+    activeWs = 'ws-a';
+    winDestroyed = true;
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Destroyed window MUST be suppressed!
+    expect(sentPayloads).toHaveLength(1);
+    winDestroyed = false;
+    shouldThrowSend = true;
+    expect(() => sender({ ...failedRun, workspaceId: 'ws-a' })).not.toThrow();
   });
 });

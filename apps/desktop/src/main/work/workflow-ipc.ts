@@ -41,6 +41,46 @@ function assertTrustedWorkflowSender(event: IpcMainInvokeEvent): boolean {
   return isTrustedMarketingSender(event);
 }
 
+const WORKFLOW_MAX_SAVE_DEPTH = 12;
+const WORKFLOW_MAX_SAVE_ITEMS = 3_000;
+
+/** Fast identity-tracking walk rejecting shared-reference DAG bombs / cycles BEFORE `JSON.stringify` (G2 R3 N-2). */
+function isSafeBoundedJsonTree(value: unknown, maxDepth: number, maxItems: number): boolean {
+  const seen = new WeakSet<object>();
+  let totalItems = 0;
+  const visit = (node: unknown, depth: number): boolean => {
+    if (depth > maxDepth) return false;
+    if (node === null || node === undefined || typeof node === 'string' || typeof node === 'boolean') return true;
+    if (typeof node === 'number') return Number.isFinite(node);
+    if (Array.isArray(node)) {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      totalItems += node.length;
+      if (totalItems > maxItems) return false;
+      for (const item of node) {
+        if (!visit(item, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (typeof node === 'object') {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      const p = Object.getPrototypeOf(node);
+      if (p !== Object.prototype && p !== null) return false;
+      const keys = Object.keys(node as Record<string, unknown>);
+      totalItems += keys.length;
+      if (totalItems > maxItems) return false;
+      for (const k of keys) {
+        if (FORBIDDEN_TRIGGER_KEYS.has(k)) return false;
+        if (!visit((node as Record<string, unknown>)[k], depth + 1)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+  return visit(value, 0);
+}
+
 /**
  * Recursive fail-closed validation for untrusted renderer IPC `triggerPayload` (G2 R2 P2-1):
  *  - Rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
@@ -258,6 +298,10 @@ export function registerWorkflowIpc(
     const authErr = requireAuthenticatedOwner();
     if (authErr) {
       return { ok: false, errors: [authErr] };
+    }
+    // G2 R3 N-2: Reject shared-reference DAG bombs / cyclic structures in O(<=3000) BEFORE calling JSON.stringify!
+    if (!isSafeBoundedJsonTree(rawDef, WORKFLOW_MAX_SAVE_DEPTH, WORKFLOW_MAX_SAVE_ITEMS)) {
+      return { ok: false, errors: ['Định nghĩa workflow không hợp lệ (chặn tham chiếu lặp, prototype hoặc lồng quá sâu)'] };
     }
     // P2 #7: enforce byte-size ceiling before validating raw IPC object!
     let serializedBytes = 0;

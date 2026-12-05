@@ -1,18 +1,15 @@
 /**
  * WorkflowStudioPage — Phase 3a + 3b Visual Multi-Model Workflow Studio (@xyflow/react v12).
  *
- * Capabilities:
- *  - Phase 3a: Visualizer + 4 One-Person Company Templates + Saved Workflows selector, real-time
- *    streamed node status (`workflow:runProgress`) with strict runId/terminal ordering guards,
- *    per-node micro-USD cost + model/family/source trace, HumanApproval Approve/Deny (invoking
- *    main-process UnifiedActionGate native dialog — locked mandatory), and always-active Operator
- *    Kill Switch (aborting active LLM/Socrates/webhook calls without ever cancelling a stale run).
- *  - Phase 3b: Full drag-and-drop visual editor across the 7 typed safe node kinds, dual source
- *    handles (`true`/`false` on `condition_router`, `approved`/`rejected` on `human_approval`),
- *    React Flow Delete/Backspace sync (preserving `selected`/`measured`/`dragging` state),
- *    keyboard-accessible edge creation & removal, complete 7-node Inspector derived from
- *    `CANONICAL_AGENT_ROLE_IDS` & `DEFAULT_CONNECTOR_CAPABILITIES`, live-run editing lock,
- *    unsaved-edit switch guard, and schema-validated fail-closed JSON Import/Export.
+ * Architecture:
+ *  - All mutable editor/execution state, live-run locks, save/import epoch guards, retired-runId
+ *    stream ordering, and async IPC flows live inside the exported `WorkflowStudioStore` so
+ *    `WorkflowStudioPage` and automated stateful tests execute the exact same production controller.
+ *  - Dual source handles (`true`/`false` on `condition_router`, `approved`/`rejected` on
+ *    `human_approval`), React Flow Delete/Backspace sync (preserving `measured`/`dragging` while
+ *    keeping selection strictly aligned with `selectedNodeId`), keyboard-accessible edge creation
+ *    & removal, complete 7-node Inspector derived from `CANONICAL_AGENT_ROLE_IDS` and
+ *    `DEFAULT_CONNECTOR_CAPABILITIES`, and locked main-process safety controls.
  *
  * @module renderer/pages/WorkflowStudio
  */
@@ -24,7 +21,6 @@ import {
   MiniMap,
   Handle,
   Position,
-  addEdge,
   useNodesState,
   useEdgesState,
   type Connection,
@@ -82,6 +78,39 @@ export interface SavedWorkflowListItem {
   definition: WorkflowDefinition;
 }
 
+export interface WorkflowStudioIpcBridge {
+  listSaved?: () => Promise<unknown>;
+  save: (definition: WorkflowDefinition) => Promise<{
+    ok: boolean;
+    saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
+    revokedGrantsCount?: number;
+    strippedHostToolsCount?: number;
+    errors?: string[];
+  }>;
+  importJson?: (rawJson: string) => Promise<{
+    ok: boolean;
+    saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
+    revokedGrantsCount?: number;
+    strippedHostToolsCount?: number;
+    errors?: string[];
+  }>;
+  run: (input: {
+    workflowId: string;
+    businessKey?: string;
+    triggerPayload?: Record<string, unknown>;
+  }) => Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+  resolveApproval: (input: {
+    runId: string;
+    nodeId: string;
+    expectedGraphDigest: string;
+    expectedArtifactDigest: string;
+    approved: boolean;
+    reviewerNote?: string;
+  }) => Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+  cancelRun: (runId: string, reason?: string) => Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+  onRunProgress?: (listener: (snapshot: WorkflowExecutionResult) => void) => () => void;
+}
+
 const CANONICAL_CONNECTOR_IDS: readonly string[] = Object.freeze(
   Object.keys(DEFAULT_CONNECTOR_CAPABILITIES),
 );
@@ -121,17 +150,18 @@ export function isStudioLockedForLiveRun(
 }
 
 /**
- * Pure helper: strict ordering & scope guard for streamed `workflow:runProgress` snapshots (G2 R2 P1-1 / P2-3).
- * Rejects snapshots for other workflows, mismatched runIds, or stale non-terminal events after terminal state.
+ * Pure helper: strict ordering, retired-runId & scope guard for streamed `workflow:runProgress` snapshots (G2 R3 P2-A/B).
  */
 export function shouldAcceptRunProgress(
   current: WorkflowExecutionResult | null,
   activeWorkflowId: string,
   activeRunId: string | null,
   incoming: WorkflowExecutionResult | null | undefined,
+  retiredRunIds: ReadonlySet<string> = new Set(),
 ): boolean {
   if (!incoming || typeof incoming.runId !== 'string' || !incoming.runId) return false;
   if (incoming.workflowId !== activeWorkflowId) return false;
+  if (retiredRunIds.has(incoming.runId) && incoming.runId !== activeRunId) return false;
   if (activeRunId && incoming.runId !== activeRunId) return false;
   if (
     current &&
@@ -263,16 +293,20 @@ export interface StudioNodeData extends Record<string, unknown> {
 export type StudioRfNode = Node<StudioNodeData, 'studio'>;
 
 /**
- * Pure helper: merge updated workflow/trace state into existing React Flow nodes while preserving
- * `selected`, `measured`, `dragging`, and active drag position so Delete/Backspace & dragging never reset (G2 R2 P1-3).
+ * Pure helper: merge updated workflow/trace state into existing React Flow nodes while keeping
+ * React Flow's `selected` strictly synchronized with `selectedNodeId` (G2 R3 P2-C), preserving
+ * `measured` and in-flight drag position, and resetting stale cached measurements on workflow switch.
  */
 export function mergeStudioFlowNodes(
   prevNodes: readonly StudioRfNode[],
   wfNodes: readonly WorkflowNodeDefinition[],
   traceByNode: ReadonlyMap<string, WorkflowNodeTraceRecord>,
   selectedNodeId: string | null,
+  resetPrevious = false,
 ): StudioRfNode[] {
-  const prevById = new Map<string, StudioRfNode>(prevNodes.map((n) => [n.id, n]));
+  const prevById = resetPrevious
+    ? new Map<string, StudioRfNode>()
+    : new Map<string, StudioRfNode>(prevNodes.map((n) => [n.id, n]));
   return wfNodes.map((wfNode) => {
     const prev = prevById.get(wfNode.id);
     return {
@@ -280,7 +314,7 @@ export function mergeStudioFlowNodes(
       id: wfNode.id,
       type: 'studio' as const,
       position: prev?.dragging ? prev.position : wfNode.position,
-      selected: prev ? Boolean(prev.selected) : selectedNodeId === wfNode.id,
+      selected: wfNode.id === selectedNodeId,
       data: {
         wfNode,
         trace: traceByNode.get(wfNode.id),
@@ -296,8 +330,11 @@ export function mergeStudioFlowEdges(
   wfEdges: readonly WorkflowEdgeDefinition[],
   nodeKindById: ReadonlyMap<string, WorkflowNodeKind>,
   traceByNode: ReadonlyMap<string, WorkflowNodeTraceRecord>,
+  resetPrevious = false,
 ): Edge[] {
-  const prevById = new Map<string, Edge>(prevEdges.map((e) => [e.id, e]));
+  const prevById = resetPrevious
+    ? new Map<string, Edge>()
+    : new Map<string, Edge>(prevEdges.map((e) => [e.id, e]));
   return wfEdges.map((e) => {
     const prev = prevById.get(e.id);
     const resolvedHandle = resolveEdgeSourceHandle(e, nodeKindById.get(e.source));
@@ -313,6 +350,714 @@ export function mergeStudioFlowEdges(
       animated: traceByNode.get(e.target)?.status === 'running',
     };
   });
+}
+
+function createDefaultNode(kind: WorkflowNodeKind, existingNodes: readonly WorkflowNodeDefinition[]): WorkflowNodeDefinition {
+  const existingIds = new Set(existingNodes.map((n) => n.id));
+  let seq = existingNodes.length + 1;
+  let id = `${kind.replace(/_/g, '-')}-${seq}`;
+  while (existingIds.has(id)) {
+    seq += 1;
+    id = `${kind.replace(/_/g, '-')}-${seq}`;
+  }
+  const position = { x: 120 + (seq % 5) * 230, y: 120 + Math.floor(seq / 5) * 140 };
+  switch (kind) {
+    case 'trigger':
+      return { id, kind, label: 'Khởi chạy thủ công', position, config: { mode: 'manual' } as TriggerNodeConfig };
+    case 'mygraph_recall':
+      return {
+        id,
+        kind,
+        label: 'Truy xuất MyGraph',
+        position,
+        config: { queryTemplate: 'Ngữ cảnh liên quan', limit: 5, sensitivity: 'internal' } as MyGraphRecallNodeConfig,
+      };
+    case 'agent_step':
+      return {
+        id,
+        kind,
+        label: 'Bước Agent mới',
+        position,
+        config: {
+          roleId: 'grower',
+          tier: 'T1',
+          promptTemplate: 'Phân tích dữ liệu và lập bản nháp có bằng chứng.',
+          sensitivity: 'internal',
+          hostToolsEnabled: false,
+        } as AgentStepNodeConfig,
+      };
+    case 'socrates_gate':
+      return {
+        id,
+        kind,
+        label: 'Cổng kiểm chứng đối kháng',
+        position,
+        config: {
+          tier: 'T2',
+          sensitivity: 'internal',
+          maxSendBackRounds: 2,
+          downstreamRequiresHumanApproval: true,
+        } as SocratesGateNodeConfig,
+      };
+    case 'condition_router':
+      return {
+        id,
+        kind,
+        label: 'Rẽ nhánh điều kiện',
+        position,
+        config: { jsonPath: '$.metrics.score', operator: 'gte', expectedValue: 80 } as ConditionRouterNodeConfig,
+      };
+    case 'human_approval':
+      return {
+        id,
+        kind,
+        label: 'Chủ doanh nghiệp duyệt',
+        position,
+        config: {
+          title: 'Xác nhận phê duyệt bước hành động',
+          instructions: 'Kiểm tra kỹ đầu ra trước khi cho phép connector chạy.',
+          requireNativeConfirmation: true,
+          maxItems: 1,
+        } as HumanApprovalNodeConfig,
+      };
+    case 'connector_action':
+      return {
+        id,
+        kind,
+        label: 'Connector Sandbox Draft',
+        position,
+        config: {
+          connector: 'social_draft_sandbox',
+          action: 'social_draft_sandbox',
+          supportsIdempotencyKey: true,
+          captureToMyGraph: true,
+          estimatedItems: 1,
+        } as ConnectorActionNodeConfig,
+      };
+  }
+}
+
+export interface WorkflowStudioSnapshot {
+  workflow: WorkflowDefinition;
+  savedWorkflows: SavedWorkflowListItem[];
+  savedLoadError: string | null;
+  selectedNodeId: string | null;
+  runResult: WorkflowExecutionResult | null;
+  activeRunId: string | null;
+  isRunning: boolean;
+  cancelling: boolean;
+  dirtySinceSave: boolean;
+  pendingSwitchTarget: { def: WorkflowDefinition; label: string } | null;
+  statusMessage: string | null;
+  errorMessage: string | null;
+  busy: boolean;
+  jsonModalText: string | null;
+}
+
+/**
+ * Production stateful controller powering `WorkflowStudioPage` (exported for direct end-to-end
+ * stateful testing of Kill Switch, live-run locks, pending-switch cancellation, edit-epoch races,
+ * retired-runId stream filtering, and Delete/edge mutations without mocking away business logic).
+ */
+export class WorkflowStudioStore {
+  private state: WorkflowStudioSnapshot;
+  private readonly listeners = new Set<() => void>();
+  private readonly retiredRunIds = new Set<string>();
+  private savedSeq = 0;
+  private editEpoch = 0;
+  private unsubscribeProgress: (() => void) | null = null;
+
+  constructor(private readonly getApi: () => WorkflowStudioIpcBridge | undefined) {
+    const initial = structuredClone(BUILT_IN_WORKFLOW_TEMPLATES[0]!);
+    this.state = {
+      workflow: initial,
+      savedWorkflows: [],
+      savedLoadError: null,
+      selectedNodeId: initial.nodes[0]?.id ?? null,
+      runResult: null,
+      activeRunId: null,
+      isRunning: false,
+      cancelling: false,
+      dirtySinceSave: false,
+      pendingSwitchTarget: null,
+      statusMessage: null,
+      errorMessage: null,
+      busy: false,
+      jsonModalText: null,
+    };
+  }
+
+  getState(): WorkflowStudioSnapshot {
+    return this.state;
+  }
+
+  hasLiveRun(): boolean {
+    return isStudioLockedForLiveRun(this.state.isRunning, this.state.runResult?.status);
+  }
+
+  getEditEpoch(): number {
+    return this.editEpoch;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private setState(patch: Partial<WorkflowStudioSnapshot>): void {
+    this.state = { ...this.state, ...patch };
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  /** Attach live `onRunProgress` subscription and initial `listSaved` fetch. Returns cleanup fn. */
+  mount(): () => void {
+    void this.refreshSavedWorkflows();
+    const api = this.getApi();
+    if (api?.onRunProgress) {
+      this.unsubscribeProgress = api.onRunProgress((snapshot) => {
+        this.handleRunProgressSnapshot(snapshot);
+      });
+    }
+    return () => {
+      this.unsubscribeProgress?.();
+      this.unsubscribeProgress = null;
+    };
+  }
+
+  /** Eager synchronous progress handler immune to React 18 render batching & retired run hijacking (G2 R3 P2-A/B). */
+  handleRunProgressSnapshot(snapshot: WorkflowExecutionResult): boolean {
+    if (
+      !shouldAcceptRunProgress(
+        this.state.runResult,
+        this.state.workflow.id,
+        this.state.activeRunId,
+        snapshot,
+        this.retiredRunIds,
+      )
+    ) {
+      return false;
+    }
+    const nextActiveRunId = this.state.activeRunId ?? snapshot.runId;
+    if (TERMINAL_RUN_STATUSES.has(snapshot.status)) {
+      this.retiredRunIds.add(snapshot.runId);
+    }
+    this.setState({
+      activeRunId: nextActiveRunId,
+      runResult: snapshot,
+    });
+    return true;
+  }
+
+  private applyAuthoritativeRunResult(result: WorkflowExecutionResult): void {
+    if (
+      this.state.runResult &&
+      this.state.runResult.runId === result.runId &&
+      TERMINAL_RUN_STATUSES.has(this.state.runResult.status) &&
+      !TERMINAL_RUN_STATUSES.has(result.status)
+    ) {
+      return;
+    }
+    if (TERMINAL_RUN_STATUSES.has(result.status)) {
+      this.retiredRunIds.add(result.runId);
+    }
+    this.setState({
+      activeRunId: result.runId,
+      runResult: result,
+    });
+  }
+
+  mutateWorkflow(updater: (prev: WorkflowDefinition) => WorkflowDefinition): boolean {
+    if (this.hasLiveRun()) return false;
+    this.editEpoch += 1;
+    this.setState({
+      workflow: updater(this.state.workflow),
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+    });
+    return true;
+  }
+
+  setSelectedNodeId(nodeId: string | null): void {
+    this.setState({ selectedNodeId: nodeId });
+  }
+
+  async refreshSavedWorkflows(): Promise<void> {
+    const api = this.getApi();
+    if (!api?.listSaved) return;
+    const seq = ++this.savedSeq;
+    try {
+      const list = await api.listSaved();
+      if (seq !== this.savedSeq) return;
+      this.setState({
+        savedWorkflows: normalizeSavedWorkflowList(list),
+        savedLoadError: null,
+      });
+    } catch (err) {
+      if (seq !== this.savedSeq) return;
+      this.setState({
+        savedLoadError: err instanceof Error ? err.message : 'Không tải được danh sách workflow đã lưu',
+      });
+    }
+  }
+
+  requestLoadWorkflow(def: WorkflowDefinition, label: string): boolean {
+    if (this.hasLiveRun()) {
+      this.setState({
+        errorMessage: 'Không thể đổi workflow trong khi đang chạy hoặc đang chờ phê duyệt — hãy hoàn tất hoặc nhấn Kill Switch trước.',
+      });
+      return false;
+    }
+    if (this.state.dirtySinceSave) {
+      this.setState({ pendingSwitchTarget: { def, label } });
+      return false;
+    }
+    return this.commitLoadWorkflow(def, label);
+  }
+
+  commitPendingSwitch(): boolean {
+    const target = this.state.pendingSwitchTarget;
+    if (!target) return false;
+    return this.commitLoadWorkflow(target.def, target.label);
+  }
+
+  cancelPendingSwitch(): void {
+    this.setState({ pendingSwitchTarget: null });
+  }
+
+  commitLoadWorkflow(def: WorkflowDefinition, label: string): boolean {
+    // G2 R3 P1-A: Hard live-run guard prevents pending-switch banner from stranding active runs/Kill Switch!
+    if (this.hasLiveRun()) {
+      this.setState({
+        pendingSwitchTarget: null,
+        errorMessage: 'Không thể chuyển workflow khi lượt chạy đang hoạt động — hãy duyệt hoặc nhấn Kill Switch trước.',
+      });
+      return false;
+    }
+    if (this.state.activeRunId) this.retiredRunIds.add(this.state.activeRunId);
+    if (this.state.runResult?.runId) this.retiredRunIds.add(this.state.runResult.runId);
+    this.editEpoch += 1;
+    const cloned = structuredClone(def);
+    this.setState({
+      workflow: cloned,
+      selectedNodeId: cloned.nodes[0]?.id ?? null,
+      runResult: null,
+      activeRunId: null,
+      dirtySinceSave: false,
+      pendingSwitchTarget: null,
+      errorMessage: null,
+      statusMessage: label,
+    });
+    return true;
+  }
+
+  cloneAsCustom(): boolean {
+    if (this.hasLiveRun()) return false;
+    if (this.state.activeRunId) this.retiredRunIds.add(this.state.activeRunId);
+    if (this.state.runResult?.runId) this.retiredRunIds.add(this.state.runResult.runId);
+    const existingIds = new Set([
+      this.state.workflow.id,
+      ...this.state.savedWorkflows.map((s) => s.id),
+    ]);
+    let nextId = '';
+    do {
+      const uuid =
+        typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      nextId = `wf-custom-${uuid}`;
+    } while (existingIds.has(nextId));
+    const cloned: WorkflowDefinition = {
+      ...structuredClone(this.state.workflow),
+      id: nextId,
+      name: `${this.state.workflow.name} (Bản sao)`,
+      version: 1,
+    };
+    this.editEpoch += 1;
+    this.setState({
+      workflow: cloned,
+      selectedNodeId: cloned.nodes[0]?.id ?? null,
+      runResult: null,
+      activeRunId: null,
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      errorMessage: null,
+      statusMessage: `Đã tạo bản sao tùy chỉnh "${cloned.id}" — nhấn Lưu đồ thị để lưu vào danh sách.`,
+    });
+    return true;
+  }
+
+  addNode(kind: WorkflowNodeKind): WorkflowNodeDefinition | null {
+    if (this.hasLiveRun()) return null;
+    const nextNode = createDefaultNode(kind, this.state.workflow.nodes);
+    this.editEpoch += 1;
+    this.setState({
+      workflow: {
+        ...this.state.workflow,
+        nodes: [...this.state.workflow.nodes, nextNode],
+      },
+      selectedNodeId: nextNode.id,
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      statusMessage: 'Đã thêm node mới — lưu lại để cấp digest mới (mọi duyệt cũ sẽ tự vô hiệu).',
+    });
+    return nextNode;
+  }
+
+  removeNodesByIds(removedIds: ReadonlySet<string>): boolean {
+    if (this.hasLiveRun() || removedIds.size === 0) return false;
+    this.editEpoch += 1;
+    const nextSelected =
+      this.state.selectedNodeId && removedIds.has(this.state.selectedNodeId)
+        ? null
+        : this.state.selectedNodeId;
+    this.setState({
+      workflow: applyCanvasNodeRemovals(this.state.workflow, removedIds),
+      selectedNodeId: nextSelected,
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      statusMessage: `Đã xóa ${removedIds.size} node khỏi sơ đồ — lưu lại để cấp digest mới.`,
+    });
+    return true;
+  }
+
+  removeEdgesByIds(removedIds: ReadonlySet<string>): boolean {
+    if (this.hasLiveRun() || removedIds.size === 0) return false;
+    this.editEpoch += 1;
+    this.setState({
+      workflow: applyCanvasEdgeRemovals(this.state.workflow, removedIds),
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      statusMessage: `Đã gỡ ${removedIds.size} kết nối — lưu lại để cấp digest mới.`,
+    });
+    return true;
+  }
+
+  connectNodes(
+    sourceId: string,
+    targetId: string,
+    requestedHandle: string | null | undefined,
+  ): WorkflowEdgeDefinition | null {
+    if (this.hasLiveRun() || !sourceId || !targetId || sourceId === targetId) return null;
+    const wf = this.state.workflow;
+    const src = wf.nodes.find((n) => n.id === sourceId);
+    const dst = wf.nodes.find((n) => n.id === targetId);
+    if (!src || !dst || !isPortConnectionCompatible(src.kind, dst.kind)) {
+      this.setState({
+        errorMessage: `Không thể nối cổng ${src?.kind ?? '?'} → ${dst?.kind ?? '?'} (sai kiểu cổng).`,
+      });
+      return null;
+    }
+    const sourceHandle = resolveSourceHandleForConnection(src.kind, requestedHandle);
+    const duplicate = wf.edges.some(
+      (e) =>
+        e.source === src.id &&
+        e.target === dst.id &&
+        resolveEdgeSourceHandle(e, src.kind) === sourceHandle,
+    );
+    if (duplicate) {
+      this.setState({ errorMessage: `Kết nối ${src.id} (${sourceHandle}) → ${dst.id} đã tồn tại.` });
+      return null;
+    }
+    const existingEdgeIds = new Set(wf.edges.map((e) => e.id));
+    let edgeSeq = wf.edges.length + 1;
+    let newEdgeId = `edge-${src.id}-${dst.id}-${sourceHandle}-${edgeSeq}`;
+    while (existingEdgeIds.has(newEdgeId)) {
+      edgeSeq += 1;
+      newEdgeId = `edge-${src.id}-${dst.id}-${sourceHandle}-${edgeSeq}`;
+    }
+    const newEdge: WorkflowEdgeDefinition = { id: newEdgeId, source: src.id, target: dst.id, sourceHandle };
+    const candidate: WorkflowDefinition = { ...wf, edges: [...wf.edges, newEdge] };
+    if (hasWorkflowCycle(candidate)) {
+      this.setState({ errorMessage: 'Bị chặn: không cho phép tạo vòng lặp (DAG bắt buộc).' });
+      return null;
+    }
+    this.editEpoch += 1;
+    this.setState({
+      workflow: candidate,
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      errorMessage: null,
+      statusMessage: `Đã nối ${src.id}${sourceHandle !== 'default' ? `[${sourceHandle}]` : ''} → ${dst.id}.`,
+    });
+    return newEdge;
+  }
+
+  async saveWorkflow(): Promise<boolean> {
+    if (this.hasLiveRun()) {
+      this.setState({ errorMessage: 'Không thể lưu thay đổi đồ thị khi lượt chạy đang hoạt động.' });
+      return false;
+    }
+    const validation = validateWorkflowDefinition(this.state.workflow);
+    if (!validation.ok) {
+      this.setState({ errorMessage: validation.errors.join(' | ') });
+      return false;
+    }
+    const api = this.getApi();
+    if (!api) {
+      this.setState({
+        dirtySinceSave: false,
+        pendingSwitchTarget: null,
+        errorMessage: null,
+        statusMessage: 'Đã kiểm tra hợp lệ ở chế độ xem trước (không có IPC Electron).',
+      });
+      return true;
+    }
+    const epochAtStart = this.editEpoch;
+    const defToSave = this.state.workflow;
+    this.setState({ busy: true, errorMessage: null });
+    try {
+      const res = await api.save(defToSave);
+      if (!res.ok) {
+        this.setState({ errorMessage: (res.errors ?? ['Lưu workflow thất bại']).join(' | ') });
+        return false;
+      }
+      const strippedNote =
+        res.strippedHostToolsCount && res.strippedHostToolsCount > 0
+          ? `, tự tắt hostTools trên ${res.strippedHostToolsCount} bước`
+          : '';
+      const statusMsg = `Đã lưu v${res.saved?.version ?? defToSave.version} (digest ${res.saved?.graphDigest?.slice(0, 12) ?? ''}…${res.revokedGrantsCount ? `, đã thu hồi ${res.revokedGrantsCount} quyền duyệt cũ` : ''}${strippedNote}).`;
+      // G2 R2 P2-1: Never overwrite edits made while save IPC was in flight!
+      if (this.editEpoch === epochAtStart) {
+        this.setState({
+          workflow: res.saved?.definition ?? this.state.workflow,
+          dirtySinceSave: false,
+          pendingSwitchTarget: null,
+          statusMessage: statusMsg,
+        });
+      } else {
+        this.setState({ statusMessage: `${statusMsg} (còn thay đổi mới chưa lưu).` });
+      }
+      void this.refreshSavedWorkflows();
+      return true;
+    } catch (err) {
+      this.setState({ errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi lưu workflow' });
+      return false;
+    } finally {
+      this.setState({ busy: false });
+    }
+  }
+
+  async runWorkflow(): Promise<boolean> {
+    if (this.hasLiveRun()) return false;
+    const validation = validateWorkflowDefinition(this.state.workflow);
+    if (!validation.ok) {
+      this.setState({ errorMessage: validation.errors.join(' | ') });
+      return false;
+    }
+    const api = this.getApi();
+    if (!api) {
+      this.setState({ errorMessage: 'Chạy thực thi yêu cầu môi trường ứng dụng desktop Electron.' });
+      return false;
+    }
+    // Clear any pending dirty-switch banner BEFORE auto-save & run start (G2 R3 P1-A)!
+    this.setState({ pendingSwitchTarget: null });
+    if (this.state.dirtySinceSave) {
+      const epochBeforeSave = this.editEpoch;
+      const saved = await this.saveWorkflow();
+      if (!saved) return false;
+      // G2 R3 P3-1: Abort launch if the user edited the graph while auto-save was in flight!
+      if (this.editEpoch !== epochBeforeSave || this.state.dirtySinceSave) {
+        this.setState({
+          errorMessage: 'Đồ thị vừa thay đổi trong lúc tự lưu — vui lòng lưu lại rồi nhấn Chạy Workflow.',
+        });
+        return false;
+      }
+    }
+    const startedWorkflowId = this.state.workflow.id;
+    // Retire any prior runId so late snapshots from dead runs can NEVER hijack the new run's Kill Switch (G2 R3 P2-B)!
+    if (this.state.activeRunId) this.retiredRunIds.add(this.state.activeRunId);
+    if (this.state.runResult?.runId) this.retiredRunIds.add(this.state.runResult.runId);
+    this.setState({
+      activeRunId: null,
+      runResult: null,
+      pendingSwitchTarget: null,
+      busy: true,
+      isRunning: true,
+      errorMessage: null,
+      statusMessage: 'Đang khởi chạy workflow — nút Kill Switch sẽ kích hoạt ngay khi nhận runId.',
+    });
+    try {
+      const res = await api.run({ workflowId: startedWorkflowId, triggerPayload: { source: 'workflow-studio-ui' } });
+      if (this.state.workflow.id !== startedWorkflowId) return false;
+      if (!res.ok || !res.result) {
+        this.setState({
+          statusMessage: null,
+          errorMessage: res.error ?? 'Thực thi workflow thất bại',
+        });
+        return false;
+      }
+      this.applyAuthoritativeRunResult(res.result);
+      this.setState({
+        statusMessage:
+          res.result.status === 'awaiting_approval'
+            ? 'Workflow đang tạm dừng tại cổng Human Approval — nhấn Duyệt để mở hộp thoại xác nhận gốc.'
+            : `Kết thúc run ${res.result.runId} (${res.result.status}).`,
+      });
+      return true;
+    } catch (err) {
+      this.setState({
+        statusMessage: null,
+        errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi chạy workflow',
+      });
+      return false;
+    } finally {
+      this.setState({ isRunning: false, busy: false });
+    }
+  }
+
+  async resolveApproval(approved: boolean): Promise<boolean> {
+    const pending = this.state.runResult?.pendingApproval;
+    const targetRunId = this.state.runResult?.runId;
+    if (!pending || !targetRunId) return false;
+    const api = this.getApi();
+    if (!api) return false;
+    this.setState({
+      activeRunId: targetRunId,
+      busy: true,
+      isRunning: approved,
+      errorMessage: null,
+    });
+    try {
+      const res = await api.resolveApproval({
+        runId: targetRunId,
+        nodeId: pending.nodeId,
+        expectedGraphDigest: pending.graphDigest,
+        expectedArtifactDigest: pending.artifactDigest,
+        approved,
+      });
+      if (!res.ok || !res.result) {
+        this.setState({
+          statusMessage: null,
+          errorMessage: res.error ?? 'Xử lý duyệt thất bại',
+        });
+        return false;
+      }
+      this.applyAuthoritativeRunResult(res.result);
+      this.setState({
+        statusMessage: `Đã ${approved ? 'phê duyệt' : 'từ chối'} — trạng thái mới: ${res.result.status}.`,
+      });
+      return true;
+    } catch (err) {
+      this.setState({
+        statusMessage: null,
+        errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi xử lý phê duyệt',
+      });
+      return false;
+    } finally {
+      this.setState({ isRunning: false, busy: false });
+    }
+  }
+
+  async cancelRun(): Promise<boolean> {
+    const targetRunId = this.state.activeRunId ?? this.state.runResult?.runId;
+    if (!targetRunId) return false;
+    const api = this.getApi();
+    if (!api) return false;
+    this.setState({ cancelling: true, errorMessage: null });
+    try {
+      const res = await api.cancelRun(targetRunId, 'founder_kill_switch');
+      if (!res.ok) {
+        this.setState({ errorMessage: res.error ?? 'Không thể kích hoạt Kill Switch' });
+        return false;
+      }
+      if (res.result) {
+        this.applyAuthoritativeRunResult(res.result);
+      } else {
+        this.retiredRunIds.add(targetRunId);
+      }
+      this.setState({
+        statusMessage: 'Đã kích hoạt Kill Switch dừng khẩn cấp workflow và gửi tín hiệu hủy tác vụ đang chạy.',
+      });
+      return true;
+    } catch (err) {
+      this.setState({ errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi kích hoạt Kill Switch' });
+      return false;
+    } finally {
+      this.setState({ cancelling: false });
+    }
+  }
+
+  openExportModal(): void {
+    if (this.hasLiveRun()) return;
+    try {
+      this.setState({
+        jsonModalText: serializeWorkflowJson(this.state.workflow),
+        errorMessage: null,
+      });
+    } catch (err) {
+      this.setState({ errorMessage: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  setJsonModalText(text: string | null): void {
+    this.setState({ jsonModalText: text });
+  }
+
+  async importJson(): Promise<boolean> {
+    const raw = this.state.jsonModalText;
+    if (raw === null || this.hasLiveRun()) return false;
+    const parsed = parseAndValidateWorkflowJson(raw);
+    if (!parsed.ok) {
+      this.setState({ errorMessage: parsed.errors.join(' | ') });
+      return false;
+    }
+    const api = this.getApi();
+    if (api?.importJson) {
+      const epochAtStart = this.editEpoch;
+      this.setState({ busy: true, errorMessage: null });
+      try {
+        const res = await api.importJson(raw);
+        if (!res.ok || !res.saved?.definition) {
+          this.setState({ errorMessage: (res.errors ?? ['Nhập JSON thất bại ở main process']).join(' | ') });
+          return false;
+        }
+        const stripped = res.strippedHostToolsCount ?? parsed.strippedHostToolsCount;
+        const msg = `Đã nhập & lưu "${res.saved.definition.name}" v${res.saved.version}${stripped > 0 ? ` (đã tự động tắt hostToolsEnabled trên ${stripped} bước Agent để bảo vệ an toàn)` : ''}.`;
+        if (this.editEpoch === epochAtStart) {
+          if (this.state.activeRunId) this.retiredRunIds.add(this.state.activeRunId);
+          if (this.state.runResult?.runId) this.retiredRunIds.add(this.state.runResult.runId);
+          this.setState({
+            workflow: res.saved.definition,
+            selectedNodeId: res.saved.definition.nodes[0]?.id ?? null,
+            runResult: null,
+            activeRunId: null,
+            dirtySinceSave: false,
+            pendingSwitchTarget: null,
+            jsonModalText: null,
+            statusMessage: msg,
+          });
+        } else {
+          this.setState({ statusMessage: msg });
+        }
+        void this.refreshSavedWorkflows();
+        return true;
+      } catch (err) {
+        this.setState({ errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi nhập JSON workflow' });
+        return false;
+      } finally {
+        this.setState({ busy: false });
+      }
+    }
+    this.editEpoch += 1;
+    if (this.state.activeRunId) this.retiredRunIds.add(this.state.activeRunId);
+    if (this.state.runResult?.runId) this.retiredRunIds.add(this.state.runResult.runId);
+    this.setState({
+      workflow: parsed.workflow,
+      selectedNodeId: parsed.workflow.nodes[0]?.id ?? null,
+      runResult: null,
+      activeRunId: null,
+      dirtySinceSave: true,
+      pendingSwitchTarget: null,
+      jsonModalText: null,
+      errorMessage: null,
+      statusMessage: `Đã nhập hợp lệ "${parsed.workflow.name}"${parsed.strippedHostToolsCount > 0 ? ` (đã tự động tắt hostToolsEnabled trên ${parsed.strippedHostToolsCount} bước Agent)` : ''}.`,
+    });
+    return true;
+  }
 }
 
 function formatMicroUsd(microUsd: number): string {
@@ -406,165 +1151,45 @@ function StudioFlowNode({ data }: NodeProps<StudioRfNode>) {
 
 const studioNodeTypes = { studio: StudioFlowNode };
 
-function createDefaultNode(kind: WorkflowNodeKind, existingNodes: readonly WorkflowNodeDefinition[]): WorkflowNodeDefinition {
-  const existingIds = new Set(existingNodes.map((n) => n.id));
-  let seq = existingNodes.length + 1;
-  let id = `${kind.replace(/_/g, '-')}-${seq}`;
-  while (existingIds.has(id)) {
-    seq += 1;
-    id = `${kind.replace(/_/g, '-')}-${seq}`;
-  }
-  const position = { x: 120 + (seq % 5) * 230, y: 120 + Math.floor(seq / 5) * 140 };
-  switch (kind) {
-    case 'trigger':
-      return { id, kind, label: 'Khởi chạy thủ công', position, config: { mode: 'manual' } as TriggerNodeConfig };
-    case 'mygraph_recall':
-      return {
-        id,
-        kind,
-        label: 'Truy xuất MyGraph',
-        position,
-        config: { queryTemplate: 'Ngữ cảnh liên quan', limit: 5, sensitivity: 'internal' } as MyGraphRecallNodeConfig,
-      };
-    case 'agent_step':
-      return {
-        id,
-        kind,
-        label: 'Bước Agent mới',
-        position,
-        config: {
-          roleId: 'grower',
-          tier: 'T1',
-          promptTemplate: 'Phân tích dữ liệu và lập bản nháp có bằng chứng.',
-          sensitivity: 'internal',
-          hostToolsEnabled: false,
-        } as AgentStepNodeConfig,
-      };
-    case 'socrates_gate':
-      return {
-        id,
-        kind,
-        label: 'Cổng kiểm chứng đối kháng',
-        position,
-        config: {
-          tier: 'T2',
-          sensitivity: 'internal',
-          maxSendBackRounds: 2,
-          downstreamRequiresHumanApproval: true,
-        } as SocratesGateNodeConfig,
-      };
-    case 'condition_router':
-      return {
-        id,
-        kind,
-        label: 'Rẽ nhánh điều kiện',
-        position,
-        config: { jsonPath: '$.metrics.score', operator: 'gte', expectedValue: 80 } as ConditionRouterNodeConfig,
-      };
-    case 'human_approval':
-      return {
-        id,
-        kind,
-        label: 'Chủ doanh nghiệp duyệt',
-        position,
-        config: {
-          title: 'Xác nhận phê duyệt bước hành động',
-          instructions: 'Kiểm tra kỹ đầu ra trước khi cho phép connector chạy.',
-          requireNativeConfirmation: true,
-          maxItems: 1,
-        } as HumanApprovalNodeConfig,
-      };
-    case 'connector_action':
-      return {
-        id,
-        kind,
-        label: 'Connector Sandbox Draft',
-        position,
-        config: {
-          connector: 'social_draft_sandbox',
-          action: 'social_draft_sandbox',
-          supportsIdempotencyKey: true,
-          captureToMyGraph: true,
-          estimatedItems: 1,
-        } as ConnectorActionNodeConfig,
-      };
-  }
-}
-
 export function WorkflowStudioPage() {
-  const [workflow, setWorkflow] = useState<WorkflowDefinition>(() => structuredClone(BUILT_IN_WORKFLOW_TEMPLATES[0]));
-  const [savedWorkflows, setSavedWorkflows] = useState<SavedWorkflowListItem[]>([]);
-  const [savedLoadError, setSavedLoadError] = useState<string | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(BUILT_IN_WORKFLOW_TEMPLATES[0].nodes[0]?.id ?? null);
-  const [runResult, setRunResult] = useState<WorkflowExecutionResult | null>(null);
-  const [isRunning, setIsRunning] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [dirtySinceSave, setDirtySinceSave] = useState(false);
-  const [pendingSwitchTarget, setPendingSwitchTarget] = useState<{ def: WorkflowDefinition; label: string } | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [jsonModalText, setJsonModalText] = useState<string | null>(null);
+  const storeRef = useRef<WorkflowStudioStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = new WorkflowStudioStore(() =>
+      typeof window !== 'undefined' ? window.electronAPI?.workflows : undefined,
+    );
+  }
+  const store = storeRef.current;
+  const [snap, setSnap] = useState<WorkflowStudioSnapshot>(() => store.getState());
   const [connectTargetId, setConnectTargetId] = useState('');
   const [connectBranch, setConnectBranch] = useState<WorkflowEdgeBranch>('default');
 
-  const savedSeqRef = useRef(0);
-  const editEpochRef = useRef(0);
-  const activeWorkflowIdRef = useRef(workflow.id);
-  activeWorkflowIdRef.current = workflow.id;
-  const activeRunIdRef = useRef<string | null>(null);
-  const runResultRef = useRef<WorkflowExecutionResult | null>(null);
-  runResultRef.current = runResult;
+  useEffect(() => {
+    const unsubState = store.subscribe(() => setSnap(store.getState()));
+    const unsubMount = store.mount();
+    return () => {
+      unsubMount();
+      unsubState();
+    };
+  }, [store]);
+
+  const {
+    workflow,
+    savedWorkflows,
+    savedLoadError,
+    selectedNodeId,
+    runResult,
+    activeRunId,
+    isRunning,
+    cancelling,
+    dirtySinceSave,
+    pendingSwitchTarget,
+    statusMessage,
+    errorMessage,
+    busy,
+    jsonModalText,
+  } = snap;
 
   const hasLiveRun = isStudioLockedForLiveRun(isRunning, runResult?.status);
-
-  const mutateWorkflow = useCallback((updater: (prev: WorkflowDefinition) => WorkflowDefinition) => {
-    editEpochRef.current += 1;
-    setWorkflow(updater);
-    setDirtySinceSave(true);
-    setPendingSwitchTarget(null);
-  }, []);
-
-  const refreshSavedWorkflows = useCallback(async () => {
-    const api = window.electronAPI?.workflows;
-    if (!api?.listSaved) return;
-    const seq = ++savedSeqRef.current;
-    try {
-      const list = await api.listSaved();
-      if (seq !== savedSeqRef.current) return;
-      setSavedWorkflows(normalizeSavedWorkflowList(list));
-      setSavedLoadError(null);
-    } catch (err) {
-      if (seq !== savedSeqRef.current) return;
-      setSavedLoadError(err instanceof Error ? err.message : 'Không tải được danh sách workflow đã lưu');
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshSavedWorkflows();
-  }, [refreshSavedWorkflows]);
-
-  // Live streaming node status updates from main-process WorkflowEngine (strict workflowId + runId + terminal ordering!).
-  useEffect(() => {
-    const api = window.electronAPI?.workflows;
-    if (!api?.onRunProgress) return;
-    return api.onRunProgress((snapshot) => {
-      if (
-        !shouldAcceptRunProgress(
-          runResultRef.current,
-          activeWorkflowIdRef.current,
-          activeRunIdRef.current,
-          snapshot,
-        )
-      ) {
-        return;
-      }
-      if (!activeRunIdRef.current) {
-        activeRunIdRef.current = snapshot.runId;
-      }
-      setRunResult(snapshot);
-    });
-  }, []);
 
   const traceByNode = useMemo(() => {
     const map = new Map<string, WorkflowNodeTraceRecord>();
@@ -576,11 +1201,18 @@ export function WorkflowStudioPage() {
 
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<StudioRfNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const prevWorkflowIdRef = useRef(workflow.id);
 
   useEffect(() => {
+    const resetPrevious = prevWorkflowIdRef.current !== workflow.id;
+    prevWorkflowIdRef.current = workflow.id;
     const nodeKindById = new Map<string, WorkflowNodeKind>(workflow.nodes.map((n) => [n.id, n.kind]));
-    setRfNodes((prevNodes) => mergeStudioFlowNodes(prevNodes, workflow.nodes, traceByNode, selectedNodeId));
-    setRfEdges((prevEdges) => mergeStudioFlowEdges(prevEdges, workflow.edges, nodeKindById, traceByNode));
+    setRfNodes((prevNodes) =>
+      mergeStudioFlowNodes(prevNodes, workflow.nodes, traceByNode, selectedNodeId, resetPrevious),
+    );
+    setRfEdges((prevEdges) =>
+      mergeStudioFlowEdges(prevEdges, workflow.edges, nodeKindById, traceByNode, resetPrevious),
+    );
   }, [workflow, traceByNode, selectedNodeId, setRfNodes, setRfEdges]);
 
   const handleNodesChange = useCallback(
@@ -592,12 +1224,10 @@ export function WorkflowStudioPage() {
         if (ch.type === 'remove') removedIds.add(ch.id);
       }
       if (removedIds.size > 0) {
-        mutateWorkflow((prev) => applyCanvasNodeRemovals(prev, removedIds));
-        setSelectedNodeId((prev) => (prev && removedIds.has(prev) ? null : prev));
-        setStatusMessage(`Đã xóa ${removedIds.size} node khỏi sơ đồ — lưu lại để cấp digest mới.`);
+        store.removeNodesByIds(removedIds);
       }
     },
-    [hasLiveRun, onNodesChange, mutateWorkflow],
+    [hasLiveRun, onNodesChange, store],
   );
 
   const handleEdgesChange = useCallback(
@@ -609,11 +1239,10 @@ export function WorkflowStudioPage() {
         if (ch.type === 'remove') removedIds.add(ch.id);
       }
       if (removedIds.size > 0) {
-        mutateWorkflow((prev) => applyCanvasEdgeRemovals(prev, removedIds));
-        setStatusMessage(`Đã gỡ ${removedIds.size} kết nối — lưu lại để cấp digest mới.`);
+        store.removeEdgesByIds(removedIds);
       }
     },
-    [hasLiveRun, onEdgesChange, mutateWorkflow],
+    [hasLiveRun, onEdgesChange, store],
   );
 
   const validation = useMemo(() => validateWorkflowDefinition(workflow), [workflow]);
@@ -635,155 +1264,39 @@ export function WorkflowStudioPage() {
     );
   }, [selectedNode, workflow.nodes]);
 
+  const selectedKind = selectedNode?.kind;
+  const compatibleTargetIdsKey = compatibleTargetNodes.map((n) => n.id).join('|');
+
   useEffect(() => {
-    if (!selectedNode) {
+    if (!selectedNodeId || !selectedKind) {
       setConnectTargetId('');
       setConnectBranch('default');
       return;
     }
-    setConnectTargetId(compatibleTargetNodes[0]?.id ?? '');
-    setConnectBranch(
-      selectedNode.kind === 'condition_router'
-        ? 'true'
-        : selectedNode.kind === 'human_approval'
-          ? 'approved'
-          : 'default',
+    setConnectTargetId((prev) =>
+      compatibleTargetNodes.some((n) => n.id === prev) ? prev : (compatibleTargetNodes[0]?.id ?? ''),
     );
-  }, [selectedNode, compatibleTargetNodes]);
-
-  const commitLoadWorkflow = useCallback((def: WorkflowDefinition, label: string) => {
-    editEpochRef.current += 1;
-    activeRunIdRef.current = null;
-    setWorkflow(structuredClone(def));
-    setSelectedNodeId(def.nodes[0]?.id ?? null);
-    setRunResult(null);
-    setDirtySinceSave(false);
-    setPendingSwitchTarget(null);
-    setErrorMessage(null);
-    setStatusMessage(label);
-  }, []);
-
-  const requestLoadWorkflow = useCallback(
-    (def: WorkflowDefinition, label: string) => {
-      if (hasLiveRun) {
-        setErrorMessage('Không thể đổi workflow trong khi đang chạy hoặc đang chờ phê duyệt — hãy hoàn tất hoặc nhấn Kill Switch trước.');
-        return;
-      }
-      if (dirtySinceSave) {
-        setPendingSwitchTarget({ def, label });
-        return;
-      }
-      commitLoadWorkflow(def, label);
-    },
-    [hasLiveRun, dirtySinceSave, commitLoadWorkflow],
-  );
-
-  const handleCloneAsCustom = useCallback(() => {
-    if (hasLiveRun) return;
-    const rawUuid =
-      typeof globalThis.crypto?.randomUUID === 'function'
-        ? globalThis.crypto.randomUUID().slice(0, 8)
-        : Math.random().toString(36).slice(2, 10);
-    const cloned: WorkflowDefinition = {
-      ...structuredClone(workflow),
-      id: `wf-custom-${rawUuid}`,
-      name: `${workflow.name} (Bản sao)`,
-      version: 1,
-    };
-    editEpochRef.current += 1;
-    activeRunIdRef.current = null;
-    setWorkflow(cloned);
-    setSelectedNodeId(cloned.nodes[0]?.id ?? null);
-    setRunResult(null);
-    setDirtySinceSave(true);
-    setPendingSwitchTarget(null);
-    setErrorMessage(null);
-    setStatusMessage(`Đã tạo bản sao tùy chỉnh "${cloned.id}" — nhấn Lưu đồ thị để lưu vào danh sách.`);
-  }, [hasLiveRun, workflow]);
-
-  const addNodeToCanvas = useCallback(
-    (kind: WorkflowNodeKind) => {
-      if (hasLiveRun) return;
-      const nextNode = createDefaultNode(kind, workflow.nodes);
-      mutateWorkflow((prev) => ({ ...prev, nodes: [...prev.nodes, nextNode] }));
-      setSelectedNodeId(nextNode.id);
-      setStatusMessage('Đã thêm node mới — lưu lại để cấp digest mới (mọi duyệt cũ sẽ tự vô hiệu).');
-    },
-    [hasLiveRun, workflow.nodes, mutateWorkflow],
-  );
-
-  const createEdgeBetweenNodes = useCallback(
-    (sourceId: string, targetId: string, requestedHandle: string | null | undefined): boolean => {
-      if (hasLiveRun) return false;
-      if (!sourceId || !targetId || sourceId === targetId) return false;
-      const src = workflow.nodes.find((n) => n.id === sourceId);
-      const dst = workflow.nodes.find((n) => n.id === targetId);
-      if (!src || !dst || !isPortConnectionCompatible(src.kind, dst.kind)) {
-        setErrorMessage(`Không thể nối cổng ${src?.kind ?? '?'} → ${dst?.kind ?? '?'} (sai kiểu cổng).`);
-        return false;
-      }
-      const sourceHandle = resolveSourceHandleForConnection(src.kind, requestedHandle);
-      const duplicate = workflow.edges.some(
-        (e) =>
-          e.source === src.id &&
-          e.target === dst.id &&
-          resolveEdgeSourceHandle(e, src.kind) === sourceHandle,
-      );
-      if (duplicate) {
-        setErrorMessage(`Kết nối ${src.id} (${sourceHandle}) → ${dst.id} đã tồn tại.`);
-        return false;
-      }
-      const existingEdgeIds = new Set(workflow.edges.map((e) => e.id));
-      let edgeSeq = workflow.edges.length + 1;
-      let newEdgeId = `edge-${src.id}-${dst.id}-${sourceHandle}-${edgeSeq}`;
-      while (existingEdgeIds.has(newEdgeId)) {
-        edgeSeq += 1;
-        newEdgeId = `edge-${src.id}-${dst.id}-${sourceHandle}-${edgeSeq}`;
-      }
-      const candidate: WorkflowDefinition = {
-        ...workflow,
-        edges: [...workflow.edges, { id: newEdgeId, source: src.id, target: dst.id, sourceHandle }],
-      };
-      // Structural DAG cycle check (never relies on localized error strings — G2 R2 P2-6).
-      if (hasWorkflowCycle(candidate)) {
-        setErrorMessage('Bị chặn: không cho phép tạo vòng lặp (DAG bắt buộc).');
-        return false;
-      }
-      setErrorMessage(null);
-      mutateWorkflow(() => candidate);
-      setRfEdges((eds) =>
-        addEdge(
-          {
-            source: src.id,
-            target: dst.id,
-            id: newEdgeId,
-            sourceHandle,
-            targetHandle: 'input',
-            label: sourceHandle !== 'default' ? sourceHandle : undefined,
-          },
-          eds,
-        ),
-      );
-      setStatusMessage(`Đã nối ${src.id}${sourceHandle !== 'default' ? `[${sourceHandle}]` : ''} → ${dst.id}.`);
-      return true;
-    },
-    [hasLiveRun, workflow, mutateWorkflow, setRfEdges],
-  );
+    setConnectBranch((prev) => {
+      if (selectedKind === 'condition_router') return prev === 'false' ? 'false' : 'true';
+      if (selectedKind === 'human_approval') return prev === 'rejected' ? 'rejected' : 'approved';
+      return 'default';
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedNodeId, selectedKind, compatibleTargetIdsKey]);
 
   const handleConnect = useCallback(
     (connection: Connection) => {
       if (!connection.source || !connection.target) return;
-      createEdgeBetweenNodes(connection.source, connection.target, connection.sourceHandle);
+      store.connectNodes(connection.source, connection.target, connection.sourceHandle);
     },
-    [createEdgeBetweenNodes],
+    [store],
   );
 
   const handleNodeDragStop: OnNodeDrag<StudioRfNode> = useCallback(
     (_evt, primaryNode, draggedNodes) => {
-      if (hasLiveRun) return;
       const moved = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [primaryNode];
       const movedPositions = new Map(moved.map((n) => [n.id, n.position]));
-      mutateWorkflow((prev) => ({
+      store.mutateWorkflow((prev) => ({
         ...prev,
         nodes: prev.nodes.map((n) => {
           const pos = movedPositions.get(n.id);
@@ -791,254 +1304,21 @@ export function WorkflowStudioPage() {
         }),
       }));
     },
-    [hasLiveRun, mutateWorkflow],
+    [store],
   );
 
   const updateSelectedNode = useCallback(
     (updater: (node: WorkflowNodeDefinition) => WorkflowNodeDefinition) => {
-      if (!selectedNodeId || hasLiveRun) return;
-      mutateWorkflow((prev) => ({
+      if (!selectedNodeId) return;
+      store.mutateWorkflow((prev) => ({
         ...prev,
         nodes: prev.nodes.map((n) => (n.id === selectedNodeId ? updater(n) : n)),
       }));
     },
-    [selectedNodeId, hasLiveRun, mutateWorkflow],
+    [selectedNodeId, store],
   );
 
-  const removeSelectedNode = useCallback(() => {
-    if (!selectedNodeId || hasLiveRun) return;
-    const removedId = selectedNodeId;
-    mutateWorkflow((prev) => applyCanvasNodeRemovals(prev, new Set([removedId])));
-    setSelectedNodeId(null);
-    setStatusMessage(`Đã xóa node "${removedId}" — lưu lại để cấp digest mới.`);
-  }, [selectedNodeId, hasLiveRun, mutateWorkflow]);
-
-  const removeEdgeById = useCallback(
-    (edgeId: string) => {
-      if (hasLiveRun) return;
-      mutateWorkflow((prev) => applyCanvasEdgeRemovals(prev, new Set([edgeId])));
-      setStatusMessage('Đã gỡ kết nối — lưu lại để cấp digest mới.');
-    },
-    [hasLiveRun, mutateWorkflow],
-  );
-
-  const handleSaveWorkflow = useCallback(async () => {
-    if (hasLiveRun) {
-      setErrorMessage('Không thể lưu thay đổi đồ thị khi lượt chạy đang hoạt động.');
-      return false;
-    }
-    if (!validation.ok) {
-      setErrorMessage(validation.errors.join(' | '));
-      return false;
-    }
-    setErrorMessage(null);
-    const api = window.electronAPI?.workflows;
-    if (!api) {
-      setDirtySinceSave(false);
-      setStatusMessage('Đã kiểm tra hợp lệ ở chế độ xem trước (không có IPC Electron).');
-      return true;
-    }
-    const epochAtStart = editEpochRef.current;
-    setBusy(true);
-    try {
-      const res = await api.save(workflow);
-      if (!res.ok) {
-        setErrorMessage((res.errors ?? ['Lưu workflow thất bại']).join(' | '));
-        return false;
-      }
-      // G2 R2 P2-1: Never overwrite newer edits made while save IPC was in flight!
-      if (editEpochRef.current === epochAtStart) {
-        if (res.saved?.definition) setWorkflow(res.saved.definition);
-        setDirtySinceSave(false);
-      }
-      const strippedNote =
-        res.strippedHostToolsCount && res.strippedHostToolsCount > 0
-          ? `, tự tắt hostTools trên ${res.strippedHostToolsCount} bước`
-          : '';
-      setStatusMessage(
-        `Đã lưu v${res.saved?.version ?? workflow.version} (digest ${res.saved?.graphDigest?.slice(0, 12) ?? ''}…${res.revokedGrantsCount ? `, đã thu hồi ${res.revokedGrantsCount} quyền duyệt cũ` : ''}${strippedNote}).`,
-      );
-      void refreshSavedWorkflows();
-      return true;
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Lỗi IPC khi lưu workflow');
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }, [hasLiveRun, validation, workflow, refreshSavedWorkflows]);
-
-  const handleRunWorkflow = useCallback(async () => {
-    if (hasLiveRun) return;
-    if (!validation.ok) {
-      setErrorMessage(validation.errors.join(' | '));
-      return;
-    }
-    const api = window.electronAPI?.workflows;
-    if (!api) {
-      setErrorMessage('Chạy thực thi yêu cầu môi trường ứng dụng desktop Electron.');
-      return;
-    }
-    if (dirtySinceSave) {
-      const saved = await handleSaveWorkflow();
-      if (!saved) return;
-    }
-    const startedWorkflowId = workflow.id;
-    // G2 R2 P1-1: Clear previous runResult & activeRunId BEFORE launching new run so Kill Switch NEVER cancels an old run!
-    activeRunIdRef.current = null;
-    setRunResult(null);
-    setBusy(true);
-    setIsRunning(true);
-    setErrorMessage(null);
-    setStatusMessage('Đang khởi chạy workflow — nút Kill Switch sẽ kích hoạt ngay khi nhận runId.');
-    try {
-      const res = await api.run({ workflowId: startedWorkflowId, triggerPayload: { source: 'workflow-studio-ui' } });
-      if (activeWorkflowIdRef.current !== startedWorkflowId) return;
-      if (!res.ok || !res.result) {
-        setStatusMessage(null);
-        setErrorMessage(res.error ?? 'Thực thi workflow thất bại');
-        return;
-      }
-      activeRunIdRef.current = res.result.runId;
-      setRunResult(res.result);
-      setStatusMessage(
-        res.result.status === 'awaiting_approval'
-          ? 'Workflow đang tạm dừng tại cổng Human Approval — nhấn Duyệt để mở hộp thoại xác nhận gốc.'
-          : `Kết thúc run ${res.result.runId} (${res.result.status}).`,
-      );
-    } catch (err) {
-      setStatusMessage(null);
-      setErrorMessage(err instanceof Error ? err.message : 'Lỗi IPC khi chạy workflow');
-    } finally {
-      setIsRunning(false);
-      setBusy(false);
-    }
-  }, [hasLiveRun, validation, dirtySinceSave, handleSaveWorkflow, workflow.id]);
-
-  const handleResolveApproval = useCallback(
-    async (approved: boolean) => {
-      if (!runResult?.pendingApproval) return;
-      const api = window.electronAPI?.workflows;
-      if (!api) return;
-      const targetRunId = runResult.runId;
-      activeRunIdRef.current = targetRunId;
-      setBusy(true);
-      setIsRunning(approved);
-      setErrorMessage(null);
-      try {
-        const res = await api.resolveApproval({
-          runId: targetRunId,
-          nodeId: runResult.pendingApproval.nodeId,
-          expectedGraphDigest: runResult.pendingApproval.graphDigest,
-          expectedArtifactDigest: runResult.pendingApproval.artifactDigest,
-          approved,
-        });
-        if (!res.ok || !res.result) {
-          setStatusMessage(null);
-          setErrorMessage(res.error ?? 'Xử lý duyệt thất bại');
-          return;
-        }
-        setRunResult(res.result);
-        setStatusMessage(`Đã ${approved ? 'phê duyệt' : 'từ chối'} — trạng thái mới: ${res.result.status}.`);
-      } catch (err) {
-        setStatusMessage(null);
-        setErrorMessage(err instanceof Error ? err.message : 'Lỗi IPC khi xử lý phê duyệt');
-      } finally {
-        setIsRunning(false);
-        setBusy(false);
-      }
-    },
-    [runResult],
-  );
-
-  const handleCancelRun = useCallback(async () => {
-    const targetRunId = activeRunIdRef.current ?? runResult?.runId;
-    if (!targetRunId) return;
-    const api = window.electronAPI?.workflows;
-    if (!api) return;
-    setCancelling(true);
-    setErrorMessage(null);
-    try {
-      const res = await api.cancelRun(targetRunId, 'founder_kill_switch');
-      if (!res.ok) {
-        setErrorMessage(res.error ?? 'Không thể kích hoạt Kill Switch');
-        return;
-      }
-      if (res.result) {
-        setRunResult(res.result);
-      }
-      setStatusMessage('Đã kích hoạt Kill Switch dừng khẩn cấp workflow và gửi tín hiệu hủy tác vụ đang chạy.');
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Lỗi IPC khi kích hoạt Kill Switch');
-    } finally {
-      setCancelling(false);
-    }
-  }, [runResult]);
-
-  const handleOpenExport = useCallback(() => {
-    if (hasLiveRun) return;
-    try {
-      setJsonModalText(serializeWorkflowJson(workflow));
-      setErrorMessage(null);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  }, [hasLiveRun, workflow]);
-
-  const handleImportJson = useCallback(async () => {
-    if (jsonModalText === null || hasLiveRun) return;
-    const parsed = parseAndValidateWorkflowJson(jsonModalText);
-    if (!parsed.ok) {
-      setErrorMessage(parsed.errors.join(' | '));
-      return;
-    }
-    const api = window.electronAPI?.workflows;
-    if (api?.importJson) {
-      const epochAtStart = editEpochRef.current;
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        const res = await api.importJson(jsonModalText);
-        if (!res.ok || !res.saved?.definition) {
-          setErrorMessage((res.errors ?? ['Nhập JSON thất bại ở main process']).join(' | '));
-          return;
-        }
-        if (editEpochRef.current === epochAtStart) {
-          activeRunIdRef.current = null;
-          setWorkflow(res.saved.definition);
-          setSelectedNodeId(res.saved.definition.nodes[0]?.id ?? null);
-          setRunResult(null);
-          setDirtySinceSave(false);
-          setPendingSwitchTarget(null);
-          setJsonModalText(null);
-        }
-        const stripped = res.strippedHostToolsCount ?? parsed.strippedHostToolsCount;
-        setStatusMessage(
-          `Đã nhập & lưu "${res.saved.definition.name}" v${res.saved.version}${stripped > 0 ? ` (đã tự động tắt hostToolsEnabled trên ${stripped} bước Agent để bảo vệ an toàn)` : ''}.`,
-        );
-        void refreshSavedWorkflows();
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Lỗi IPC khi nhập JSON workflow');
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    editEpochRef.current += 1;
-    activeRunIdRef.current = null;
-    setWorkflow(parsed.workflow);
-    setSelectedNodeId(parsed.workflow.nodes[0]?.id ?? null);
-    setRunResult(null);
-    setDirtySinceSave(true);
-    setPendingSwitchTarget(null);
-    setJsonModalText(null);
-    setErrorMessage(null);
-    setStatusMessage(
-      `Đã nhập hợp lệ "${parsed.workflow.name}"${parsed.strippedHostToolsCount > 0 ? ` (đã tự động tắt hostToolsEnabled trên ${parsed.strippedHostToolsCount} bước Agent)` : ''}.`,
-    );
-  }, [jsonModalText, hasLiveRun, refreshSavedWorkflows]);
-
-  const liveRunId = activeRunIdRef.current ?? runResult?.runId ?? null;
+  const liveRunId = activeRunId ?? runResult?.runId ?? null;
   const canShowKillSwitch = hasLiveRun;
 
   return (
@@ -1047,7 +1327,7 @@ export function WorkflowStudioPage() {
         <div className="wf-studio__title-group">
           <span className="wf-studio__eyebrow">Phase 3a/3b · Executable Multi-Model Harness</span>
           <h1 className="wf-studio__title">
-            <span className="wf-studio__sr-only">Workflow Studio: {workflow.name || workflow.id}</span>
+            <span className="wf-studio__sr-only">Workflow Studio</span>
             <input
               type="text"
               className="wf-studio__title-input"
@@ -1055,7 +1335,7 @@ export function WorkflowStudioPage() {
               value={workflow.name}
               maxLength={120}
               disabled={hasLiveRun}
-              onChange={(e) => mutateWorkflow((prev) => ({ ...prev, name: e.target.value }))}
+              onChange={(e) => store.mutateWorkflow((prev) => ({ ...prev, name: e.target.value }))}
             />
           </h1>
           <div className="wf-studio__meta">
@@ -1067,7 +1347,7 @@ export function WorkflowStudioPage() {
               value={workflow.department}
               maxLength={64}
               disabled={hasLiveRun}
-              onChange={(e) => mutateWorkflow((prev) => ({ ...prev, department: e.target.value }))}
+              onChange={(e) => store.mutateWorkflow((prev) => ({ ...prev, department: e.target.value }))}
             />
             <span>·</span>
             <span>ID: {workflow.id}</span>
@@ -1079,16 +1359,16 @@ export function WorkflowStudioPage() {
           </div>
         </div>
         <div className="wf-studio__actions">
-          <button type="button" className="wf-studio__btn" onClick={handleCloneAsCustom} disabled={busy || hasLiveRun}>
+          <button type="button" className="wf-studio__btn" onClick={() => store.cloneAsCustom()} disabled={busy || hasLiveRun}>
             Nhân bản
           </button>
-          <button type="button" className="wf-studio__btn" onClick={handleOpenExport} disabled={busy || hasLiveRun}>
+          <button type="button" className="wf-studio__btn" onClick={() => store.openExportModal()} disabled={busy || hasLiveRun}>
             JSON Import / Export
           </button>
           <button
             type="button"
             className="wf-studio__btn"
-            onClick={() => void handleSaveWorkflow()}
+            onClick={() => void store.saveWorkflow()}
             disabled={busy || hasLiveRun}
           >
             Lưu đồ thị
@@ -1096,7 +1376,7 @@ export function WorkflowStudioPage() {
           <button
             type="button"
             className="wf-studio__btn wf-studio__btn--primary"
-            onClick={() => void handleRunWorkflow()}
+            onClick={() => void store.runWorkflow()}
             disabled={busy || hasLiveRun || !validation.ok}
           >
             {isRunning ? 'Đang chạy…' : 'Chạy Workflow'}
@@ -1105,7 +1385,7 @@ export function WorkflowStudioPage() {
             <button
               type="button"
               className="wf-studio__btn wf-studio__btn--danger"
-              onClick={() => void handleCancelRun()}
+              onClick={() => void store.cancelRun()}
               disabled={cancelling || !liveRunId}
             >
               {cancelling ? 'Đang dừng…' : !liveRunId ? 'Đang khởi tạo…' : 'Kill Switch'}
@@ -1120,21 +1400,22 @@ export function WorkflowStudioPage() {
         </div>
       )}
 
-      {pendingSwitchTarget && (
+      {pendingSwitchTarget && !hasLiveRun && (
         <div className="wf-studio__banner wf-studio__banner--warn" role="alert">
           <span>Đồ thị hiện tại có thay đổi chưa lưu. Bạn có chắc muốn bỏ thay đổi để mở “{pendingSwitchTarget.def.name}”?</span>
           <div className="wf-studio__actions">
             <button
               type="button"
               className="wf-studio__btn wf-studio__btn--danger"
-              onClick={() => commitLoadWorkflow(pendingSwitchTarget.def, pendingSwitchTarget.label)}
+              disabled={hasLiveRun}
+              onClick={() => store.commitPendingSwitch()}
             >
               Bỏ thay đổi &amp; Mở
             </button>
             <button
               type="button"
               className="wf-studio__btn"
-              onClick={() => setPendingSwitchTarget(null)}
+              onClick={() => store.cancelPendingSwitch()}
             >
               Giữ nguyên
             </button>
@@ -1184,7 +1465,7 @@ export function WorkflowStudioPage() {
             <button
               type="button"
               className="wf-studio__btn wf-studio__btn--success"
-              onClick={() => void handleResolveApproval(true)}
+              onClick={() => void store.resolveApproval(true)}
               disabled={busy}
             >
               Mở xác nhận gốc &amp; Duyệt
@@ -1192,7 +1473,7 @@ export function WorkflowStudioPage() {
             <button
               type="button"
               className="wf-studio__btn wf-studio__btn--danger"
-              onClick={() => void handleResolveApproval(false)}
+              onClick={() => void store.resolveApproval(false)}
               disabled={busy}
             >
               Từ chối
@@ -1208,19 +1489,19 @@ export function WorkflowStudioPage() {
             className="wf-studio__textarea wf-studio__mono"
             rows={8}
             value={jsonModalText}
-            onChange={(e) => setJsonModalText(e.target.value)}
+            onChange={(e) => store.setJsonModalText(e.target.value)}
             aria-label="Nội dung JSON Workflow"
           />
           <div className="wf-studio__actions">
             <button
               type="button"
               className="wf-studio__btn wf-studio__btn--primary"
-              onClick={() => void handleImportJson()}
+              onClick={() => void store.importJson()}
               disabled={busy || hasLiveRun}
             >
               Áp dụng JSON đã kiểm duyệt
             </button>
-            <button type="button" className="wf-studio__btn" onClick={() => setJsonModalText(null)} disabled={busy}>
+            <button type="button" className="wf-studio__btn" onClick={() => store.setJsonModalText(null)} disabled={busy}>
               Đóng
             </button>
           </div>
@@ -1234,7 +1515,7 @@ export function WorkflowStudioPage() {
             <button
               type="button"
               className="wf-studio__mini-btn"
-              onClick={() => void refreshSavedWorkflows()}
+              onClick={() => void store.refreshSavedWorkflows()}
               disabled={busy}
             >
               Làm mới
@@ -1251,7 +1532,7 @@ export function WorkflowStudioPage() {
                   disabled={hasLiveRun}
                   className={`wf-studio__template-card ${workflow.id === item.id ? 'wf-studio__template-card--active' : ''}`}
                   onClick={() =>
-                    requestLoadWorkflow(
+                    store.requestLoadWorkflow(
                       item.definition,
                       `Đã mở workflow đã lưu "${item.definition.name}" (v${item.version}).`,
                     )
@@ -1274,7 +1555,7 @@ export function WorkflowStudioPage() {
                 type="button"
                 disabled={hasLiveRun}
                 className={`wf-studio__template-card ${workflow.id === tpl.id ? 'wf-studio__template-card--active' : ''}`}
-                onClick={() => requestLoadWorkflow(tpl, `Đã nạp mẫu "${tpl.name}".`)}
+                onClick={() => store.requestLoadWorkflow(tpl, `Đã nạp mẫu "${tpl.name}".`)}
               >
                 <span className="wf-studio__template-name">{tpl.name}</span>
                 <span className="wf-studio__template-dept">{tpl.department} · {tpl.nodes.length} nodes</span>
@@ -1290,7 +1571,7 @@ export function WorkflowStudioPage() {
                 type="button"
                 disabled={hasLiveRun}
                 className="wf-studio__palette-btn"
-                onClick={() => addNodeToCanvas(kind)}
+                onClick={() => store.addNode(kind)}
               >
                 <span className="wf-studio__template-name">+ {NODE_KIND_LABELS[kind]}</span>
               </button>
@@ -1306,7 +1587,7 @@ export function WorkflowStudioPage() {
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={handleConnect}
-            onNodeClick={(_e, node) => setSelectedNodeId(node.id)}
+            onNodeClick={(_e, node) => store.setSelectedNodeId(node.id)}
             onNodeDragStop={handleNodeDragStop}
             nodesDraggable={!hasLiveRun}
             nodesConnectable={!hasLiveRun}
@@ -1626,7 +1907,7 @@ export function WorkflowStudioPage() {
                         disabled
                         readOnly
                       />
-                      <span>Host Tools bị khóa tắt ở main process cho mọi workflow lưu từ UI</span>
+                      <span>Host Tools luôn bị khóa tắt ở main process khi chạy workflow</span>
                     </label>
                     <div className="wf-studio__field">
                       <label htmlFor="wf-agent-prompt">Chỉ dẫn nhiệm vụ</label>
@@ -2116,7 +2397,7 @@ export function WorkflowStudioPage() {
                       type="button"
                       className="wf-studio__mini-btn"
                       disabled={hasLiveRun || !connectTargetId}
-                      onClick={() => createEdgeBetweenNodes(selectedNode.id, connectTargetId, connectBranch)}
+                      onClick={() => store.connectNodes(selectedNode.id, connectTargetId, connectBranch)}
                     >
                       Nối
                     </button>
@@ -2140,9 +2421,9 @@ export function WorkflowStudioPage() {
                           <button
                             type="button"
                             className="wf-studio__mini-btn wf-studio__mini-btn--danger"
-                            aria-label={`Gỡ kết nối ${edge.source} tới ${edge.target}`}
+                            aria-label={`Gỡ kết nối ${edge.source}${resolvedBranch !== 'default' ? ` [${resolvedBranch}]` : ''} tới ${edge.target}`}
                             disabled={hasLiveRun}
-                            onClick={() => removeEdgeById(edge.id)}
+                            onClick={() => store.removeEdgesByIds(new Set([edge.id]))}
                           >
                             Gỡ
                           </button>
@@ -2157,7 +2438,9 @@ export function WorkflowStudioPage() {
                 type="button"
                 className="wf-studio__btn wf-studio__btn--danger"
                 disabled={hasLiveRun}
-                onClick={removeSelectedNode}
+                onClick={() => {
+                  if (selectedNodeId) store.removeNodesByIds(new Set([selectedNodeId]));
+                }}
               >
                 Xóa node đang chọn
               </button>

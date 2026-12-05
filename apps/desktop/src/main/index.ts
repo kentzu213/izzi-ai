@@ -36,6 +36,7 @@ import {
   WorkflowEngine,
   createIzziWorkflowExecutors,
   createWorkflowRecallProvider,
+  createWorkspaceScopedProgressSender,
 } from './work/workflow-engine';
 import {
   createElectronNativeConfirmationPresenter,
@@ -955,17 +956,10 @@ function setupIPC() {
     actionGate: unifiedActionGate,
     eventBus: departmentEventBus,
     resolveWorkspaceId: resolveActiveWorkspaceId,
-    onRunProgress: (snapshot) => {
-      try {
-        const activeWs = resolveActiveWorkspaceId()?.trim() || null;
-        if ((snapshot.workspaceId ?? null) !== activeWs) return;
-        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-          mainWindow.webContents.send('workflow:runProgress', snapshot);
-        }
-      } catch {
-        // Fire-and-forget progress telemetry never disrupts main-process run or grant settlement.
-      }
-    },
+    onRunProgress: createWorkspaceScopedProgressSender(
+      () => mainWindow,
+      resolveActiveWorkspaceId,
+    ),
     ownerRoutingPolicy: () => ({
       customEnabled: workflowProviderSettings.isCustomEnabled(),
       allowSensitiveCustomEndpoint: false,

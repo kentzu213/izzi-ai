@@ -492,6 +492,31 @@ export function createIzziWorkflowExecutors(deps: {
   };
 }
 
+/**
+ * Workspace-scoped, fail-safe IPC progress sender for `workflow:runProgress` (G2 R3 P3-1).
+ * Suppresses cross-workspace snapshots, checks window & webContents destruction, and absorbs send throws.
+ */
+export function createWorkspaceScopedProgressSender(
+  getWindow: () => {
+    isDestroyed(): boolean;
+    webContents: { isDestroyed(): boolean; send(channel: string, payload: unknown): void };
+  } | null,
+  resolveActiveWorkspaceId: () => string | null | undefined,
+): (snapshot: WorkflowExecutionResult) => void {
+  return (snapshot) => {
+    try {
+      const activeWs = resolveActiveWorkspaceId()?.trim() || null;
+      if ((snapshot.workspaceId ?? null) !== activeWs) return;
+      const win = getWindow();
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('workflow:runProgress', snapshot);
+      }
+    } catch {
+      // Fire-and-forget progress telemetry never disrupts main-process run or grant settlement.
+    }
+  };
+}
+
 export interface WorkflowEngineDeps {
   db: WorkDb;
   kernel: WorkKernel;
@@ -785,6 +810,53 @@ export class WorkflowEngine {
   constructor(private readonly deps: WorkflowEngineDeps) {
     this.nowMs = deps.nowMs ?? Date.now;
     ensureWorkflowEngineSchema(deps.db);
+    this.sanitizeLegacyStoredWorkflows();
+  }
+
+  /**
+   * One-shot idempotent migration for pre-G2 legacy rows in `workflow_definitions` (G2 R3 N-1):
+   * strips `hostToolsEnabled: true` & forces `requireNativeConfirmation: true`, recomputing
+   * `graph_digest` and revoking any stale unconsumed grants when a legacy row changes.
+   */
+  private sanitizeLegacyStoredWorkflows(): void {
+    const rows = this.deps.db.all<RawSavedWorkflowRow>('SELECT * FROM workflow_definitions');
+    if (rows.length === 0) return;
+    const nowIso = new Date(this.nowMs()).toISOString();
+    this.deps.db.transaction(() => {
+      for (const row of rows) {
+        let parsed: WorkflowDefinition;
+        try {
+          parsed = JSON.parse(row.definition_json) as WorkflowDefinition;
+        } catch {
+          continue;
+        }
+        if (!parsed || !Array.isArray(parsed.nodes)) continue;
+        const needsFix = parsed.nodes.some(
+          (n) =>
+            (n.kind === 'agent_step' && (n.config as Partial<AgentStepNodeConfig>)?.hostToolsEnabled === true) ||
+            (n.kind === 'human_approval' &&
+              (n.config as Partial<HumanApprovalNodeConfig>)?.requireNativeConfirmation === false),
+        );
+        if (!needsFix) continue;
+        const { workflow: sanitized } = sanitizeWorkflowDefinition(parsed, {
+          forceDisableHostTools: true,
+          forceRequireNativeConfirmation: true,
+        });
+        const nextDigest = computeWorkflowGraphDigest(sanitized);
+        this.deps.db.run(
+          `UPDATE workflow_definitions
+           SET graph_digest = ?, definition_json = ?, updated_at = ?
+           WHERE id = ?`,
+          nextDigest,
+          JSON.stringify(sanitized),
+          nowIso,
+          row.id,
+        );
+        if (nextDigest !== row.graph_digest) {
+          this.deps.actionGate.revokeStaleWorkflowGrants(row.id, nextDigest);
+        }
+      }
+    });
   }
 
   private resolveSsrfOptions(): PinnedHttpsRequestOptions {
@@ -1078,7 +1150,9 @@ export class WorkflowEngine {
       }
       const liveRun = this.deps.kernel.getRun(input.runId);
       if (liveRun?.status === 'cancelled') {
-        return this.buildExecutionResult(state, 'cancelled');
+        const res = this.buildExecutionResult(state, 'cancelled');
+        this.emitProgress(state, 'cancelled');
+        return res;
       }
 
       const latestWorkflow = this.getWorkflow(state.workflowId);
@@ -1201,6 +1275,7 @@ export class WorkflowEngine {
           if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
             rollbackNewlyIssued('run_cancelled_during_approval');
             const freshCancelled = this.loadRunState(input.runId) ?? state;
+            this.emitProgress(freshCancelled, 'cancelled');
             return this.buildExecutionResult(freshCancelled, 'cancelled');
           }
 
@@ -1242,6 +1317,7 @@ export class WorkflowEngine {
             rollbackNewlyIssued('partial_approval_denied_rollback');
             if (this.deps.kernel.getRun(input.runId)?.status === 'cancelled') {
               const freshCancelled = this.loadRunState(input.runId) ?? state;
+              this.emitProgress(freshCancelled, 'cancelled');
               return this.buildExecutionResult(freshCancelled, 'cancelled');
             }
             this.deps.kernel.resolveApprovalPause(input.runId, input.nodeId, {
@@ -2185,13 +2261,16 @@ export class WorkflowEngine {
           }
         }
 
+        // G2 R3 N-1: Runtime fail-closed enforcement — host tools are ALWAYS disabled inside workflow agent steps
+        // (closes both pre-G2 legacy rows in workflow_run_state and tainted runs regardless of stored JSON!).
+        const runtimeCfg: AgentStepNodeConfig = { ...cfg, hostToolsEnabled: false };
         let agentRes: WorkflowAgentExecutorResult;
         try {
           agentRes = await this.deps.executeAgentNode({
             runId,
             workspaceId: state.branchState.workspaceId,
-            node,
-            config: cfg,
+            node: { ...node, config: runtimeCfg },
+            config: runtimeCfg,
             route: routeRes.route,
             context: { trigger: triggerPayload, nodes: ancestorNodes },
             tainted: claimed.runTainted,
@@ -2483,9 +2562,10 @@ export class WorkflowEngine {
           return 'paused';
         }
 
+        const socratesOutTainted = Boolean(claimed.runTainted || socRes.taintedOutput);
         const completed = this.deps.kernel.completeStep(runId, node.id, claimed.leaseToken, {
           output: verdictOut,
-          taintedOutput: claimed.runTainted,
+          taintedOutput: socratesOutTainted,
           provider: socRes.route?.provider,
           model: socRes.route?.model,
           modelSource: socRes.route?.source,
@@ -2498,6 +2578,7 @@ export class WorkflowEngine {
           family: socRes.route?.family ?? null,
           modelSource: socRes.route?.source ?? null,
           microUsd: socRes.usage.microUsd,
+          tainted: socratesOutTainted,
           sensitivity: sens,
           artifactDigest: socRes.decision.verdict.artifactDigest ?? null,
           receiptDigest: completed.receiptDigest,

@@ -297,7 +297,11 @@ export async function validateAndPinOutboundUrl(
   }
 
   if (options.allowedHosts) {
-    const allowSet = new Set<string>(Array.from(options.allowedHosts, (h) => h.trim().toLowerCase()));
+    const allowSet = new Set<string>(
+      Array.from(options.allowedHosts, (h) =>
+        h.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''),
+      ).filter(Boolean),
+    );
     if (!allowSet.has(hostname)) {
       return { ok: false, code: 'host_not_in_allowlist', reason: `Hostname "${hostname}" không nằm trong allowlist` };
     }
