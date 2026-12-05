@@ -53,6 +53,12 @@ import {
   loadCrmPages,
   mergeCrmSearchRows,
   reconcileServerSearchRows,
+  crmSearchCooldownUntilMs,
+  crmSearchCooldownRemainingSec,
+  crmSearchOnCooldownTick,
+  crmSearchOnFailure,
+  crmSearchOnShortQuery,
+  crmSearchStatusText,
   localInputToIso,
   normalizeCrmProfile,
   profileFromRow,
@@ -1002,5 +1008,49 @@ describe('multi-Page source attribution and unified filter bar', () => {
     const editedSet = new Set([id3]);
     const reconciled = reconcileServerSearchRows([editedDirty], [row({}, { leadId: id2 })], paginated, editedSet, removedSet);
     expect(reconciled.map((r) => r.leadId)).toEqual([id3]);
+  });
+
+  it('computes adaptive server-search cooldown deadlines and Vietnamese status text (P3)', () => {
+    const base = 1_700_000_000_000;
+    expect(crmSearchCooldownUntilMs(base)).toBe(base + 8_000);
+    expect(crmSearchCooldownUntilMs(base, 1)).toBe(base + 3_000);
+    expect(crmSearchCooldownUntilMs(base, 12)).toBe(base + 12_000);
+    expect(crmSearchCooldownUntilMs(base, 120)).toBe(base + 60_000);
+
+    expect(crmSearchCooldownRemainingSec(null, base)).toBe(0);
+    expect(crmSearchCooldownRemainingSec(base - 1, base)).toBe(0);
+    expect(crmSearchCooldownRemainingSec(base + 4_200, base)).toBe(5);
+
+    expect(crmSearchStatusText({ status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null }, base)).toBeNull();
+    expect(crmSearchStatusText({ status: 'unsupported', scannedCount: 0, truncated: false, cooldownUntilMs: null }, base)).toBeNull();
+    expect(crmSearchStatusText({ status: 'searching', scannedCount: 0, truncated: false, cooldownUntilMs: null }, base)).toBe('Đang tìm trên máy chủ…');
+    expect(
+      crmSearchStatusText({ status: 'rate_limited', scannedCount: 0, truncated: false, cooldownUntilMs: base + 6_100 }, base),
+    ).toBe('Tìm máy chủ tạm giới hạn (thử lại sau 7s), đang lọc cục bộ');
+    expect(
+      crmSearchStatusText({ status: 'done', scannedCount: 1_250, truncated: false, cooldownUntilMs: null }, base),
+    ).toMatch(/^Đã quét 1[.,]250 khách$/);
+    expect(
+      crmSearchStatusText({ status: 'done', scannedCount: 1_250, truncated: true, cooldownUntilMs: null }, base),
+    ).toMatch(/chạm giới hạn, chọn Page\/Giai đoạn để lọc sâu hơn/);
+
+    // Full adaptive 429 cooldown lifecycle: 429 -> <2 char clear preserves -> expiry auto-resumes -> unsupported stays sticky
+    const idle = { status: 'idle' as const, scannedCount: 0, truncated: false, cooldownUntilMs: null };
+    const limited = crmSearchOnFailure(idle, 'unavailable', 'rate_limited', base, 12);
+    expect(limited).toEqual({
+      status: 'rate_limited',
+      scannedCount: 0,
+      truncated: false,
+      cooldownUntilMs: base + 12_000,
+    });
+    expect(crmSearchOnShortQuery(limited, base + 5_000)).toEqual(limited);
+    expect(crmSearchOnCooldownTick(limited, base + 12_000, base + 11_000)).toEqual(limited);
+    expect(crmSearchOnCooldownTick(limited, base + 12_000, base + 12_000)).toEqual(idle);
+    expect(crmSearchOnShortQuery({ ...limited, status: 'searching' }, base + 5_000)).toEqual(limited);
+    expect(crmSearchOnShortQuery(limited, base + 13_000)).toEqual(idle);
+
+    const unsupported = crmSearchOnFailure(idle, 'unsupported', undefined, base);
+    expect(unsupported.status).toBe('unsupported');
+    expect(crmSearchOnShortQuery(unsupported, base + 5_000)).toBe(unsupported);
   });
 });

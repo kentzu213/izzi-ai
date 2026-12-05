@@ -44,6 +44,7 @@ import {
   parseCareCrmSearchInput,
   parseCareCrmTeamConflictBody,
   parseCareCrmTeamSaveBody,
+  parseRetryAfterSeconds,
   type CareCrmBulkAssignOutcome,
   type CareCrmGateway,
   type CareCrmListOptions,
@@ -81,7 +82,7 @@ const NO_RETRY_STATUSES = [401, 403, 404];
  */
 const IDENTITY_BACKOFF_MS = 5 * 60_000;
 
-type CrmResponse = { ok: true; status: number; body: unknown } | CareFacebookFailure;
+type CrmResponse = { ok: true; status: number; body: unknown; retryAfterSec?: number } | CareFacebookFailure;
 
 /**
  * `raw`: every answer with a status comes back to the caller (an unreadable error body as null), which maps it
@@ -385,7 +386,9 @@ export class CareCrmClient implements CareCrmGateway {
     const res = await this.request('crm/search', '/crm/search?' + params.toString(), {}, { raw: true });
     if (!res.ok) return res;
     if (res.status === 404 || res.status === 405) return { ok: false, error: 'unsupported' };
-    if (res.status === RATE_LIMIT_STATUS) return RATE_LIMITED;
+    if (res.status === RATE_LIMIT_STATUS) {
+      return res.retryAfterSec !== undefined ? { ...RATE_LIMITED, retryAfterSec: res.retryAfterSec } : RATE_LIMITED;
+    }
     if (res.status === FORBIDDEN_STATUS && rejectReasonOf(res.body) === 'owner_not_eligible') return OWNER_NOT_ELIGIBLE;
     if (res.status < 200 || res.status >= 300) return careFacebookFailure(res.status, res.body);
     const page = parseCareCrmSearchBody(res.body, workspaceId);
@@ -602,12 +605,22 @@ export class CareCrmClient implements CareCrmGateway {
         readable = false;
       }
       if (!response.ok) logFailure(label, response.status);
+      const retryAfterSec = response.status === RATE_LIMIT_STATUS
+        ? (parseRetryAfterSeconds(response.headers?.get?.('retry-after')) ?? undefined)
+        : undefined;
       if (options.raw) {
         if (response.ok) return readable ? { ok: true, status: response.status, body } : INVALID_RESPONSE;
-        return { ok: true, status: response.status, body: readable ? body : null };
+        return {
+          ok: true,
+          status: response.status,
+          body: readable ? body : null,
+          ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+        };
       }
       // Read by status, so a 429 without `reason: "rate_limited"` is still the rate limit.
-      if (response.status === RATE_LIMIT_STATUS) return RATE_LIMITED;
+      if (response.status === RATE_LIMIT_STATUS) {
+        return retryAfterSec !== undefined ? { ...RATE_LIMITED, retryAfterSec } : RATE_LIMITED;
+      }
       // A chosen owner who left is a field to fix, not lost access (a viewer's 403 stays `forbidden`).
       if (response.status === FORBIDDEN_STATUS && rejectReasonOf(body) === 'owner_not_eligible') return OWNER_NOT_ELIGIBLE;
       // Failures are read by status and `reason`; the server's English `error` text is never used.

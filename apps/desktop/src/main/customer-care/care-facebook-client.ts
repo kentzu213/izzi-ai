@@ -88,6 +88,7 @@ export type CareFacebookFailure = {
   ok: false;
   error: CareFacebookClientError;
   reason?: CustomerCareFacebookRejectReason;
+  retryAfterSec?: number;
 };
 
 export type CareFacebookResult<T> = { ok: true; value: T } | CareFacebookFailure;

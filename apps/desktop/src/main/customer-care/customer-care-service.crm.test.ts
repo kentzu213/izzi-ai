@@ -164,6 +164,7 @@ function fixture(options: { authority?: unknown; crm?: FakeCrm | null } = {}) {
     now: () => NOW,
     resolveAuthority: async () => state.authority as CustomerCareAuthority | null,
     currentIdentityId: () => (state.authority as { identityId?: string } | null)?.identityId ?? null,
+    currentWorkspaceId: () => (state.authority as { workspaceId?: string } | null)?.workspaceId ?? null,
     crm,
     onCareChanged,
     onFacebookInboxChanged,
@@ -574,5 +575,82 @@ describe('CustomerCareService.searchCrm', () => {
     // Gateway without searchCrm returns unsupported
     const fOld = fixture();
     expect(await fOld.service.searchCrm({ q: '0901' })).toEqual({ ok: false, error: 'unsupported' });
+  });
+
+  it('tracks RAM-only Zero-PII CRM search diagnostics (>1000 scans, 429 retryAfterSec) and resets on identity/workspace switch', async () => {
+    const bigPage: CareCrmSearchPage = {
+      role: 'owner',
+      canDelete: true,
+      rows: [ROW],
+      scannedCount: 1_240,
+      truncated: true,
+      assignees: [{ userId: OWNER_ID, label: 'Lan' }],
+    };
+    const f = fixture();
+    let mode: 'big' | 'rate_limited' | 'switch_midflight' = 'big';
+    f.crm.searchCrm = vi.fn(async () => {
+      if (mode === 'switch_midflight') {
+        f.switchTo({ ...OWNER, identityId: IDENTITY_A, workspaceId: WORKSPACE_A });
+        return { ok: true as const, value: bigPage };
+      }
+      return mode === 'big'
+        ? { ok: true as const, value: bigPage }
+        : { ok: false as const, error: 'unavailable' as const, reason: 'rate_limited' as const, retryAfterSec: 15 };
+    });
+
+    const okRes = await f.service.searchCrm({ q: '0984' });
+    expect(okRes.ok).toBe(true);
+
+    mode = 'rate_limited';
+    const rlRes = await f.service.searchCrm({ q: '0984' });
+    expect(rlRes).toEqual({ ok: false, error: 'unavailable', reason: 'rate_limited', retryAfterSec: 15 });
+
+    const diag = f.service.getCrmSearchDiagnostics();
+    expect(diag).toMatchObject({
+      totalCalls: 2,
+      succeeded: 1,
+      rateLimited: 1,
+      truncated: 1,
+      over1000Scans: 1,
+      maxScannedCount: 1_240,
+    });
+    expect(f.store.setSetting).not.toHaveBeenCalled();
+
+    // Identity switch resets diagnostics cleanly
+    f.switchTo({ ...OWNER, identityId: IDENTITY_B });
+    expect(f.service.getCrmSearchDiagnostics()).toEqual({
+      totalCalls: 0,
+      succeeded: 0,
+      rateLimited: 0,
+      truncated: 0,
+      over1000Scans: 0,
+      lastDurationMs: 0,
+      maxDurationMs: 0,
+      maxScannedCount: 0,
+    });
+
+    // Workspace switch under the same identity also resets diagnostics cleanly
+    mode = 'big';
+    await f.service.searchCrm({ q: '0984' });
+    expect(f.service.getCrmSearchDiagnostics().totalCalls).toBe(1);
+    f.switchTo({ ...OWNER, identityId: IDENTITY_B, workspaceId: WORKSPACE_B });
+    expect(f.service.getCrmSearchDiagnostics()).toEqual({
+      totalCalls: 0,
+      succeeded: 0,
+      rateLimited: 0,
+      truncated: 0,
+      over1000Scans: 0,
+      lastDurationMs: 0,
+      maxDurationMs: 0,
+      maxScannedCount: 0,
+    });
+
+    // Mid-flight access_changed discards telemetry: switching back to B sees 0 (without guard, stale authority would bump totalCalls to 1)
+    await f.service.searchCrm({ q: '0984' });
+    expect(f.service.getCrmSearchDiagnostics().totalCalls).toBe(1);
+    mode = 'switch_midflight';
+    expect(await f.service.searchCrm({ q: '0984' })).toEqual({ ok: false, error: 'access_changed' });
+    f.switchTo({ ...OWNER, identityId: IDENTITY_B, workspaceId: WORKSPACE_B });
+    expect(f.service.getCrmSearchDiagnostics().totalCalls).toBe(0);
   });
 });

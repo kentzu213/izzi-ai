@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CustomerCareCrmProfileInput } from '../../shared/customer-care-types';
 import type { NativeMarketingTokenProvider } from '../marketing/native-marketing-client';
 import { CareCrmClient } from './care-crm-client';
+import { parseRetryAfterSeconds } from './care-crm';
 
 const ROOT = 'https://api.izziapi.com/api/marketing/care/facebook';
 const WORKSPACE = '11111111-1111-4111-8111-111111111111';
@@ -58,8 +59,13 @@ const LIST_BODY = {
   assignees: [{ userId: OWNER_ID, label: 'Lan' }],
 };
 
-function json(body: unknown, status = 200): Response {
-  return { ok: status >= 200 && status < 300, status, json: async () => body } as unknown as Response;
+function json(body: unknown, status = 200, headers?: Record<string, string>): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(headers),
+    json: async () => body,
+  } as unknown as Response;
 }
 
 function client(response: Response | (() => Promise<Response>), options: { baseUrl?: string } = {}) {
@@ -923,9 +929,32 @@ describe('CareCrmClient GET /crm/search', () => {
     }
     expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('BinhSecretQuery');
 
-    // 429 -> unavailable/rate_limited
+    // 429 -> unavailable/rate_limited (with and without Retry-After header)
     const { instance: rl } = client(json({ success: false, reason: 'rate_limited' }, 429));
     expect(await rl.searchCrm(WORKSPACE, { q: 'tranh' })).toEqual({ ok: false, error: 'unavailable', reason: 'rate_limited' });
+    const { instance: rlHeader } = client(json({ success: false, reason: 'rate_limited' }, 429, { 'Retry-After': '12' }));
+    expect(await rlHeader.searchCrm(WORKSPACE, { q: 'tranh' })).toEqual({
+      ok: false,
+      error: 'unavailable',
+      reason: 'rate_limited',
+      retryAfterSec: 12,
+    });
+    const { instance: rlClamped } = client(json({ success: false, reason: 'rate_limited' }, 429, { 'Retry-After': '999' }));
+    expect(await rlClamped.searchCrm(WORKSPACE, { q: 'tranh' })).toEqual({
+      ok: false,
+      error: 'unavailable',
+      reason: 'rate_limited',
+      retryAfterSec: 60,
+    });
+
+    // parseRetryAfterSeconds numeric, HTTP-date, bounds & invalid inputs
+    const now = Date.parse('2026-12-05T04:00:00.000Z');
+    expect(parseRetryAfterSeconds('15', now)).toBe(15);
+    expect(parseRetryAfterSeconds('120', now)).toBe(60);
+    expect(parseRetryAfterSeconds('0', now)).toBeNull();
+    expect(parseRetryAfterSeconds('not-a-date', now)).toBeNull();
+    expect(parseRetryAfterSeconds('Sat, 05 Dec 2026 04:00:25 GMT', now)).toBe(25);
+    expect(parseRetryAfterSeconds('Sat, 05 Dec 2026 03:59:50 GMT', now)).toBeNull();
 
     // Malformed envelope fails closed
     const { instance: bad } = client(json({ ...body, extraField: true }));

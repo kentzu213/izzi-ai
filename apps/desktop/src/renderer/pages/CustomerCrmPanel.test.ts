@@ -644,5 +644,15 @@ describe('Compact Enterprise CRM v3 — Dense Multi-Page Row & Slide-Over Drawer
     expect(drawerSrc).toContain('ownerUserId: sid === null ? null : (chosen ? chosen.memberUserId : profile.ownerUserId)');
     expect(rowSrc).toContain('ownerUserId: sid === null ? null : (chosen ? chosen.memberUserId : profile.ownerUserId)');
     expect(panelSrc).toContain("if (input.assignments.length > CRM_BULK_ASSIGN_CHUNK) void loadRef.current('full');");
+    // P3: shouldUseServerSearch uses reactive activeWorkspaceId state instead of reading scopeRef.current during render
+    const searchStart = panelSrc.indexOf('const shouldUseServerSearch');
+    const searchBlock = panelSrc.slice(searchStart, panelSrc.indexOf('useEffect(() => {', searchStart));
+    expect(searchBlock).toContain('activeWorkspaceId !== null');
+    expect(searchBlock).not.toContain('scopeRef.current');
+    expect(panelSrc).toContain('crmSearchOnCooldownTick');
+    expect(panelSrc).toContain('crmSearchOnShortQuery');
+    expect(panelSrc).toContain('crmSearchOnFailure');
+    expect(panelSrc).toContain('activeWorkspaceId,');
+    expect(panelSrc).toContain('serverSearchState.cooldownUntilMs,');
   });
 });

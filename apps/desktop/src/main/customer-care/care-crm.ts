@@ -109,10 +109,6 @@ export interface CareCrmPage {
   consentAsk: CustomerCareCrmConsentAsk | null;
 }
 
-/**
- * A save either stored the profile, or lost to a newer save and carries the current profile. Only the profile
- * is kept: the server may answer without the lead's phone and messages after the database step committed.
- */
 /** Bounded server-side encrypted CRM search result (`GET /crm/search`). */
 export interface CareCrmSearchPage {
   role: CustomerCareCrmRole;
@@ -123,6 +119,10 @@ export interface CareCrmSearchPage {
   assignees: CustomerCareCrmAssignee[];
 }
 
+/**
+ * A save either stored the profile, or lost to a newer save and carries the current profile. Only the profile
+ * is kept: the server may answer without the lead's phone and messages after the database step committed.
+ */
 export type CareCrmSaveOutcome =
   | { kind: 'saved'; leadId: string; profile: CustomerCareCrmProfile }
   | { kind: 'conflict'; leadId: string; profile: CustomerCareCrmProfile };
@@ -258,10 +258,6 @@ function parseProductIds(value: unknown, unique: boolean): string[] | null {
 // Renderer input (the IPC argument guard)
 // ---------------------------------------------------------------------------
 
-/**
- * `{ cursor }`: null for the first page, otherwise the opaque `nextCursor` main handed out. Care CRM S3: the first
- * page of "Làm mới" may add `retryIdentity: true` (and only `true`).
- */
 const CRM_SEARCH_INPUT_KEYS = ['q', 'pageId', 'stage', 'limit'] as const;
 const CRM_SEARCH_MIN_LEN = 2;
 const CRM_SEARCH_MAX_LEN = 80;
@@ -301,6 +297,10 @@ export function parseCareCrmSearchInput(input: unknown): CustomerCareCrmSearchIn
   return out;
 }
 
+/**
+ * `{ cursor }`: null for the first page, otherwise the opaque `nextCursor` main handed out. Care CRM S3: the first
+ * page of "Làm mới" may add `retryIdentity: true` (and only `true`).
+ */
 export function parseCareCrmListInput(input: unknown): CustomerCareCrmListInput | null {
   if (hasOwn(input, 'retryIdentity')) {
     const retry = exactRecord(input, ['cursor', 'retryIdentity']);
@@ -815,6 +815,26 @@ export function copyCareCrmSalerRouting(routing: CustomerCareCrmSalerRoutingConf
 /** A fresh copy of a profile for IPC. */
 export function copyCareCrmProfile(profile: CustomerCareCrmProfile): CustomerCareCrmProfile {
   return { ...profile, productFactIds: [...profile.productFactIds] };
+}
+
+const RETRY_AFTER_MIN_SEC = 1;
+const RETRY_AFTER_MAX_SEC = 60;
+
+/** Parses HTTP `Retry-After` (delta-seconds or HTTP-date) clamped strictly to integer `1..60`s. */
+export function parseRetryAfterSeconds(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+  if (typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (!Number.isFinite(secs) || secs < RETRY_AFTER_MIN_SEC) return null;
+    return Math.min(RETRY_AFTER_MAX_SEC, secs);
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  const diffSec = Math.ceil((parsedMs - nowMs) / 1_000);
+  if (diffSec < RETRY_AFTER_MIN_SEC) return null;
+  return Math.min(RETRY_AFTER_MAX_SEC, diffSec);
 }
 
 /** A fresh copy, so the object handed to IPC shares nothing with the client's parse result. */

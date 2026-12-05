@@ -25,6 +25,7 @@ import {
   CustomerCareCrmListResult,
   CustomerCareCrmRow,
   CustomerCareCrmSaveResult,
+  CustomerCareCrmSearchDiagnostics,
   CustomerCareCrmSearchResult,
   CustomerCareCrmTeamSaveResult,
   CustomerCareFacebookActionResult,
@@ -752,6 +753,8 @@ export class CustomerCareService {
   private readonly authorityReadCacheMs: number;
   private readonly monotonicNowMs: () => number;
   private readonly pageConnections = new CarePageConnectionCoordinator();
+  private crmSearchTelemetryOwner: { identityId: string; workspaceId: string } | null = null;
+  private crmSearchTelemetry: CustomerCareCrmSearchDiagnostics = emptyCrmSearchDiagnostics();
   private cachedAuthority: { authority: CustomerCareAuthority; expiresAt: number; epoch: number } | null = null;
   private readAuthorityInFlight: {
     identityId: string | null;
@@ -785,6 +788,40 @@ export class CustomerCareService {
     this.authorityCacheEpoch += 1;
     this.cachedAuthority = null;
     this.readAuthorityInFlight = null;
+    this.syncCrmSearchTelemetryScope();
+  }
+
+  /** RAM-only Zero-PII CRM search telemetry snapshot for diagnostics inside main. */
+  getCrmSearchDiagnostics(): CustomerCareCrmSearchDiagnostics {
+    this.syncCrmSearchTelemetryScope();
+    return { ...this.crmSearchTelemetry };
+  }
+
+  private syncCrmSearchTelemetryScope(authority?: CustomerCareAuthority): void {
+    if (authority) {
+      if (
+        !this.crmSearchTelemetryOwner
+        || this.crmSearchTelemetryOwner.identityId !== authority.identityId
+        || this.crmSearchTelemetryOwner.workspaceId !== authority.workspaceId
+      ) {
+        this.crmSearchTelemetryOwner = {
+          identityId: authority.identityId,
+          workspaceId: authority.workspaceId,
+        };
+        this.crmSearchTelemetry = emptyCrmSearchDiagnostics();
+      }
+      return;
+    }
+    if (this.crmSearchTelemetryOwner !== null) {
+      const identityId = this.readIdentityId();
+      const workspaceId = this.readWorkspaceId();
+      const workspaceMismatch = this.currentWorkspaceId !== undefined
+        && workspaceId !== this.crmSearchTelemetryOwner.workspaceId;
+      if (identityId !== this.crmSearchTelemetryOwner.identityId || workspaceMismatch) {
+        this.crmSearchTelemetryOwner = null;
+        this.crmSearchTelemetry = emptyCrmSearchDiagnostics();
+      }
+    }
   }
 
   private async boundedSelection(input: { system: string; user: string }): Promise<string> {
@@ -1363,13 +1400,35 @@ export class CustomerCareService {
     if (!gate.ok) return gate;
     const { authority, crm } = gate;
     if (!crm.searchCrm) return { ok: false, error: 'unsupported' };
+    const startedAt = this.monotonicNowMs();
     const result = await this.runFacebookCall(
       authority,
       () => crm.searchCrm!(authority.workspaceId, parsed),
       { readOnly: true },
     );
-    if (!result.ok) return result;
+    if (!result.ok && result.error === 'access_changed') {
+      return result;
+    }
+    this.syncCrmSearchTelemetryScope(authority);
+    const durationMs = Math.max(0, Math.round(this.monotonicNowMs() - startedAt));
+    this.crmSearchTelemetry.totalCalls += 1;
+    this.crmSearchTelemetry.lastDurationMs = durationMs;
+    if (durationMs > this.crmSearchTelemetry.maxDurationMs) {
+      this.crmSearchTelemetry.maxDurationMs = durationMs;
+    }
+    if (!result.ok) {
+      if (result.error === 'unavailable' && result.reason === 'rate_limited') {
+        this.crmSearchTelemetry.rateLimited += 1;
+      }
+      return result;
+    }
     const page = result.value;
+    this.crmSearchTelemetry.succeeded += 1;
+    if (page.truncated) this.crmSearchTelemetry.truncated += 1;
+    if (page.scannedCount > 1_000) this.crmSearchTelemetry.over1000Scans += 1;
+    if (page.scannedCount > this.crmSearchTelemetry.maxScannedCount) {
+      this.crmSearchTelemetry.maxScannedCount = page.scannedCount;
+    }
     if (this.eventBus) {
       for (const row of page.rows) {
         this.rememberObservedCrmStage(
@@ -2067,8 +2126,34 @@ function copyBackfillSummary(summary: CustomerCareBackfillSummary): CustomerCare
   };
 }
 
+function emptyCrmSearchDiagnostics(): CustomerCareCrmSearchDiagnostics {
+  return {
+    totalCalls: 0,
+    succeeded: 0,
+    rateLimited: 0,
+    truncated: 0,
+    over1000Scans: 0,
+    lastDurationMs: 0,
+    maxDurationMs: 0,
+    maxScannedCount: 0,
+  };
+}
+
 function facebookFailure(result: CareFacebookFailure): CustomerCareFacebookFailure {
-  return result.reason ? { ok: false, error: result.error, reason: result.reason } : { ok: false, error: result.error };
+  const retryAfterSec = result.error === 'unavailable'
+    && result.reason === 'rate_limited'
+    && typeof result.retryAfterSec === 'number'
+    && Number.isInteger(result.retryAfterSec)
+    && result.retryAfterSec >= 1
+    && result.retryAfterSec <= 60
+    ? result.retryAfterSec
+    : undefined;
+  return {
+    ok: false,
+    error: result.error,
+    ...(result.reason ? { reason: result.reason } : {}),
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+  };
 }
 
 function scopeHash(authority: CustomerCareAuthority): string {

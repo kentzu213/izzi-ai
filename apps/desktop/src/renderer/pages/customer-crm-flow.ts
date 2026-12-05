@@ -1216,3 +1216,90 @@ export function mergeCrmSearchRows(
   }
   return extra.length === 0 ? [...paginatedRows] : [...paginatedRows, ...extra];
 }
+
+const CRM_SEARCH_COOLDOWN_DEFAULT_SEC = 8;
+const CRM_SEARCH_COOLDOWN_MIN_SEC = 3;
+const CRM_SEARCH_COOLDOWN_MAX_SEC = 60;
+
+/** Computes epoch deadline for server-search 429 cooldown (clamped `3..60`s, default `8`s). */
+export function crmSearchCooldownUntilMs(nowMs: number, retryAfterSec?: number): number {
+  const rawSec = typeof retryAfterSec === 'number' && Number.isInteger(retryAfterSec)
+    ? retryAfterSec
+    : CRM_SEARCH_COOLDOWN_DEFAULT_SEC;
+  const boundedSec = Math.min(CRM_SEARCH_COOLDOWN_MAX_SEC, Math.max(CRM_SEARCH_COOLDOWN_MIN_SEC, rawSec));
+  return nowMs + boundedSec * 1_000;
+}
+
+/** Remaining whole seconds for an active server-search cooldown timer, or `0` when idle/expired. */
+export function crmSearchCooldownRemainingSec(cooldownUntilMs: number | null, nowMs: number): number {
+  if (cooldownUntilMs === null || !Number.isFinite(cooldownUntilMs) || cooldownUntilMs <= nowMs) return 0;
+  return Math.max(1, Math.ceil((cooldownUntilMs - nowMs) / 1_000));
+}
+
+export interface CrmServerSearchViewState {
+  status: 'idle' | 'searching' | 'done' | 'unsupported' | 'rate_limited';
+  scannedCount: number;
+  truncated: boolean;
+  cooldownUntilMs: number | null;
+}
+
+/** Vietnamese status indicator shown next to `#v2-crm-search` during or after server search. */
+export function crmSearchStatusText(state: CrmServerSearchViewState, nowMs: number): string | null {
+  if (state.status === 'idle' || state.status === 'unsupported') return null;
+  if (state.status === 'searching') return 'Đang tìm trên máy chủ…';
+  if (state.status === 'rate_limited') {
+    const remainingSec = crmSearchCooldownRemainingSec(state.cooldownUntilMs, nowMs);
+    return remainingSec > 0
+      ? `Tìm máy chủ tạm giới hạn (thử lại sau ${remainingSec}s), đang lọc cục bộ`
+      : 'Tìm máy chủ tạm giới hạn, đang lọc cục bộ';
+  }
+  const base = `Đã quét ${state.scannedCount.toLocaleString('vi-VN')} khách`;
+  return state.truncated
+    ? `${base} (chạm giới hạn, chọn Page/Giai đoạn để lọc sâu hơn)`
+    : base;
+}
+
+/** Preserves active 429 cooldown when the query is shortened below 2 chars; otherwise resets to idle. */
+export function crmSearchOnShortQuery(current: CrmServerSearchViewState, nowMs: number): CrmServerSearchViewState {
+  if (current.status === 'unsupported') return current;
+  if (current.cooldownUntilMs !== null && current.cooldownUntilMs > nowMs) {
+    return current.status === 'rate_limited' ? current : { ...current, status: 'rate_limited' };
+  }
+  if (current.status === 'idle' && current.cooldownUntilMs === null) return current;
+  return { status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null };
+}
+
+/** Clears an expired 429 cooldown so the search effect can auto-resume cleanly. */
+export function crmSearchOnCooldownTick(
+  current: CrmServerSearchViewState,
+  expectedUntilMs: number,
+  nowMs: number,
+): CrmServerSearchViewState {
+  if (current.cooldownUntilMs !== expectedUntilMs || nowMs < expectedUntilMs) return current;
+  return {
+    ...current,
+    status: current.status === 'rate_limited' ? 'idle' : current.status,
+    cooldownUntilMs: null,
+  };
+}
+
+/** Maps a failed server search response to the next `CrmServerSearchViewState` (starting adaptive cooldown on 429). */
+export function crmSearchOnFailure(
+  current: CrmServerSearchViewState,
+  error: string,
+  reason: string | undefined,
+  nowMs: number,
+  retryAfterSec?: number,
+): CrmServerSearchViewState {
+  if (error === 'unsupported') {
+    return { status: 'unsupported', scannedCount: 0, truncated: false, cooldownUntilMs: null };
+  }
+  if (reason === 'rate_limited') {
+    return {
+      ...current,
+      status: 'rate_limited',
+      cooldownUntilMs: crmSearchCooldownUntilMs(nowMs, retryAfterSec),
+    };
+  }
+  return { status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null };
+}

@@ -69,10 +69,15 @@ import {
   crmRowsOnSaved,
   crmSaveDecision,
   crmSaveFailureView,
+  crmSearchOnCooldownTick,
+  crmSearchOnFailure,
+  crmSearchOnShortQuery,
+  crmSearchStatusText,
   crmShowReloadMode,
   crmShouldSkipNextTick,
   crmVisibleRows,
   CrmLoadSequence,
+  type CrmServerSearchViewState,
   effectiveCrmRenderLimit,
   loadCrmPages,
   mergeCrmPageSources,
@@ -338,12 +343,15 @@ export function CustomerCrmPanel() {
   const documentVisible = useDocumentVisible();
   const [phase, setPhase] = useState<Phase>({ state: 'loading' });
   const [rows, setRows] = useState<CustomerCareCrmRow[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [serverSearchRows, setServerSearchRows] = useState<CustomerCareCrmRow[]>([]);
-  const [serverSearchState, setServerSearchState] = useState<{
-    status: 'idle' | 'searching' | 'done' | 'unsupported' | 'rate_limited';
-    scannedCount: number;
-    truncated: boolean;
-  }>({ status: 'idle', scannedCount: 0, truncated: false });
+  const [serverSearchState, setServerSearchState] = useState<CrmServerSearchViewState>({
+    status: 'idle',
+    scannedCount: 0,
+    truncated: false,
+    cooldownUntilMs: null,
+  });
+  const [cooldownNow, setCooldownNow] = useState(() => Date.now());
   const [edits, setEdits] = useState<Edits>({});
   const [meta, setMeta] = useState<CrmMeta | null>(null);
   const [products, setProducts] = useState<CrmProductOption[]>([]);
@@ -440,12 +448,13 @@ export function CustomerCrmPanel() {
   const dropAll = useCallback((message: string) => {
     for (const leadId of Object.keys(editsRef.current)) queueRef.current?.cancel(leadId);
     scopeRef.current = null;
+    setActiveWorkspaceId(null);
     removedRef.current = new Set();
     searchSeqRef.current += 1;
     coachedLeadsRef.current.clear();
     updateRows(() => []);
     updateServerSearchRows(() => []);
-    setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
+    setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null });
     updateEdits(() => ({}));
     setMeta(null);
     setProducts([]);
@@ -528,7 +537,7 @@ export function CustomerCrmPanel() {
         searchSeqRef.current += 1;
         updateRows(() => []);
         updateServerSearchRows(() => []);
-        setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
+        setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null });
         updateEdits(() => ({}));
         setMeta(null);
         setProducts([]);
@@ -538,11 +547,13 @@ export function CustomerCrmPanel() {
         if (mode === 'page1') {
           // Page 1 of another workspace is not enough: read all of it.
           scopeRef.current = null;
+          setActiveWorkspaceId(null);
           void loadRef.current('full');
           return false;
         }
       }
       scopeRef.current = result.workspaceId;
+      setActiveWorkspaceId((current) => (current === result.workspaceId ? current : result.workspaceId));
       const needsFullAfterPage1 = !partialStream
         && mode === 'page1'
         && crmPage1NeedsFullReload(rowsRef.current, result.rows, result.complete);
@@ -1179,11 +1190,26 @@ export function CustomerCrmPanel() {
   const trimmedSearchQuery = (filter.query ?? '').trim();
   const shouldUseServerSearch = Boolean(
     visible
-    && scopeRef.current !== null
+    && activeWorkspaceId !== null
     && trimmedSearchQuery.length >= 2
     && serverSearchState.status !== 'unsupported'
     && (streamingMore || Boolean(meta?.truncated)),
   );
+
+  useEffect(() => {
+    const until = serverSearchState.cooldownUntilMs;
+    if (until === null) return undefined;
+    setCooldownNow(Date.now());
+    const interval = setInterval(() => {
+      const nowTick = Date.now();
+      setCooldownNow(nowTick);
+      if (nowTick >= until) {
+        clearInterval(interval);
+        setServerSearchState((current) => crmSearchOnCooldownTick(current, until, nowTick));
+      }
+    }, 1_000);
+    return () => clearInterval(interval);
+  }, [serverSearchState.cooldownUntilMs]);
 
   useEffect(() => {
     if (trimmedSearchQuery.length < 2) {
@@ -1192,25 +1218,29 @@ export function CustomerCrmPanel() {
       updateServerSearchRows((current) =>
         reconcileServerSearchRows(current, [], rowsRef.current, activeEditedIds, removedRef.current),
       );
-      setServerSearchState((current) =>
-        current.status === 'unsupported' || current.status === 'idle'
-          ? current
-          : { status: 'idle', scannedCount: 0, truncated: false },
-      );
+      const nowMs = Date.now();
+      setServerSearchState((current) => crmSearchOnShortQuery(current, nowMs));
       return undefined;
     }
     if (!shouldUseServerSearch) {
       searchSeqRef.current += 1;
       setServerSearchState((current) =>
         current.status === 'searching'
-          ? { status: 'idle', scannedCount: current.scannedCount, truncated: current.truncated }
+          ? {
+              ...current,
+              status: current.cooldownUntilMs !== null && current.cooldownUntilMs > Date.now() ? 'rate_limited' : 'idle',
+            }
           : current,
       );
       return undefined;
     }
+    if (serverSearchState.cooldownUntilMs !== null && Date.now() < serverSearchState.cooldownUntilMs) {
+      searchSeqRef.current += 1;
+      return undefined;
+    }
     const api = getCrmApi();
-    const expectedWorkspaceId = scopeRef.current;
-    if (!api?.searchCrm || !expectedWorkspaceId) return undefined;
+    const expectedWorkspaceId = activeWorkspaceId;
+    if (!api?.searchCrm || !expectedWorkspaceId || scopeRef.current !== expectedWorkspaceId) return undefined;
 
     const seq = ++searchSeqRef.current;
     setServerSearchState((current) => ({ ...current, status: 'searching' }));
@@ -1232,13 +1262,11 @@ export function CustomerCrmPanel() {
               dropAll(view.message);
               return;
             }
-            if (res.error === 'unsupported') {
-              setServerSearchState({ status: 'unsupported', scannedCount: 0, truncated: false });
-            } else if (res.reason === 'rate_limited') {
-              setServerSearchState((current) => ({ ...current, status: 'rate_limited' }));
-            } else {
-              setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
-            }
+            const nowMs = Date.now();
+            if (res.reason === 'rate_limited') setCooldownNow(nowMs);
+            setServerSearchState((current) =>
+              crmSearchOnFailure(current, res.error, res.reason, nowMs, res.retryAfterSec),
+            );
             return;
           }
           if (!scopeRef.current || res.workspaceId !== expectedWorkspaceId || res.workspaceId !== scopeRef.current) {
@@ -1248,19 +1276,26 @@ export function CustomerCrmPanel() {
           updateServerSearchRows((current) =>
             reconcileServerSearchRows(current, res.rows, rowsRef.current, activeEditedIds, removedRef.current),
           );
-          setServerSearchState({ status: 'done', scannedCount: res.scannedCount, truncated: res.truncated });
+          setServerSearchState({
+            status: 'done',
+            scannedCount: res.scannedCount,
+            truncated: res.truncated,
+            cooldownUntilMs: null,
+          });
         } catch {
           if (!mountedRef.current || seq !== searchSeqRef.current) return;
-          setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
+          setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false, cooldownUntilMs: null });
         }
       })();
     }, 600);
 
     return () => clearTimeout(timer);
   }, [
+    activeWorkspaceId,
     dropAll,
     filter.pageId,
     filter.stage,
+    serverSearchState.cooldownUntilMs,
     shouldUseServerSearch,
     trimmedSearchQuery,
     updateServerSearchRows,
@@ -1491,14 +1526,9 @@ export function CustomerCrmPanel() {
 
                 {(display === 'table' || display === 'saler' || display === 'lifecycle')
                   && trimmedSearchQuery.length >= 2
-                  && serverSearchState.status !== 'idle'
-                  && serverSearchState.status !== 'unsupported' && (
+                  && crmSearchStatusText(serverSearchState, cooldownNow) && (
                     <span style={{ fontSize: '12px', opacity: 0.78, whiteSpace: 'nowrap' }} aria-live="polite">
-                      {serverSearchState.status === 'searching'
-                        ? 'Đang tìm trên máy chủ…'
-                        : serverSearchState.status === 'rate_limited'
-                          ? 'Tìm máy chủ tạm giới hạn, đang lọc cục bộ'
-                          : ('Đã quét ' + serverSearchState.scannedCount.toLocaleString('vi-VN') + ' khách' + (serverSearchState.truncated ? ' (giới hạn)' : ''))}
+                      {crmSearchStatusText(serverSearchState, cooldownNow)}
                     </span>
                   )}
 

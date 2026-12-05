@@ -160,6 +160,8 @@ export interface CustomerCareFacebookFailure {
   ok: false;
   error: CustomerCareFacebookError;
   reason?: CustomerCareFacebookRejectReason;
+  /** Bounded server cooldown hint in seconds (`1..60`), populated only on 429 `rate_limited`. */
+  retryAfterSec?: number;
 }
 
 /** Pushed to the renderer on `customerCare:facebookPageChoices` after the Facebook Login deep link. */
@@ -600,6 +602,18 @@ export type CustomerCareCrmSearchResult =
     assignees: CustomerCareCrmAssignee[];
   }
   | CustomerCareFacebookFailure;
+
+/** RAM-only Zero-PII CRM search telemetry snapshot exposed inside main process. */
+export interface CustomerCareCrmSearchDiagnostics {
+  totalCalls: number;
+  succeeded: number;
+  rateLimited: number;
+  truncated: number;
+  over1000Scans: number;
+  lastDurationMs: number;
+  maxDurationMs: number;
+  maxScannedCount: number;
+}
 
 /** Save saler roster and routing config (`POST /crm/team`). */
 export interface CustomerCareCrmTeamSaveInput {
