@@ -164,6 +164,21 @@ describe('CareSalesCoachService (Slice B)', () => {
       });
       store.promote({ id: lesson.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
 
+      const otherWsLesson = store.capture({
+        scope: 'project',
+        workspaceId: 'ws-other',
+        kind: 'lesson',
+        title: 'Bài học workspace khác',
+        summary: 'Không được tăng usage chéo workspace.',
+        topicKey: 'sales-objection:other',
+        source: { type: 'user', uri: 'user://other' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'local',
+      });
+      store.promote({ id: otherWsLesson.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+
       const settings = new Map<string, string>();
       const svc = new CareSalesCoachService({
         resolveAuthority: async () => ({ identityId: 'u-1', workspaceId: 'ws-1', role: 'editor' }),
@@ -182,17 +197,31 @@ describe('CareSalesCoachService (Slice B)', () => {
           outcome: 'effective',
           stage: 'deposit',
           objectionCodes: ['price_hesitation'],
-          usedKnowledgeIds: [lesson.id],
+          usedKnowledgeIds: [lesson.id, otherWsLesson.id, 'non-existent-id'],
+          dedupKey: `lead-demo-${i}:zalo`,
         });
         expect(fb).toEqual({ ok: true, totalRecorded: i + 1 });
       }
-      // Verify stored feedback JSON contains 0% PII and bumps knowledge_usage
+      // Duplicate dedupKey in same session does NOT double-count
+      const dupFb = await svc.recordFeedback({
+        channel: 'zalo',
+        outcome: 'effective',
+        stage: 'deposit',
+        objectionCodes: ['price_hesitation'],
+        usedKnowledgeIds: [lesson.id],
+        dedupKey: 'lead-demo-0:zalo',
+      });
+      expect(dupFb).toEqual({ ok: true, totalRecorded: 3 });
+
+      // Verify stored feedback JSON contains 0% PII, bumps ONLY same-workspace active record, ignores cross-workspace/unknown
       const rawStored = settings.get('sales_coach_feedback_agg:v1:ws-1') ?? '';
       expect(rawStored).toContain('zalo');
       expect(rawStored).not.toContain('0909');
       expect(rawStored).not.toContain('Chị Lan');
       const usageRow = db.prepare('SELECT access_count FROM knowledge_usage WHERE record_id = ?').get(lesson.id) as { access_count: number } | undefined;
       expect(usageRow?.access_count).toBe(3);
+      const otherUsageRow = db.prepare('SELECT access_count FROM knowledge_usage WHERE record_id = ?').get(otherWsLesson.id) as { access_count: number } | undefined;
+      expect(otherUsageRow).toBeUndefined();
 
       // Distiller picks up the 3 effective Zalo feedback events cleanly
       const distilled = await svc.distillLessonsFromCrm({ rows: [], identityEnabled: true });

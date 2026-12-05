@@ -1458,7 +1458,7 @@ export class MarketingAdsOptimizerService {
       if (lines.length === 0) return '';
       if (typeof this.options.knowledgeStore.recordAccess === 'function' && usedIds.length > 0) {
         try {
-          this.options.knowledgeStore.recordAccess(usedIds);
+          this.options.knowledgeStore.recordAccess(usedIds, workspaceId);
         } catch {
           // Best-effort access bump; never fail Ads analysis.
         }

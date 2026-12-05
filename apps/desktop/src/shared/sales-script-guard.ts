@@ -77,6 +77,8 @@ export interface SalesCoachFeedbackInput {
   occasion?: CustomerCareCrmOccasion | null;
   objectionCodes?: readonly CustomerCareCrmObjectionCode[];
   usedKnowledgeIds?: readonly string[];
+  /** Optional RAM-only opaque key (e.g. leadId:channel) to deduplicate double-clicks within a session. */
+  dedupKey?: string;
 }
 
 export interface SalesCoachOutput {

@@ -1659,7 +1659,7 @@ describe('MarketingAdsOptimizerService', () => {
     });
     expect(res.ok).toBe(true);
     expect(recall).toHaveBeenCalledTimes(1);
-    expect(recordAccess).toHaveBeenCalledWith(['k-sales-1']);
+    expect(recordAccess).toHaveBeenCalledWith(['k-sales-1'], WORKSPACE);
     const sentSystem = String((chat.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined)?.systemPrompt ?? '');
     expect(sentSystem).toContain('Khách ngại giá chốt tốt khi có video cận cảnh xưởng');
     expect(sentSystem).not.toContain('Nguồn chưa kiểm chứng');

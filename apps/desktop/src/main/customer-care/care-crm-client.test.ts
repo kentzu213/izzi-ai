@@ -596,6 +596,25 @@ describe('CareCrmClient POST /crm/identity', () => {
     expect((init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
   });
 
+  it('retries POST /crm/identity (including withdraw_consent) without ?include=objections on 400/422 invalid_request against older servers and caches backoff', async () => {
+    const withdrawn = { ...IDENTITY, consent: { ...IDENTITY.consent, state: 'withdrawn', noMarketing: true } };
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(json({ success: false, error: 'Bad', reason: 'invalid_request' }, 400))
+      .mockResolvedValueOnce(actionOk(withdrawn))
+      .mockResolvedValueOnce(actionOk(IDENTITY));
+    const instance = new CareCrmClient({ getAccessToken: async () => TOKEN }, { fetchImpl: fetchImpl as unknown as typeof fetch });
+    const first = await instance.identityAction(WORKSPACE, { leadId: LEAD_ID, action: 'withdraw_consent' });
+    expect(first).toEqual({ ok: true, value: { kind: 'applied', leadId: LEAD_ID, identity: withdrawn } });
+    // Subsequent POST call for the same workspace skips ?include=objections directly while backoff is warm.
+    const second = await instance.identityAction(WORKSPACE, CONFIRM);
+    expect(second).toEqual({ ok: true, value: { kind: 'applied', leadId: LEAD_ID, identity: IDENTITY } });
+    expect(fetchImpl.mock.calls.map((args) => args[0])).toEqual([
+      `${ROOT}/crm/identity?include=objections`,
+      `${ROOT}/crm/identity`,
+      `${ROOT}/crm/identity`,
+    ]);
+  });
+
   it('sends ask_consent with the lead only', async () => {
     const { instance, fetchImpl } = client(actionOk());
     await instance.identityAction(WORKSPACE, { leadId: LEAD_ID, action: 'ask_consent' });
@@ -654,6 +673,19 @@ describe('CareCrmClient POST /crm/identity/refresh', () => {
     const [url, init] = call(fetchImpl);
     expect(url).toBe(`${ROOT}/crm/identity/refresh?include=objections`);
     expect(JSON.parse(init.body as string)).toEqual({ workspaceId: WORKSPACE, leadId: LEAD_ID });
+  });
+
+  it('retries POST /crm/identity/refresh without ?include=objections on 400 invalid_request against older servers', async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(json({ success: false, error: 'Bad', reason: 'invalid_request' }, 400))
+      .mockResolvedValueOnce(refreshOk('updated'));
+    const instance = new CareCrmClient({ getAccessToken: async () => TOKEN }, { fetchImpl: fetchImpl as unknown as typeof fetch });
+    const res = await instance.refreshIdentity(WORKSPACE, LEAD_ID);
+    expect(res).toEqual({ ok: true, value: { kind: 'refreshed', leadId: LEAD_ID, identity: IDENTITY, outcome: 'updated' } });
+    expect(fetchImpl.mock.calls.map((args) => args[0])).toEqual([
+      `${ROOT}/crm/identity/refresh?include=objections`,
+      `${ROOT}/crm/identity/refresh`,
+    ]);
   });
 
   it('reads refresh_too_soon with its retryAfterSec apart from daily_cap and the router rate limit', async () => {

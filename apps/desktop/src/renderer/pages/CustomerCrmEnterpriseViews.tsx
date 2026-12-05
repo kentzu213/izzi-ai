@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CustomerCareCrmAssignee,
   CustomerCareCrmProfileInput,
@@ -345,6 +345,10 @@ export function CrmSalerWorkspace({
   });
   const batchCancelRef = useRef(false);
 
+  useEffect(() => () => {
+    batchCancelRef.current = true;
+  }, []);
+
   const dailyTriage = useMemo(
     () => (showTriage
       ? buildDailySalesTriage(rows, { products, salers, identityEnabled: identityEnabled ?? undefined, nowMs })
@@ -449,6 +453,7 @@ export function CrmSalerWorkspace({
         stage: row.profile.stage,
         objectionCodes: row.identity?.objectionCodes?.value ?? [],
         usedKnowledgeIds: coach.usedKnowledgeIds,
+        dedupKey: `${row.leadId}:${channel}`,
       });
       if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
         setFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));

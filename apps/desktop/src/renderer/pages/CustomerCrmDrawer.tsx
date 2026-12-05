@@ -179,6 +179,7 @@ export function CustomerCrmDrawer({
         stage: row.profile.stage,
         objectionCodes: row.identity?.objectionCodes?.value ?? [],
         usedKnowledgeIds: activeCoach.usedKnowledgeIds,
+        dedupKey: `${row.leadId}:${coachChannel}`,
       });
       if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
         setCoachFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));

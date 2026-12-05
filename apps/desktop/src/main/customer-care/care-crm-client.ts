@@ -168,6 +168,12 @@ export class CareCrmClient implements CareCrmGateway {
    * for 5 minutes (or until `retryIdentity` / scope change) so older servers work with zero regressions.
    */
   private objectionsBackoff: { scope: string; until: number } | null = null;
+  /**
+   * When an older backend rejects `?include=objections` on POST `/crm/identity` or `/crm/identity/refresh`
+   * with `400/422 invalid_request`, cache per-workspace backoff for 5 minutes so privacy/compliance actions
+   * (`withdraw_consent`, `clear_erase_request`) never regress on version skew.
+   */
+  private postObjectionsBackoff: { workspaceId: string; until: number } | null = null;
 
   constructor(
     private readonly auth: NativeMarketingTokenProvider,
@@ -479,6 +485,38 @@ export class CareCrmClient implements CareCrmGateway {
     };
   }
 
+  private async postIdentityWithObjectionsFallback(
+    label: string,
+    basePath: string,
+    workspaceId: string,
+    body: unknown,
+    timeoutMs?: number,
+  ): Promise<CrmResponse> {
+    const now = Date.now();
+    const skipObjections = Boolean(
+      this.postObjectionsBackoff
+      && this.postObjectionsBackoff.workspaceId === workspaceId
+      && this.postObjectionsBackoff.until > now,
+    );
+    const reqInit: RequestInit = { method: 'POST', body: JSON.stringify(body) };
+    const reqOpts: RequestOptions = timeoutMs !== undefined ? { raw: true, timeoutMs } : { raw: true };
+
+    if (skipObjections) {
+      return this.request(label, basePath, reqInit, reqOpts);
+    }
+
+    const first = await this.request(label, `${basePath}?include=objections`, reqInit, reqOpts);
+    if (!first.ok) return first;
+    if ((first.status === 400 || first.status === 422) && rejectReasonOf(first.body) === 'invalid_request') {
+      const retry = await this.request(label, basePath, reqInit, reqOpts);
+      if (retry.ok && retry.status >= 200 && retry.status < 300) {
+        this.postObjectionsBackoff = { workspaceId, until: Date.now() + IDENTITY_BACKOFF_MS };
+      }
+      return retry;
+    }
+    return first;
+  }
+
   /**
    * POST /crm/identity — Care CRM S3 confirm, correct, reject, ask_consent or withdraw_consent. The caller has
    * already parsed `input`. A 409 `identity_conflict` returns the current identity; nothing was written.
@@ -489,10 +527,12 @@ export class CareCrmClient implements CareCrmGateway {
   ): Promise<CareFacebookResult<CareCrmIdentityOutcome>> {
     if (!isCareFacebookChoiceId(workspaceId) || !isCareFacebookChoiceId(input.leadId)) return INVALID_REQUEST;
     const { leadId } = input;
-    const result = await this.request('crm-identity', '/crm/identity?include=objections', {
-      method: 'POST',
-      body: JSON.stringify(careCrmIdentityRequestBody(workspaceId, input)),
-    }, { raw: true });
+    const result = await this.postIdentityWithObjectionsFallback(
+      'crm-identity',
+      '/crm/identity',
+      workspaceId,
+      careCrmIdentityRequestBody(workspaceId, input),
+    );
     if (!result.ok) return result;
     this.invalidateListCache();
     if (result.status >= 200 && result.status < 300) {
@@ -512,10 +552,13 @@ export class CareCrmClient implements CareCrmGateway {
    */
   async refreshIdentity(workspaceId: string, leadId: string): Promise<CareFacebookResult<CareCrmRefreshOutcome>> {
     if (!isCareFacebookChoiceId(workspaceId) || !isCareFacebookChoiceId(leadId)) return INVALID_REQUEST;
-    const result = await this.request('crm-identity-refresh', '/crm/identity/refresh?include=objections', {
-      method: 'POST',
-      body: JSON.stringify({ workspaceId, leadId }),
-    }, { raw: true, timeoutMs: Math.max(this.timeoutMs, CARE_CRM_IDENTITY_REFRESH_TIMEOUT_MS) });
+    const result = await this.postIdentityWithObjectionsFallback(
+      'crm-identity-refresh',
+      '/crm/identity/refresh',
+      workspaceId,
+      { workspaceId, leadId },
+      Math.max(this.timeoutMs, CARE_CRM_IDENTITY_REFRESH_TIMEOUT_MS),
+    );
     if (!result.ok) return result;
     this.invalidateListCache();
     if (result.status >= 200 && result.status < 300) {

@@ -518,21 +518,37 @@ export class KnowledgeStore implements SessionCandidateHook {
     return out;
   }
 
-  /** Best-effort reinforcement counter bump for active records that were actually applied/recalled. */
-  recordAccess(ids: readonly string[]): void {
-    const cleanIds = ids.filter((id) => typeof id === 'string' && id.trim().length > 0).slice(0, 50);
+  /**
+   * Best-effort reinforcement counter bump strictly for verified `active` records
+   * (and matching `workspaceId` when supplied), preventing orphan usage rows, FK batch rollbacks,
+   * or cross-workspace ranking manipulation.
+   */
+  recordAccess(ids: readonly string[], workspaceId?: string): void {
+    const cleanIds = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0 && id.length <= 128))].slice(0, 50);
     if (cleanIds.length === 0) return;
     const now = this.nowIso();
     try {
+      const placeholders = cleanIds.map(() => '?').join(', ');
+      const verified = workspaceId
+        ? this.db.all<{ id: string }>(
+          `SELECT id FROM knowledge_records WHERE id IN (${placeholders}) AND state = 'active' AND workspace_id = ?`,
+          ...cleanIds,
+          workspaceId,
+        )
+        : this.db.all<{ id: string }>(
+          `SELECT id FROM knowledge_records WHERE id IN (${placeholders}) AND state = 'active'`,
+          ...cleanIds,
+        );
+      if (verified.length === 0) return;
       this.db.transaction(() => {
-        for (const id of cleanIds) {
+        for (const row of verified) {
           this.db.run(
             `INSERT INTO knowledge_usage(record_id, access_count, last_accessed_at)
              VALUES (?, 1, ?)
              ON CONFLICT(record_id) DO UPDATE SET
                access_count = access_count + 1,
                last_accessed_at = excluded.last_accessed_at`,
-            id,
+            row.id,
             now,
           );
         }

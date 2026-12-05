@@ -82,6 +82,7 @@ export interface SaveSalesLessonInput {
 
 export class CareSalesCoachService {
   private readonly now: () => number;
+  private readonly seenFeedbackDedup = new Set<string>();
 
   constructor(private readonly options: CareSalesCoachServiceOptions) {
     this.now = options.now ?? Date.now;
@@ -332,6 +333,11 @@ export class CareSalesCoachService {
           && typeof item === 'object'
           && (item.channel === 'zalo' || item.channel === 'call' || item.channel === 'messenger')
           && (item.outcome === 'applied' || item.outcome === 'effective' || item.outcome === 'needs_edit')
+          && (
+            item.objectionCode === undefined
+            || item.objectionCode === null
+            || (typeof item.objectionCode === 'string' && (CUSTOMER_CARE_CRM_OBJECTION_CODES as readonly string[]).includes(item.objectionCode))
+          )
           && typeof item.count === 'number'
           && Number.isInteger(item.count)
           && item.count > 0,
@@ -377,12 +383,20 @@ export class CareSalesCoachService {
           .slice(0, 4)
       : [];
 
+    const rawDedup = typeof raw.dedupKey === 'string' && /^[a-zA-Z0-9:_-]{8,64}$/.test(raw.dedupKey)
+      ? `${authority.workspaceId}|${outcome}|${raw.dedupKey}`
+      : null;
+    if (rawDedup && this.seenFeedbackDedup.has(rawDedup)) {
+      const existingTotal = this.readFeedbackStats(authority.workspaceId).reduce((acc, s) => acc + s.count, 0);
+      return { ok: true, totalRecorded: existingTotal };
+    }
+
     const usedKnowledgeIds = Array.isArray(raw.usedKnowledgeIds)
       ? raw.usedKnowledgeIds.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 80).slice(0, 8)
       : [];
     if (usedKnowledgeIds.length > 0 && typeof this.options.knowledgeStore.recordAccess === 'function') {
       try {
-        this.options.knowledgeStore.recordAccess(usedKnowledgeIds);
+        this.options.knowledgeStore.recordAccess(usedKnowledgeIds, authority.workspaceId);
       } catch {
         // Best-effort usage telemetry only.
       }
@@ -395,8 +409,12 @@ export class CareSalesCoachService {
     );
     if (idx >= 0) {
       stats[idx] = { ...stats[idx], count: stats[idx].count + 1 };
-    } else if (stats.length < 60) {
+    } else if (stats.length < 100) {
       stats.push({ channel, outcome, objectionCode: primaryObj, count: 1 });
+    }
+    if (rawDedup) {
+      if (this.seenFeedbackDedup.size >= 500) this.seenFeedbackDedup.clear();
+      this.seenFeedbackDedup.add(rawDedup);
     }
     this.options.settingsStore?.setSetting(this.feedbackStorageKey(authority.workspaceId), JSON.stringify(stats));
     const totalRecorded = stats.reduce((acc, s) => acc + s.count, 0);

@@ -1371,14 +1371,17 @@ function setupIPC() {
   });
   registerSalesCoachIpc(careSalesCoachService);
   scheduleService?.registerInternalHandler('daily-saler-work-queue', async () => {
-    const MAX_PAGES = 40;
+    // Bounded to 10 pages (<= 2,000 rows at limit=200) so scheduled sweeps stay well inside the 30/min Care budget.
+    const MAX_PAGES = 10;
     const MAX_ROWS = 2_000;
     const seenIds = new Set<string>();
     const allRows: CustomerCareCrmRow[] = [];
+    let pinnedWorkspaceId: string | null = null;
     let salers: CustomerCareCrmSalerMember[] = [];
     let identityEnabled = false;
     let cursor: string | null = null;
     let pagesFetched = 0;
+    let partialReason: string | null = null;
 
     for (let i = 0; i < MAX_PAGES && allRows.length < MAX_ROWS; i += 1) {
       const page = await customerCareService.listCrm(cursor ? { cursor } : {});
@@ -1389,22 +1392,38 @@ function setupIPC() {
             output: `Không tải được danh sách CRM (${page.error}). Vui lòng kiểm tra đăng nhập và quyền workspace.`,
           };
         }
+        partialReason = page.reason === 'rate_limited'
+          ? 'tạm dừng do giới hạn tần suất (429)'
+          : `tạm dừng ở trang ${i + 1} (${page.error})`;
         break;
       }
-      pagesFetched += 1;
-      if (i === 0) {
+      if (pinnedWorkspaceId === null) {
+        pinnedWorkspaceId = page.workspaceId;
         salers = page.salers ?? [];
         identityEnabled = page.identityEnabled === true;
+      } else if (page.workspaceId !== pinnedWorkspaceId) {
+        return {
+          exitCode: 1,
+          output: 'Workspace vừa thay đổi trong lúc quét CRM — đã hủy phiên để tránh trộn dữ liệu giữa hai workspace.',
+        };
       }
+      pagesFetched += 1;
       for (const row of page.rows) {
         if (seenIds.has(row.leadId)) continue;
         seenIds.add(row.leadId);
         allRows.push(row);
         if (allRows.length >= MAX_ROWS) break;
       }
-      if (!page.nextCursor) break;
       cursor = page.nextCursor;
+      if (!cursor) break;
     }
+
+    const truncatedByCap = Boolean(cursor) && partialReason === null;
+    const coverageLine = partialReason
+      ? `Quét một phần ${allRows.length} hồ sơ CRM (${pagesFetched} trang · ${partialReason}; 0% PII — không tự gửi tin cho khách).`
+      : truncatedByCap
+        ? `Quét giới hạn ${allRows.length} hồ sơ CRM mới nhất (${pagesFetched} trang · còn trang kế tiếp; 0% PII — không tự gửi tin cho khách).`
+        : `Đã quét đủ ${allRows.length} hồ sơ CRM (${pagesFetched} trang, 0% PII — không tự gửi tin cho khách).`;
 
     const plan = buildDailySalesTriage(allRows, {
       salers,
@@ -1419,7 +1438,7 @@ function setupIPC() {
       ? `Chưng cất kinh nghiệm ẩn danh vào Hộp duyệt: +${distilled.queuedCount} mẫu mới (${distilled.candidates.length} quy luật đạt ngưỡng).`
       : `Chưng cất kinh nghiệm: bỏ qua (${distilled.error}).`;
     const report = [
-      `Đã quét đủ ${allRows.length} hồ sơ CRM (${pagesFetched} trang, 0% PII — không tự gửi tin cho khách).`,
+      coverageLine,
       distillNote,
       '',
       plan.markdownSummary,
