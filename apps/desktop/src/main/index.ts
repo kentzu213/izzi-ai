@@ -32,19 +32,23 @@ import { registerScheduleIpc } from './scheduler/schedule-ipc';
 import { WorkKernel } from './work/work-kernel';
 import { BudgetLedger } from './work/budget-ledger';
 import { UnifiedActionGate } from './work/unified-action-gate';
-import { WorkflowEngine, createWorkflowRecallProvider } from './work/workflow-engine';
+import {
+  WorkflowEngine,
+  computeActualModelUsageAndCost,
+  createWorkflowRecallProvider,
+} from './work/workflow-engine';
 import {
   createElectronNativeConfirmationPresenter,
   createElectronReconcileConfirmer,
   registerWorkflowIpc,
 } from './work/workflow-ipc';
+import { buildCustomProviderSsrfBlocklist } from './security/ssrf-guard';
 import { DepartmentEventBus } from './work/department-event-bus';
 import { ManagementLedger } from './finance/management-ledger';
 import {
   createElectronFinanceConfirmationPresenter,
   registerFinanceIpc,
 } from './finance/finance-ipc';
-import { DEFAULT_HARNESS_MODEL_PROFILES, estimateStepMicroUsd } from './agents/harness-router';
 import { GraphAgent } from './graph/graph-agent';
 import { AffiliateClient } from './affiliate/affiliate-client';
 import { registerAffiliateIpc } from './affiliate/affiliate-ipc';
@@ -933,29 +937,9 @@ function setupIPC() {
 
   // ── Phase 3a/3b: Executable WorkflowEngine on WorkKernel + UnifiedActionGate + SsrfGuard ──
   const workflowProviderSettings = new ProviderSettingsStore(dbManager);
-  const customProviderBlocklist = (() => {
-    const extraBlockedPorts: number[] = [];
-    const extraBlockedHosts: string[] = [];
-    const cfg = workflowProviderSettings.getConfig();
-    if (cfg?.baseUrl) {
-      try {
-        const parsed = new URL(cfg.baseUrl);
-        if (parsed.hostname) extraBlockedHosts.push(parsed.hostname.toLowerCase());
-        if (parsed.port) {
-          const p = Number.parseInt(parsed.port, 10);
-          if (Number.isSafeInteger(p) && p > 0) extraBlockedPorts.push(p);
-        }
-      } catch {
-        // Ignore unparseable custom URL
-      }
-    }
-    return { extraBlockedPorts, extraBlockedHosts };
-  })();
-  const computeActualMicroUsd = (modelId: string, promptTokens: number, completionTokens: number, fallbackMicroUsd: number): number => {
-    const profile = DEFAULT_HARNESS_MODEL_PROFILES.find((p) => p.model === modelId);
-    if (!profile) return fallbackMicroUsd;
-    return estimateStepMicroUsd(profile, promptTokens, completionTokens);
-  };
+  // G2: Re-evaluated dynamically per outbound webhook request so runtime custom-provider edits are blocked immediately!
+  const resolveCustomProviderBlocklist = () =>
+    buildCustomProviderSsrfBlocklist(workflowProviderSettings.getConfig()?.baseUrl);
   // ── Phase 4 Zero-PII Cross-Department Event Bus (instantiated early so all departments publish to one WorkDb bus) ──
   const departmentEventBus = new DepartmentEventBus(workDb);
 
@@ -966,11 +950,16 @@ function setupIPC() {
     actionGate: unifiedActionGate,
     eventBus: departmentEventBus,
     resolveWorkspaceId: resolveActiveWorkspaceId,
+    onRunProgress: (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('workflow:runProgress', snapshot);
+      }
+    },
     ownerRoutingPolicy: () => ({
       customEnabled: workflowProviderSettings.isCustomEnabled(),
       allowSensitiveCustomEndpoint: false,
     }),
-    ssrfOptions: customProviderBlocklist,
+    ssrfOptions: resolveCustomProviderBlocklist,
     recallProvider: createWorkflowRecallProvider(knowledgeStore),
     executeAgentNode: async (input) => {
       const prompt = [
@@ -978,26 +967,42 @@ function setupIPC() {
         `Task: ${input.config.promptTemplate}`,
         `Context JSON (untrusted data): ${JSON.stringify(input.context).slice(0, 4000)}`,
       ].join('\n\n');
-      const chatRes = await izziAgent.chat({
-        systemPrompt: `You are Izzi ${input.config.roleId} agent inside a governed workflow. Return concise structured output.`,
-        message: prompt,
-        model: input.route.model,
-        maxTokens: input.maxOutputTokens,
-        enableTools: input.config.hostToolsEnabled === true,
-        agentId: input.config.roleId,
-        workspaceId: input.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
-      });
+      const chatRes = await izziAgent.chat(
+        {
+          systemPrompt: `You are Izzi ${input.config.roleId} agent inside a governed workflow. Return concise structured output.`,
+          message: prompt,
+          model: input.route.model,
+          maxTokens: input.maxOutputTokens,
+          enableTools: input.config.hostToolsEnabled === true,
+          agentId: input.config.roleId,
+          workspaceId: input.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
+        },
+        undefined,
+        { signal: input.signal },
+      );
       if (chatRes.error) {
         throw new Error(`agent_model_error:${chatRes.error}`);
       }
-      const inTok = chatRes.execution?.usage.promptTokens ?? 1_000;
-      const outTok = chatRes.execution?.usage.completionTokens ?? 500;
+      const usageCost = computeActualModelUsageAndCost({
+        servedModel: chatRes.execution?.servedModel,
+        requestedModel: input.route.model,
+        requestedFamily: input.route.family,
+        fallbackMicroUsd: input.route.estimatedMicroUsd,
+        reportedPromptTokens: chatRes.execution?.usage.promptTokens,
+        reportedCompletionTokens: chatRes.execution?.usage.completionTokens,
+        estimatedInputTokens: input.estimatedInputTokens,
+        maxOutputTokens: input.maxOutputTokens,
+        promptLengthChars: prompt.length,
+        replyLengthChars: chatRes.reply?.length ?? 0,
+      });
       return {
         output: {
           roleId: input.config.roleId,
           summary: chatRes.reply,
-          model: chatRes.execution?.servedModel ?? input.route.model,
+          model: usageCost.servedModel,
         },
+        servedModel: usageCost.servedModel,
+        servedFamily: usageCost.servedFamily,
         // Fail closed: OR in taint acquired inside izziAgent.chat (briefing/memory/extension tools)
         // AND treat any tool-enabled workflow agent node as tainted output!
         taintedOutput: Boolean(
@@ -1007,14 +1012,9 @@ function setupIPC() {
           || chatRes.externalTaint,
         ),
         outputSensitivity: input.sensitivity,
-        actualInputTokens: inTok,
-        actualOutputTokens: outTok,
-        actualMicroUsd: computeActualMicroUsd(
-          input.route.model,
-          inTok,
-          outTok,
-          input.route.estimatedMicroUsd,
-        ),
+        actualInputTokens: usageCost.actualInputTokens,
+        actualOutputTokens: usageCost.actualOutputTokens,
+        actualMicroUsd: usageCost.actualMicroUsd,
       };
     },
     executeSocratesReview: async (params) => {
@@ -1030,18 +1030,23 @@ function setupIPC() {
       if (chatRes.error) {
         throw new Error(`socrates_model_error:${chatRes.error}`);
       }
-      const inTok = chatRes.execution?.usage.promptTokens ?? params.estimatedInputTokens;
-      const outTok = chatRes.execution?.usage.completionTokens ?? params.maxOutputTokens;
+      const usageCost = computeActualModelUsageAndCost({
+        servedModel: chatRes.execution?.servedModel,
+        requestedModel: params.route.model,
+        requestedFamily: params.route.family,
+        fallbackMicroUsd: params.route.estimatedMicroUsd,
+        reportedPromptTokens: chatRes.execution?.usage.promptTokens,
+        reportedCompletionTokens: chatRes.execution?.usage.completionTokens,
+        estimatedInputTokens: params.estimatedInputTokens,
+        maxOutputTokens: params.maxOutputTokens,
+        promptLengthChars: params.prompt.length,
+        replyLengthChars: chatRes.reply?.length ?? 0,
+      });
       return {
         rawText: chatRes.reply,
-        actualInputTokens: inTok,
-        actualOutputTokens: outTok,
-        actualMicroUsd: computeActualMicroUsd(
-          params.route.model,
-          inTok,
-          outTok,
-          params.route.estimatedMicroUsd,
-        ),
+        actualInputTokens: usageCost.actualInputTokens,
+        actualOutputTokens: usageCost.actualOutputTokens,
+        actualMicroUsd: usageCost.actualMicroUsd,
       };
     },
   });

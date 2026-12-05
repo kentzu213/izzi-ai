@@ -949,14 +949,17 @@ declare global {
         ok: boolean;
         saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
         revokedGrantsCount?: number;
+        strippedHostToolsCount?: number;
         errors?: string[];
       }>;
       exportJson(workflowId: string): Promise<{ ok: boolean; json?: string; graphDigest?: string; error?: string }>;
       run(input: {
         workflowId: string;
+        businessKey?: string;
         triggerPayload?: Record<string, unknown>;
         triggerTainted?: boolean;
       }): Promise<{ ok: boolean; result?: WorkflowExecutionResult; error?: string }>;
+      onRunProgress(listener: (snapshot: WorkflowExecutionResult) => void): () => void;
       resolveApproval(input: {
         runId: string;
         nodeId: string;

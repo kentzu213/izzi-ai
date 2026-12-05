@@ -1171,16 +1171,24 @@ const electronAPI = {
     getRun: (runId: string): Promise<unknown> => ipcRenderer.invoke('workflow:getRun', runId),
     save: (definition: unknown): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
       ipcRenderer.invoke('workflow:save', definition),
-    importJson: (rawJson: string): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
+    importJson: (rawJson: string): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; strippedHostToolsCount?: number; errors?: string[] }> =>
       ipcRenderer.invoke('workflow:importJson', rawJson),
     exportJson: (workflowId: string): Promise<{ ok: boolean; json?: string; graphDigest?: string; error?: string }> =>
       ipcRenderer.invoke('workflow:exportJson', workflowId),
     run: (input: {
       workflowId: string;
+      businessKey?: string;
       triggerPayload?: Record<string, unknown>;
       triggerTainted?: boolean;
     }): Promise<{ ok: boolean; result?: any; error?: string }> =>
       ipcRenderer.invoke('workflow:run', input),
+    onRunProgress: (listener: (snapshot: any) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, snapshot: any) => listener(snapshot);
+      ipcRenderer.on('workflow:runProgress', handler);
+      return () => {
+        ipcRenderer.removeListener('workflow:runProgress', handler);
+      };
+    },
     resolveApproval: (input: {
       runId: string;
       nodeId: string;
