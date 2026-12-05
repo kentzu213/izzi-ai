@@ -769,11 +769,11 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(JSON.stringify(execRes.audit)).not.toContain('SHOULD-NEVER-SURVIVE');
     }
 
-    // Undo with valid revertsAuditId UUID can restore >+30% back to original budget
+    // Undo with valid revertsAuditId UUID restores committed 1_150_000 back to original 1_000_000
     const undoRes = await ownerService.executeCampaignAction({
       ...validInput,
       idempotencyKey: 'ads-undo-0123456789abcdef',
-      expectedCurrentDailyBudget: 500_000,
+      expectedCurrentDailyBudget: 1_150_000,
       nextDailyBudget: 1_000_000,
       revertsAuditId: auditId,
     });
@@ -887,18 +887,21 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     // Exact +30% boundary accepted (zero-decimal VND and 2-decimal USD); +30.0001% rejected
     expect((await ownerService.executeCampaignAction({
       ...validInput,
+      campaignId: '12345681',
       idempotencyKey: 'ads-cap-exact-vnd-0123456',
       expectedCurrentDailyBudget: 1_000_000,
       nextDailyBudget: 1_300_000,
     })).ok).toBe(true);
     expect((await ownerService.executeCampaignAction({
       ...validInput,
+      campaignId: '12345682',
       idempotencyKey: 'ads-cap-exact-usd-0123456',
       expectedCurrentDailyBudget: 10.00,
       nextDailyBudget: 13.00,
     })).ok).toBe(true);
     expect(await ownerService.executeCampaignAction({
       ...validInput,
+      campaignId: '12345683',
       idempotencyKey: 'ads-cap-over-vnd-01234567',
       expectedCurrentDailyBudget: 1_000_000,
       nextDailyBudget: 1_300_001,
@@ -2301,5 +2304,274 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     })).toEqual({ ok: false, error: 'rejected', reason: 'exclusion_cap_exceeded' });
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(execSpy).not.toHaveBeenCalled();
+  });
+
+  it('closes Claude R1 M1, LOW-1 & LOW-3: syncs campaignMetaCache after mutation for immediate 1-click Undo, ignores stale cached overviews, resolves Google channelType fallback, and fails closed without audit client', async () => {
+    const nowMs = Date.parse('2026-12-05T11:00:00.000Z');
+    const budgetAuditId = '66666666-6666-4666-8666-666666666601';
+    const pauseAuditId = '66666666-6666-4666-8666-666666666602';
+    const auditsFixture: AdsCampaignActionAuditEntry[] = [];
+    let overviewCachedFlag = false;
+    let overviewBudget = 500_000;
+    const confirmSpy = vi.fn(async () => true);
+    const execSpy = vi.fn(async (_ws: string, req: Record<string, unknown>) => {
+      if (req.action === 'update_daily_budget' && !req.revertsAuditId) {
+        const nextBudget = Number(req.nextDailyBudget);
+        const prevBudget = Number(req.expectedCurrentDailyBudget);
+        const audit: AdsCampaignActionAuditEntry = {
+          id: nextBudget === 250_000 ? '66666666-6666-4666-8666-666666666603' : budgetAuditId,
+          workspaceId: WORKSPACE,
+          actorUserId: 'u1',
+          idempotencyKey: String(req.idempotencyKey),
+          provider: 'facebook_ads',
+          accountId: ACCOUNT_ID,
+          campaignId: '12345678',
+          campaignName: 'Meta Camp',
+          action: 'update_daily_budget',
+          status: 'succeeded',
+          previousValue: { dailyBudget: prevBudget },
+          newValue: { dailyBudget: nextBudget },
+          currency: 'VND',
+          reason: String(req.reason),
+          failureReason: null,
+          revertsAuditId: null,
+          createdAt: new Date(nowMs).toISOString(),
+          completedAt: new Date(nowMs).toISOString(),
+        };
+        auditsFixture.push(audit);
+        return { ok: true as const, value: { replayed: false, audit } };
+      }
+      if (req.action === 'pause_campaign') {
+        const audit: AdsCampaignActionAuditEntry = {
+          id: pauseAuditId,
+          workspaceId: WORKSPACE,
+          actorUserId: 'u1',
+          idempotencyKey: String(req.idempotencyKey),
+          provider: 'facebook_ads',
+          accountId: ACCOUNT_ID,
+          campaignId: '12345678',
+          campaignName: 'Meta Camp',
+          action: 'pause_campaign',
+          status: 'succeeded',
+          previousValue: { status: 'ACTIVE' },
+          newValue: { status: 'PAUSED' },
+          currency: 'VND',
+          reason: String(req.reason),
+          failureReason: null,
+          revertsAuditId: null,
+          createdAt: new Date(nowMs + 1_000).toISOString(),
+          completedAt: new Date(nowMs + 1_000).toISOString(),
+        };
+        auditsFixture.push(audit);
+        return { ok: true as const, value: { replayed: false, audit } };
+      }
+      const undoAudit: AdsCampaignActionAuditEntry = {
+        id: `66666666-6666-4666-8666-6666666666${String(90 + auditsFixture.length).padStart(2, '0')}`,
+        workspaceId: WORKSPACE,
+        actorUserId: 'u1',
+        idempotencyKey: String(req.idempotencyKey),
+        provider: 'facebook_ads',
+        accountId: ACCOUNT_ID,
+        campaignId: '12345678',
+        campaignName: 'Meta Camp',
+        action: req.action as AdsCampaignActionAuditEntry['action'],
+        status: 'succeeded',
+        previousValue: req.action === 'update_daily_budget' ? { dailyBudget: Number(req.expectedCurrentDailyBudget) } : { status: 'PAUSED' },
+        newValue: req.action === 'update_daily_budget' ? { dailyBudget: Number(req.nextDailyBudget) } : { status: 'ACTIVE' },
+        currency: 'VND',
+        reason: String(req.reason),
+        failureReason: null,
+        revertsAuditId: String(req.revertsAuditId ?? ''),
+        createdAt: new Date(nowMs + 2_000).toISOString(),
+        completedAt: new Date(nowMs + 2_000).toISOString(),
+      };
+      auditsFixture.push(undoAudit);
+      return { ok: true as const, value: { replayed: false, audit: undoAudit } };
+    });
+
+    const stubClient = {
+      getStatus: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          workspaceId: WORKSPACE,
+          providers: {
+            facebook_ads: { provider: 'facebook_ads' as const, label: 'FB', connected: true, status: 'connected' as const, canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['ads_management'], adAccounts: [] },
+            youtube_ads: { provider: 'youtube_ads' as const, label: 'GG', connected: true, status: 'connected' as const, canMutate: false, canMutateExclusions: true, connectedAt: null, tokenExpiresAt: null, scopes: ['adwords'], adAccounts: [] },
+            tiktok_ads: { provider: 'tiktok_ads' as const, label: 'TT', connected: true, status: 'connected' as const, canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['campaign.manage'], adAccounts: [] },
+          },
+          campaignPageMap: {},
+        },
+      })),
+      startMetaConnect: vi.fn(),
+      completeMetaCallback: vi.fn(),
+      saveMetaAccounts: vi.fn(),
+      disconnectMetaAds: vi.fn(),
+      getOverview: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d' as const,
+          platform: 'all' as const,
+          accountId: null,
+          pageId: null,
+          reportingCurrency: 'VND',
+          syncedAt: new Date(nowMs).toISOString(),
+          cached: overviewCachedFlag,
+          connectedProviders: ['facebook_ads' as const, 'youtube_ads' as const],
+          blended: { spend: 500_000, impressions: 5_000, clicks: 100, reach: 4_000, ctr: 2, cpc: 5_000, cpm: 100_000, messagingConversations: 10, costPerMessagingConversation: 50_000, crmPhoneLeads: 0, costPerPhoneLead: null, phoneCaptureRate: null, crmDeposits: 0, costPerDeposit: null },
+          channels: [],
+          accounts: [
+            { id: ACCOUNT_ID, accountId: '123', provider: 'facebook_ads' as const, name: 'Meta', accountStatus: 1, currency: 'VND', amountSpent: 500_000, timezoneName: 'Asia/Ho_Chi_Minh', businessName: null, enabled: true, defaultPageId: null },
+            { id: 'gads_1317776474', accountId: '1317776474', provider: 'youtube_ads' as const, name: 'Google', accountStatus: 1, currency: 'VND', amountSpent: 300_000, timezoneName: 'Asia/Ho_Chi_Minh', businessName: null, enabled: true, defaultPageId: null },
+          ],
+          pages: [],
+          campaigns: [
+            { id: '12345678', adAccountId: ACCOUNT_ID, adAccountName: 'Meta', provider: 'facebook_ads' as const, name: 'Meta Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'MESSAGES', dailyBudget: overviewBudget, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 500_000, impressions: 5_000, clicks: 100, reach: 4_000, ctr: 2, cpc: 5_000, cpm: 100_000, frequency: 1.2, messagingConversations: 10, costPerMessagingConversation: 50_000, health: 'good' as const, healthReasons: [] },
+            // LOW-1: Google campaign omits channelType and sets legacy provider alias + objective='VIDEO'
+            { id: 'gads_401', adAccountId: 'gads_1317776474', adAccountName: 'Google', provider: 'google_ads' as unknown as 'youtube_ads', name: 'Legacy YT Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'VIDEO', dailyBudget: 300_000, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 300_000, impressions: 5_000, clicks: 100, reach: 0, ctr: 2, cpc: 3_000, cpm: 60_000, frequency: 1, messagingConversations: 0, costPerMessagingConversation: null, health: 'good' as const, healthReasons: [] },
+          ],
+          daily: [],
+        },
+      })),
+      listCampaignActionAudits: vi.fn(async () => ({ ok: true as const, value: auditsFixture })),
+      executeCampaignAction: execSpy,
+    };
+
+    const svc = new MarketingAdsService({
+      client: stubClient as never,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {}, probeFile: () => 'absent' },
+      confirmMutation: confirmSpy,
+      now: () => nowMs + 5_000,
+    });
+
+    // 1. Live overview seeds dailyBudget=500_000, effectiveStatus=ACTIVE
+    expect((await svc.getOverview({ datePreset: 'last_7d' })).ok).toBe(true);
+
+    // 2. Owner raises budget 500_000 -> 600_000 (succeeds and updates campaignMetaCache to 600_000)
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-m1-budget-raise-001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 600_000,
+      reason: 'Scale winning campaign +20%',
+    })).ok).toBe(true);
+
+    // 3. Stale cached:true overview returning old 500_000 MUST NOT overwrite fresher 600_000 in campaignMetaCache
+    overviewCachedFlag = true;
+    overviewBudget = 500_000;
+    expect((await svc.getOverview({ datePreset: 'last_7d' })).ok).toBe(true);
+
+    // 4. Immediate 1-click Undo (expectedCurrentDailyBudget=600_000 -> 500_000) succeeds without false stale_state!
+    const budgetUndo = await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-m1-budget-undo-0001',
+      expectedCurrentDailyBudget: 600_000,
+      nextDailyBudget: 500_000,
+      revertsAuditId: budgetAuditId,
+      reason: 'Hoàn tác ngân sách ngay lập tức',
+    });
+    expect(budgetUndo.ok).toBe(true);
+
+    // 4b. Cut budget -50% (500_000 -> 250_000), then immediate +100% (>+30%) Undo (250_000 -> 500_000) succeeds!
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-m1-budget-cut-50-01',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 250_000,
+      reason: 'Giảm ngân sách 50% khi CPA tăng',
+    })).ok).toBe(true);
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-m1-budget-cut-undo1',
+      expectedCurrentDailyBudget: 250_000,
+      nextDailyBudget: 500_000,
+      revertsAuditId: '66666666-6666-4666-8666-666666666603',
+      reason: 'Hoàn tác +100% về ngân sách cũ',
+    })).ok).toBe(true);
+
+    // 5. Pause campaign (ACTIVE -> PAUSED) then immediate 1-click Undo (enable_campaign from PAUSED) succeeds!
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'pause_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-m1-pause-camp-00001',
+      expectedCurrentStatus: 'ACTIVE',
+      reason: 'Tạm dừng kiểm tra chất lượng lead',
+    })).ok).toBe(true);
+
+    const statusUndo = await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'enable_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-m1-enable-undo-0001',
+      expectedCurrentStatus: 'PAUSED',
+      revertsAuditId: pauseAuditId,
+      reason: 'Hoàn tác bật lại chiến dịch',
+    });
+    expect(statusUndo.ok).toBe(true);
+    expect(confirmSpy).toHaveBeenCalledTimes(6);
+
+    // 6. LOW-1: Legacy Google campaign (provider='google_ads', channelType undefined, objective='VIDEO')
+    //    resolves via resolveGoogleChannelType and rejects add_campaign_negative_keyword!
+    confirmSpy.mockClear();
+    expect(await svc.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_401',
+      action: 'add_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-low1-obj-video-0001',
+      keywordText: 'tu khoa khong phu hop',
+      matchType: 'PHRASE',
+      reason: 'Check objective fallback',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'channel_type_unsupported' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // 7. LOW-3: Google exclusion ADD fails closed when listCampaignActionAudits is omitted on client
+    const noAuditSvc = new MarketingAdsService({
+      client: {
+        ...stubClient,
+        listCampaignActionAudits: undefined,
+      } as never,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {}, probeFile: () => 'absent' },
+      confirmMutation: confirmSpy,
+      now: () => nowMs,
+    });
+    expect(await noAuditSvc.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_401',
+      action: 'exclude_youtube_placement',
+      confirm: true,
+      idempotencyKey: 'ads-low3-no-audit-00001',
+      placement: 'UC1234567890123456789012',
+      placementType: 'YOUTUBE_CHANNEL',
+      reason: 'Fail closed when audit client missing',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'invalid_request' });
+    expect(confirmSpy).not.toHaveBeenCalled();
   });
 });

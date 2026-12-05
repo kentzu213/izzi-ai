@@ -6,7 +6,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 - Repository: `kentzu213/izzi-ai`
 - Branch: `main`
-- Latest `main` prerelease: `v1.14.0-beta.170` (`92f9a63`, including `v1.14.0-beta.169` `2fe70e3` PR #103 Slice 5B legacy budget migration and `v1.14.0-beta.170` `92f9a63` Phase 3 GEO Prompt Portfolio); workstation verified installed baseline prior to this slice: `v1.14.0-beta.168` (`e370691efe8c93b6d59014f480ca924f60d7aa49`).
+- Latest `main` prerelease: `v1.14.0-beta.171` (`b2b76a4`, including `v1.14.0-beta.169` `2fe70e3` PR #103 Slice 5B legacy budget migration, `v1.14.0-beta.170` `92f9a63` Phase 3 GEO Prompt Portfolio, and `v1.14.0-beta.171` `b2b76a4` Sales/CRM Vietnamese fact-guard & vault hardening); workstation verified installed baseline prior to this slice: `v1.14.0-beta.168` (`e370691efe8c93b6d59014f480ca924f60d7aa49`).
 - Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `e0b3d6bcd4673e1f8adbd7a1fe99b11d9aa75871` (descending from `54c7e7c` and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
 - Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.168`, `app.asar=1.14.0-beta.168`, `openclaw.db` `PRAGMA integrity_check=ok`).
 - Stable profile: `%APPDATA%\@openclaw\desktop`
@@ -18,7 +18,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 - `MKT-05` through `MKT-07`: pending external staging inputs and explicit user approval (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
 - `MKT-08` (GitNexus): `gitnexus@1.6.9` CLI analysis works on isolated worktrees; host Antigravity MCP binary upgrade/restart pending (`42` vs `40` storage format).
 - `ADS-00` through `ADS-03`: complete (`[done]`) and verified live through `v1.14.0-beta.168`.
-- Izzi OS Phases 1–5 (`v1.14.0-beta.158`–`beta.165`) and Google/YouTube Ads v26 Phase 1–2 + read-only SEO/GEO Hub (`v1.14.0-beta.166`): complete (`[done]`).
+- Izzi OS Phases 1–5B (`v1.14.0-beta.158`–`v1.14.0-beta.165` & `v1.14.0-beta.169`), Google/YouTube Ads v26 Phase 1–2 + read-only SEO/GEO Hub Phases 2–3 (`v1.14.0-beta.166`, `v1.14.0-beta.170`), and Sales/CRM Vietnamese fact-guard (`v1.14.0-beta.171`): complete (`[done]`).
 - `ADS-04` (Meta AdSet/Ad drill-down, Telegram Watchdog, Tier 1–2 / Meta CAPI, Level 2 autopilot): `[planned]`.
 - Video/F5-TTS commercial production remains deferred.
 
@@ -29,7 +29,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 ## Current Next Action
 
-1. Release and live-verify the `G2`–`G9` Ads defense-in-depth hardening + docs reconciliation slice on top of `v1.14.0-beta.170` (`92f9a63`).
+1. Release and live-verify the `G2`–`G9` Ads defense-in-depth hardening + docs reconciliation slice on top of `v1.14.0-beta.171` (`b2b76a4`).
 2. Start `ADS-04` (read-only Meta AdSet/Ad drill-down -> Telegram Watchdog delivery).
 3. Keep `MKT-05`–`MKT-07` external publishing disabled until explicit staging inputs and reviewer approval are provided.
 

@@ -2,9 +2,9 @@
 
 > **Historical Notice (2026-12-05):** This document is retained as the historical 2026-08 product rubric for Customer AI Marketing Room (`MKT-00`–`MKT-04`). Current live delivery state across `MKT-00`–`MKT-08`, Guarded Multi-Platform Ads Hub (`ADS-00`–`ADS-04`), Izzi OS Phases 1–5, and SEO/GEO Hub is maintained exclusively in `MASTER_PLAN.md`. Ungrounded percentage scores have been retired in favor of verified status labels (`[done]`, `[partial]`, `[planned]`, `[pending_external]`, `[pending_user_approval]`).
 
-Product status: superseded_by_MASTER_PLAN (see `MASTER_PLAN.md` for live `v1.14.0-beta.168` state)
+Product status: superseded_by_MASTER_PLAN (see `MASTER_PLAN.md` for current live release state)
 Vertical slice status: verified_public_beta53_channel_connection_ux (historical 2026-08 checkpoint)
-Quality gate status: verified_beta52_full_desktop_suite_lint_build_release_and_installer (superseded by `v1.14.0-beta.168`)
+Quality gate status: verified_beta52_full_desktop_suite_lint_build_release_and_installer (superseded; see `MASTER_PLAN.md`)
 Scope: first production-shaped customer slice on the existing Starizzi / IzziAPI core.
 
 ## Product boundary
