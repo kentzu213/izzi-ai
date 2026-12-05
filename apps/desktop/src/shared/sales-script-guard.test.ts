@@ -231,12 +231,18 @@ describe('sales-script-guard (Slice B)', () => {
       ['Cam kết BH 5 năm cho anh yên tâm.', 'ungrounded_warranty', 'BH 5 năm'],
       ['Sản phẩm bảo hành lên tới 5 năm ạ.', 'ungrounded_warranty', 'lên tới 5 năm'],
       ['Bao hanh len toi 5 nam toan quoc.', 'ungrounded_warranty', 'len toi 5 nam'],
+      ['Sản phẩm bảo hành chính hãng 5 năm.', 'ungrounded_warranty', 'chính hãng 5 năm'],
+      ['Bảo hành sản phẩm tận 3 năm cho anh.', 'ungrounded_warranty', 'tận 3 năm'],
       ['Sản phẩm có 5 năm bảo hành chính hãng.', 'ungrounded_warranty', '5 năm bảo hành'],
       ['Sản phẩm được bảo hành vĩnh viễn toàn quốc.', 'ungrounded_warranty', 'vĩnh viễn'],
       ['Shop hỗ trợ giao hàng miễn phí tận nhà.', 'ungrounded_shipping', 'giao hàng miễn phí'],
+      ['Ship miễn phí toàn quốc cho đơn này.', 'ungrounded_shipping', 'Ship miễn phí'],
+      ['Miễn phí giao tận nơi trong nội thành.', 'ungrounded_shipping', 'Miễn phí giao'],
       ['Ben em giao hang mien phi va bao ship toan quoc.', 'ungrounded_shipping', 'bao ship'],
       ['Đặt hôm nay shop tặng kèm lư đốt trầm ạ.', 'ungrounded_discount', 'tặng kèm'],
-      ['Có quà tặng cho khách đặt trong tuần.', 'ungrounded_discount', 'quà tặng'],
+      ['Shop tặng 1 bộ ấm chén khi đặt hôm nay.', 'ungrounded_discount', 'tặng 1'],
+      ['Khách chốt sớm sẽ tặng bình hoa đồng.', 'ungrounded_discount', 'sẽ tặng'],
+      ['Có quà tặng kèm cho khách đặt trong tuần.', 'ungrounded_discount', 'quà tặng kèm'],
       ['Shop tặng anh bộ chén đồng khi chốt.', 'ungrounded_discount', 'tặng anh'],
     ];
     for (const [phrase, expectedKind, mustStrip] of cases) {
@@ -244,6 +250,20 @@ describe('sales-script-guard (Slice B)', () => {
       expect(res.findings.map((f) => f.kind), phrase).toContain(expectedKind);
       expect(res.sanitized, phrase).not.toContain(mustStrip);
     }
+
+    // Genuine customer gift intent & approved 10-year warranty phrasing variants must NOT false-positive (R4 P2-3 + P1-1)
+    expect(auditSalesScriptAgainstFacts('Khách mua quà tặng tân gia cho người thân.', FACTS).findings).toEqual([]);
+    expect(auditSalesScriptAgainstFacts('Sản phẩm bảo hành sản phẩm 10 năm theo chuẩn shop.', FACTS).findings).toEqual([]);
+
+    // Clean fallback with no diagnosis parts must NOT trigger a false price match on "điểm" (R4 P2-1)
+    const bareRow = makeRow({
+      profile: { ...makeRow().profile, occasion: null, productFactIds: [] },
+      recentMessages: [],
+    });
+    const barePortrait = buildCustomerPortrait(bareRow, [], Date.parse('2026-12-05T00:00:00Z'), { identityEnabled: false });
+    const cleanFb = buildFallbackSalesCoachOutput(bareRow, barePortrait, [], [], Date.parse('2026-12-05T00:00:00Z'), FACTS);
+    expect(cleanFb.factGuardPassed).toBe(true);
+    expect(cleanFb.buyerDiagnosis).toContain('điểm');
 
     // Fallback output must ALSO run the fact guard instead of hardcoding factGuardPassed=true
     const row = makeRow();

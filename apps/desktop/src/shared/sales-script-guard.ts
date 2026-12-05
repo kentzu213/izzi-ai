@@ -131,11 +131,11 @@ const DISCOUNT_CLAIM_RE =
 const STANDALONE_PERCENT_RE =
   /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram)(?![\p{L}\d])/giu;
 const GIFT_CLAIM_RE =
-  /(?<![\p{L}\d])(?:tặng\s+(?:kèm|ngay|thêm|anh|chị|em|cô|chú|bác|khách|bạn|quý\s*khách)|tang\s+(?:kem|ngay|them|anh|chi|em|co|chu|bac|khach|ban|quy\s*khach)|quà\s*tặng|qua\s*tang)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:(?:được|duoc|sẽ|se|shop|bên\s*em|ben\s*em)\s+(?:tặng|tang)|(?:tặng|tang)\s+(?:\d+|một|mot|kèm|kem|ngay|thêm|them|anh|chị|chi|em|cô|co|chú|chu|bác|bac|khách|khach|bạn|ban|quý\s*khách|quy\s*khach)|(?:quà\s*tặng|qua\s*tang)\s+(?:kèm|kem|miễn\s*phí|mien\s*phi|trị\s*giá|tri\s*gia|tri\s*ân|tri\s*an))(?![\p{L}\d])/giu;
 const FREESHIP_CLAIM_RE =
-  /(?<![\p{L}\d])(?:freeship|free\s*ship|bao\s*ship|miễn\s*ship|mien\s*ship|miễn\s*phí\s*(?:vận\s*chuyển|giao\s*hàng|ship)|mien\s*phi\s*(?:van\s*chuyen|giao\s*hang|ship)|(?:giao\s*(?:hàng\s*)?|vận\s*chuyển\s*)miễn\s*phí|(?:giao\s*(?:hang\s*)?|van\s*chuyen\s*)mien\s*phi)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:freeship|free\s*ship|bao\s*ship|miễn\s*ship|mien\s*ship|(?:miễn\s*phí|mien\s*phi)\s+(?:vận\s*chuyển|van\s*chuyen|giao|ship)|(?:giao|vận\s*chuyển|van\s*chuyen|ship)(?:\s+(?:hàng|hang))?\s+(?:miễn\s*phí|mien\s*phi))(?![\p{L}\d])/giu;
 const WARRANTY_CLAIM_RE =
-  /(?<![\p{L}\d])(?:(?:bảo\s*hành|bao\s*hanh|bh)(?:\s+(?:lên\s*(?:đến|tới)|len\s*(?:den|toi)|đến|den|tới|toi|trong|tận|tan|suốt|suot|là|la))?\s*:?\s*(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi|vĩnh\s*viễn|vinh\s*vien)|\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)\s*(?:bảo\s*hành|bao\s*hanh|bh))(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:(?:bảo\s*hành|bao\s*hanh|bh)(?:\s+[\p{L}]+){0,4}\s*:?\s*(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi|vĩnh\s*viễn|vinh\s*vien)|\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)\s*(?:bảo\s*hành|bao\s*hanh|bh))(?![\p{L}\d])/giu;
 const NON_CURRENCY_PHONE_RE =
   /(?<!\d)(?:\+?84|0)\d(?:[\s._-]{0,2}\d){7,9}(?!\s*(?:đ|₫|vnđ|vnd|triệu|trieu|tr|k|nghìn|nghin|ngàn|ngan))(?![\p{L}\d])/giu;
 
@@ -156,6 +156,12 @@ function normalizePriceToken(raw: string): string {
     .replace(/nghin|ngan/g, 'k')
     .replace(/dong|vnd|₫/g, 'd')
     .replace(/\s+/g, '');
+}
+
+function normalizeWarrantyDuration(raw: string): string {
+  const folded = foldVi(raw);
+  const dur = folded.match(/\d+\s*(?:nam|thang|ngay)|tron\s*doi|vinh\s*vien/);
+  return dur ? dur[0].replace(/\s+/g, '') : folded.replace(/\s+/g, '');
 }
 
 function extractNormalizedSet(text: string, re: RegExp, normalizer: (s: string) => string): Set<string> {
@@ -188,7 +194,7 @@ export function auditSalesScriptAgainstFacts(
   GIFT_CLAIM_RE.lastIndex = 0;
   const hasFreeshipFact = FREESHIP_CLAIM_RE.test(factsCorpus);
   FREESHIP_CLAIM_RE.lastIndex = 0;
-  const allowedWarranties = extractNormalizedSet(factsCorpus, WARRANTY_CLAIM_RE, (s) => foldVi(s).replace(/^bh\b/, 'baohanh').replace(/\s+/g, ''));
+  const allowedWarranties = extractNormalizedSet(factsCorpus, WARRANTY_CLAIM_RE, normalizeWarrantyDuration);
 
   let text = String(rawText ?? '').normalize('NFC').trim();
 
@@ -260,10 +266,10 @@ export function auditSalesScriptAgainstFacts(
     return '[chính sách giao hàng theo báo giá shop]';
   });
 
-  // 5. Warranty duration claims.
+  // 5. Warranty duration claims (compare normalized duration so approved "bảo hành 10 năm" matches phrasing variants while rejecting unapproved durations).
   text = text.replace(new RegExp(WARRANTY_CLAIM_RE.source, WARRANTY_CLAIM_RE.flags), (match) => {
-    const norm = foldVi(match).replace(/^bh\b/, 'baohanh').replace(/\s+/g, '');
-    if (allowedWarranties.has(norm) || foldedFacts.includes(foldVi(match))) return match;
+    const norm = normalizeWarrantyDuration(match);
+    if (allowedWarranties.has(norm)) return match;
     findings.push({
       kind: 'ungrounded_warranty',
       snippet: match,
@@ -321,7 +327,7 @@ export function buildFallbackSalesCoachOutput(
   const buyerDiagnosis = guardFallback(
     diagnosisParts.length > 0
       ? diagnosisParts.join(' · ')
-      : `Khách ở giai đoạn ${row.profile.stage}, mức ưu tiên ${pb.priorityScore}đ.`,
+      : `Khách ở giai đoạn ${row.profile.stage}, mức ưu tiên ${pb.priorityScore} điểm.`,
   );
   const objectionStrategy = guardFallback(
     `${objectionLabels.length > 0 ? `[Rào cản: ${objectionLabels.join(', ')}] ` : ''}${pb.objectionHint}${lessonNote}`,

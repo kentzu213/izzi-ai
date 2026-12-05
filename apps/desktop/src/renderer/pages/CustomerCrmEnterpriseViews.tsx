@@ -544,6 +544,10 @@ export function CrmSalerWorkspace({
       if ((streamingMore || partialLoad) && salesCoachHandlers.ensureAllLoaded) {
         setDistillNotice('Đang nạp đủ toàn bộ trang khách CRM trước khi chưng cất…');
         const full = await salesCoachHandlers.ensureAllLoaded();
+        if (full.length === 0 && rows.length > 0) {
+          setDistillNotice('Workspace vừa thay đổi trong lúc nạp danh sách — vui lòng thử lại.');
+          return;
+        }
         if (full.length >= rows.length) targetRows = full;
       }
       const res = await salesCoachHandlers.distillFromCrm({
