@@ -44,7 +44,10 @@ import {
   registerWorkflowIpc,
 } from './workflow-ipc';
 import { ManagementLedger } from '../finance/management-ledger';
-import { registerFinanceIpc } from '../finance/finance-ipc';
+import {
+  createElectronFinanceConfirmationPresenter,
+  registerFinanceIpc,
+} from '../finance/finance-ipc';
 
 const approveOwner: MainProcessConfirmationPresenter = async () => ({
   approved: true,
@@ -285,6 +288,63 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(toctouRes.approved).toBe(false);
     expect(toctouRes.note).toBe('owner_identity_changed_during_dialog');
 
+    // Reconcile confirmer post-dialog TOCTOU guard: owner switches while modal is open -> returns false!
+    let recOwner: string | null = 'owner-A';
+    mockShowMessageBox.mockImplementationOnce(async () => {
+      recOwner = 'owner-B';
+      return { response: 1 };
+    });
+    const recToctou = createElectronReconcileConfirmer(() => null, () => recOwner);
+    expect(
+      await recToctou({
+        grantId: 'uag-toctou',
+        workflowId: 'wf-1',
+        connector: DEDICATED_WEBHOOK_CONNECTOR_ID,
+        action: 'webhook_post',
+        destinationOrigin: 'https://hooks.example.com',
+        maxSpendVnd: 10_000,
+        maxItems: 1,
+        maxRecipients: 0,
+        lastError: 'timeout',
+        outcome: 'confirmed_applied',
+        reconciliationMarker: 'REF-T',
+      }),
+    ).toBe(false);
+
+    // G1 P2-1: Finance native confirmation presenter signed-out denial, TOCTOU denial, and detailLines/length fail-closed checks!
+    const callsBeforeFin = mockShowMessageBox.mock.calls.length;
+    for (const badId of [null, undefined, '', '   ']) {
+      const finSignedOut = createElectronFinanceConfirmationPresenter(() => null, () => badId);
+      const r = await finSignedOut({ kind: 'post_entry', title: 'Test', detailLines: ['Line 1'] });
+      expect(r).toEqual({ approved: false, reviewerId: '' });
+    }
+    // Over-limit detailLines (>28) & over-limit single line (>320 chars) fail closed BEFORE opening OS dialog!
+    const finAuth = createElectronFinanceConfirmationPresenter(() => null, () => 'owner-fin-1');
+    const tooManyLines = await finAuth({
+      kind: 'post_entry',
+      title: 'Too many',
+      detailLines: Array.from({ length: 29 }, (_, i) => `Line ${i}`),
+    });
+    expect(tooManyLines).toEqual({ approved: false, reviewerId: '' });
+    const tooLongLine = await finAuth({
+      kind: 'reverse_entry',
+      title: 'Too long',
+      detailLines: ['x'.repeat(321)],
+    });
+    expect(tooLongLine).toEqual({ approved: false, reviewerId: '' });
+    expect(mockShowMessageBox.mock.calls.length).toBe(callsBeforeFin);
+
+    // Finance presenter post-dialog TOCTOU guard: owner signs out/switches while modal is open -> denied!
+    let finLiveOwner: string | null = 'owner-fin-A';
+    mockShowMessageBox.mockImplementationOnce(async () => {
+      finLiveOwner = null;
+      return { response: 1 };
+    });
+    const finToctou = createElectronFinanceConfirmationPresenter(() => null, () => finLiveOwner);
+    expect(
+      await finToctou({ kind: 'confirm_reconciliation', title: 'Confirm', detailLines: ['Detail'] }),
+    ).toEqual({ approved: false, reviewerId: '' });
+
     // Structural guard: ZERO synthetic `'desktop-owner'` fallback literals in main index, workflow-ipc, finance-ipc, management-ledger!
     const rootMain = path.resolve(__dirname, '..');
     for (const rel of [
@@ -485,6 +545,9 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     const pendingAlpha = engine2.listPendingApprovals({ workspaceId: 'ws-alpha', limit: 1 });
     expect(pendingAlpha).toHaveLength(1);
     expect(engine2.countPendingApprovals({ workspaceId: 'ws-alpha' })).toBe(1);
+    // G1 P2-2: Uncapped count exceeds list cap (`limit: 1` returns 1 while `countPendingApprovals` returns 2 in ws-noise!)
+    expect(engine2.listPendingApprovals({ workspaceId: 'ws-noise', limit: 1 })).toHaveLength(1);
+    expect(engine2.countPendingApprovals({ workspaceId: 'ws-noise' })).toBe(2);
     const item = pendingAlpha[0]!;
     expect(item.runId).toBe(paused.runId);
     expect(item.nodeId).toBe('h1');
@@ -534,7 +597,10 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     const gate = new UnifiedActionGate(db, {
       confirmWithOwner: approveOwner,
       confirmReconcileWithOwner: async () => true,
-      enabledConnectorActions: [`${DEDICATED_WEBHOOK_CONNECTOR_ID}:webhook_post`],
+      enabledConnectorActions: [
+        `${DEDICATED_WEBHOOK_CONNECTOR_ID}:webhook_post`,
+        'social_draft_sandbox:social_draft_sandbox',
+      ],
       killSwitchOptions: { env: {} },
     });
 
@@ -662,6 +728,53 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(engine.getRunResult(p3.runId)?.status).toBe('in_doubt');
     // Step w1 MUST be terminal `failed` (NOT re-claimable `retry_scheduled`) until owner reconciles!
     expect(kernel.getSteps(p3.runId).find((s) => s.id === 'w1')?.status).toBe('failed');
+
+    // G1 P2-2: Uncapped countInDoubtGrants exceeds listInDoubtGrants({ limit: 1 }) when >= 2 in_doubt grants exist!
+    const p4 = await engine.runWorkflow({ workflowId: wf.id, workspaceId: 'ws-ops' });
+    await engine.resolveHumanApproval({
+      runId: p4.runId,
+      nodeId: 'h1',
+      expectedGraphDigest: p4.graphDigest,
+      expectedArtifactDigest: p4.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    expect(engine.listInDoubtGrants({ workspaceId: 'ws-ops', limit: 1 })).toHaveLength(1);
+    expect(engine.countInDoubtGrants({ workspaceId: 'ws-ops' })).toBe(2);
+
+    // G1 P2-B: Idempotent crash-recovered `failedGrants` branch marks step & trace terminally failed cleanly!
+    const sandboxWf = makeApprovalWorkflow('wf-g1-idem-crash');
+    expect(engine.saveWorkflow(sandboxWf).ok).toBe(true);
+    const pIdem = await engine.runWorkflow({ workflowId: sandboxWf.id, workspaceId: 'ws-ops' });
+    const gIdemDone = await engine.resolveHumanApproval({
+      runId: pIdem.runId,
+      nodeId: 'h1',
+      expectedGraphDigest: pIdem.graphDigest,
+      expectedArtifactDigest: pIdem.pendingApproval!.artifactDigest,
+      approved: true,
+    });
+    const idemGrantId = gIdemDone.nodeTraces.find((t) => t.nodeId === 'c1')!.grantId!;
+    db.run(
+      `UPDATE action_gate_grants SET status = 'reserved', reserved_at = '2026-12-01T00:00:00.000Z' WHERE grant_id = ?`,
+      idemGrantId,
+    );
+    db.run(
+      `UPDATE work_kernel_steps SET status = 'running' WHERE run_id = ? AND id = 'c1'`,
+      pIdem.runId,
+    );
+    const crashedTraces = gIdemDone.nodeTraces.map((t) =>
+      t.nodeId === 'c1' ? { ...t, status: 'running' as const } : t,
+    );
+    db.run(
+      `UPDATE workflow_run_state SET traces_json = ? WHERE run_id = ?`,
+      JSON.stringify(crashedTraces),
+      pIdem.runId,
+    );
+    const idemSweep = gate.recoverInterruptedReservedGrants(0, Date.parse('2026-12-05T12:00:00.000Z'));
+    expect(idemSweep.movedToFailed).toBe(1);
+    expect(idemSweep.failedGrants).toHaveLength(1);
+    engine.syncInterruptedInDoubtGrants(idemSweep.inDoubtGrants, idemSweep.failedGrants);
+    expect(kernel.getSteps(pIdem.runId).find((s) => s.id === 'c1')?.status).toBe('failed');
+    expect(engine.getRunResult(pIdem.runId)?.nodeTraces.find((t) => t.nodeId === 'c1')?.status).toBe('failed');
   });
 
   it('Finance G1: preserves per-draft productSku & cogsVnd through SQLite & IPC (never leaks form input) and runs fresh SHA-256 integrity on commandCenterSnapshot', async () => {
@@ -680,22 +793,23 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     ].join('\n');
     expect(ledger.importBankStatementCsv(csv, { bankAccount: 'VCB-MAIN' }).ok).toBe(true);
 
+    // G1 P2-3: EAN-13 numeric barcode SKU ('8934567890123') is preserved intact (never mangled to [REDACTED_ID])!
     const drafts = ledger.proposeReconciliationDrafts([
-      { orderRef: 'DH-A1', expectedAmountVnd: 1_200_000, productSku: 'SKU-ALPHA', cogsVnd: 350_000 },
+      { orderRef: 'DH-A1', expectedAmountVnd: 1_200_000, productSku: '8934567890123', cogsVnd: 350_000 },
       { orderRef: 'DH-B2', expectedAmountVnd: 800_000, productSku: 'SKU-BETA' },
     ]);
     expect(drafts).toHaveLength(2);
     const dAlpha = drafts.find((d) => d.orderRef === 'DH-A1')!;
     const dBeta = drafts.find((d) => d.orderRef === 'DH-B2')!;
-    expect(dAlpha.productSku).toBe('SKU-ALPHA');
+    expect(dAlpha.productSku).toBe('8934567890123');
     expect(dAlpha.cogsVnd).toBe(350_000);
     expect(dBeta.productSku).toBe('SKU-BETA');
     expect(dBeta.cogsVnd).toBeNull();
 
-    // Confirm dAlpha omitting productSku/cogsVnd -> preserves persisted SKU-ALPHA & 350_000 COGS & numeric reviewerId!
+    // Confirm dAlpha omitting productSku/cogsVnd -> preserves persisted EAN-13 SKU & 350_000 COGS & numeric reviewerId!
     const confA = await ledger.confirmReconciliationDraft(dAlpha.id, { approve: true });
     expect(confA.entry?.approvedBy).toBe('987654321012');
-    expect(confA.entry?.lines.every((l) => l.productSku === 'SKU-ALPHA')).toBe(true);
+    expect(confA.entry?.lines.every((l) => l.productSku === '8934567890123')).toBe(true);
     expect(confA.entry?.lines.some((l) => l.accountCode === 'cogs' && l.debitVnd === 350_000)).toBe(true);
 
     // Confirm dBeta via finance:confirmReconciliation IPC omitting productSku -> preserves persisted SKU-BETA!
@@ -732,9 +846,28 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     );
     const snap2 = (await mockHandlers.get('finance:commandCenterSnapshot')!({})) as {
       ok: boolean;
-      snapshot?: { ledgerIntegrityOk: boolean };
+      snapshot?: { ledgerIntegrityOk: boolean; pendingReconciliationDraftCount: number };
     };
     expect(snap2.ok).toBe(true);
     expect(snap2.snapshot?.ledgerIntegrityOk).toBe(false);
+
+    // G1 P2-2: Uncapped `pendingReconciliationDraftCount` exceeds `listReconciliationDrafts('draft')` cap of 200!
+    const bulkCsvLines = ['Ngay,Ma giao dich,Noi dung,So tien'];
+    const bulkCandidates: Array<{ orderRef: string; expectedAmountVnd: number }> = [];
+    for (let i = 1; i <= 205; i += 1) {
+      const code = `DH-${1000 + i}`;
+      bulkCsvLines.push(`2026-12-05,FT-BULK-${i},"VIETQR ${code}",${100_000 + i}`);
+      bulkCandidates.push({ orderRef: code, expectedAmountVnd: 100_000 + i });
+    }
+    expect(ledger.importBankStatementCsv(bulkCsvLines.join('\n'), { bankAccount: 'VCB-BULK' }).ok).toBe(true);
+    expect(ledger.proposeReconciliationDrafts(bulkCandidates)).toHaveLength(205);
+    expect(ledger.listReconciliationDrafts('draft')).toHaveLength(200);
+    expect(ledger.countReconciliationDrafts('draft')).toBe(205);
+    const snap3 = (await mockHandlers.get('finance:commandCenterSnapshot')!({})) as {
+      ok: boolean;
+      snapshot?: { pendingReconciliationDraftCount: number };
+    };
+    expect(snap3.ok).toBe(true);
+    expect(snap3.snapshot?.pendingReconciliationDraftCount).toBe(205);
   });
 });

@@ -120,13 +120,24 @@ function sanitizeLabel(raw: string, maxLen = 160): string {
 /** Sanitize main-process owner/reviewer identity without corrupting numeric/UUID user IDs. */
 function sanitizeReviewerIdentity(raw: string, maxLen = 80): string {
   return raw
-    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ')
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^[\s=+\-@]+/, '')
     .trim()
     .slice(0, maxLen)
     .trim();
+}
+
+/** Sanitize product SKUs without mangling numeric EAN-13/UPC barcodes while still redacting emails & VN phones (G1 P2-3). */
+function sanitizeProductSku(raw: string, maxLen = 64): string | null {
+  const cleaned = sanitizeReviewerIdentity(raw, maxLen);
+  if (!cleaned) return null;
+  const noContact = cleaned
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/(?<![\d.])(?:\(\+?84\)|\+?84|0)[\s./-]?[235789](?:[\s./-]?\d){8,9}(?![A-Za-z0-9])/g, '[REDACTED_PHONE]')
+    .trim();
+  return noContact || null;
 }
 
 export function ensureManagementLedgerSchema(db: WorkDb): void {
@@ -467,7 +478,7 @@ export class ManagementLedger {
         productSku: opts.preserveExactLineTags
           ? (line.productSku ?? null)
           : line.productSku
-            ? sanitizeLabel(line.productSku, 64)
+            ? sanitizeProductSku(line.productSku, 64)
             : null,
         campaignId: opts.preserveExactLineTags
           ? (line.campaignId ?? null)
@@ -894,7 +905,7 @@ export class ManagementLedger {
         confidence: number,
       ) => {
         const draftId = `rcd-${randomUUID()}`;
-        const draftSku = matched.productSku ? sanitizeLabel(matched.productSku, 64) || null : null;
+        const draftSku = matched.productSku ? sanitizeProductSku(matched.productSku, 64) : null;
         const draftCogs =
           matched.cogsVnd !== undefined && Number.isSafeInteger(matched.cogsVnd) && matched.cogsVnd >= 0
             ? matched.cogsVnd
@@ -1031,7 +1042,7 @@ export class ManagementLedger {
     const cogsVnd = assertNonNegativeSafeInt(rawCogs, 'cogsVnd');
     addSafeInt(preDraft.actual_amount_vnd, cogsVnd, 'totalDebitVnd');
     const resolvedRawSku = opts.productSku !== undefined ? opts.productSku : (preDraft.product_sku ?? null);
-    const cleanSku = resolvedRawSku ? sanitizeLabel(resolvedRawSku, 64) || null : null;
+    const cleanSku = resolvedRawSku ? sanitizeProductSku(resolvedRawSku, 64) : null;
 
     const alreadyConfirmedOrder = this.db.get<{ id: string }>(
       `SELECT id FROM mgmt_reconciliation_drafts WHERE order_ref = ? AND status = 'confirmed'`,

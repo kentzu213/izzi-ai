@@ -3298,6 +3298,8 @@ app.on('open-url', (event, url) => {
 });
 
 app.whenReady().then(async () => {
+  // Never initialize DB/IPC/boot-sweeps on a losing second instance (G1 P2-5).
+  if (!gotTheLock) return;
   if (nativeRuntimeSmoke) {
     dbManager = new DatabaseManager();
     dbManager.initialize();
