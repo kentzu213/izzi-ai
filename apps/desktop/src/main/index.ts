@@ -728,10 +728,11 @@ function setupIPC() {
     hmacSecret: persistedActionGateHmacKey,
     confirmWithOwner: createElectronNativeConfirmationPresenter(
       () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
-      () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
+      () => authManager.getCurrentUser()?.id ?? null,
     ),
     confirmReconcileWithOwner: createElectronReconcileConfirmer(
       () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      () => authManager.getCurrentUser()?.id ?? null,
     ),
     enabledConnectorActions: [
       'social_draft_sandbox:social_draft_sandbox',
@@ -740,8 +741,12 @@ function setupIPC() {
       'ledger_draft:ledger_draft',
     ],
   });
+  let recoveredInDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
   try {
-    const recovered = unifiedActionGate.recoverInterruptedReservedGrants();
+    // At fresh process boot, zero grants are actively executing in this process — pass staleAfterMs=0
+    // so even a crash < 2 minutes ago transitions interrupted `reserved` grants immediately!
+    const recovered = unifiedActionGate.recoverInterruptedReservedGrants(0);
+    recoveredInDoubtGrants = recovered.inDoubtGrants;
     if (recovered.movedToInDoubt > 0 || recovered.movedToFailed > 0) {
       console.warn('[UnifiedActionGate] Recovered interrupted reserved grants on boot:', recovered);
     }
@@ -1038,7 +1043,17 @@ function setupIPC() {
       };
     },
   });
-  registerWorkflowIpc(workflowEngine, unifiedActionGate);
+  if (recoveredInDoubtGrants.length > 0) {
+    try {
+      workflowEngine.syncInterruptedInDoubtGrants(recoveredInDoubtGrants);
+    } catch (err) {
+      console.warn('[WorkflowEngine] Failed syncing boot-recovered in_doubt grants:', err);
+    }
+  }
+  registerWorkflowIpc(workflowEngine, unifiedActionGate, {
+    getOwnerId: () => authManager.getCurrentUser()?.id ?? null,
+    resolveActiveWorkspaceId,
+  });
 
   const ensureCurrentVoiceStudioExtension = createCustomerVoiceStudioExtensionEnsurer({
     bundledOcxPath: path.join(
@@ -1634,24 +1649,18 @@ function setupIPC() {
   const managementLedger = new ManagementLedger(workDb, {
     confirmOwnerAction: createElectronFinanceConfirmationPresenter(
       () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
-      () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
+      () => authManager.getCurrentUser()?.id ?? null,
     ),
     eventBus: departmentEventBus,
   });
   registerFinanceIpc({
     ledger: managementLedger,
     eventBus: departmentEventBus,
-    getOwnerId: () => authManager.getCurrentUser()?.id ?? 'desktop-owner',
-    getActionGateAlertCounts: () => {
-      const awaitingRow = workDb.get<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM work_kernel_steps WHERE status = 'awaiting_approval'`,
-      );
-      const grants = unifiedActionGate.listPublicGrants();
-      return {
-        pendingApprovalCount: Number(awaitingRow?.cnt ?? 0),
-        inDoubtGrantCount: grants.filter((g) => g.status === 'in_doubt').length,
-      };
-    },
+    getOwnerId: () => authManager.getCurrentUser()?.id ?? null,
+    getPendingApprovals: () =>
+      workflowEngine.listPendingApprovals({ workspaceId: resolveActiveWorkspaceId() }),
+    getInDoubtGrants: () =>
+      workflowEngine.listInDoubtGrants({ workspaceId: resolveActiveWorkspaceId() }),
     getSavedWorkflowCount: () => workflowEngine.listSavedWorkflows().length,
     getLatestPancakePosSnapshot: async () => {
       const cfg = await marketingAdsOptimizerService.getConfig();

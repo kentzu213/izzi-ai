@@ -314,10 +314,10 @@ function isNonNegativeSafeInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 
-/** Sanitize untrusted strings for safe single-line display in native OS dialogs (P2 #3). */
+/** Sanitize untrusted strings for safe single-line display in native OS dialogs (strips controls + bidi/zero-width spoof chars). */
 export function sanitizeSingleLineForDialog(raw: string, maxLen = 200): string {
   return raw
-    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);
@@ -1646,6 +1646,7 @@ export class UnifiedActionGate {
   recoverInterruptedReservedGrants(staleAfterMs = 2 * 60_000, nowMs = Date.now()): {
     movedToInDoubt: number;
     movedToFailed: number;
+    inDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }>;
   } {
     const cutoffIso = new Date(nowMs - Math.max(0, staleAfterMs)).toISOString();
     const timestamp = new Date(nowMs).toISOString();
@@ -1656,6 +1657,7 @@ export class UnifiedActionGate {
       );
       let movedToInDoubt = 0;
       let movedToFailed = 0;
+      const inDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
       for (const row of staleRows) {
         if (row.supports_idempotency_key === 0) {
           const upd = this.db.run(
@@ -1665,7 +1667,15 @@ export class UnifiedActionGate {
             timestamp,
             row.grant_id,
           );
-          if (Number(upd.changes ?? 0) === 1) movedToInDoubt += 1;
+          if (Number(upd.changes ?? 0) === 1) {
+            movedToInDoubt += 1;
+            inDoubtGrants.push({
+              grantId: row.grant_id,
+              workflowId: row.workflow_id,
+              runId: row.run_id,
+              stepId: row.step_id,
+            });
+          }
         } else {
           const upd = this.db.run(
             `UPDATE action_gate_grants
@@ -1677,7 +1687,7 @@ export class UnifiedActionGate {
           if (Number(upd.changes ?? 0) === 1) movedToFailed += 1;
         }
       }
-      return { movedToInDoubt, movedToFailed };
+      return { movedToInDoubt, movedToFailed, inDoubtGrants };
     });
   }
 
@@ -1708,5 +1718,15 @@ export class UnifiedActionGate {
   /** Renderer-safe grant listing with `hmacSignature` stripped (P2 #10). */
   listPublicGrants(workflowId?: string): PublicActionGateGrantRecord[] {
     return this.listGrants(workflowId).map(toPublicGrantRecord);
+  }
+
+  /** Dedicated query for `in_doubt` grants (never hidden behind 100 newer committed grants). */
+  listInDoubtPublicGrants(limit = 50): PublicActionGateGrantRecord[] {
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200);
+    const rows = this.db.all<RawGrantRow>(
+      `SELECT * FROM action_gate_grants WHERE status = 'in_doubt' ORDER BY created_at DESC LIMIT ?`,
+      safeLimit,
+    );
+    return rows.map((row) => toPublicGrantRecord(mapGrant(row)));
   }
 }

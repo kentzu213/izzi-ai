@@ -24,6 +24,11 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).toContain('Kiểm tra chuỗi SHA-256');
     expect(html).toContain('Dòng Sự Kiện Liên Phòng Ban (Zero-PII Event Bus)');
 
+    // ZERO fake prefilled demo candidate values in expected-order form (G1)
+    expect(html).not.toContain('value="DH-1024"');
+    expect(html).not.toContain('value="1500000"');
+    expect(html).not.toContain('value="GIFT-SET-A"');
+
     // ZERO payment / transfer CTA buttons
     expect(html).not.toContain('Chuyển tiền ngay');
     expect(html).not.toContain('Thanh toán tự động');
@@ -44,6 +49,7 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     );
 
     expect(html).toContain('aria-label="Founder Command Center"');
+    expect(html).toContain('aria-label="Hàng chờ phê duyệt và đối chiếu in_doubt"');
     expect(html).toContain('Tổng Quan Điều Hành CEO');
     expect(html).toContain('Lợi nhuận ròng kỳ này (Net Profit)');
     expect(html).toContain('Chi phí AI Ops &amp; Quảng cáo');
@@ -51,6 +57,11 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).toContain('Workflow Studio');
     expect(html).toContain('Sổ Quản Trị');
     expect(html).toContain('Sự kiện liên phòng ban (Zero-PII Event Bus)');
+    // G1 honesty: MUST NOT fail open to "Hợp lệ" when snapshot is unloaded/null, and ZERO fake static activity!
+    expect(html).toContain('Sổ quản trị SHA-256: Chưa kiểm tra được');
+    expect(html).not.toContain('Sổ quản trị SHA-256: Hợp lệ');
+    expect(html).not.toContain('Marketplace data đã được đồng bộ');
+    expect(html).not.toContain('5 phút trước');
     expect(html).not.toContain('Bạn là Socrates');
   });
 
@@ -67,6 +78,17 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     const dashTsx = readFileSync(fileURLToPath(new URL('./Dashboard.tsx', import.meta.url)), 'utf8');
     expect(flTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
     expect(dashTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
+    // G1 FinanceLedger: handleConfirmDraft preserves draft.productSku (never leaks candidateSku from form!) & debounces loadAll
+    const confirmFnStart = flTsx.indexOf('async function handleConfirmDraft(');
+    const confirmFnEnd = flTsx.indexOf('async function handleVerifyIntegrity(');
+    expect(confirmFnStart).toBeGreaterThan(-1);
+    expect(confirmFnEnd).toBeGreaterThan(confirmFnStart);
+    const confirmFnBody = flTsx.slice(confirmFnStart, confirmFnEnd);
+    expect(confirmFnBody).toContain('draft.productSku');
+    expect(confirmFnBody).not.toContain('candidateSku');
+    expect(flTsx).toContain('<th>SKU</th>');
+    expect(flTsx).toContain('window.setTimeout');
+    expect(flTsx).toContain('window.clearTimeout');
     // WCAG 2.1 landmark & accessible-name invariants across FinanceLedger & WorkflowStudio:
     expect(wfTsx).not.toContain('<main');
     expect(flTsx).toContain('role="group"');

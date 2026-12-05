@@ -1316,6 +1316,172 @@ export class WorkKernel {
     });
   }
 
+  /**
+   * Reconcile a connector step whose external outcome entered `in_doubt` (after explicit
+   * main-process owner reconciliation in `UnifiedActionGate`):
+   *  - `confirmed_applied`: marks the step `completed` with its reconciled receipt digest,
+   *    unblocks downstream steps that were blocked solely because of this step, and re-opens
+   *    non-cancelled `failed`/`blocked` runs so downstream work or clean completion proceeds.
+   *  - `confirmed_not_applied`: records explicit `reconciled_not_applied` error on the step,
+   *    cascades `blocked` to dependents, and keeps the run terminal (`failed` or `cancelled`).
+   */
+  reconcileInDoubtStep(
+    runId: string,
+    stepId: string,
+    input: {
+      outcome: 'confirmed_applied' | 'confirmed_not_applied';
+      reconciliationMarker: string;
+      receiptDigest?: string | null;
+      output?: Record<string, unknown>;
+      nowMs?: number;
+    },
+  ): WorkStepRecord {
+    const cleanRunId = assertId(runId, 'Run id');
+    const cleanStepId = assertId(stepId, 'Step id');
+    const marker = typeof input.reconciliationMarker === 'string'
+      ? input.reconciliationMarker.trim().slice(0, 200)
+      : '';
+    if (!marker) {
+      throw new WorkKernelValidationError('Reconciliation marker is required');
+    }
+    const timestamp = isoNow(input.nowMs);
+
+    return this.db.transaction(() => {
+      const run = this.requireRunInTx(cleanRunId);
+      const step = this.requireStepInTx(cleanRunId, cleanStepId);
+      if (step.status === 'completed') {
+        throw new WorkKernelConflictError(`Step "${cleanStepId}" is already completed`);
+      }
+
+      if (input.outcome === 'confirmed_applied') {
+        const committedOutput =
+          input.output && typeof input.output === 'object' && !Array.isArray(input.output)
+            ? input.output
+            : { reconciledApplied: true, reconciliationMarker: marker };
+        const receiptDigest =
+          input.receiptDigest?.trim() ||
+          sha256CanonicalJson({
+            runId: cleanRunId,
+            stepId: cleanStepId,
+            reconciledApplied: true,
+            reconciliationMarker: marker,
+            output: committedOutput,
+          });
+        this.db.run(
+          `UPDATE work_kernel_steps
+           SET status = 'completed',
+               lease_token = NULL,
+               lease_worker_id = NULL,
+               lease_expires_at = NULL,
+               output_json = ?,
+               receipt_digest = ?,
+               last_error = NULL,
+               updated_at = ?,
+               completed_at = ?
+           WHERE run_id = ? AND id = ?`,
+          JSON.stringify(committedOutput),
+          receiptDigest,
+          timestamp,
+          timestamp,
+          cleanRunId,
+          cleanStepId,
+        );
+
+        // Preserve operator cancellation if the run was explicitly cancelled; otherwise unblock
+        // dependents blocked strictly by this step (fixed-point check for diamond DAGs) and re-compute run status cleanly.
+        if (run.status !== 'cancelled') {
+          const allSteps = this.getStepsInTx(cleanRunId);
+          const unblockedReasons = new Set([
+            `Blocked by failed dependency "${cleanStepId}"`,
+            `Blocked by expired step "${cleanStepId}"`,
+          ]);
+          const stillBlockedOrFailed = new Set<string>(
+            allSteps
+              .filter(
+                (s) =>
+                  s.id !== cleanStepId &&
+                  (s.status === 'failed' ||
+                    (s.status === 'blocked' && (!s.lastError || !unblockedReasons.has(s.lastError)))),
+              )
+              .map((s) => s.id),
+          );
+          let propagated = true;
+          while (propagated) {
+            propagated = false;
+            for (const s of allSteps) {
+              if (s.id === cleanStepId || stillBlockedOrFailed.has(s.id)) continue;
+              if (s.status !== 'blocked') continue;
+              if (s.dependsOn.some((dep) => stillBlockedOrFailed.has(dep))) {
+                stillBlockedOrFailed.add(s.id);
+                propagated = true;
+              }
+            }
+          }
+          for (const s of allSteps) {
+            if (s.status !== 'blocked' || stillBlockedOrFailed.has(s.id)) continue;
+            if (!s.lastError || !unblockedReasons.has(s.lastError)) continue;
+            this.db.run(
+              `UPDATE work_kernel_steps
+               SET status = 'pending', last_error = NULL, updated_at = ?
+               WHERE run_id = ? AND id = ? AND status = 'blocked'`,
+              timestamp,
+              cleanRunId,
+              s.id,
+            );
+          }
+
+          if (run.status === 'failed' || run.status === 'blocked') {
+            this.db.run(
+              `UPDATE work_kernel_runs
+               SET status = 'running', ended_at = NULL, updated_at = ?
+               WHERE id = ?`,
+              timestamp,
+              cleanRunId,
+            );
+          }
+          this.recomputeRunStatusInTx(cleanRunId, timestamp);
+        }
+
+        this.appendEventInTx(cleanRunId, cleanStepId, 'step.in_doubt_reconciled', 'human', {
+          outcome: 'confirmed_applied',
+          reconciliationMarker: marker,
+          receiptDigest,
+        }, timestamp);
+      } else {
+        const errMsg = `reconciled_not_applied:${marker}`.slice(0, 500);
+        this.db.run(
+          `UPDATE work_kernel_steps
+           SET status = 'failed',
+               lease_token = NULL,
+               lease_worker_id = NULL,
+               lease_expires_at = NULL,
+               last_error = ?,
+               updated_at = ?
+           WHERE run_id = ? AND id = ?`,
+          errMsg,
+          timestamp,
+          cleanRunId,
+          cleanStepId,
+        );
+        if (run.status !== 'cancelled') {
+          this.cascadeBlockDependentsInTx(
+            cleanRunId,
+            cleanStepId,
+            `Blocked by failed dependency "${cleanStepId}"`,
+            timestamp,
+          );
+          this.recomputeRunStatusInTx(cleanRunId, timestamp);
+        }
+        this.appendEventInTx(cleanRunId, cleanStepId, 'step.in_doubt_reconciled', 'human', {
+          outcome: 'confirmed_not_applied',
+          reconciliationMarker: marker,
+        }, timestamp);
+      }
+
+      return this.requireStepInTx(cleanRunId, cleanStepId);
+    });
+  }
+
   /** Reclaim expired leases on running steps (crash recovery). */
   recoverStaleLeases(runId?: string, nowMs = Date.now()): number {
     const cleanRunId = runId ? assertId(runId, 'Run id') : undefined;

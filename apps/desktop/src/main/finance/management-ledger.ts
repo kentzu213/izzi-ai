@@ -117,6 +117,18 @@ function sanitizeLabel(raw: string, maxLen = 160): string {
   return sanitizeBankMemoNoPii(raw).slice(0, maxLen).trim();
 }
 
+/** Sanitize main-process owner/reviewer identity without corrupting numeric/UUID user IDs. */
+function sanitizeReviewerIdentity(raw: string, maxLen = 80): string {
+  return raw
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\s=+\-@]+/, '')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
+
 export function ensureManagementLedgerSchema(db: WorkDb): void {
   ensureBudgetLedgerSchema(db);
   db.exec(`
@@ -212,6 +224,8 @@ export function ensureManagementLedgerSchema(db: WorkDb): void {
       order_ref TEXT NOT NULL,
       expected_amount_vnd INTEGER NOT NULL CHECK (expected_amount_vnd > 0),
       actual_amount_vnd INTEGER NOT NULL CHECK (actual_amount_vnd > 0),
+      product_sku TEXT,
+      cogs_vnd INTEGER,
       match_method TEXT NOT NULL CHECK (match_method IN ('deterministic_order_code', 'deterministic_exact_amount', 'ai_suggested_draft')),
       confidence REAL NOT NULL,
       status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'confirmed', 'rejected', 'reversed')),
@@ -232,10 +246,17 @@ export function ensureManagementLedgerSchema(db: WorkDb): void {
       WHERE status = 'confirmed';
   `);
 
-  // Defensive column migration for pre-existing tables missing `line_no`
+  // Defensive column migrations for pre-existing tables
   const lineCols = tableColumns(db, 'mgmt_journal_lines');
   if (!lineCols.has('line_no')) {
     db.exec('ALTER TABLE mgmt_journal_lines ADD COLUMN line_no INTEGER NOT NULL DEFAULT 0;');
+  }
+  const draftCols = tableColumns(db, 'mgmt_reconciliation_drafts');
+  if (!draftCols.has('product_sku')) {
+    db.exec('ALTER TABLE mgmt_reconciliation_drafts ADD COLUMN product_sku TEXT;');
+  }
+  if (!draftCols.has('cogs_vnd')) {
+    db.exec('ALTER TABLE mgmt_reconciliation_drafts ADD COLUMN cogs_vnd INTEGER;');
   }
 }
 
@@ -291,6 +312,8 @@ interface RawDraftRow {
   order_ref: string;
   expected_amount_vnd: number;
   actual_amount_vnd: number;
+  product_sku?: string | null;
+  cogs_vnd?: number | null;
   match_method: ReconciliationDraftRecord['matchMethod'];
   confidence: number;
   status: ReconciliationDraftRecord['status'];
@@ -392,7 +415,7 @@ export class ManagementLedger {
     if (!description) {
       throw new Error('Diễn giải bút toán không được để trống');
     }
-    const approvedBy = sanitizeLabel(input.approvedBy ?? '', 80);
+    const approvedBy = sanitizeReviewerIdentity(input.approvedBy ?? '', 80);
     if (!approvedBy) {
       throw new Error('Thiếu người phê duyệt bút toán (approvedBy)');
     }
@@ -538,9 +561,13 @@ export class ManagementLedger {
       throw new Error('Chủ doanh nghiệp từ chối xác nhận ghi bút toán');
     }
 
+    const cleanReviewerId = sanitizeReviewerIdentity(confirm.reviewerId, 80);
+    if (!cleanReviewerId) {
+      throw new Error('Thiếu danh tính chủ doanh nghiệp hợp lệ khi xác nhận ghi bút toán');
+    }
     const finalPrepared: NormalizedPreparedEntry = {
       ...preChecked,
-      approvedBy: sanitizeLabel(confirm.reviewerId, 80) || 'desktop-owner',
+      approvedBy: cleanReviewerId,
     };
     return this.db.transaction(() => this.insertPreparedEntryInCurrentTx(finalPrepared));
   }
@@ -867,16 +894,23 @@ export class ManagementLedger {
         confidence: number,
       ) => {
         const draftId = `rcd-${randomUUID()}`;
+        const draftSku = matched.productSku ? sanitizeLabel(matched.productSku, 64) || null : null;
+        const draftCogs =
+          matched.cogsVnd !== undefined && Number.isSafeInteger(matched.cogsVnd) && matched.cogsVnd >= 0
+            ? matched.cogsVnd
+            : null;
         const ins = this.db.run(
           `INSERT OR IGNORE INTO mgmt_reconciliation_drafts (
             id, bank_tx_id, order_ref, expected_amount_vnd, actual_amount_vnd,
-            match_method, confidence, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
+            product_sku, cogs_vnd, match_method, confidence, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
           draftId,
           tx.id,
           matched.orderRef,
           matched.expectedAmountVnd,
           tx.amount_vnd,
+          draftSku,
+          draftCogs,
           matchMethod,
           confidence,
           createdAt,
@@ -894,6 +928,8 @@ export class ManagementLedger {
             orderRef: matched.orderRef,
             expectedAmountVnd: matched.expectedAmountVnd,
             actualAmountVnd: tx.amount_vnd,
+            productSku: draftSku,
+            cogsVnd: draftCogs,
             matchMethod,
             confidence,
             status: 'draft',
@@ -982,12 +1018,20 @@ export class ManagementLedger {
     }
 
     // Validate ALL renderer-supplied parameters BEFORE presenting native confirmation!
+    // Preserve draft's own persisted `product_sku` / `cogs_vnd` when caller omits explicit overrides.
     if (containsInlinePii(preDraft.order_ref)) {
       throw new Error('Mã đơn đối chiếu chứa dữ liệu PII bị cấm; không thể xác nhận');
     }
-    const cogsVnd = opts.cogsVnd !== undefined ? assertNonNegativeSafeInt(opts.cogsVnd, 'cogsVnd') : 0;
+    const rawCogs =
+      opts.cogsVnd !== undefined
+        ? opts.cogsVnd
+        : preDraft.cogs_vnd !== undefined && preDraft.cogs_vnd !== null
+          ? Number(preDraft.cogs_vnd)
+          : 0;
+    const cogsVnd = assertNonNegativeSafeInt(rawCogs, 'cogsVnd');
     addSafeInt(preDraft.actual_amount_vnd, cogsVnd, 'totalDebitVnd');
-    const cleanSku = opts.productSku ? sanitizeLabel(opts.productSku, 64) : null;
+    const resolvedRawSku = opts.productSku !== undefined ? opts.productSku : (preDraft.product_sku ?? null);
+    const cleanSku = resolvedRawSku ? sanitizeLabel(resolvedRawSku, 64) || null : null;
 
     const alreadyConfirmedOrder = this.db.get<{ id: string }>(
       `SELECT id FROM mgmt_reconciliation_drafts WHERE order_ref = ? AND status = 'confirmed'`,
@@ -1356,9 +1400,22 @@ export class ManagementLedger {
     return report.ok;
   }
 
-  /** Re-verify EVERY journal entry's debit===credit invariant AND RFC 8785 SHA-256 hash chain! */
+  /** Re-verify EVERY journal entry's debit===credit invariant AND RFC 8785 SHA-256 hash chain in 2 SQL queries (no N+1)! */
   verifyLedgerIntegrity(): LedgerIntegrityReport {
     const entries = this.db.all<RawEntryRow>('SELECT * FROM mgmt_journal_entries ORDER BY seq ASC');
+    const allLines = this.db.all<RawLineRow>(
+      'SELECT * FROM mgmt_journal_lines ORDER BY entry_id ASC, line_no ASC, id ASC',
+    );
+    const linesByEntry = new Map<string, RawLineRow[]>();
+    for (const line of allLines) {
+      let bucket = linesByEntry.get(line.entry_id);
+      if (!bucket) {
+        bucket = [];
+        linesByEntry.set(line.entry_id, bucket);
+      }
+      bucket.push(line);
+    }
+
     const unbalancedEntryIds: string[] = [];
     const brokenChainEntryIds: string[] = [];
     let expectedPrev = GENESIS_DIGEST;
@@ -1366,10 +1423,7 @@ export class ManagementLedger {
 
     for (const row of entries) {
       lastSeq = Number(row.seq);
-      const lines = this.db.all<RawLineRow>(
-        'SELECT * FROM mgmt_journal_lines WHERE entry_id = ? ORDER BY line_no ASC, id ASC',
-        row.id,
-      );
+      const lines = linesByEntry.get(row.id) ?? [];
       let dSum = 0;
       let cSum = 0;
       let linesValid = lines.length >= 2;
@@ -1526,6 +1580,8 @@ export class ManagementLedger {
       orderRef: r.order_ref,
       expectedAmountVnd: Number(r.expected_amount_vnd),
       actualAmountVnd: Number(r.actual_amount_vnd),
+      productSku: r.product_sku ?? null,
+      cogsVnd: r.cogs_vnd !== undefined && r.cogs_vnd !== null ? Number(r.cogs_vnd) : null,
       matchMethod: r.match_method,
       confidence: Number(r.confidence),
       status: r.status,

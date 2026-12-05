@@ -22,7 +22,6 @@ import {
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import {
   sanitizeSingleLineForDialog,
-  toPublicGrantRecord,
   type MainProcessConfirmationPresenter,
   type MainProcessConfirmationSummary,
   type MainProcessReconcilePresenter,
@@ -35,18 +34,31 @@ function assertTrustedWorkflowSender(event: IpcMainInvokeEvent): boolean {
   return isTrustedMarketingSender(event);
 }
 
-/** Create a main-process-owned Electron native confirmation dialog presenter (P1-1). */
+/** Create a main-process-owned Electron native confirmation dialog presenter (P1-1, fail-closed on unauthenticated owner). */
 export function createElectronNativeConfirmationPresenter(
   getParentWindow: () => BrowserWindow | null,
-  getOwnerId: () => string,
+  getOwnerId: () => string | null | undefined,
 ): MainProcessConfirmationPresenter {
   return async (summary: MainProcessConfirmationSummary) => {
+    const ownerId = (getOwnerId() ?? '').trim();
+    // Fail closed BEFORE opening any OS dialog when owner identity is unavailable (never fall back to synthetic id).
+    if (!ownerId) {
+      return {
+        approved: false,
+        reviewerId: '',
+        note: 'owner_not_authenticated',
+      };
+    }
     const win = getParentWindow();
+    const safeOrigin = summary.destinationOrigin
+      ? sanitizeSingleLineForDialog(summary.destinationOrigin, 160)
+      : '(Sandbox cục bộ — không gửi mạng ngoài)';
+    const safeSensitivity = sanitizeSingleLineForDialog(String(summary.sensitivity), 64);
     const detailLines = [
       `Workflow: ${sanitizeSingleLineForDialog(summary.workflowId, 96)}`,
       `Connector: ${sanitizeSingleLineForDialog(summary.connector, 64)} (${sanitizeSingleLineForDialog(summary.action, 64)})`,
-      `Đích mạng (Origin): ${summary.destinationOrigin ?? '(Sandbox cục bộ — không gửi mạng ngoài)'}`,
-      `Độ nhạy dữ liệu: ${summary.sensitivity}`,
+      `Đích mạng (Origin): ${safeOrigin}`,
+      `Độ nhạy dữ liệu: ${safeSensitivity}`,
       `Hạn mức tối đa: ${summary.limits.maxSpendVnd.toLocaleString('vi-VN')} VND | ${summary.limits.maxItems} mục | ${summary.limits.maxRecipients} người nhận`,
       `Hỗ trợ Idempotency Key: ${summary.supportsIdempotencyKey ? 'Có' : 'KHÔNG (lỗi giữa chừng sẽ vào in_doubt)'}`,
       `Graph SHA-256: ${summary.graphDigest.slice(0, 16)}…`,
@@ -71,24 +83,33 @@ export function createElectronNativeConfirmationPresenter(
       : await dialog.showMessageBox(dialogOpts);
     return {
       approved: res.response === 1,
-      reviewerId: getOwnerId() || 'desktop-owner',
+      reviewerId: ownerId,
       note: res.response === 1 ? 'native_main_dialog_confirmed' : 'native_main_dialog_denied',
     };
   };
 }
 
-/** Create a main-process-owned Electron native dialog confirmer for `in_doubt` reconciliation (P2 #3). */
+/** Create a main-process-owned Electron native dialog confirmer for `in_doubt` reconciliation (P1-1, P2 #3). */
 export function createElectronReconcileConfirmer(
   getParentWindow: () => BrowserWindow | null,
+  getOwnerId: () => string | null | undefined,
 ): MainProcessReconcilePresenter {
   return async (summary: MainProcessReconcileSummary) => {
+    const ownerId = (getOwnerId() ?? '').trim();
+    // Fail closed BEFORE opening any OS dialog when owner identity is unavailable!
+    if (!ownerId) {
+      return false;
+    }
     const win = getParentWindow();
     const cleanMarker = sanitizeSingleLineForDialog(summary.reconciliationMarker, 200);
+    const safeOrigin = summary.destinationOrigin
+      ? sanitizeSingleLineForDialog(summary.destinationOrigin, 160)
+      : '(Sandbox cục bộ)';
     const detailLines = [
       `Grant: ${sanitizeSingleLineForDialog(summary.grantId, 80)}`,
       `Workflow: ${sanitizeSingleLineForDialog(summary.workflowId, 96)}`,
       `Connector: ${sanitizeSingleLineForDialog(summary.connector, 64)} (${sanitizeSingleLineForDialog(summary.action, 64)})`,
-      `Đích mạng: ${summary.destinationOrigin ?? '(Sandbox cục bộ)'}`,
+      `Đích mạng: ${safeOrigin}`,
       `Hạn mức grant: ${summary.maxSpendVnd.toLocaleString('vi-VN')} VND | ${summary.maxItems} mục | ${summary.maxRecipients} người nhận`,
       `Lỗi gần nhất: ${sanitizeSingleLineForDialog(summary.lastError ?? '(không có)', 160)}`,
       `Kết luận: ${summary.outcome === 'confirmed_applied' ? 'Đã áp dụng ngoài hệ thống (committed)' : 'Chưa áp dụng ngoài hệ thống (hoàn hạn mức 24h)'}`,
@@ -112,10 +133,33 @@ export function createElectronReconcileConfirmer(
   };
 }
 
+export interface RegisterWorkflowIpcOptions {
+  getOwnerId?: () => string | null | undefined;
+  resolveActiveWorkspaceId?: () => string | null | undefined;
+}
+
 export function registerWorkflowIpc(
   engine: WorkflowEngine,
   actionGate: UnifiedActionGate,
+  opts?: RegisterWorkflowIpcOptions,
 ): void {
+  const requireAuthenticatedOwner = (): string | null => {
+    if (!opts?.getOwnerId) return null;
+    const ownerId = (opts.getOwnerId() ?? '').trim();
+    return ownerId ? null : 'Chưa xác thực danh tính chủ sở hữu (owner_not_authenticated)';
+  };
+  const resolveWorkspaceFilter = (): string | null | undefined => {
+    if (!opts?.resolveActiveWorkspaceId) return undefined;
+    return opts.resolveActiveWorkspaceId()?.trim() || null;
+  };
+  const assertRunWorkspaceMatch = (runId: string): boolean => {
+    const filterWs = resolveWorkspaceFilter();
+    if (filterWs === undefined) return true;
+    const runWs = engine.getRunWorkspaceId(runId);
+    if (runWs === undefined) return false;
+    return runWs === filterWs;
+  };
+
   ipcMain.handle('workflow:listTemplates', (event) => {
     if (!assertTrustedWorkflowSender(event)) return [];
     return engine.listTemplates();
@@ -126,9 +170,27 @@ export function registerWorkflowIpc(
     return engine.listSavedWorkflows();
   });
 
+  ipcMain.handle('workflow:listPendingApprovals', (event) => {
+    if (!assertTrustedWorkflowSender(event)) return [];
+    const workspaceId = resolveWorkspaceFilter();
+    return engine.listPendingApprovals(workspaceId === undefined ? undefined : { workspaceId });
+  });
+
+  ipcMain.handle('workflow:getRun', (event, runId: unknown) => {
+    if (!assertTrustedWorkflowSender(event)) return null;
+    if (typeof runId !== 'string' || !runId.trim()) return null;
+    const cleanRunId = runId.trim();
+    if (!assertRunWorkspaceMatch(cleanRunId)) return null;
+    return engine.getRunResult(cleanRunId);
+  });
+
   ipcMain.handle('workflow:save', (event, rawDef: unknown) => {
     if (!assertTrustedWorkflowSender(event)) {
       return { ok: false, errors: ['Workflow IPC sender không hợp lệ'] };
+    }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, errors: [authErr] };
     }
     // P2 #7: enforce byte-size ceiling before validating raw IPC object!
     let serializedBytes = 0;
@@ -146,6 +208,10 @@ export function registerWorkflowIpc(
   ipcMain.handle('workflow:importJson', (event, rawJson: unknown) => {
     if (!assertTrustedWorkflowSender(event)) {
       return { ok: false, errors: ['Workflow IPC sender không hợp lệ'] };
+    }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, errors: [authErr] };
     }
     const parsed = parseAndValidateWorkflowJson(typeof rawJson === 'string' ? rawJson : '');
     if (!parsed.ok) return { ok: false, errors: parsed.errors };
@@ -176,6 +242,10 @@ export function registerWorkflowIpc(
     ) => {
       if (!assertTrustedWorkflowSender(event)) {
         return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
+      }
+      const authErr = requireAuthenticatedOwner();
+      if (authErr) {
+        return { ok: false, error: authErr };
       }
       if (!input || typeof input.workflowId !== 'string' || !input.workflowId.trim()) {
         return { ok: false, error: 'Thiếu workflowId' };
@@ -214,6 +284,10 @@ export function registerWorkflowIpc(
       if (!assertTrustedWorkflowSender(event)) {
         return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
       }
+      const authErr = requireAuthenticatedOwner();
+      if (authErr) {
+        return { ok: false, error: authErr };
+      }
       if (
         !input ||
         typeof input.runId !== 'string' ||
@@ -224,9 +298,13 @@ export function registerWorkflowIpc(
       ) {
         return { ok: false, error: 'Tham số duyệt không hợp lệ' };
       }
+      const cleanRunId = input.runId.trim();
+      if (!assertRunWorkspaceMatch(cleanRunId)) {
+        return { ok: false, error: 'Lượt chạy workflow không thuộc workspace hiện hành' };
+      }
       try {
         const result = await engine.resolveHumanApproval({
-          runId: input.runId.trim(),
+          runId: cleanRunId,
           nodeId: input.nodeId.trim(),
           expectedGraphDigest: input.expectedGraphDigest.trim(),
           expectedArtifactDigest: input.expectedArtifactDigest.trim(),
@@ -244,12 +322,20 @@ export function registerWorkflowIpc(
     if (!assertTrustedWorkflowSender(event)) {
       return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
     }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
+    }
     if (typeof runId !== 'string' || !runId.trim()) {
       return { ok: false, error: 'Thiếu runId' };
     }
+    const cleanRunId = runId.trim();
+    if (!assertRunWorkspaceMatch(cleanRunId)) {
+      return { ok: false, error: 'Lượt chạy workflow không thuộc workspace hiện hành' };
+    }
     try {
       const result = engine.cancelWorkflowRun(
-        runId.trim(),
+        cleanRunId,
         typeof reason === 'string' && reason.trim() ? reason.trim() : 'cancelled_by_operator',
       );
       return { ok: true, result };
@@ -279,6 +365,10 @@ export function registerWorkflowIpc(
       if (!assertTrustedWorkflowSender(event)) {
         return { ok: false, error: 'Workflow IPC sender không hợp lệ' };
       }
+      const authErr = requireAuthenticatedOwner();
+      if (authErr) {
+        return { ok: false, error: authErr };
+      }
       if (
         !input ||
         typeof input.grantId !== 'string' ||
@@ -289,12 +379,14 @@ export function registerWorkflowIpc(
         return { ok: false, error: 'Tham số đối chiếu in_doubt không hợp lệ' };
       }
       try {
-        // P2 #3: Main-process native confirmation is enforced inside `actionGate.reconcileInDoubt()` itself!
-        const grant = await actionGate.reconcileInDoubt(input.grantId.trim(), {
+        // P2 #3 & G1 P1-2: Closed-loop reconciliation transitions BOTH UnifiedActionGate AND owning WorkKernel step/run!
+        const reconciled = await engine.reconcileInDoubtGrant({
+          grantId: input.grantId.trim(),
           outcome: input.outcome,
           reconciliationMarker: input.reconciliationMarker,
+          expectedWorkspaceId: resolveWorkspaceFilter(),
         });
-        return { ok: true, grant: toPublicGrantRecord(grant) };
+        return { ok: true, grant: reconciled.grant, runResult: reconciled.runResult };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }

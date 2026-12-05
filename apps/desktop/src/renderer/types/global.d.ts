@@ -1,5 +1,9 @@
 import type { GraphNode, GraphLink, MemoryItemDTO } from '../../shared/graph-types';
-import type { WorkflowDefinition, WorkflowExecutionResult } from '../../shared/workflow-types';
+import type {
+  WorkflowDefinition,
+  WorkflowExecutionResult,
+  WorkflowPendingApprovalSummary,
+} from '../../shared/workflow-types';
 import type {
   BankTransactionRecord,
   DepartmentEventEnvelope,
@@ -933,6 +937,8 @@ declare global {
     workflows?: {
       listTemplates(): Promise<Array<{ template: WorkflowDefinition; graphDigest: string }>>;
       listSaved(): Promise<Array<{ id: string; version: number; graphDigest: string; definition: WorkflowDefinition }>>;
+      listPendingApprovals(): Promise<WorkflowPendingApprovalSummary[]>;
+      getRun(runId: string): Promise<WorkflowExecutionResult | null>;
       save(definition: WorkflowDefinition): Promise<{
         ok: boolean;
         saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition };
@@ -965,7 +971,7 @@ declare global {
         grantId: string;
         outcome: 'confirmed_applied' | 'confirmed_not_applied';
         reconciliationMarker: string;
-      }): Promise<{ ok: boolean; grant?: unknown; error?: string }>;
+      }): Promise<{ ok: boolean; grant?: unknown; runResult?: WorkflowExecutionResult | null; error?: string }>;
     };
     finance?: {
       getOverview(input?: {

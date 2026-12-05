@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LEDGER_ACCOUNT_CODES,
   LEDGER_ACCOUNT_LABELS,
   MANAGEMENT_LEDGER_COMPLIANCE_NOTICE,
+  parseStrictVndInteger,
   type BankTransactionRecord,
   type DepartmentEventEnvelope,
   type JournalEntryRecord,
@@ -63,16 +64,19 @@ export function FinanceLedgerPage() {
   const [reversingEntryId, setReversingEntryId] = useState<string | null>(null);
   const [reversalReason, setReversalReason] = useState('');
 
-  // Bank statement CSV & reconciliation candidate state
+  // Bank statement CSV & reconciliation candidate state (empty by default — never prefilled with fake demo orders!)
   const [bankAccount, setBankAccount] = useState('VCB-MAIN');
   const [csvText, setCsvText] = useState('');
-  const [candidateOrderRef, setCandidateOrderRef] = useState('DH-1024');
-  const [candidateAmountInput, setCandidateAmountInput] = useState('1500000');
-  const [candidateSku, setCandidateSku] = useState('GIFT-SET-A');
+  const [candidateOrderRef, setCandidateOrderRef] = useState('');
+  const [candidateAmountInput, setCandidateAmountInput] = useState('');
+  const [candidateSku, setCandidateSku] = useState('');
+  const hasMountedRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
   const loadAll = useCallback(async () => {
     const api = window.electronAPI?.finance;
     if (!api) return;
+    const seq = ++loadSeqRef.current;
     setBusy(true);
     try {
       const parsedFx = Number.parseInt(fxRate, 10);
@@ -88,10 +92,13 @@ export function FinanceLedgerPage() {
         api.listEvents({ limit: 25 }),
         api.verifyIntegrity(),
       ]);
+      // Discard out-of-order responses from superseded filter edits!
+      if (seq !== loadSeqRef.current) return;
       if (ovRes.ok && ovRes.overview) {
         setOverview(ovRes.overview);
-      } else if (!ovRes.ok && ovRes.error) {
-        setStatusMsg({ kind: 'error', text: ovRes.error });
+      } else {
+        setOverview(null);
+        if (ovRes.error) setStatusMsg({ kind: 'error', text: ovRes.error });
       }
       setEntries(Array.isArray(listEntries) ? listEntries : []);
       setBankTxs(Array.isArray(listBank) ? listBank : []);
@@ -99,23 +106,35 @@ export function FinanceLedgerPage() {
       setEvents(Array.isArray(listEvents) ? listEvents : []);
       setIntegrity(integ ?? null);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setOverview(null);
       setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Không tải được dữ liệu sổ quản trị' });
     } finally {
-      setBusy(false);
+      if (seq === loadSeqRef.current) {
+        setBusy(false);
+      }
     }
   }, [fromDate, toDate, fxRate, fxSource, fxDate]);
 
   useEffect(() => {
-    void loadAll();
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      void loadAll();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadAll();
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [loadAll]);
 
   async function handlePostManualEntry(e: React.FormEvent) {
     e.preventDefault();
     const api = window.electronAPI?.finance;
     if (!api) return;
-    const amountVnd = Number.parseInt(amountVndInput.replace(/[.,\s]/g, ''), 10);
-    if (!Number.isSafeInteger(amountVnd) || amountVnd <= 0) {
-      setStatusMsg({ kind: 'error', text: 'Số tiền VND phải là số nguyên dương.' });
+    const amountVnd = parseStrictVndInteger(amountVndInput);
+    if (amountVnd === null || !Number.isSafeInteger(amountVnd) || amountVnd <= 0) {
+      setStatusMsg({ kind: 'error', text: 'Số tiền VND phải là số nguyên dương (không nhận số thập phân hoặc ký tự lạ).' });
       return;
     }
     if (debitAccount === creditAccount) {
@@ -155,6 +174,8 @@ export function FinanceLedgerPage() {
         setAmountVndInput('');
         await loadAll();
       }
+    } catch (err) {
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kết nối khi ghi bút toán.' });
     } finally {
       setBusy(false);
     }
@@ -177,6 +198,8 @@ export function FinanceLedgerPage() {
         setReversalReason('');
         await loadAll();
       }
+    } catch (err) {
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kết nối khi đảo bút toán.' });
     } finally {
       setBusy(false);
     }
@@ -197,6 +220,8 @@ export function FinanceLedgerPage() {
         });
         await loadAll();
       }
+    } catch (err) {
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kết nối khi nhập CSV sao kê.' });
     } finally {
       setBusy(false);
     }
@@ -205,8 +230,8 @@ export function FinanceLedgerPage() {
   async function handleProposeReconciliation() {
     const api = window.electronAPI?.finance;
     if (!api) return;
-    const expectedAmountVnd = Number.parseInt(candidateAmountInput.replace(/[.,\s]/g, ''), 10);
-    if (!candidateOrderRef.trim() || !Number.isSafeInteger(expectedAmountVnd) || expectedAmountVnd <= 0) {
+    const expectedAmountVnd = parseStrictVndInteger(candidateAmountInput);
+    if (!candidateOrderRef.trim() || expectedAmountVnd === null || !Number.isSafeInteger(expectedAmountVnd) || expectedAmountVnd <= 0) {
       setStatusMsg({ kind: 'error', text: 'Cần mã đơn hàng hợp lệ và số tiền VND nguyên dương.' });
       return;
     }
@@ -228,20 +253,24 @@ export function FinanceLedgerPage() {
         });
         await loadAll();
       }
+    } catch (err) {
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kết nối khi tạo bản nháp đối chiếu.' });
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleConfirmDraft(draftId: string, approve: boolean) {
+  async function handleConfirmDraft(draft: ReconciliationDraftRecord, approve: boolean) {
     const api = window.electronAPI?.finance;
     if (!api) return;
     setBusy(true);
     try {
+      // Preserve the draft's own matched SKU/COGS (NEVER leak whatever is currently typed in the expected-order form!).
       const res = await api.confirmReconciliation({
-        draftId,
+        draftId: draft.id,
         approve,
-        productSku: candidateSku.trim() || null,
+        ...(draft.productSku !== undefined ? { productSku: draft.productSku } : {}),
+        ...(draft.cogsVnd !== undefined && draft.cogsVnd !== null ? { cogsVnd: draft.cogsVnd } : {}),
       });
       if (!res.ok) {
         setStatusMsg({ kind: 'error', text: res.error || 'Không xử lý được bản nháp đối chiếu.' });
@@ -254,6 +283,8 @@ export function FinanceLedgerPage() {
         });
         await loadAll();
       }
+    } catch (err) {
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kết nối khi xác nhận đối chiếu.' });
     } finally {
       setBusy(false);
     }
@@ -262,14 +293,22 @@ export function FinanceLedgerPage() {
   async function handleVerifyIntegrity() {
     const api = window.electronAPI?.finance;
     if (!api) return;
-    const rep = await api.verifyIntegrity();
-    setIntegrity(rep);
-    setStatusMsg({
-      kind: rep.ok ? 'ok' : 'error',
-      text: rep.ok
-        ? `Toàn vẹn chuỗi SHA-256 hợp lệ: ${rep.entryCount} bút toán cân bằng Nợ = Có.`
-        : `Cảnh báo toàn vẹn sổ! Lệch cân bằng: ${rep.unbalancedEntryIds.length}, đứt chuỗi băm: ${rep.brokenChainEntryIds.length}.`,
-    });
+    setBusy(true);
+    try {
+      const rep = await api.verifyIntegrity();
+      setIntegrity(rep);
+      setStatusMsg({
+        kind: rep.ok ? 'ok' : 'error',
+        text: rep.ok
+          ? `Toàn vẹn chuỗi SHA-256 hợp lệ: ${rep.entryCount} bút toán cân bằng Nợ = Có.`
+          : `Cảnh báo toàn vẹn sổ! Lệch cân bằng: ${rep.unbalancedEntryIds.length}, đứt chuỗi băm: ${rep.brokenChainEntryIds.length}.`,
+      });
+    } catch (err) {
+      setIntegrity(null);
+      setStatusMsg({ kind: 'error', text: err instanceof Error ? err.message : 'Lỗi kiểm tra toàn vẹn sổ SHA-256.' });
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -305,7 +344,7 @@ export function FinanceLedgerPage() {
                 ? 'fl-status-banner--ok'
                 : ''
           }`}
-          role="status"
+          role={statusMsg.kind === 'error' ? 'alert' : 'status'}
         >
           {statusMsg.text}
         </div>
@@ -371,7 +410,7 @@ export function FinanceLedgerPage() {
         <section className="fl-panel" aria-label="Ghi bút toán kép thủ công">
           <div className="fl-panel__header">
             <h2 className="fl-panel__title">Ghi Bút Toán Kép (Append-Only)</h2>
-            <span className={`fl-badge ${integrity?.ok !== false ? 'fl-badge--ok' : 'fl-badge--danger'}`}>
+            <span className={`fl-badge ${integrity ? (integrity.ok ? 'fl-badge--ok' : 'fl-badge--danger') : ''}`}>
               {integrity ? (integrity.ok ? `Chuỗi SHA-256 hợp lệ (${integrity.entryCount})` : 'Lệch toàn vẹn sổ') : 'Chưa kiểm tra'}
             </span>
           </div>
@@ -513,6 +552,7 @@ export function FinanceLedgerPage() {
               <thead>
                 <tr>
                   <th>Mã đơn</th>
+                  <th>SKU</th>
                   <th>Thực nhận</th>
                   <th>Kỳ vọng</th>
                   <th>Phương pháp</th>
@@ -524,6 +564,7 @@ export function FinanceLedgerPage() {
                 {drafts.map((d) => (
                   <tr key={d.id}>
                     <td>{d.orderRef}</td>
+                    <td>{d.productSku ?? '—'}</td>
                     <td>{formatVnd(d.actualAmountVnd)}</td>
                     <td>{formatVnd(d.expectedAmountVnd)}</td>
                     <td>
@@ -537,10 +578,10 @@ export function FinanceLedgerPage() {
                     <td>
                       {d.status === 'draft' ? (
                         <div className="fl-row-actions">
-                          <button type="button" className="fl-btn fl-btn--success" onClick={() => void handleConfirmDraft(d.id, true)} disabled={busy}>
+                          <button type="button" className="fl-btn fl-btn--success" onClick={() => void handleConfirmDraft(d, true)} disabled={busy}>
                             Xác nhận ghi sổ
                           </button>
-                          <button type="button" className="fl-btn fl-btn--danger" onClick={() => void handleConfirmDraft(d.id, false)} disabled={busy}>
+                          <button type="button" className="fl-btn fl-btn--danger" onClick={() => void handleConfirmDraft(d, false)} disabled={busy}>
                             Từ chối
                           </button>
                         </div>

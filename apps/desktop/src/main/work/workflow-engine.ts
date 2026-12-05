@@ -26,6 +26,8 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { getAgentRoleContract } from '../../shared/agent-role-contracts';
+import { canonicalizeJson } from '../../shared/canonical-json';
+import type { FounderInDoubtGrantItem } from '../../shared/finance-types';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import {
   BUILT_IN_WORKFLOW_TEMPLATES,
@@ -46,6 +48,7 @@ import {
   type WorkflowExecutionResult,
   type WorkflowNodeDefinition,
   type WorkflowNodeTraceRecord,
+  type WorkflowPendingApprovalSummary,
   type WorkflowSensitivity,
 } from '../../shared/workflow-types';
 import {
@@ -77,8 +80,11 @@ import {
 } from './department-event-bus';
 import {
   UnifiedActionGate,
+  sanitizeSingleLineForDialog,
+  toPublicGrantRecord,
   type ActionGateConnectorExecutor,
   type ConnectorExecutionOutcome,
+  type PublicActionGateGrantRecord,
 } from './unified-action-gate';
 import { WorkKernel } from './work-kernel';
 import { tableColumns, type WorkDb } from './work-sqlite';
@@ -1014,13 +1020,14 @@ export class WorkflowEngine {
   /**
    * Operator Kill Switch for a workflow run: immediately cancels in WorkKernel and revokes
    * unconsumed `issued` grants, while NEVER erasing any `in_doubt` or committed receipt (R2B #4).
+   * Verifies `workflow_run_state` exists FIRST so non-workflow WorkKernel runs can never be cancelled!
    */
   cancelWorkflowRun(runId: string, reason = 'cancelled_by_operator'): WorkflowExecutionResult {
-    this.deps.kernel.cancelRun(runId, reason, this.nowMs());
     const state = this.loadRunState(runId);
     if (!state) {
       throw new Error(`Workflow run "${runId}" not found`);
     }
+    this.deps.kernel.cancelRun(runId, reason, this.nowMs());
     for (const binding of Object.values(state.activeGrants)) {
       this.deps.actionGate.revokeGrant(binding.grantId, `run_cancelled:${reason}`);
     }
@@ -1053,6 +1060,309 @@ export class WorkflowEngine {
             ? 'cancelled'
             : 'failed';
     return this.buildExecutionResult(state, status);
+  }
+
+  /** Return the run-bound workspace id (`null` if unbound, `undefined` if run does not exist). */
+  getRunWorkspaceId(runId: string): string | null | undefined {
+    const state = this.loadRunState(runId);
+    if (!state) return undefined;
+    return state.branchState.workspaceId?.trim() || null;
+  }
+
+  private matchesWorkspaceFilter(
+    runWorkspaceId: string | undefined,
+    filterWorkspaceId: string | null | undefined,
+  ): boolean {
+    if (filterWorkspaceId === undefined) return true;
+    const bound = runWorkspaceId?.trim() || null;
+    const wanted = filterWorkspaceId?.trim() || null;
+    return bound === wanted;
+  }
+
+  /**
+   * Restart-safe query returning all workflow steps currently paused in `awaiting_approval`,
+   * complete with persisted `expectedGraphDigest`, `expectedArtifactDigest`, staleness flag,
+   * and secret/PII-redacted preview so approvals are never stranded across app restarts.
+   */
+  listPendingApprovals(opts?: {
+    workspaceId?: string | null;
+    limit?: number;
+  }): WorkflowPendingApprovalSummary[] {
+    const safeLimit = Math.min(Math.max(1, Math.trunc(opts?.limit ?? 50)), 200);
+    const rows = this.deps.db.all<{
+      run_id: string;
+      step_id: string;
+      paused_output_json: string | null;
+      paused_artifact_digest: string | null;
+      step_updated_at: string;
+      run_tainted: number;
+      run_sensitivity: string;
+    }>(
+      `SELECT r.id AS run_id,
+              s.id AS step_id,
+              s.paused_output_json AS paused_output_json,
+              s.paused_artifact_digest AS paused_artifact_digest,
+              s.updated_at AS step_updated_at,
+              r.tainted AS run_tainted,
+              r.sensitivity AS run_sensitivity
+       FROM work_kernel_runs r
+       INNER JOIN work_kernel_steps s ON s.run_id = r.id
+       INNER JOIN workflow_run_state w ON w.run_id = r.id
+       WHERE r.kind = 'workflow'
+         AND r.status = 'awaiting_approval'
+         AND s.status = 'awaiting_approval'
+       ORDER BY s.updated_at DESC
+       LIMIT ?`,
+      safeLimit * 3,
+    );
+
+    const results: WorkflowPendingApprovalSummary[] = [];
+    for (const row of rows) {
+      if (results.length >= safeLimit) break;
+      const state = this.loadRunState(row.run_id);
+      if (!state) continue;
+      if (!this.matchesWorkspaceFilter(state.branchState.workspaceId, opts?.workspaceId)) {
+        continue;
+      }
+      const pausedNode = state.definition.nodes.find((n) => n.id === row.step_id);
+      const nodeKind: 'human_approval' | 'socrates_gate' =
+        pausedNode?.kind === 'socrates_gate' ? 'socrates_gate' : 'human_approval';
+      const title =
+        pausedNode?.kind === 'human_approval'
+          ? (pausedNode.config as HumanApprovalNodeConfig).title
+          : pausedNode?.label ?? 'Xác nhận phê duyệt';
+      const instructions =
+        pausedNode?.kind === 'human_approval'
+          ? (pausedNode.config as HumanApprovalNodeConfig).instructions ?? ''
+          : 'Socrates Verification Gate yêu cầu chủ doanh nghiệp kiểm tra và phê duyệt.';
+
+      let payloadSnapshot: Record<string, unknown> = {};
+      if (row.paused_output_json) {
+        try {
+          const parsed = JSON.parse(row.paused_output_json);
+          if (isPlainRecord(parsed)) payloadSnapshot = parsed;
+        } catch {
+          payloadSnapshot = {};
+        }
+      }
+      const expectedArtifactDigest = row.paused_artifact_digest?.trim() || sha256CanonicalJson(payloadSnapshot);
+
+      let artifactPreview = '(không có xem trước)';
+      try {
+        const redacted = redactSensitiveText(canonicalizeJson(payloadSnapshot)).text;
+        artifactPreview = sanitizeSingleLineForDialog(redacted, 240) || '(trống)';
+      } catch {
+        artifactPreview = '(không thể xem trước dữ liệu)';
+      }
+
+      const liveWf = this.getWorkflow(state.workflowId);
+      const graphStale = !liveWf || computeWorkflowGraphDigest(liveWf.definition) !== state.graphDigest;
+      const effectiveSens = maxDataSensitivity(
+        state.branchState.runSensitivity,
+        row.run_sensitivity as DataSensitivityClass,
+      ) as WorkflowSensitivity;
+
+      results.push({
+        runId: state.runId,
+        workflowId: state.workflowId,
+        workflowName: state.definition.name,
+        department: state.definition.department || 'executive',
+        nodeId: row.step_id,
+        nodeKind,
+        title,
+        instructions,
+        expectedGraphDigest: state.graphDigest,
+        expectedArtifactDigest,
+        graphStale,
+        sensitivity: effectiveSens,
+        tainted: row.run_tainted === 1,
+        workspaceId: state.branchState.workspaceId?.trim() || null,
+        artifactPreview,
+        pausedAt: row.step_updated_at,
+      });
+    }
+    return results;
+  }
+
+  /**
+   * List `in_doubt` UnifiedActionGate grants scoped cleanly to the requested workspace
+   * (using the owning run's persisted `branchState.workspaceId`), never truncated by newer committed grants.
+   */
+  listInDoubtGrants(opts?: {
+    workspaceId?: string | null;
+    limit?: number;
+  }): FounderInDoubtGrantItem[] {
+    const safeLimit = Math.min(Math.max(1, Math.trunc(opts?.limit ?? 50)), 200);
+    const grants = this.deps.actionGate.listInDoubtPublicGrants(safeLimit * 3);
+    const results: FounderInDoubtGrantItem[] = [];
+    for (const g of grants) {
+      if (results.length >= safeLimit) break;
+      const state = this.loadRunState(g.runId);
+      if (!this.matchesWorkspaceFilter(state?.branchState.workspaceId, opts?.workspaceId)) {
+        continue;
+      }
+      results.push({
+        grantId: g.grantId,
+        workflowId: g.workflowId,
+        runId: g.runId,
+        stepId: g.stepId,
+        connector: g.connector,
+        action: g.action,
+        destinationOrigin: g.destinationOrigin,
+        maxSpendVnd: g.maxSpendVnd,
+        maxItems: g.maxItems,
+        maxRecipients: g.maxRecipients,
+        lastError: g.lastError,
+        reservedAt: g.reservedAt,
+        createdAt: g.createdAt,
+      });
+    }
+    return results;
+  }
+
+  /**
+   * Synchronize crash-recovered `in_doubt` grants into owning `workflow_run_state` traces
+   * and publish a Zero-PII `workflow.approval_needed` notification to `DepartmentEventBus`
+   * so startup crash-recovery never silently strands runs in `console.warn` only.
+   */
+  syncInterruptedInDoubtGrants(
+    recoveredGrants: ReadonlyArray<{ grantId: string; workflowId: string; runId: string; stepId: string }>,
+  ): void {
+    for (const g of recoveredGrants) {
+      const state = this.loadRunState(g.runId);
+      if (!state) continue;
+      const idx = state.traces.findIndex((t) => t.nodeId === g.stepId);
+      if (idx !== -1 && state.traces[idx].status !== 'in_doubt') {
+        state.traces[idx] = {
+          ...state.traces[idx],
+          status: 'in_doubt',
+          grantId: g.grantId,
+          error: 'process_crashed_during_reserve',
+        };
+        this.saveRunState(state);
+      }
+      try {
+        this.deps.kernel.recoverStaleLeases(g.runId, this.nowMs());
+      } catch {
+        // Non-fatal: reconcileInDoubtGrant also handles running/failed steps cleanly
+      }
+      this.publishApprovalNeededEvent(state, g.stepId);
+    }
+  }
+
+  /**
+   * Closed-loop `in_doubt` reconciliation coordinating `UnifiedActionGate`, `WorkKernel`,
+   * and `workflow_run_state` inside the owning run's mutex:
+   *  - Enforces workspace scoping BEFORE opening the main-process native confirmation dialog.
+   *  - On `confirmed_applied`: commits the grant, marks the owning step & trace `completed`,
+   *    and resumes unblocked downstream steps cleanly when the workflow graph is unchanged.
+   *  - On `confirmed_not_applied`: fails the grant (refunding 24h window hold), marks the
+   *    owning step & trace `failed`, and clears the run's `in_doubt` status.
+   */
+  async reconcileInDoubtGrant(input: {
+    grantId: string;
+    outcome: 'confirmed_applied' | 'confirmed_not_applied';
+    reconciliationMarker: string;
+    expectedWorkspaceId?: string | null;
+  }): Promise<{ grant: PublicActionGateGrantRecord; runResult: WorkflowExecutionResult | null }> {
+    const preGrant = this.deps.actionGate.getGrant(input.grantId);
+    if (!preGrant) {
+      throw new Error(`Grant "${input.grantId}" not found`);
+    }
+    if (input.expectedWorkspaceId !== undefined) {
+      const preState = this.loadRunState(preGrant.runId);
+      if (!this.matchesWorkspaceFilter(preState?.branchState.workspaceId, input.expectedWorkspaceId)) {
+        throw new Error('Grant không thuộc workspace hiện hành');
+      }
+    }
+
+    return this.withRunLock(preGrant.runId, async () => {
+      const grant = await this.deps.actionGate.reconcileInDoubt(input.grantId, {
+        outcome: input.outcome,
+        reconciliationMarker: input.reconciliationMarker,
+        nowMs: this.nowMs(),
+      });
+      const publicGrant = toPublicGrantRecord(grant);
+      const state = this.loadRunState(grant.runId);
+      if (!state) {
+        return { grant: publicGrant, runResult: null };
+      }
+
+      const reconciledOut =
+        input.outcome === 'confirmed_applied'
+          ? {
+              externalRef: `reconciled:${grant.reconciliationMarker ?? ''}`,
+              grantId: grant.grantId,
+              receiptDigest: grant.receiptDigest,
+              reconciledApplied: true,
+            }
+          : undefined;
+
+      const traceIdx = state.traces.findIndex((t) => t.nodeId === grant.stepId);
+      // Commit WorkKernel step transition & workflow_run_state trace update atomically inside one transaction!
+      this.deps.db.transaction(() => {
+        this.deps.kernel.reconcileInDoubtStep(grant.runId, grant.stepId, {
+          outcome: input.outcome,
+          reconciliationMarker: grant.reconciliationMarker ?? input.reconciliationMarker,
+          receiptDigest: grant.receiptDigest,
+          output: reconciledOut,
+          nowMs: this.nowMs(),
+        });
+
+        if (input.outcome === 'confirmed_applied') {
+          const nodeOutputs = isPlainRecord(state.context.nodes)
+            ? (state.context.nodes as Record<string, unknown>)
+            : {};
+          nodeOutputs[grant.stepId] = reconciledOut;
+          state.context.nodes = nodeOutputs;
+          if (traceIdx !== -1) {
+            state.traces[traceIdx] = {
+              ...state.traces[traceIdx],
+              status: 'completed',
+              grantId: grant.grantId,
+              receiptDigest: grant.receiptDigest,
+              error: null,
+            };
+          }
+        } else if (traceIdx !== -1) {
+          state.traces[traceIdx] = {
+            ...state.traces[traceIdx],
+            status: 'failed',
+            grantId: grant.grantId,
+            error: `reconciled_not_applied:${grant.reconciliationMarker ?? ''}`,
+          };
+        }
+        this.saveRunState(state);
+      });
+
+      if (input.outcome === 'confirmed_applied') {
+        const liveRun = this.deps.kernel.getRun(grant.runId);
+        if (liveRun && liveRun.status === 'running') {
+          const liveWf = this.getWorkflow(state.workflowId);
+          const graphUnchanged =
+            Boolean(liveWf) && computeWorkflowGraphDigest(liveWf!.definition) === state.graphDigest;
+          if (graphUnchanged) {
+            const resumed = await this.advanceRunLocked(grant.runId);
+            return { grant: publicGrant, runResult: resumed };
+          }
+          // Graph changed while step was in_doubt -> never execute mutated downstream steps!
+          this.deps.db.transaction(() => {
+            this.deps.kernel.cancelRun(
+              grant.runId,
+              'workflow_graph_changed_before_reconcile_resume',
+              this.nowMs(),
+            );
+            state.traces = state.traces.map((t) =>
+              t.status === 'pending' || t.status === 'running' || t.status === 'awaiting_approval'
+                ? { ...t, status: 'cancelled', error: 'workflow_graph_changed_before_reconcile_resume' }
+                : t,
+            );
+            this.saveRunState(state);
+          });
+        }
+      }
+      return { grant: publicGrant, runResult: this.getRunResult(grant.runId) };
+    });
   }
 
   private async advanceRunLocked(runId: string): Promise<WorkflowExecutionResult> {

@@ -15,6 +15,8 @@
  * @module shared/finance-types
  */
 
+import type { WorkflowPendingApprovalSummary } from './workflow-types';
+
 export const MANAGEMENT_LEDGER_COMPLIANCE_NOTICE =
   'Sổ Quản Trị Dòng Tiền nội bộ dành cho CEO công ty 1 người — KHÔNG thực hiện chuyển tiền/thanh toán và KHÔNG thay thế tư vấn thuế hay phần mềm kế toán luật định. Trước khi mở rộng dữ liệu tài chính khách hàng hoặc thương mại hóa, cần rà soát pháp lý về: (a) Luật Bảo vệ Dữ liệu Cá nhân Việt Nam (2026), (b) hóa đơn điện tử (NĐ 123/2020 & TT 78/2021), (c) quy định thuế hộ kinh doanh từ 2026.' as const;
 
@@ -133,6 +135,8 @@ export interface ReconciliationDraftRecord {
   orderRef: string;
   expectedAmountVnd: number;
   actualAmountVnd: number;
+  productSku: string | null;
+  cogsVnd: number | null;
   matchMethod: 'deterministic_order_code' | 'deterministic_exact_amount' | 'ai_suggested_draft';
   confidence: number;
   status: 'draft' | 'confirmed' | 'rejected' | 'reversed';
@@ -245,12 +249,31 @@ export interface DepartmentEventEnvelope<T extends DepartmentEventTopic = Depart
   createdAt: string;
 }
 
+/** Renderer-safe (HMAC-free) summary of an `in_doubt` UnifiedActionGate grant awaiting owner reconciliation. */
+export interface FounderInDoubtGrantItem {
+  grantId: string;
+  workflowId: string;
+  runId: string;
+  stepId: string;
+  connector: string;
+  action: string;
+  destinationOrigin: string | null;
+  maxSpendVnd: number;
+  maxItems: number;
+  maxRecipients: number;
+  lastError: string | null;
+  reservedAt: string | null;
+  createdAt: string;
+}
+
 export interface FounderCommandCenterSnapshot {
   generatedAt: string;
   unitEconomics: TrueUnitEconomicsSummary;
   pendingApprovalCount: number;
   inDoubtGrantCount: number;
   pendingReconciliationDraftCount: number;
+  pendingApprovals: WorkflowPendingApprovalSummary[];
+  inDoubtGrants: FounderInDoubtGrantItem[];
   recentEvents: DepartmentEventEnvelope[];
   savedWorkflowCount: number;
   ledgerIntegrityOk: boolean;
