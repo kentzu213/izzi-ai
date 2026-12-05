@@ -4,9 +4,17 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  GEO_HISTORY_MAX_SNAPSHOTS,
+  buildGeoPromptPortfolioTemplateJson,
+  computeGeoFiveStateDelta,
   computeGeoWilson95Interval,
+  filterGeoCitationRows,
+  geoSnapshotStorageKey,
+  parseGeoSnapshotHistoryJson,
   parseGeoSnapshotJson,
+  serializeGeoSnapshotHistory,
   summarizeGeoCitationSnapshot,
+  type GeoSavedSnapshotRecord,
   type SeoGeoStatusPayload,
 } from '../../shared/marketing-seo-geo-types';
 import { MarketingSeoGeoClient } from './marketing-seo-geo-client';
@@ -355,5 +363,84 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(tsxSrc).not.toContain('—');
     expect(cssSrc).not.toContain('—');
     expect(tsxSrc).not.toMatch(/pauseCampaign|updateBudget|createCampaign|deleteCampaign|mutateCampaign|setBudget/);
+  });
+
+  it('computes 5-state GEO period delta, filters citation gaps, isolates workspace history with PII scrub & caps, and round-trips $0 template (Phase 3)', () => {
+    const prevParsed = parseGeoSnapshotJson(JSON.stringify({
+      rows: [
+        { query: 'dinh dong ngu su', engine: 'Perplexity', model: 'sonar-pro', locale: 'vi-VN', status: 'ok', mention: true, linked: false, entailed: false, recommended: false, outcome: false },
+        { query: 'tranh dong my nghe', engine: 'ChatGPT Search', status: 'ok', mention: false, linked: false, entailed: false, recommended: false, outcome: false },
+      ],
+    }));
+    const currParsed = parseGeoSnapshotJson(JSON.stringify({
+      rows: [
+        { query: 'dinh dong ngu su', engine: 'Perplexity', model: 'sonar-pro', locale: 'vi-VN', status: 'ok', mention: true, linked: true, entailed: true, recommended: true, outcome: false, evidence_ref: 'https://dodongdailong.com/dinh-dong' },
+        { query: 'tranh dong my nghe', engine: 'ChatGPT Search', status: 'ok', mention: true, linked: false, entailed: false, recommended: false, outcome: false },
+        { query: 'tuong dong truyen than', engine: 'Claude', status: 'ok', mention: false, linked: false, entailed: false, recommended: false, outcome: false },
+        { query: 'prompt error', engine: 'Gemini', status: 'timeout', mention: true, linked: true, entailed: true, recommended: true, outcome: true },
+      ],
+    }));
+    expect(prevParsed.ok && currParsed.ok).toBe(true);
+    if (!prevParsed.ok || !currParsed.ok) return;
+
+    const prevSummary = summarizeGeoCitationSnapshot(prevParsed.rows);
+    const currSummary = summarizeGeoCitationSnapshot(currParsed.rows);
+    const delta = computeGeoFiveStateDelta(currSummary, prevSummary);
+    expect(delta.hasBaseline).toBe(true);
+    // mention: 66.7% - 50.0% = +16.7 pp; linked: 33.3% - 0.0% = +33.3 pp; outcome: 0.0% - 0.0% = 0.0 pp
+    expect(delta.states.mention.deltaPctPoints).toBe(16.7);
+    expect(delta.states.linked.deltaPctPoints).toBe(33.3);
+    expect(delta.states.outcome.deltaPctPoints).toBe(0);
+    // Missing baseline returns null deltas without crashing
+    expect(computeGeoFiveStateDelta(currSummary, null).hasBaseline).toBe(false);
+    expect(computeGeoFiveStateDelta(currSummary, null).states.mention.deltaPctPoints).toBeNull();
+
+    // Gap filters
+    expect(filterGeoCitationRows(currParsed.rows, 'unmentioned')).toHaveLength(1);
+    expect(filterGeoCitationRows(currParsed.rows, 'mentioned_unlinked')).toHaveLength(1);
+    expect(filterGeoCitationRows(currParsed.rows, 'error')).toHaveLength(1);
+
+    // Workspace storage key isolation
+    expect(geoSnapshotStorageKey('ws-A')).not.toBe(geoSnapshotStorageKey('ws-B'));
+    expect(geoSnapshotStorageKey('ws/../../evil')).toBe('izzi.seo_geo.snapshots.v1.ws_______evil');
+
+    // Defense-in-depth history parser re-scrubs PII and enforces cap of GEO_HISTORY_MAX_SNAPSHOTS (12)
+    const manyRecords: GeoSavedSnapshotRecord[] = Array.from({ length: 15 }, (_, idx) => ({
+      id: `snap-${idx}`,
+      label: `Ky ${idx} 0912345678 owner@test.vn`,
+      savedAt: '2026-12-05T00:00:00.000Z',
+      source: 'local-json',
+      panelVersion: 'vi-VN-2026-12',
+      rows: [
+        {
+          query: `prompt ${idx} 0987654321`,
+          engine: 'Perplexity',
+          status: 'ok',
+          mention: true,
+          linked: false,
+          entailed: false,
+          recommended: false,
+          outcome: false,
+          evidenceRef: null,
+          observedAt: '2026-12-05',
+        },
+      ],
+    }));
+    const serialized = serializeGeoSnapshotHistory(manyRecords);
+    const reloaded = parseGeoSnapshotHistoryJson(serialized);
+    expect(reloaded).toHaveLength(GEO_HISTORY_MAX_SNAPSHOTS);
+    expect(reloaded[0]!.label).not.toContain('0912345678');
+    expect(reloaded[0]!.label).not.toContain('owner@test.vn');
+    expect(reloaded[0]!.rows[0]!.query).not.toContain('0987654321');
+    expect(parseGeoSnapshotHistoryJson('not-json')).toEqual([]);
+
+    // $0 template round-trips cleanly through parseGeoSnapshotJson
+    const templateJson = buildGeoPromptPortfolioTemplateJson('https://dodongdailong.com/san-pham');
+    const templateParsed = parseGeoSnapshotJson(templateJson);
+    expect(templateParsed.ok).toBe(true);
+    if (!templateParsed.ok) return;
+    expect(templateParsed.rows).toHaveLength(3);
+    expect(templateParsed.rows[0]!.evidenceRef).toBe('https://dodongdailong.com/san-pham-chu-luc');
+    expect(templateParsed.rows[0]!.locale).toBe('vi-VN');
   });
 });

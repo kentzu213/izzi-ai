@@ -81,6 +81,31 @@ function resolveGoogleTelemetryTab(subView: AdsSubView): AdsGoogleTelemetryTab |
   return null;
 }
 
+export function resolveAdsHubHeadingTitle(
+  platform: AdsProvider | 'all',
+  googleSubView: GoogleAdsSubView,
+  activeSubView: AdsSubView,
+): string {
+  if (platform === 'facebook_ads') return 'Facebook Ads & Đối soát SĐT CRM';
+  if (platform === 'youtube_ads') {
+    if (
+      activeSubView === 'google_search_terms'
+      || activeSubView === 'google_keywords'
+      || activeSubView === 'google_paid_organic'
+    ) {
+      return 'Google Search & PMax · Từ khóa & Chuyển đổi';
+    }
+    if (activeSubView === 'youtube_placements') {
+      return 'YouTube Ads · Hiệu suất Video & Vị trí';
+    }
+    if (googleSubView === 'youtube_video') return 'YouTube Ads · Hiệu suất Video & Vị trí';
+    if (googleSubView === 'search_pmax') return 'Google Search & PMax · Từ khóa & Chuyển đổi';
+    return 'Google & YouTube Ads · Search, PMax & Video';
+  }
+  if (platform === 'tiktok_ads') return 'TikTok Ads · Video ngắn & Chuyển đổi';
+  return 'Trung tâm Quảng cáo Đa kênh';
+}
+
 export interface CustomerAdsHubPanelProps {
   workspaceId: string;
   role: CustomerRole;
@@ -2124,18 +2149,7 @@ export function CustomerAdsHubPanel({
   const targetCirPct = Math.max(1, Math.min(80, optimizerConfig.economics.targetMarketingCostPct || 15));
   const showPageColumn = platform === 'all' || platform === 'facebook_ads';
   const isNonMetaPlatform = platform === 'youtube_ads' || platform === 'tiktok_ads';
-  const hubHeadingTitle =
-    platform === 'facebook_ads'
-      ? 'Facebook Ads & Đối soát SĐT CRM'
-      : platform === 'youtube_ads'
-        ? (googleSubView === 'youtube_video'
-            ? 'YouTube Ads · Hiệu suất Video & Vị trí'
-            : googleSubView === 'search_pmax'
-              ? 'Google Search & PMax · Từ khóa & Chuyển đổi'
-              : 'Google & YouTube Ads · Search, PMax & Video')
-        : platform === 'tiktok_ads'
-          ? 'TikTok Ads · Video ngắn & Chuyển đổi'
-          : 'Trung tâm Quảng cáo Đa kênh';
+  const hubHeadingTitle = resolveAdsHubHeadingTitle(platform, googleSubView, activeSubView);
 
   const selectPlatform = useCallback((next: AdsProvider | 'all') => {
     if (next !== platform) {

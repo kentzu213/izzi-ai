@@ -13,10 +13,20 @@ import type {
 import {
   SEO_DATE_PRESETS,
   SEO_DATE_PRESET_LABELS,
+  GEO_HISTORY_MAX_SNAPSHOTS,
+  buildGeoPromptPortfolioTemplateJson,
+  computeGeoFiveStateDelta,
+  filterGeoCitationRows,
+  geoSnapshotStorageKey,
+  parseGeoSnapshotHistoryJson,
   parseGeoSnapshotJson,
+  serializeGeoSnapshotHistory,
   summarizeGeoCitationSnapshot,
   type GeoCitationObservation,
   type GeoFiveStateSummary,
+  type GeoRowGapFilter,
+  type GeoSavedSnapshotRecord,
+  type GeoStateDeltaEntry,
   type GeoWilsonInterval,
   type MarketingSeoGeoOAuthEvent,
   type SeoDatePreset,
@@ -212,6 +222,56 @@ function formatWilson(interval: GeoWilsonInterval): { primary: string; ci: strin
   };
 }
 
+function formatDeltaBadge(entry: GeoStateDeltaEntry): { text: string; tone: 'good' | 'danger' | 'info' } | null {
+  if (entry.deltaPctPoints === null) return null;
+  if (entry.deltaPctPoints > 0) return { text: `+${entry.deltaPctPoints.toFixed(1)} đpt`, tone: 'good' };
+  if (entry.deltaPctPoints < 0) return { text: `${entry.deltaPctPoints.toFixed(1)} đpt`, tone: 'danger' };
+  return { text: '0.0 đpt', tone: 'info' };
+}
+
+function loadGeoHistoryFromStorage(workspaceId: string): GeoSavedSnapshotRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(geoSnapshotStorageKey(workspaceId));
+    return parseGeoSnapshotHistoryJson(raw);
+  } catch {
+    return [];
+  }
+}
+
+function saveGeoHistoryToStorage(workspaceId: string, records: readonly GeoSavedSnapshotRecord[]): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const key = geoSnapshotStorageKey(workspaceId);
+    if (records.length === 0) {
+      window.localStorage.removeItem(key);
+      return true;
+    }
+    window.localStorage.setItem(key, serializeGeoSnapshotHistory(records));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function triggerJsonDownload(filename: string, content: string): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const safeName = filename.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || 'geo-snapshot.json';
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeName;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 function ratingChipClass(rating: CustomerMarketingPageSpeedRating): string {
   if (rating === 'good') return 'v2-seo__chip v2-seo__chip--good';
   if (rating === 'needs-improvement') return 'v2-seo__chip v2-seo__chip--warn';
@@ -264,11 +324,17 @@ export function CustomerSeoGeoHubPanel({
   const [psiError, setPsiError] = useState<string | null>(null);
   const [psiReport, setPsiReport] = useState<CustomerMarketingPageSpeedReport | null>(null);
 
-  // Tab 4: GEO 5-state Wilson 95% CI snapshot (local JSON import, $0 cost)
+  // Tab 4: GEO 5-state Wilson 95% CI portfolio (local workspace history + period delta, $0 cost)
   const [geoJsonDraft, setGeoJsonDraft] = useState<string>('');
   const [geoRows, setGeoRows] = useState<GeoCitationObservation[]>([]);
   const [geoImportError, setGeoImportError] = useState<string | null>(null);
   const [geoIsSamplePreview, setGeoIsSamplePreview] = useState<boolean>(false);
+  const [geoHistory, setGeoHistory] = useState<GeoSavedSnapshotRecord[]>([]);
+  const [activeGeoSnapshotId, setActiveGeoSnapshotId] = useState<string>('');
+  const [compareGeoSnapshotId, setCompareGeoSnapshotId] = useState<string>('');
+  const [geoSnapshotLabel, setGeoSnapshotLabel] = useState<string>('');
+  const [geoRowFilter, setGeoRowFilter] = useState<GeoRowGapFilter>('all');
+  const [geoStorageNotice, setGeoStorageNotice] = useState<string | null>(null);
 
   const loadSeqRef = useRef(0);
   const paidOrganicSeqRef = useRef(0);
@@ -278,6 +344,27 @@ export function CustomerSeoGeoHubPanel({
   const auditUrlRef = useRef(defaultWebsiteUrl);
 
   const geoSummary = useMemo(() => summarizeGeoCitationSnapshot(geoRows), [geoRows]);
+  const compareGeoSnapshot = useMemo(
+    () => geoHistory.find((item) => item.id === compareGeoSnapshotId && item.id !== activeGeoSnapshotId) ?? null,
+    [geoHistory, compareGeoSnapshotId, activeGeoSnapshotId],
+  );
+  const compareGeoSummary = useMemo(
+    () => (compareGeoSnapshot ? summarizeGeoCitationSnapshot(compareGeoSnapshot.rows) : null),
+    [compareGeoSnapshot],
+  );
+  const geoDelta = useMemo(
+    () => computeGeoFiveStateDelta(geoSummary, compareGeoSummary),
+    [geoSummary, compareGeoSummary],
+  );
+  const filteredGeoRows = useMemo(
+    () => filterGeoCitationRows(geoRows, geoRowFilter),
+    [geoRows, geoRowFilter],
+  );
+  const geoGapCounts = useMemo(() => ({
+    unmentioned: geoRows.filter((r) => r.status === 'ok' && !r.mention).length,
+    mentionedUnlinked: geoRows.filter((r) => r.status === 'ok' && r.mention && !r.linked).length,
+    error: geoRows.filter((r) => r.status === 'error').length,
+  }), [geoRows]);
 
   useEffect(() => {
     hasOverviewRef.current = overview !== null;
@@ -328,10 +415,17 @@ export function CustomerSeoGeoHubPanel({
     setNotice(null);
     setConnecting(false);
     setConfigOpen(false);
-    setGeoRows([]);
+    const savedHistory = loadGeoHistoryFromStorage(workspaceId);
+    setGeoHistory(savedHistory);
+    setActiveGeoSnapshotId(savedHistory[0]?.id ?? '');
+    setCompareGeoSnapshotId(savedHistory[1]?.id ?? '');
+    setGeoRows(savedHistory[0]?.rows ?? []);
     setGeoJsonDraft('');
     setGeoImportError(null);
     setGeoIsSamplePreview(false);
+    setGeoSnapshotLabel('');
+    setGeoRowFilter('all');
+    setGeoStorageNotice(null);
     setAuditUrlInput(defaultWebsiteUrl);
   }, [workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -609,9 +703,101 @@ export function CustomerSeoGeoHubPanel({
       return;
     }
     setGeoImportError(null);
+    setGeoStorageNotice(null);
     setGeoRows(parsed.rows);
     setGeoIsSamplePreview(isSample);
+    setActiveGeoSnapshotId('');
+    setGeoRowFilter('all');
   }, []);
+
+  const handleSaveGeoSnapshot = useCallback(() => {
+    if (geoRows.length === 0) {
+      setGeoImportError('Chưa có dòng quan sát GEO hợp lệ để lưu.');
+      return;
+    }
+    if (geoIsSamplePreview) {
+      setGeoImportError('Không lưu dữ liệu mẫu minh họa vào lịch sử đo thật. Hãy nạp file JSON đo thực tế trước khi lưu.');
+      return;
+    }
+    const now = new Date();
+    const fallbackLabel = `Kỳ đo ${now.toISOString().slice(0, 16).replace('T', ' ')}`;
+    const cleanedLabel = sanitizePromptDataCell(geoSnapshotLabel.trim(), 80) || fallbackLabel;
+    const record: GeoSavedSnapshotRecord = {
+      id: `geo-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+      label: cleanedLabel,
+      savedAt: now.toISOString(),
+      source: 'local-json',
+      panelVersion: `vi-VN-${now.toISOString().slice(0, 7)}`,
+      rows: geoRows,
+    };
+    const previousLatestId = geoHistory[0]?.id ?? '';
+    const nextHistory = [record, ...geoHistory].slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
+    const persisted = saveGeoHistoryToStorage(workspaceId, nextHistory);
+    setGeoHistory(nextHistory);
+    setActiveGeoSnapshotId(record.id);
+    if (previousLatestId) {
+      setCompareGeoSnapshotId(previousLatestId);
+    }
+    setGeoSnapshotLabel('');
+    setGeoImportError(null);
+    setGeoStorageNotice(
+      persisted
+        ? `Đã lưu "${record.label}" (${record.rows.length} dòng) vào lịch sử cục bộ của workspace.`
+        : 'Đã giữ kỳ đo trong phiên hiện tại nhưng trình duyệt từ chối ghi localStorage.',
+    );
+  }, [geoHistory, geoIsSamplePreview, geoRows, geoSnapshotLabel, workspaceId]);
+
+  const handleSelectSavedGeoSnapshot = useCallback((snapshotId: string) => {
+    setActiveGeoSnapshotId(snapshotId);
+    setGeoStorageNotice(null);
+    setGeoImportError(null);
+    if (!snapshotId) return;
+    const found = geoHistory.find((item) => item.id === snapshotId);
+    if (!found) return;
+    setGeoRows(found.rows);
+    setGeoIsSamplePreview(false);
+    setGeoRowFilter('all');
+    if (compareGeoSnapshotId === snapshotId) {
+      const nextBaseline = geoHistory.find((item) => item.id !== snapshotId);
+      setCompareGeoSnapshotId(nextBaseline?.id ?? '');
+    }
+  }, [compareGeoSnapshotId, geoHistory]);
+
+  const handleDeleteActiveGeoSnapshot = useCallback(() => {
+    if (!activeGeoSnapshotId) return;
+    const nextHistory = geoHistory.filter((item) => item.id !== activeGeoSnapshotId);
+    saveGeoHistoryToStorage(workspaceId, nextHistory);
+    setGeoHistory(nextHistory);
+    const nextActive = nextHistory[0] ?? null;
+    setActiveGeoSnapshotId(nextActive?.id ?? '');
+    setCompareGeoSnapshotId(nextHistory[1]?.id ?? '');
+    setGeoRows(nextActive?.rows ?? []);
+    setGeoIsSamplePreview(false);
+    setGeoRowFilter('all');
+    setGeoStorageNotice('Đã xóa kỳ đo khỏi lịch sử cục bộ của workspace.');
+  }, [activeGeoSnapshotId, geoHistory, workspaceId]);
+
+  const handleDownloadGeoTemplate = useCallback(() => {
+    const content = buildGeoPromptPortfolioTemplateJson(auditUrlInput || defaultWebsiteUrl);
+    triggerJsonDownload(`geo-prompt-template-${new Date().toISOString().slice(0, 10)}.json`, content);
+    setGeoStorageNotice('Đã tải file mẫu bộ Prompt GEO chuẩn vi-VN ($0, tương thích growth.py / Peec / Otterly).');
+  }, [auditUrlInput, defaultWebsiteUrl]);
+
+  const handleExportActiveGeoJson = useCallback(() => {
+    if (geoRows.length === 0) return;
+    const activeRecord = geoHistory.find((item) => item.id === activeGeoSnapshotId);
+    const payload = JSON.stringify(
+      {
+        source: activeRecord?.source ?? 'izzi-geo-portfolio-v1',
+        label: activeRecord?.label ?? 'snapshot',
+        exported_at: new Date().toISOString(),
+        rows: geoRows,
+      },
+      null,
+      2,
+    );
+    triggerJsonDownload(`geo-snapshot-${new Date().toISOString().slice(0, 10)}.json`, payload);
+  }, [activeGeoSnapshotId, geoHistory, geoRows]);
 
   const handleGeoFileUpload = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
@@ -1422,26 +1608,89 @@ export function CustomerSeoGeoHubPanel({
             <div className="v2-seo__kpi-grid v2-seo__kpi-grid--five">
               {GEO_STATE_CARDS.map((card) => {
                 const stats = formatWilson(geoSummary.states[card.key]);
+                const delta = geoDelta.hasBaseline ? formatDeltaBadge(geoDelta.states[card.key]) : null;
                 return (
                   <article key={card.key} className="v2-seo__kpi-card" title={card.hint}>
                     <span className="v2-seo__kpi-label">{card.label}</span>
-                    <strong className="v2-seo__kpi-value">{stats.primary}</strong>
+                    <div className="v2-seo__kpi-value-row">
+                      <strong className="v2-seo__kpi-value">{stats.primary}</strong>
+                      {delta && (
+                        <span className={`v2-seo__chip v2-seo__chip--${delta.tone}`}>
+                          {delta.text}
+                        </span>
+                      )}
+                    </div>
                     <span className="v2-seo__kpi-meta">{stats.ci}</span>
                   </article>
                 );
               })}
             </div>
+
+            {geoHistory.length > 0 && (
+              <div className="v2-seo__history-bar">
+                <label className="v2-seo__select-wrap" htmlFor="v2-seo-geo-active-run">
+                  <span>Kỳ đo đang xem ({geoHistory.length}/{GEO_HISTORY_MAX_SNAPSHOTS})</span>
+                  <select
+                    id="v2-seo-geo-active-run"
+                    value={activeGeoSnapshotId}
+                    onChange={(e) => handleSelectSavedGeoSnapshot(e.currentTarget.value)}
+                  >
+                    {!activeGeoSnapshotId && <option value="">Bản nạp tạm (chưa lưu)</option>}
+                    {geoHistory.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label} ({item.rows.length} dòng)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="v2-seo__select-wrap" htmlFor="v2-seo-geo-compare-run">
+                  <span>So sánh kỳ trước</span>
+                  <select
+                    id="v2-seo-geo-compare-run"
+                    value={compareGeoSnapshotId}
+                    onChange={(e) => setCompareGeoSnapshotId(e.currentTarget.value)}
+                  >
+                    <option value="">Không so sánh</option>
+                    {geoHistory
+                      .filter((item) => item.id !== activeGeoSnapshotId)
+                      .map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.label} ({item.rows.length} dòng)
+                        </option>
+                      ))}
+                  </select>
+                </label>
+
+                {activeGeoSnapshotId && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--ghost"
+                    onClick={handleDeleteActiveGeoSnapshot}
+                  >
+                    Xóa kỳ đang chọn
+                  </button>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="v2-seo__panel">
             <div className="v2-seo__panel-head">
               <div>
-                <h3 className="v2-seo__panel-title">Nạp Snapshot GEO JSON cục bộ ($0)</h3>
+                <h3 className="v2-seo__panel-title">Nạp &amp; Lưu Kỳ đo GEO JSON cục bộ ($0)</h3>
                 <p className="v2-seo__panel-hint">
-                  Hỗ trợ file JSON xuất từ growth.py, Peec AI hoặc Otterly AI (tối đa 500 dòng, tự lọc PII email/SĐT trước khi hiển thị).
+                  Hỗ trợ file JSON xuất từ growth.py, Peec AI hoặc Otterly AI (tối đa 500 dòng/kỳ, lưu riêng theo workspace tối đa {GEO_HISTORY_MAX_SNAPSHOTS} kỳ, tự lọc PII email/SĐT trước khi lưu và hiển thị).
                 </p>
               </div>
               <div className="v2-seo__actions">
+                <button
+                  type="button"
+                  className="v2-button v2-button--ghost"
+                  onClick={handleDownloadGeoTemplate}
+                >
+                  Tải file mẫu JSON ($0)
+                </button>
                 <label className="v2-button v2-button--ghost" style={{ cursor: 'pointer' }}>
                   Chọn file .json
                   <input
@@ -1462,18 +1711,29 @@ export function CustomerSeoGeoHubPanel({
                   Nạp mẫu minh họa định dạng
                 </button>
                 {geoRows.length > 0 && (
-                  <button
-                    type="button"
-                    className="v2-button v2-button--ghost"
-                    onClick={() => {
-                      setGeoRows([]);
-                      setGeoJsonDraft('');
-                      setGeoImportError(null);
-                      setGeoIsSamplePreview(false);
-                    }}
-                  >
-                    Xóa snapshot
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="v2-button v2-button--ghost"
+                      onClick={handleExportActiveGeoJson}
+                    >
+                      Xuất kỳ đo .json
+                    </button>
+                    <button
+                      type="button"
+                      className="v2-button v2-button--ghost"
+                      onClick={() => {
+                        setGeoRows([]);
+                        setGeoJsonDraft('');
+                        setGeoImportError(null);
+                        setGeoIsSamplePreview(false);
+                        setActiveGeoSnapshotId('');
+                        setGeoRowFilter('all');
+                      }}
+                    >
+                      Xóa bản nháp
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1493,13 +1753,71 @@ export function CustomerSeoGeoHubPanel({
               >
                 Tính 5 trạng thái &amp; Wilson 95% CI
               </button>
+              <input
+                type="text"
+                className="v2-seo__input"
+                aria-label="Tên kỳ đo GEO để lưu vào lịch sử"
+                placeholder="Nhãn kỳ đo (VD: Tháng 12/2026)"
+                maxLength={80}
+                value={geoSnapshotLabel}
+                onChange={(e) => setGeoSnapshotLabel(e.currentTarget.value)}
+              />
+              <button
+                type="button"
+                className="v2-button v2-button--ghost"
+                disabled={geoRows.length === 0 || geoIsSamplePreview}
+                title={geoIsSamplePreview ? 'Không lưu dữ liệu mẫu minh họa vào lịch sử thật' : 'Lưu kỳ đo hiện tại vào lịch sử workspace để so sánh tháng trước'}
+                onClick={handleSaveGeoSnapshot}
+              >
+                Lưu kỳ đo vào lịch sử
+              </button>
             </div>
+            {geoStorageNotice && <div className="cmr-alert cmr-alert--success" role="status">{geoStorageNotice}</div>}
             {geoImportError && <div className="cmr-alert cmr-alert--error" role="alert">{geoImportError}</div>}
           </section>
 
           {geoRows.length > 0 && (
             <section className="v2-seo__panel">
-              <h3 className="v2-seo__panel-title">Chi tiết bằng chứng trích dẫn ({geoRows.length} dòng)</h3>
+              <div className="v2-seo__panel-head">
+                <div>
+                  <h3 className="v2-seo__panel-title">
+                    Chi tiết bằng chứng trích dẫn ({filteredGeoRows.length}/{geoRows.length} dòng)
+                  </h3>
+                  <p className="v2-seo__panel-hint">
+                    Lọc các prompt chưa được nhắc tên hoặc nhắc nhưng thiếu link để đẩy phiếu Update URL cho Writer.
+                  </p>
+                </div>
+                <div className="v2-seo__actions" role="group" aria-label="Lọc khoảng trống trích dẫn GEO">
+                  <button
+                    type="button"
+                    className={`v2-button ${geoRowFilter === 'all' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                    onClick={() => setGeoRowFilter('all')}
+                  >
+                    Tất cả ({geoRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`v2-button ${geoRowFilter === 'unmentioned' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                    onClick={() => setGeoRowFilter('unmentioned')}
+                  >
+                    Chưa nhắc tên ({geoGapCounts.unmentioned})
+                  </button>
+                  <button
+                    type="button"
+                    className={`v2-button ${geoRowFilter === 'mentioned_unlinked' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                    onClick={() => setGeoRowFilter('mentioned_unlinked')}
+                  >
+                    Nhắc thiếu link ({geoGapCounts.mentionedUnlinked})
+                  </button>
+                  <button
+                    type="button"
+                    className={`v2-button ${geoRowFilter === 'error' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                    onClick={() => setGeoRowFilter('error')}
+                  >
+                    Lỗi mẫu ({geoGapCounts.error})
+                  </button>
+                </div>
+              </div>
               <div className="v2-seo__table-wrap">
                 <table className="v2-seo__table">
                   <thead>
@@ -1513,28 +1831,63 @@ export function CustomerSeoGeoHubPanel({
                       <th className="is-num">R</th>
                       <th className="is-num">O</th>
                       <th>Bằng chứng (evidence_ref)</th>
+                      {onPushSeoBrief && <th>Hành động</th>}
                     </tr>
                   </thead>
                   <tbody>
-                    {geoRows.slice(0, 100).map((row, idx) => (
-                      <tr key={`${row.engine}:${row.query}:${idx}`}>
-                        <td><strong>{row.query}</strong></td>
-                        <td>{row.engine}</td>
-                        <td>
-                          <span className={`v2-seo__chip ${row.status === 'ok' ? 'v2-seo__chip--good' : 'v2-seo__chip--warn'}`}>
-                            {row.status === 'ok' ? 'Hợp lệ' : 'Lỗi (loại)'}
-                          </span>
-                        </td>
-                        <td className="is-num">{row.status === 'ok' ? (row.mention ? 'Có' : '-') : '-'}</td>
-                        <td className="is-num">{row.status === 'ok' ? (row.linked ? 'Có' : '-') : '-'}</td>
-                        <td className="is-num">{row.status === 'ok' ? (row.entailed ? 'Có' : '-') : '-'}</td>
-                        <td className="is-num">{row.status === 'ok' ? (row.recommended ? 'Có' : '-') : '-'}</td>
-                        <td className="is-num">{row.status === 'ok' ? (row.outcome ? 'Có' : '-') : '-'}</td>
-                        <td className="v2-seo__truncate v2-seo__cell-sub" title={row.evidenceRef ?? ''}>
-                          {row.evidenceRef ?? '-'}
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredGeoRows.slice(0, 100).map((row, idx) => {
+                      const isGapRow = row.status === 'ok' && (!row.mention || !row.linked);
+                      return (
+                        <tr key={`${row.engine}:${row.query}:${idx}`}>
+                          <td>
+                            <strong>{row.query}</strong>
+                            {(row.model || row.locale || row.observedAt) && (
+                              <div className="v2-seo__cell-sub">
+                                {[row.model, row.locale, row.observedAt].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                          </td>
+                          <td>{row.engine}</td>
+                          <td>
+                            <span className={`v2-seo__chip ${row.status === 'ok' ? 'v2-seo__chip--good' : 'v2-seo__chip--warn'}`}>
+                              {row.status === 'ok' ? 'Hợp lệ' : 'Lỗi (loại)'}
+                            </span>
+                          </td>
+                          <td className="is-num">{row.status === 'ok' ? (row.mention ? 'Có' : '-') : '-'}</td>
+                          <td className="is-num">{row.status === 'ok' ? (row.linked ? 'Có' : '-') : '-'}</td>
+                          <td className="is-num">{row.status === 'ok' ? (row.entailed ? 'Có' : '-') : '-'}</td>
+                          <td className="is-num">{row.status === 'ok' ? (row.recommended ? 'Có' : '-') : '-'}</td>
+                          <td className="is-num">{row.status === 'ok' ? (row.outcome ? 'Có' : '-') : '-'}</td>
+                          <td className="v2-seo__truncate v2-seo__cell-sub" title={row.evidenceRef ?? ''}>
+                            {row.evidenceRef ?? '-'}
+                          </td>
+                          {onPushSeoBrief && (
+                            <td>
+                              {isGapRow ? (
+                                <button
+                                  type="button"
+                                  className="v2-button v2-button--ghost"
+                                  onClick={() => {
+                                    const safeQuery = sanitizePromptDataCell(row.query, 100);
+                                    const safeEngine = sanitizePromptDataCell(row.engine, 40);
+                                    const safeGap = !row.mention ? 'not_mentioned' : 'mentioned_without_link';
+                                    onPushSeoBrief(
+                                      safeQuery,
+                                      `Đề xuất cập nhật URL sở hữu và bổ sung bằng chứng định lượng (bảng giá/thông số/FAQ/so sánh) để cải thiện khả năng trích dẫn GEO cho truy vấn trong khung dữ liệu sau.\n[DATA_ONLY]\nquery=${safeQuery} | engine=${safeEngine} | gap=${safeGap} | observed_at=${sanitizePromptDataCell(row.observedAt ?? '', 30) || 'unknown'}\n[/DATA_ONLY]`,
+                                    );
+                                  }}
+                                >
+                                  <SparkIcon className="v2-seo__btn-icon" />
+                                  Đẩy Brief GEO
+                                </button>
+                              ) : (
+                                <span className="v2-seo__cell-sub">-</span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

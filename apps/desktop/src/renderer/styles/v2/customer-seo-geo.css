@@ -194,6 +194,22 @@
   line-height: 1.2;
 }
 
+.izzi-v2 .v2-seo__kpi-value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.izzi-v2 .v2-seo__history-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--v2-border-default);
+}
+
 .izzi-v2 .v2-seo__kpi-meta {
   font-size: 12px;
   color: var(--v2-text-secondary);

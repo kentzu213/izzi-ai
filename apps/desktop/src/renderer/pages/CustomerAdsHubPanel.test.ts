@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ADS_HEALTH_META,
   CustomerAdsHubPanel,
+  resolveAdsHubHeadingTitle,
   classifyExecuteFailure,
   classifyExecuteSuccess,
   compute24hBudgetBaseline,
@@ -2699,5 +2700,26 @@ describe('CustomerAdsHubPanel', () => {
       suppressCooldownError: true,
       preserveError: true,
     });
+  });
+
+  it('keeps Ads Hub heading aligned with Search-only and YouTube-only sub-tabs regardless of prior Google channel dropdown', () => {
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'youtube_video', 'google_paid_organic')).toBe(
+      'Google Search & PMax · Từ khóa & Chuyển đổi',
+    );
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'youtube_video', 'google_search_terms')).toBe(
+      'Google Search & PMax · Từ khóa & Chuyển đổi',
+    );
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'youtube_video', 'google_keywords')).toBe(
+      'Google Search & PMax · Từ khóa & Chuyển đổi',
+    );
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'search_pmax', 'youtube_placements')).toBe(
+      'YouTube Ads · Hiệu suất Video & Vị trí',
+    );
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'youtube_video', 'ai_home')).toBe(
+      'YouTube Ads · Hiệu suất Video & Vị trí',
+    );
+    expect(resolveAdsHubHeadingTitle('youtube_ads', 'all', 'ai_home')).toBe(
+      'Google & YouTube Ads · Search, PMax & Video',
+    );
   });
 });

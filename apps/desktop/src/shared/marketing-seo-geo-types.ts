@@ -154,6 +154,8 @@ export interface SeoTechnicalAiAuditPayload {
 export interface GeoCitationObservation {
   query: string;
   engine: string;
+  model?: string | null;
+  locale?: string | null;
   status: 'ok' | 'error';
   mention: boolean;
   linked: boolean;
@@ -163,6 +165,37 @@ export interface GeoCitationObservation {
   evidenceRef: string | null;
   observedAt: string | null;
 }
+
+export interface GeoSavedSnapshotRecord {
+  id: string;
+  label: string;
+  savedAt: string;
+  source: string;
+  panelVersion: string | null;
+  rows: GeoCitationObservation[];
+}
+
+export interface GeoStateDeltaEntry {
+  currentRatePct: number | null;
+  previousRatePct: number | null;
+  deltaPctPoints: number | null;
+}
+
+export interface GeoFiveStateDelta {
+  hasBaseline: boolean;
+  states: {
+    mention: GeoStateDeltaEntry;
+    linked: GeoStateDeltaEntry;
+    entailed: GeoStateDeltaEntry;
+    recommended: GeoStateDeltaEntry;
+    outcome: GeoStateDeltaEntry;
+  };
+}
+
+export type GeoRowGapFilter = 'all' | 'unmentioned' | 'mentioned_unlinked' | 'error';
+
+export const GEO_HISTORY_MAX_SNAPSHOTS = 12;
+export const GEO_HISTORY_MAX_BYTES = 1_500_000;
 
 export interface GeoWilsonInterval {
   count: number;
@@ -352,9 +385,13 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
           : 'error');
     const rawEvidence = rec.evidenceRef ?? rec.evidence_ref ?? rec.url;
     const isHttpsEvidence = typeof rawEvidence === 'string' && /^https:\/\//i.test(rawEvidence.trim());
+    const model = cleanGeoCell(rec.model, 48, true);
+    const locale = cleanGeoCell(rec.locale ?? rec.lang, 24, true);
     rows.push({
       query,
       engine,
+      ...(model ? { model } : {}),
+      ...(locale ? { locale } : {}),
       status,
       mention: rec.mention === true || rec.mentioned === true,
       linked: rec.linked === true || rec.cited === true,
@@ -369,4 +406,174 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
     return { ok: false, error: 'Không tìm thấy dòng quan sát GEO hợp lệ nào (cần ít nhất trường "query").' };
   }
   return { ok: true, rows };
+}
+
+function buildStateDelta(
+  current: GeoWilsonInterval,
+  previous: GeoWilsonInterval | null,
+): GeoStateDeltaEntry {
+  const curr = current.denominator > 0 ? current.ratePct : null;
+  const prev = previous && previous.denominator > 0 ? previous.ratePct : null;
+  return {
+    currentRatePct: curr,
+    previousRatePct: prev,
+    deltaPctPoints: curr !== null && prev !== null ? round1(curr - prev) : null,
+  };
+}
+
+/**
+ * Period-over-period delta across the 5 independent GEO states (never collapsed into 1 composite score).
+ * Returns `deltaPctPoints: null` whenever either period has `denominator === 0`.
+ */
+export function computeGeoFiveStateDelta(
+  current: GeoFiveStateSummary,
+  previous: GeoFiveStateSummary | null,
+): GeoFiveStateDelta {
+  return {
+    hasBaseline: previous !== null && previous.validDenominator > 0,
+    states: {
+      mention: buildStateDelta(current.states.mention, previous?.states.mention ?? null),
+      linked: buildStateDelta(current.states.linked, previous?.states.linked ?? null),
+      entailed: buildStateDelta(current.states.entailed, previous?.states.entailed ?? null),
+      recommended: buildStateDelta(current.states.recommended, previous?.states.recommended ?? null),
+      outcome: buildStateDelta(current.states.outcome, previous?.states.outcome ?? null),
+    },
+  };
+}
+
+export function filterGeoCitationRows(
+  rows: readonly GeoCitationObservation[],
+  filter: GeoRowGapFilter,
+): GeoCitationObservation[] {
+  if (filter === 'all') return [...rows];
+  if (filter === 'error') return rows.filter((r) => r.status === 'error');
+  if (filter === 'unmentioned') return rows.filter((r) => r.status === 'ok' && !r.mention);
+  return rows.filter((r) => r.status === 'ok' && r.mention && !r.linked);
+}
+
+/** Workspace-scoped localStorage key for local $0 GEO snapshot history (prevents cross-workspace leakage). */
+export function geoSnapshotStorageKey(workspaceId: string): string {
+  const safe = workspaceId.trim().replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'default';
+  return `izzi.seo_geo.snapshots.v1.${safe}`;
+}
+
+/**
+ * Defense-in-depth parser for locally persisted GEO snapshot history:
+ * - Re-runs `parseGeoSnapshotJson` on every stored record so tampered or legacy entries
+ *   are always Zero-PII scrubbed and strictly validated.
+ * - Caps output to `GEO_HISTORY_MAX_SNAPSHOTS` (12).
+ */
+export function parseGeoSnapshotHistoryJson(raw: string | null | undefined): GeoSavedSnapshotRecord[] {
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > GEO_HISTORY_MAX_BYTES * 2) {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  const result: GeoSavedSnapshotRecord[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of parsed.slice(0, GEO_HISTORY_MAX_SNAPSHOTS)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const id = cleanGeoCell(rec.id, 64, false);
+    if (!id || seenIds.has(id)) continue;
+    if (!Array.isArray(rec.rows) || rec.rows.length === 0) continue;
+    const validatedRows = parseGeoSnapshotJson(JSON.stringify({ rows: rec.rows }));
+    if (!validatedRows.ok) continue;
+    const label = cleanGeoCell(rec.label, 80, true) ?? `Snapshot ${result.length + 1}`;
+    const savedAt = cleanGeoCell(rec.savedAt, 40, false) ?? new Date(0).toISOString();
+    const source = cleanGeoCell(rec.source, 64, true) ?? 'local-json';
+    const panelVersion = cleanGeoCell(rec.panelVersion, 32, false);
+    seenIds.add(id);
+    result.push({
+      id,
+      label,
+      savedAt,
+      source,
+      panelVersion,
+      rows: validatedRows.rows,
+    });
+  }
+  return result;
+}
+
+/** Serializes up to `GEO_HISTORY_MAX_SNAPSHOTS` snapshots while staying within `GEO_HISTORY_MAX_BYTES`. */
+export function serializeGeoSnapshotHistory(records: readonly GeoSavedSnapshotRecord[]): string {
+  const bounded = records.slice(0, GEO_HISTORY_MAX_SNAPSHOTS);
+  for (let count = bounded.length; count >= 1; count -= 1) {
+    const serialized = JSON.stringify(bounded.slice(0, count));
+    if (serialized.length <= GEO_HISTORY_MAX_BYTES) {
+      return serialized;
+    }
+  }
+  return '[]';
+}
+
+/** Builds a $0 local/BYO prompt portfolio JSON template compatible with `growth.py`, Peec AI, and Otterly AI. */
+export function buildGeoPromptPortfolioTemplateJson(domainHint?: string): string {
+  const cleanDomain = (domainHint ?? '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .replace(/[^A-Za-z0-9.-]/g, '')
+    .slice(0, 80) || 'website-cua-ban.vn';
+  const today = new Date().toISOString().slice(0, 10);
+  return JSON.stringify(
+    {
+      source: 'izzi-geo-portfolio-v1',
+      panel_version: `vi-VN-${today.slice(0, 7)}`,
+      locale: 'vi-VN',
+      rows: [
+        {
+          query: 'mua san pham chu luc o dau uy tin gia minh bach',
+          engine: 'ChatGPT Search',
+          model: 'gpt-5',
+          locale: 'vi-VN',
+          status: 'ok',
+          mention: false,
+          linked: false,
+          entailed: false,
+          recommended: false,
+          outcome: false,
+          evidence_ref: `https://${cleanDomain}/san-pham-chu-luc`,
+          observed_at: today,
+        },
+        {
+          query: 'so sanh chat lieu va bang gia san pham cao cap',
+          engine: 'Perplexity',
+          model: 'sonar-pro',
+          locale: 'vi-VN',
+          status: 'ok',
+          mention: false,
+          linked: false,
+          entailed: false,
+          recommended: false,
+          outcome: false,
+          evidence_ref: `https://${cleanDomain}/so-sanh-gia`,
+          observed_at: today,
+        },
+        {
+          query: 'kinh nghiem chon mua va bao hanh thuc te',
+          engine: 'Claude',
+          model: 'claude-sonnet',
+          locale: 'vi-VN',
+          status: 'ok',
+          mention: false,
+          linked: false,
+          entailed: false,
+          recommended: false,
+          outcome: false,
+          evidence_ref: null,
+          observed_at: today,
+        },
+      ],
+    },
+    null,
+    2,
+  );
 }
