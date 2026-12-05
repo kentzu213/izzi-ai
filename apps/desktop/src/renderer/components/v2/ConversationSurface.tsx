@@ -44,7 +44,9 @@ export function startConversation(agentId?: string): string | null {
   const gw = useAgentGatewayStore.getState();
   if (gw.isSending) return CREATE_NOTICE.busy;
   const current = gw.sessions.find((session) => session.id === gw.activeSessionId);
-  const target = agentId || current?.agentId || gw.agents[0]?.id;
+  // A saved chat's agent may no longer be a chat agent (e.g. Socrates, coming soon).
+  const chatAgent = (id?: string) => (id && gw.agents.some((agent) => agent.id === id) ? id : undefined);
+  const target = agentId || chatAgent(current?.agentId) || gw.agents[0]?.id;
   if (!target) return NO_AGENT;
   const before = gw.activeSessionId;
   gw.newGatewaySession(target);

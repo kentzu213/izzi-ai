@@ -3,7 +3,7 @@ import { AgentSetupPanel } from '../components/AgentSetupPanel';
 import { AgentHubIcon } from '../components/AppIcons';
 import { useAgentGatewayStore } from '../store/agentGateway';
 import { buildSelfInstallPrompt } from '../lib/agent-self-install-prompt';
-import type { ExternalAgent } from '../types/agent-registry';
+import { COMING_SOON_AGENTS, type ExternalAgent } from '../types/agent-registry';
 import '../styles/agent-store.css';
 import '../styles/agent-hub.css';
 
@@ -395,6 +395,23 @@ export function AgentStorePage({ onNavigateToChat }: AgentStorePageProps = {}) {
                     ⟳ Tự cài
                   </button>
                 </div>
+              </div>
+            ))}
+            {COMING_SOON_AGENTS.map((agent) => (
+              // Listed but not a chat agent: no Chat, setup or install action.
+              <div key={agent.id} className="agent-hub__top-card glass-card">
+                <span className="agent-hub__top-card-status agent-hub__top-card-status--not-installed">
+                  🕒 Sắp ra mắt
+                </span>
+                <div className="agent-hub__top-card-header">
+                  <span className="agent-hub__top-card-icon">{mono(agent.displayName)}</span>
+                  <div className="agent-hub__top-card-info">
+                    <h3 className="agent-hub__top-card-name">{agent.displayName}</h3>
+                    <div className="agent-hub__top-card-stars">by Izzi · sắp chạy trên máy chủ izzi</div>
+                  </div>
+                  <span className="agent-hub__top-card-category">{agent.category}</span>
+                </div>
+                <p className="agent-hub__top-card-desc">{agent.comingSoonNote}</p>
               </div>
             ))}
           </div>

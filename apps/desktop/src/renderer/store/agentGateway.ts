@@ -12,7 +12,7 @@ import type {
   ExternalAgentStatus,
   GatewayChatMessage,
 } from '../types/agent-registry';
-import { TOP_AGENTS } from '../types/agent-registry';
+import { CHAT_AGENTS, COMING_SOON_AGENTS } from '../types/agent-registry';
 import { connectionActionForProvider, deriveEndpointLabel } from '../types/model-catalog';
 import type { AgentTurnEvent } from '../../shared/agent-turn-events';
 import { sanitizeStoredSessions, capForPersist, pickActiveId } from './gatewayPersist';
@@ -224,13 +224,25 @@ interface AgentGatewayState {
   getAgentById: (agentId: string) => ExternalAgent | undefined;
 }
 
+/** The coming-soon note belongs to the Socrates chat it was shown for; other errors stay. */
+function clearComingSoonNote(
+  get: () => { errorMessage: string | null },
+  set: (partial: { errorMessage: null }) => void,
+): void {
+  const current = get().errorMessage;
+  if (current && COMING_SOON_AGENTS.some((agent) => agent.comingSoonNote === current)) {
+    set({ errorMessage: null });
+  }
+}
+
 // Bumped on every account change. Async work captures it before awaiting and
 // drops its result when it moved, so A -> logout -> A cannot accept a stale
 // hydrate or chat continuation that an owner-only check would let through.
 let identityGeneration = 0;
 
 export const useAgentGatewayStore = create<AgentGatewayState>((set, get) => ({
-  agents: TOP_AGENTS.map((agent) => ({ ...agent })),
+  // Coming-soon agents (Agent Hub cards only) are not chat agents: no picker or default lands on them.
+  agents: CHAT_AGENTS.map((agent) => ({ ...agent })),
   sessions: [],
   activeSessionId: null,
   isSending: false,
@@ -387,6 +399,7 @@ export const useAgentGatewayStore = create<AgentGatewayState>((set, get) => ({
   },
 
   openAgentChat: (agentId) => {
+    clearComingSoonNote(get, set);
     const { sessions, agents } = get();
 
     // If session for this agent already exists, switch to it
@@ -438,6 +451,7 @@ export const useAgentGatewayStore = create<AgentGatewayState>((set, get) => ({
   },
 
   switchSession: (sessionId) => {
+    clearComingSoonNote(get, set);
     set({ activeSessionId: sessionId });
   },
 
@@ -514,7 +528,12 @@ export const useAgentGatewayStore = create<AgentGatewayState>((set, get) => ({
     if (!session) return false;
 
     const agent = get().agents.find((a) => a.id === session.agentId);
-    if (!agent) return false;
+    if (!agent) {
+      // A chat saved with an agent that is now coming soon: say why nothing is sent.
+      const comingSoon = COMING_SOON_AGENTS.find((a) => a.id === session.agentId);
+      if (comingSoon?.comingSoonNote) set({ errorMessage: comingSoon.comingSoonNote });
+      return false;
+    }
 
     const createdAt = new Date().toISOString();
     const userMsgId = createLocalId('gw-user');
@@ -955,6 +974,7 @@ export const useAgentGatewayStore = create<AgentGatewayState>((set, get) => ({
   },
 
   newGatewaySession: (agentId) => {
+    clearComingSoonNote(get, set);
     const { agents } = get();
     const agent = agents.find((a) => a.id === agentId);
     if (!agent) return;

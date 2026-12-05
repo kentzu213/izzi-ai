@@ -74,6 +74,13 @@ export interface ExternalAgent {
   systemPrompt?: string;
   /** Default Izzi model id for an izzi-native agent. */
   model?: string;
+  /**
+   * 'coming_soon': listed in Agent Hub with `comingSoonNote` but not a chat agent (no
+   * Chat button, no picker, no default), e.g. while its persona moves to izzi servers.
+   */
+  availability?: 'coming_soon';
+  /** What a coming-soon card shows instead of its description. */
+  comingSoonNote?: string;
 }
 
 // ── Chat Gateway Types ──
@@ -286,8 +293,11 @@ export const TOP_AGENTS: ExternalAgent[] = [
     setupMethod: 'izzi',
     runtime: 'izzi',
     // No systemPrompt: agent prompts must not ship in the app. The Socrates prompt runs only on
-    // izzi servers (Agent Gateway, Marketing Deep Review); until Agent Hub chat has a server-side
-    // persona route, this chat answers without the Socrates persona.
+    // izzi servers (Agent Gateway, Marketing Deep Review). Until Agent Hub has a server-side
+    // persona route, Socrates is listed as coming soon and is not a chat agent.
+    availability: 'coming_soon',
+    comingSoonNote: 'Sắp ra mắt trong Agent Hub: Socrates đang chuyển sang chạy trên máy chủ izzi. '
+      + 'Trong lúc chờ, dùng Deep Review trong Agent Marketing (nếu workspace của bạn đã được mở) để thẩm định một quyết định.',
     model: 'izzi-smart',
     defaultPort: 0,
     chatEndpoint: '',
@@ -668,3 +678,13 @@ export const TOP_AGENTS: ExternalAgent[] = [
     tags: ['workflow', 'automation', 'integrations', 'no-code'],
   },
 ];
+
+export function isAgentChatAvailable(agent: Pick<ExternalAgent, 'availability'>): boolean {
+  return agent.availability !== 'coming_soon';
+}
+
+/** Agents a user can chat with: the gateway's agent list, pickers and defaults. */
+export const CHAT_AGENTS: ExternalAgent[] = TOP_AGENTS.filter(isAgentChatAvailable);
+
+/** Listed in Agent Hub as coming soon, with no chat. */
+export const COMING_SOON_AGENTS: ExternalAgent[] = TOP_AGENTS.filter((agent) => !isAgentChatAvailable(agent));
