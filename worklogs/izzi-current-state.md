@@ -6,7 +6,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 - Repository: `kentzu213/izzi-ai`
 - Branch: `main`
-- Latest `main` prerelease: `v1.14.0-beta.174` (`32557b6`, including `v1.14.0-beta.172` `837580a` `G2`–`G9` Ads hardening, `v1.14.0-beta.173` `274eceb` Founder Command Center, and `v1.14.0-beta.174` `32557b6` CRM P3 scale search); workstation verified installed baseline prior to `ADS-04 Slice 1B`: `v1.14.0-beta.172` (`837580a`).
+- Latest `main` prerelease: `v1.14.0-beta.175` (`c36e7ac`, including `v1.14.0-beta.172` `837580a` `G2`–`G9` Ads hardening, `v1.14.0-beta.173` `274eceb` Founder Command Center, `v1.14.0-beta.174` `32557b6` CRM P3 scale search, and `v1.14.0-beta.175` `c36e7ac` / `b28c483` PR #105 Slice G2 Workflow Studio Phase 3b & Dynamic SSRF); workstation verified installed baseline prior to `ADS-04 Slice 1B`: `v1.14.0-beta.172` (`837580a`).
 - Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `6eff5c267f978398223b189311a1fcafe3b32582` (`ADS-04 Slice 1A` read-only Meta AdSet & Ad/Creative drill-down endpoints, descending from `e0b3d6b`, `54c7e7c`, and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
 - Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.172`, `app.asar=1.14.0-beta.172`, `openclaw.db` `PRAGMA integrity_check=ok`).
 - Stable profile: `%APPDATA%\@openclaw\desktop`
@@ -29,7 +29,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 ## Current Next Action
 
-1. Release and live-verify `ADS-04 Slice 1B` (Desktop read-only Meta AdSet/Ad drill-down + opt-in Watchdog Telegram alerts + `v1.14.0-beta.172` R2 LOW follow-ups) on top of `v1.14.0-beta.174` (`32557b6`).
+1. Release and live-verify `ADS-04 Slice 1B` (Desktop read-only Meta AdSet/Ad drill-down + opt-in Watchdog Telegram alerts + `v1.14.0-beta.172` R2 LOW follow-ups) on top of `v1.14.0-beta.175` (`c36e7ac`).
 2. Next `ADS-04` slice: Tier 1–2 attribution (Pancake Inbox `ad_id` / `ctwa_clid`) + Meta CAPI / offline conversions sync.
 3. Keep `MKT-05`–`MKT-07` external publishing disabled until explicit staging inputs and reviewer approval are provided.
 

@@ -6,6 +6,7 @@ import {
   maskTelegramChatId,
 } from './marketing-ads-telegram-notifier';
 import type { AdsWatchRunRecord } from '../../shared/marketing-ads-optimizer';
+import type { CustomerCareAuthority } from '../../shared/customer-care-types';
 
 const WS_A = '11111111-1111-4111-8111-111111111111';
 const WS_B = '22222222-2222-4222-8222-222222222222';
@@ -40,9 +41,13 @@ describe('AdsWatchTelegramNotifier (ADS-04)', () => {
     expect(maskTelegramChatId('-1001234567890')).toBe('-100****7890');
     expect(maskTelegramChatId('-12345678')).toBe('-****5678');
 
-    const msg = buildWatchdogTelegramAlertText(makeRun());
+    const msg = buildWatchdogTelegramAlertText(makeRun({
+      topAlerts: ['Camp A tần suất 4.2 — cần gọi 0912\u200b345678 xoay hook mới'],
+    }));
     expect(msg).toContain('[Izzi Ads Watchdog]');
     expect(msg).not.toContain('0987654321');
+    expect(msg).not.toContain('0912345678');
+    expect(msg).not.toContain('0912 345678');
     expect(msg).not.toContain('owner@shop.vn');
     expect(msg).not.toContain('—');
     expect(msg.length).toBeLessThanOrEqual(1_500);
@@ -248,5 +253,41 @@ describe('AdsWatchTelegramNotifier (ADS-04)', () => {
     }
     expect(await notifier.getStatus()).toMatchObject({ ok: true, status: { configured: false, enabled: false } });
     expect(store.size).toBe(0);
+
+    // LOW-1: saveConfig without new token fails cleanly (never resurrects deleted token) if disconnect() lands during authority await
+    holdSend = false;
+    expect((await notifier.saveConfig({ botToken: VALID_TOKEN, chatId: VALID_DM_CHAT, enabled: true })).ok).toBe(true);
+    let resolveAuthCalls = 0;
+    let currentIdValue: string | null = currentAuth.identityId;
+    const raceNotifier = new AdsWatchTelegramNotifier({
+      resolveAuthority: async () => {
+        resolveAuthCalls += 1;
+        if (resolveAuthCalls === 2) {
+          store.clear();
+        }
+        return currentAuth;
+      },
+      currentIdentityId: () => currentIdValue,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      crypto: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${plain}`, 'utf8'),
+        decryptString: (buf) => buf.toString('utf8').replace(/^enc:/, ''),
+      },
+      fetcher: fetcher as never,
+      killSwitchOptions: { env: {} },
+      now: () => nowMs,
+    });
+    const saveAfterWipe = await raceNotifier.saveConfig({ chatId: VALID_DM_CHAT, enabled: false });
+    expect(saveAfterWipe).toMatchObject({ ok: false, error: 'unavailable' });
+    expect(store.size).toBe(0);
+
+    // INFO: pre-decrypt identity check aborts sendScheduledAlert immediately when user logged out
+    currentIdValue = null;
+    expect(await raceNotifier.sendScheduledAlert(currentAuth, makeRun())).toBe(false);
   });
 });

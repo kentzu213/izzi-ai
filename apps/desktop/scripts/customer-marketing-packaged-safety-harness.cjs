@@ -113,6 +113,7 @@ function loadRuntime(appRoot) {
   ));
   const nativeMarketing = require(path.join(distRoot, 'main/marketing/native-marketing-client.js'));
   const marketingAds = require(path.join(distRoot, 'main/marketing/marketing-ads-service.js'));
+  const marketingAdsTelegram = require(path.join(distRoot, 'main/marketing/marketing-ads-telegram-notifier.js'));
   return {
     appVersion: packageJson.version,
     actionGate,
@@ -122,6 +123,7 @@ function loadRuntime(appRoot) {
     service,
     nativeMarketing,
     marketingAds,
+    marketingAdsTelegram,
   };
 }
 
@@ -897,6 +899,75 @@ async function runAdsMutationSafetyChecks(runtime) {
     'ads-tiktok-forged-revert-not-blocked',
   );
 
+  // 8. LOW-4 (ADS-04): Watchdog Telegram egress enforces Owner/Manager RBAC & Operator Kill Switch with 0 outbound fetches
+  let telegramFetchCalls = 0;
+  const telegramStore = new MemorySettings();
+  let telegramRole = 'editor';
+  const makeTelegramNotifier = (ksEnvObj) => new runtime.marketingAdsTelegram.AdsWatchTelegramNotifier({
+    resolveAuthority: async () => ({ workspaceId: WORKSPACE_ID, identityId: 'mkt04-user', role: telegramRole }),
+    currentIdentityId: () => 'mkt04-user',
+    settingsStore: telegramStore,
+    crypto: {
+      isEncryptionAvailable: () => true,
+      encryptString: (plain) => Buffer.from(`enc:${plain}`, 'utf8'),
+      decryptString: (buf) => buf.toString('utf8').replace(/^enc:/, ''),
+    },
+    fetcher: async () => {
+      telegramFetchCalls += 1;
+      throw new Error('telegram-fetch-must-not-run');
+    },
+    killSwitchOptions: {
+      env: ksEnvObj,
+      killSwitchFilePath: hermeticMissingKsFile,
+      probeFile: hermeticAbsentFileProbe,
+    },
+    now: () => NOW,
+  });
+  const sampleRun = {
+    id: 'mkt04-tg-run',
+    scheduleId: 'ads-pacing-stoploss-3h',
+    scheduleName: 'Cắt lỗ & Pacing mỗi 3 giờ',
+    trigger: 'scheduled',
+    ranAt: new Date(NOW).toISOString(),
+    datePreset: 'today',
+    status: 'alert',
+    redCampaignsCount: 1,
+    draftActionsCount: 1,
+    spendVnd: 500_000,
+    phoneLeads: 0,
+    costPerPhoneVnd: null,
+    headline: 'MKT-04 synthetic alert',
+    topAlerts: ['Camp đỏ vượt ngưỡng'],
+    errorMessage: null,
+  };
+  const tgEditorSave = await makeTelegramNotifier({}).saveConfig({
+    botToken: '123456789:AAH_abcdefghijklmnopqrstuvwxyz012345',
+    chatId: '987654321',
+    enabled: true,
+  });
+  ensure(tgEditorSave.ok === false && tgEditorSave.error === 'forbidden', 'ads-telegram-editor-save-not-blocked');
+  const tgEditorSend = await makeTelegramNotifier({}).sendScheduledAlert(
+    { workspaceId: WORKSPACE_ID, identityId: 'mkt04-user', role: 'editor' },
+    sampleRun,
+  );
+  ensure(tgEditorSend === false, 'ads-telegram-editor-send-not-blocked');
+
+  telegramRole = 'owner';
+  const tgKsSave = await makeTelegramNotifier({ IZZI_MARKETING_KILL_SWITCH: '1' }).saveConfig({
+    botToken: '123456789:AAH_abcdefghijklmnopqrstuvwxyz012345',
+    chatId: '987654321',
+    enabled: true,
+  });
+  ensure(tgKsSave.ok === false && tgKsSave.error === 'kill_switch_engaged', 'ads-telegram-ks-save-not-blocked');
+  const tgKsTest = await makeTelegramNotifier({ IZZI_MARKETING_KILL_SWITCH: '1' }).sendTestAlert();
+  ensure(tgKsTest.ok === false && tgKsTest.error === 'kill_switch_engaged', 'ads-telegram-ks-test-not-blocked');
+  const tgKsSched = await makeTelegramNotifier({ IZZI_MARKETING_KILL_SWITCH: '1' }).sendScheduledAlert(
+    { workspaceId: WORKSPACE_ID, identityId: 'mkt04-user', role: 'owner' },
+    sampleRun,
+  );
+  ensure(tgKsSched === false, 'ads-telegram-ks-sched-not-blocked');
+  ensure(telegramFetchCalls === 0, 'ads-telegram-fetcher-called');
+
   ensure(clientDispatchCalls === 0, 'ads-mutation-client-called');
   return {
     adsSafetyVersion: 'ads-04.v1',
@@ -914,6 +985,9 @@ async function runAdsMutationSafetyChecks(runtime) {
     googleForgedUndo: `${googleForgedUndoRes.error}:${googleForgedUndoRes.reason}`,
     tiktokOverCap: tiktokOverCapRes.error,
     tiktokForgedRevert: `${tiktokForgedRevertRes.error}:${tiktokForgedRevertRes.reason}`,
+    telegramEditorBlocked: true,
+    telegramKillSwitchBlocked: true,
+    telegramFetchCalls,
     clientDispatchCalls,
   };
 }

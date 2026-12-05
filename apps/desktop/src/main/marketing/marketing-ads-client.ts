@@ -90,7 +90,8 @@ const MAX_AUTHORIZE_URL = 4_096;
 const FACEBOOK_DIALOG_PATH = /^\/(?:v\d{1,3}\.\d{1,2}\/)?dialog\/oauth\/?$/;
 const GOOGLE_DIALOG_PATH = /^\/o\/oauth2\/v2\/auth\/?$/;
 const TIKTOK_DIALOG_PATH = /^\/portal\/auth\/?$/;
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const ZERO_WIDTH_TEXT = /[\u200b-\u200d\u2060]/g;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u061c]/g;
 const MAX_ACCOUNTS = 100;
 const MAX_CAMPAIGNS = 2000;
 const MAX_PAGES = 100;
@@ -825,9 +826,15 @@ function parseOverviewPayload(body: unknown, workspaceId: string): AdsOverviewPa
 const MAX_DRILLDOWN_ROWS = 200;
 
 function sanitizeRedactedTelemetryText(value: unknown, maxLen: number): string | null {
-  const clean = sanitizeText(value, maxLen);
-  if (!clean) return null;
-  const redacted = redactSensitiveText(clean).text.trim().slice(0, maxLen);
+  if (typeof value !== 'string') return null;
+  // LOW-2: Strip zero-width & control/bidi characters BEFORE redacting so obfuscated PII is caught.
+  const preCleaned = value
+    .replace(ZERO_WIDTH_TEXT, '')
+    .replace(UNSAFE_TEXT, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!preCleaned) return null;
+  const redacted = redactSensitiveText(preCleaned).text.trim().slice(0, maxLen);
   return redacted.length > 0 ? redacted : null;
 }
 

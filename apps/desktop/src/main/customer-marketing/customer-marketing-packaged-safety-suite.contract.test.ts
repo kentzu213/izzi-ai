@@ -42,6 +42,9 @@ describe('MKT-04 packaged Customer Marketing safety suite contract', () => {
     expect(core).toContain('google_phase0_readonly_lock');
     expect(core).toContain('google_exclusions_disabled');
     expect(core).toContain('tiktokForgedRevert');
+    expect(core).toContain('telegramEditorBlocked');
+    expect(core).toContain('telegramKillSwitchBlocked');
+    expect(core).toContain('telegramFetchCalls');
     expect(core).toContain("adsSafetyVersion: 'ads-04.v1'");
     expect(core).toContain('parseNativeMarketingProviderRoutes');
     expect(core).toContain('recoverStaleJobs');

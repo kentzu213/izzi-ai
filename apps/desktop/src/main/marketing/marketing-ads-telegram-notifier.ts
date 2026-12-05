@@ -41,7 +41,8 @@ const TELEGRAM_TIMEOUT_MS = 10_000;
 const TELEGRAM_MAX_RESPONSE_BYTES = 64 * 1024;
 const TELEGRAM_MAX_TEXT_LENGTH = 1_500;
 const MAX_COOLDOWN_KEYS = 256;
-const UNSAFE_TEXT_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\u061c]/g;
+const ZERO_WIDTH_CHARS = /[\u200b-\u200d\u2060]/g;
+const UNSAFE_TEXT_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u061c]/g;
 const BOT_USERNAME_PATTERN = /^[A-Za-z0-9_]{3,64}$/;
 
 const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
@@ -121,9 +122,12 @@ export function maskTelegramChatId(chatId: string): string {
 }
 
 function sanitizeTelegramAlertText(raw: string): string {
-  const redacted = redactSensitiveText(raw).text;
+  // LOW-2: Strip zero-width & control/bidi characters BEFORE redacting so obfuscated PII (e.g. "0912\u200b345678") is caught.
+  const preCleaned = raw
+    .replace(ZERO_WIDTH_CHARS, '')
+    .replace(UNSAFE_TEXT_CHARS, ' ');
+  const redacted = redactSensitiveText(preCleaned).text;
   const cleaned = redacted
-    .replace(UNSAFE_TEXT_CHARS, ' ')
     .replace(/\u2014/g, '-')
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
@@ -447,13 +451,33 @@ export class AdsWatchTelegramNotifier {
       return { ok: false, error: 'auth', message: 'Phiên đăng nhập hoặc workspace vừa thay đổi.' };
     }
 
+    // LOW-1: Re-read config after post-await authority verification so a concurrent disconnect()/saveConfig()
+    // can never be overwritten or have a deleted encrypted token resurrected when rawToken is omitted.
+    const latestExisting = this.readConfig(g.authority.identityId, g.authority.workspaceId);
+    if (rawToken.length === 0) {
+      if (
+        !latestExisting
+        || !existing
+        || latestExisting.encryptedTokenBase64 !== existing.encryptedTokenBase64
+        || latestExisting.updatedAt !== existing.updatedAt
+      ) {
+        return {
+          ok: false,
+          error: 'unavailable',
+          message: 'Cấu hình Telegram vừa bị thay đổi hoặc ngắt kết nối. Vui lòng tải lại và thử lại.',
+        };
+      }
+      encryptedTokenBase64 = latestExisting.encryptedTokenBase64;
+      botUsername = latestExisting.botUsername;
+    }
+
     const saved: StoredTelegramConfig = {
       version: 1,
       enabled: nextEnabled,
       encryptedTokenBase64,
       chatId: rawChatId,
       botUsername,
-      lastSentAt: existing?.lastSentAt ?? null,
+      lastSentAt: latestExisting?.lastSentAt ?? null,
       lastError: null,
       updatedAt: new Date(this.nowMs()).toISOString(),
     };
@@ -530,6 +554,9 @@ export class AdsWatchTelegramNotifier {
    */
   async sendScheduledAlert(authority: CustomerCareAuthority, run: AdsWatchRunRecord): Promise<boolean> {
     if (!MANAGE_ROLES.has(authority.role)) {
+      return false;
+    }
+    if (this.options.currentIdentityId() !== authority.identityId) {
       return false;
     }
     if (readCustomerMarketingKillSwitch(this.options.killSwitchOptions).engaged) {

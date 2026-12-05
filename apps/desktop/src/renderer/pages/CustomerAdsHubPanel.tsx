@@ -2791,42 +2791,6 @@ export function CustomerAdsHubPanel({
             </select>
           </label>
 
-          {platform === 'facebook_ads' && isMetaConnected && (
-            <>
-              <button
-                id="v2-ads-subtab-meta_adsets"
-                type="button"
-                role="tab"
-                tabIndex={activeSubView === 'meta_adsets' ? 0 : -1}
-                aria-selected={activeSubView === 'meta_adsets'}
-                aria-controls={activeSubView === 'meta_adsets' ? 'v2-ads-subpanel-meta_adsets' : undefined}
-                className={`v2-tab${activeSubView === 'meta_adsets' ? ' is-active' : ''}`}
-                onClick={() => setActiveSubView('meta_adsets')}
-              >
-                <StatusIcon className="v2-ads__btn-icon" />
-                <span>Nhóm quảng cáo</span>
-                {(metaAdSets?.summary.totalCount ?? 0) > 0 && (
-                  <span className="v2-ads__badge-count">{metaAdSets!.summary.totalCount}</span>
-                )}
-              </button>
-              <button
-                id="v2-ads-subtab-meta_ads"
-                type="button"
-                role="tab"
-                tabIndex={activeSubView === 'meta_ads' ? 0 : -1}
-                aria-selected={activeSubView === 'meta_ads'}
-                aria-controls={activeSubView === 'meta_ads' ? 'v2-ads-subpanel-meta_ads' : undefined}
-                className={`v2-tab${activeSubView === 'meta_ads' ? ' is-active' : ''}`}
-                onClick={() => setActiveSubView('meta_ads')}
-              >
-                <ResearchIcon className="v2-ads__btn-icon" />
-                <span>Mẫu &amp; Creative</span>
-                {(metaAds?.summary.totalCount ?? 0) > 0 && (
-                  <span className="v2-ads__badge-count">{metaAds!.summary.totalCount}</span>
-                )}
-              </button>
-            </>
-          )}
           {platform === 'youtube_ads' && isGoogleConnected && (
             <label htmlFor="v2-ads-google-subview">
               <span>Loại Google</span>
