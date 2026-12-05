@@ -17,6 +17,8 @@ import {
   BudgetLedger,
   usdToMicroUsd,
 } from './budget-ledger';
+import { BudgetService } from '../budget/budget-service';
+import { ManagementLedger } from '../finance/management-ledger';
 
 function createHarness() {
   const { db, close } = createNodeSqliteDatabase();
@@ -378,6 +380,44 @@ describe('BudgetLedger — Integer micro-USD Reserve/Settle & 5-Axis Circuit Bre
       const second = ledger.migrateLegacyBudgetEntries(legacy);
       expect(second).toEqual({ imported: 0, skipped: 3 });
       expect(ledger.getRunSnapshot('legacy').netMicroUsd).toBe(373_456);
+    } finally {
+      close();
+    }
+  });
+
+  it('wires BudgetService.listEntries() -> BudgetLedger.migrateLegacyBudgetEntries() -> ManagementLedger.computeTruePnl() idempotently', () => {
+    const { workDb, ledger, close } = createHarness();
+    try {
+      const settings = new Map<string, string>();
+      const rows = new Map<string, { type: string; value: unknown }>();
+      const budgetService = new BudgetService({
+        getSetting: (k) => settings.get(k) ?? null,
+        setSetting: (k, v) => { settings.set(k, v); },
+        getUserData: (type) => [...rows.values()].filter((r) => r.type === type).map((r) => r.value),
+        cacheUserData: (id, type, value) => { rows.set(id, { type, value }); },
+        deleteUserData: (id) => { rows.delete(id); },
+      });
+      budgetService.recordUsage({ model: 'gpt-5.4', costUSD: 2.0, timestamp: '2026-12-04T12:00:00.000Z' });
+      budgetService.recordUsage({ model: 'claude-4-sonnet', costUSD: 0.5, timestamp: '2026-12-04T13:00:00.000Z' });
+
+      const listed = budgetService.listEntries();
+      expect(listed).toHaveLength(2);
+      expect(ledger.migrateLegacyBudgetEntries(listed)).toEqual({ imported: 2, skipped: 0 });
+      // Simulating a second app boot must NOT double-import legacy spend:
+      expect(ledger.migrateLegacyBudgetEntries(budgetService.listEntries())).toEqual({ imported: 0, skipped: 2 });
+      expect(ledger.getRunSnapshot('legacy').netMicroUsd).toBe(2_500_000);
+
+      // Verify ManagementLedger.computeTrueUnitEconomics() reads migrated legacy AI spend cleanly on the same WorkDb:
+      const mgmt = new ManagementLedger(workDb, {
+        confirmWithOwner: async () => ({ approved: false, reviewerId: '' }),
+      });
+      const pnl = mgmt.computeTrueUnitEconomics({
+        fromDate: '2026-12-04',
+        toDate: '2026-12-04',
+        fx: { fxRateVndPerUsd: 25_000, fxRateSource: 'owner_manual', fxRateDate: '2026-12-04' },
+      });
+      expect(pnl.aiOpsSpendMicroUsd).toBe(2_500_000);
+      expect(pnl.aiOpsSpendVnd).toBe(62_500);
     } finally {
       close();
     }

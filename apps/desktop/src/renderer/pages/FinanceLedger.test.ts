@@ -76,6 +76,10 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(flTsx).toContain('id="fl-reversal-reason-input"');
     expect(flTsx).toContain('id="fl-reversal-reason-label"');
     expect(flTsx).toContain('Lý do đảo bút toán {reversingEntryId}:');
-    expect(flTsx).not.toMatch(/id="fl-reversal-reason-input"[^>]*aria-label/s);
+    // R7f P3-B: Slice the entire <input ... /> element so arrow `>` inside onChange cannot truncate the check.
+    const revInputIdx = flTsx.indexOf('id="fl-reversal-reason-input"');
+    expect(revInputIdx).toBeGreaterThan(-1);
+    const revInputEl = flTsx.slice(flTsx.lastIndexOf('<input', revInputIdx), flTsx.indexOf('/>', revInputIdx));
+    expect(revInputEl).not.toContain('aria-label');
   });
 });

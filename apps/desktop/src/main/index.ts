@@ -619,7 +619,8 @@ async function inspectConfiguredF5Tts(): Promise<CustomerF5TtsStatus> {
 }
 
 function setupIPC() {
-  registerBudgetIpc(new BudgetService(dbManager));
+  const budgetService = new BudgetService(dbManager);
+  registerBudgetIpc(budgetService);
 
   const marketingWorkspace = new MarketingWorkspaceService(
     path.join(app.getPath('userData'), 'marketing-room.json'),
@@ -691,6 +692,16 @@ function setupIPC() {
   const workDb = dbManager.getWorkDb();
   const workKernel = new WorkKernel(workDb);
   const budgetLedger = new BudgetLedger(workDb);
+  // Roadmap §5B P3: One-time idempotent startup import of legacy `budget_entry` rows
+  // onto the same SQLite handle so historical AI spend flows into BudgetLedger & True P&L.
+  try {
+    const legacyBudgetEntries = budgetService.listEntries();
+    if (legacyBudgetEntries.length > 0) {
+      budgetLedger.migrateLegacyBudgetEntries(legacyBudgetEntries);
+    }
+  } catch {
+    // Best-effort idempotent startup import — never blocks app boot.
+  }
   // P2 #2: Persist 32-byte main-process HMAC key in Electron safeStorage when available
   // so unconsumed grants survive restarts without weakening main-process isolation.
   const persistedActionGateHmacKey = (() => {
@@ -965,7 +976,7 @@ function setupIPC() {
         maxTokens: input.maxOutputTokens,
         enableTools: input.config.hostToolsEnabled === true,
         agentId: input.config.roleId,
-        workspaceId: input.workspaceId ?? NO_ACTIVE_WORKSPACE_SCOPE,
+        workspaceId: input.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
       });
       if (chatRes.error) {
         throw new Error(`agent_model_error:${chatRes.error}`);

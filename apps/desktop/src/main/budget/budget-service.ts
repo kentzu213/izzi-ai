@@ -189,6 +189,11 @@ export class BudgetService {
     return entry;
   }
 
+  /** Return validated legacy `budget_entry` records (used for idempotent startup import into `BudgetLedger`). */
+  listEntries(): BudgetUsageEntry[] {
+    return this.readEntries();
+  }
+
   private readEntries(): BudgetUsageEntry[] {
     return this.store.getUserData(ENTRY_TYPE)
       .map((value) => parseEntry(value))
