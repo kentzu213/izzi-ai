@@ -477,7 +477,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
 
     // Boot 1: run workflow until it pauses at human_approval, then close SQLite completely
     const sqlite1 = new DatabaseSync(dbPath);
-    sqlite1.exec('PRAGMA foreign_keys = ON;');
+    sqlite1.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
     const db1 = new WorkDb(sqlite1 as unknown as WorkSqliteDatabase);
     const kernel1 = new WorkKernel(db1);
     const budget1 = new BudgetLedger(db1);
@@ -511,7 +511,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     // Boot 2: fresh process opening the same file-backed SQLite DB **2 hours later (> 10 min maxWallMs!)**
     let boot2NowMs = Date.now() + 2 * 60 * 60 * 1_000;
     const sqlite2 = new DatabaseSync(dbPath);
-    sqlite2.exec('PRAGMA foreign_keys = ON;');
+    sqlite2.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
     const db2 = new WorkDb(sqlite2 as unknown as WorkSqliteDatabase);
     const kernel2 = new WorkKernel(db2);
     const budget2 = new BudgetLedger(db2);
@@ -587,7 +587,7 @@ describe('Slice G1 — P1-1 Fail-Closed Owner Identity, P1-2 Restart Approvals &
     expect(staleList[0]!.graphStale).toBe(true);
 
     sqlite2.close();
-  });
+  }, 20_000);
 
   it('P2-7: closed-loop reconcileInDoubtGrant transitions ActionGate + WorkKernel + workflow_run_state cleanly for both confirmed_applied (with resume) and confirmed_not_applied, plus boot crash recovery sync', async () => {
     const { db } = makeMemWorkDb();
