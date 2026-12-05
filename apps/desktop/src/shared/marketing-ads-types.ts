@@ -381,6 +381,8 @@ export interface AdsOverviewPayload {
   hasMixedCurrencies?: boolean;
   syncedAt: string;
   cached: boolean;
+  offlineFallback?: boolean;
+  cacheSavedAt?: string;
   connectedProviders: AdsProvider[];
   blended: AdsBlendedKpis;
   channels: UnifiedChannelRollup[];
@@ -696,6 +698,7 @@ export interface MarketingAdsOverviewInput {
   accountId?: string | null;
   pageId?: string | null;
   refresh?: boolean;
+  cacheOnly?: boolean;
 }
 
 export type MarketingAdsOverviewResult =

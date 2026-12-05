@@ -25,6 +25,7 @@ import {
   CustomerCareCrmListResult,
   CustomerCareCrmRow,
   CustomerCareCrmSaveResult,
+  CustomerCareCrmSearchResult,
   CustomerCareCrmTeamSaveResult,
   CustomerCareFacebookActionResult,
   CustomerCareFacebookChoicesEvent,
@@ -73,6 +74,7 @@ import {
   parseCareCrmBulkAssignInput,
   parseCareCrmListInput,
   parseCareCrmSaveInput,
+  parseCareCrmSearchInput,
   parseCareCrmTeamSaveInput,
   type CareCrmGateway,
   type CareCrmPage,
@@ -1350,6 +1352,41 @@ export class CustomerCareService {
       identityEnabled: page.identityEnabled,
       identityUnavailable: page.identityUnavailable,
       consentAsk: page.consentAsk === null ? null : { ...page.consentAsk },
+    };
+  }
+
+  /** Bounded server-side encrypted CRM search (`GET /crm/search`); answers leave main in RAM only. */
+  async searchCrm(input: unknown): Promise<CustomerCareCrmSearchResult> {
+    const parsed = parseCareCrmSearchInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const gate = await this.crmAuthority(true);
+    if (!gate.ok) return gate;
+    const { authority, crm } = gate;
+    if (!crm.searchCrm) return { ok: false, error: 'unsupported' };
+    const result = await this.runFacebookCall(
+      authority,
+      () => crm.searchCrm!(authority.workspaceId, parsed),
+      { readOnly: true },
+    );
+    if (!result.ok) return result;
+    const page = result.value;
+    if (this.eventBus) {
+      for (const row of page.rows) {
+        this.rememberObservedCrmStage(
+          opaqueEventEntityId('lead', authority.workspaceId, row.leadId),
+          row.profile.stage,
+        );
+      }
+    }
+    return {
+      ok: true,
+      workspaceId: authority.workspaceId,
+      role: page.role,
+      canDelete: page.canDelete && CARE_LEAD_PURGE_ROLES.includes(authority.role),
+      rows: page.rows.map(copyCareCrmRow),
+      scannedCount: page.scannedCount,
+      truncated: page.truncated,
+      assignees: page.assignees.map((assignee) => ({ ...assignee })),
     };
   }
 

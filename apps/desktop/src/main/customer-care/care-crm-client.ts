@@ -22,6 +22,7 @@ import type {
   CustomerCareCrmProfileInput,
   CustomerCareCrmSalerRoutingConfig,
   CustomerCareCrmSaveInput,
+  CustomerCareCrmSearchInput,
   CustomerCareCrmTeamSaveInput,
 } from '../../shared/customer-care-types';
 import {
@@ -39,6 +40,8 @@ import {
   parseCareCrmConflictBody,
   parseCareCrmListBody,
   parseCareCrmSaveBody,
+  parseCareCrmSearchBody,
+  parseCareCrmSearchInput,
   parseCareCrmTeamConflictBody,
   parseCareCrmTeamSaveBody,
   type CareCrmBulkAssignOutcome,
@@ -46,6 +49,7 @@ import {
   type CareCrmListOptions,
   type CareCrmPage,
   type CareCrmSaveOutcome,
+  type CareCrmSearchPage,
   type CareCrmTeamSaveOutcome,
 } from './care-crm';
 import {
@@ -346,6 +350,27 @@ export class CareCrmClient implements CareCrmGateway {
    * POST /crm/profile — a full replace of the editable fields (14 keys, auto-falling back to 11 keys on
    * an older server returning `400 invalid_request`), guarded by `expectedUpdatedAt`.
    */
+  /** Bounded server-side encrypted search (`GET /crm/search`); never logs the query string. */
+  async searchCrm(
+    workspaceId: string,
+    input: CustomerCareCrmSearchInput,
+  ): Promise<CareFacebookResult<CareCrmSearchPage>> {
+    const parsedInput = parseCareCrmSearchInput(input);
+    if (!isCareFacebookChoiceId(workspaceId) || !parsedInput) return INVALID_REQUEST;
+    const params = new URLSearchParams({ workspaceId, q: parsedInput.q });
+    if (parsedInput.pageId !== undefined) params.set('pageId', parsedInput.pageId);
+    if (parsedInput.stage !== undefined) params.set('stage', parsedInput.stage);
+    if (parsedInput.limit !== undefined) params.set('limit', String(parsedInput.limit));
+    const res = await this.request('crm/search', '/crm/search?' + params.toString(), {}, { raw: true });
+    if (!res.ok) return res;
+    if (res.status === 404 || res.status === 405) return { ok: false, error: 'unsupported' };
+    if (res.status === RATE_LIMIT_STATUS) return RATE_LIMITED;
+    if (res.status === FORBIDDEN_STATUS && rejectReasonOf(res.body) === 'owner_not_eligible') return OWNER_NOT_ELIGIBLE;
+    if (res.status < 200 || res.status >= 300) return careFacebookFailure(res.status, res.body);
+    const page = parseCareCrmSearchBody(res.body, workspaceId);
+    return page ? { ok: true, value: page } : INVALID_RESPONSE;
+  }
+
   async saveCrmProfile(
     workspaceId: string,
     input: CustomerCareCrmSaveInput,

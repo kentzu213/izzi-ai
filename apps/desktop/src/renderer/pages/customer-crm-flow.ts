@@ -1160,3 +1160,59 @@ export function crmSaveFailureView(failure: CustomerCareFacebookFailure): { mess
 
 export const CRM_TEAM_CONFLICT_MESSAGE =
   'Danh sách Saler vừa được người khác cập nhật trên máy chủ. Đã tải bản mới nhất, hãy kiểm tra lại trước khi lưu.';
+
+/** Reconcile next server-search results while preserving pending edited rows, newer local updates, and local purges. */
+export function reconcileServerSearchRows(
+  currentSearchRows: readonly CustomerCareCrmRow[],
+  nextSearchRows: readonly CustomerCareCrmRow[],
+  paginatedRows: readonly CustomerCareCrmRow[],
+  editedLeadIds: ReadonlySet<string>,
+  removedLeadIds: ReadonlySet<string>,
+): CustomerCareCrmRow[] {
+  const currentById = new Map(currentSearchRows.map((row) => [row.leadId, row]));
+  const paginatedIds = new Set(paginatedRows.map((row) => row.leadId));
+  const merged: CustomerCareCrmRow[] = [];
+  const seen = new Set<string>();
+
+  for (const incoming of nextSearchRows) {
+    if (removedLeadIds.has(incoming.leadId) || seen.has(incoming.leadId)) continue;
+    seen.add(incoming.leadId);
+    const existing = currentById.get(incoming.leadId);
+    if (existing) {
+      const keepExisting = editedLeadIds.has(incoming.leadId) || isNewer(existing.profile.updatedAt, incoming.profile.updatedAt);
+      merged.push(keepExisting ? existing : incoming);
+    } else {
+      merged.push(incoming);
+    }
+  }
+
+  for (const existing of currentSearchRows) {
+    if (
+      editedLeadIds.has(existing.leadId)
+      && !removedLeadIds.has(existing.leadId)
+      && !seen.has(existing.leadId)
+      && !paginatedIds.has(existing.leadId)
+    ) {
+      seen.add(existing.leadId);
+      merged.push(existing);
+    }
+  }
+  return merged;
+}
+
+/** Merge paginated CRM rows with server-side search hits: loaded pages keep precedence (preserving identity/messages). */
+export function mergeCrmSearchRows(
+  paginatedRows: readonly CustomerCareCrmRow[],
+  searchRows: readonly CustomerCareCrmRow[],
+): CustomerCareCrmRow[] {
+  if (searchRows.length === 0) return [...paginatedRows];
+  const seen = new Set(paginatedRows.map((row) => row.leadId));
+  const extra: CustomerCareCrmRow[] = [];
+  for (const row of searchRows) {
+    if (!seen.has(row.leadId)) {
+      seen.add(row.leadId);
+      extra.push(row);
+    }
+  }
+  return extra.length === 0 ? [...paginatedRows] : [...paginatedRows, ...extra];
+}

@@ -24,6 +24,7 @@ const METHODS = [
   'getAutoReply',
   'setAutoReply',
   'listCrm',
+  'searchCrm',
   'saveCrmProfile',
   'saveCrmTeam',
   'bulkAssignCrm',
@@ -38,7 +39,7 @@ export function registerCustomerCareIpc(
     | 'getFacebookInbox' | 'setFacebookInbox' | 'listLeads' | 'setLeadStatus' | 'purgeLead'
     | 'getAutoReply' | 'setAutoReply' | 'listCrm' | 'saveCrmProfile' | 'saveCrmTeam' | 'bulkAssignCrm'
     | 'identityAction' | 'refreshIdentity'
-  > & Partial<Pick<CustomerCareService, 'syncRecentLeads'>>,
+  > & Partial<Pick<CustomerCareService, 'syncRecentLeads' | 'searchCrm'>>,
   facebook: Pick<CareFacebookOAuthCoordinator, 'connect' | 'takeChoices'>,
 ): void {
   for (const method of METHODS) {
@@ -69,6 +70,9 @@ export function registerCustomerCareIpc(
         if (method === 'setAutoReply') return await service.setAutoReply(input);
         // Care CRM S2: only `{ cursor }` or `{ leadId, expectedUpdatedAt, profile }` cross; main parses them.
         if (method === 'listCrm') return await service.listCrm(input);
+        if (method === 'searchCrm') {
+          return service.searchCrm ? await service.searchCrm(input) : { ok: false, error: 'unsupported' };
+        }
         if (method === 'saveCrmProfile') return await service.saveCrmProfile(input);
         if (method === 'saveCrmTeam') return await service.saveCrmTeam(input);
         if (method === 'bulkAssignCrm') return await service.bulkAssignCrm(input);

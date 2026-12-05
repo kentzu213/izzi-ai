@@ -232,6 +232,10 @@ export interface AdsWorkspaceOptimizerConfig {
   updatedAt: string | null;
 }
 
+export type AdsOptimizerConfigSaveInput = AdsWorkspaceOptimizerConfig & {
+  expectedWorkspaceId?: string;
+};
+
 export interface AdsOptimizerSkillSummary {
   id: string;
   version: string;
@@ -3240,11 +3244,13 @@ export function diagnoseAdsSnapshot(
       });
     }
   } else {
-    const weakFunnelPages = overview.pages.filter(
+    const evaluatedFunnelPages = overview.pages.filter(
       (p) =>
         p.messagingConversations >= config.kpi.minMessagesSample
-        && p.phoneCaptureRate !== null
-        && p.phoneCaptureRate < config.kpi.targetPhoneCaptureRatePct,
+        && p.phoneCaptureRate !== null,
+    );
+    const weakFunnelPages = evaluatedFunnelPages.filter(
+      (p) => (p.phoneCaptureRate as number) < config.kpi.targetPhoneCaptureRatePct,
     );
     if (weakFunnelPages.length > 0) {
       const worstPage = [...weakFunnelPages].sort((a, b) => (a.phoneCaptureRate ?? 100) - (b.phoneCaptureRate ?? 100))[0];
@@ -3283,16 +3289,28 @@ export function diagnoseAdsSnapshot(
         rollbackNote: 'Chỉ điều chỉnh kịch bản tư vấn nội bộ, không tác động tới chiến dịch Meta.',
         executionMode: 'draft_only',
       });
-    } else if (overview.blended.messagingConversations > 0) {
+    } else if (evaluatedFunnelPages.length > 0) {
       findings.push({
         layer: 'messenger_crm_funnel',
         layerLabel: LAYER_LABELS.messenger_crm_funnel,
         state: 'pass',
         title: 'Phễu chuyển đổi Tin nhắn -> SĐT đạt chuẩn',
-        observation: `Tỷ lệ ra SĐT toàn cục đạt ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%.`,
+        observation: `${evaluatedFunnelPages.length} Page đủ mẫu đánh giá đều đạt KPI ra SĐT (tỷ lệ toàn cục ${overview.blended.attributedPhoneCaptureRate !== undefined && overview.blended.attributedPhoneCaptureRate !== null ? overview.blended.attributedPhoneCaptureRate.toFixed(1) : (overview.blended.phoneCaptureRate ?? 0).toFixed(1)}%).`,
         diagnosis: 'Đội ngũ tư vấn đang chuyển hóa tin nhắn Ads sang SĐT ở mức chấp nhận được.',
         recommendation: 'Tiếp tục theo dõi tỷ lệ chuyển từ SĐT sang Cọc/Chốt đơn để hoàn thiện phễu.',
         confidence: 'medium',
+        affectedCampaignIds: [],
+      });
+    } else if (overview.blended.messagingConversations > 0) {
+      findings.push({
+        layer: 'messenger_crm_funnel',
+        layerLabel: LAYER_LABELS.messenger_crm_funnel,
+        state: 'unknown',
+        title: 'Chưa đủ mẫu theo từng Page để kết luận phễu Tin nhắn -> SĐT',
+        observation: `Có ${overview.blended.messagingConversations} tin nhắn Ads nhưng chưa có Page nào đạt tối thiểu ${config.kpi.minMessagesSample} tin nhắn kèm tỷ lệ ra SĐT hợp lệ.`,
+        diagnosis: 'Chưa đủ dữ liệu tách bạch theo từng Page nên hệ thống giữ trạng thái chưa xác định thay vì báo đạt ảo.',
+        recommendation: 'Chờ tích lũy thêm hội thoại theo Page hoặc kiểm tra việc gắn Page cho chiến dịch trong mục Kênh & TKQC.',
+        confidence: 'low',
         affectedCampaignIds: [],
       });
     }

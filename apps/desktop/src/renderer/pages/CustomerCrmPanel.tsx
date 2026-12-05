@@ -17,6 +17,8 @@ import type {
   CustomerCareCrmSalerRoutingConfig,
   CustomerCareCrmSaveInput,
   CustomerCareCrmSaveResult,
+  CustomerCareCrmSearchInput,
+  CustomerCareCrmSearchResult,
   CustomerCareCrmStage,
   CustomerCareCrmTeamSaveInput,
   CustomerCareCrmTeamSaveResult,
@@ -49,6 +51,8 @@ import {
   crmEditOnReapply,
   crmFailureView,
   crmFilterRows,
+  mergeCrmSearchRows,
+  reconcileServerSearchRows,
   crmPage1NeedsFullReload,
   crmPageOptions,
   crmRefreshCooldownLeft,
@@ -133,6 +137,7 @@ export function CustomerCrmDisplaySwitch({ display, onChange }: { display: CrmDi
 type CrmApi = {
   getSnapshot: () => Promise<CustomerCareSnapshot>;
   listCrm: (input: CustomerCareCrmListInput) => Promise<CustomerCareCrmListResult>;
+  searchCrm?: (input: CustomerCareCrmSearchInput) => Promise<CustomerCareCrmSearchResult>;
   saveCrmProfile: (input: CustomerCareCrmSaveInput) => Promise<CustomerCareCrmSaveResult>;
   saveCrmTeam?: (input: CustomerCareCrmTeamSaveInput) => Promise<CustomerCareCrmTeamSaveResult>;
   bulkAssignCrm?: (input: CustomerCareCrmBulkAssignInput) => Promise<CustomerCareCrmBulkAssignResult>;
@@ -332,6 +337,12 @@ export function CustomerCrmPanel() {
   const documentVisible = useDocumentVisible();
   const [phase, setPhase] = useState<Phase>({ state: 'loading' });
   const [rows, setRows] = useState<CustomerCareCrmRow[]>([]);
+  const [serverSearchRows, setServerSearchRows] = useState<CustomerCareCrmRow[]>([]);
+  const [serverSearchState, setServerSearchState] = useState<{
+    status: 'idle' | 'searching' | 'done' | 'unsupported' | 'rate_limited';
+    scannedCount: number;
+    truncated: boolean;
+  }>({ status: 'idle', scannedCount: 0, truncated: false });
   const [edits, setEdits] = useState<Edits>({});
   const [meta, setMeta] = useState<CrmMeta | null>(null);
   const [products, setProducts] = useState<CrmProductOption[]>([]);
@@ -366,6 +377,8 @@ export function CustomerCrmPanel() {
   const mountedRef = useRef(true);
   const displayRef = useRef<CrmDisplay>('table');
   const rowsRef = useRef<CustomerCareCrmRow[]>([]);
+  const serverSearchRowsRef = useRef<CustomerCareCrmRow[]>([]);
+  const searchSeqRef = useRef(0);
   const editsRef = useRef<Edits>({});
   /** The workspace the rows on screen belong to; null until the first answer. */
   const scopeRef = useRef<string | null>(null);
@@ -393,6 +406,16 @@ export function CustomerCrmPanel() {
     setRows(rowsRef.current);
   }, []);
 
+  const updateServerSearchRows = useCallback((change: (current: CustomerCareCrmRow[]) => CustomerCareCrmRow[]) => {
+    serverSearchRowsRef.current = change(serverSearchRowsRef.current);
+    setServerSearchRows(serverSearchRowsRef.current);
+  }, []);
+
+  const findKnownRow = useCallback((leadId: string): CustomerCareCrmRow | undefined => (
+    rowsRef.current.find((item) => item.leadId === leadId)
+    ?? serverSearchRowsRef.current.find((item) => item.leadId === leadId)
+  ), []);
+
   const updateEdits = useCallback((change: (current: Edits) => Edits) => {
     editsRef.current = change(editsRef.current);
     setEdits(editsRef.current);
@@ -412,7 +435,10 @@ export function CustomerCrmPanel() {
     for (const leadId of Object.keys(editsRef.current)) queueRef.current?.cancel(leadId);
     scopeRef.current = null;
     removedRef.current = new Set();
+    searchSeqRef.current += 1;
     updateRows(() => []);
+    updateServerSearchRows(() => []);
+    setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
     updateEdits(() => ({}));
     setMeta(null);
     setProducts([]);
@@ -421,15 +447,16 @@ export function CustomerCrmPanel() {
     setNotice('');
     setError('');
     setPhase({ state: 'blocked', message });
-  }, [updateRows, updateEdits]);
+  }, [updateRows, updateServerSearchRows, updateEdits]);
 
   const removeRow = useCallback((leadId: string) => {
     queueRef.current?.cancel(leadId);
     removedRef.current.add(leadId);
     updateRows((current) => crmRowsOnRemove(current, leadId));
+    updateServerSearchRows((current) => crmRowsOnRemove(current, leadId));
     updateEdits((current) => withoutKey(current, leadId));
     setDrawerId((current) => (current === leadId ? null : current));
-  }, [updateRows, updateEdits]);
+  }, [updateRows, updateServerSearchRows, updateEdits]);
 
   const loadProducts = useCallback(async (api: CrmApi, workspaceId: string) => {
     try {
@@ -485,7 +512,10 @@ export function CustomerCrmPanel() {
         // Another workspace is active now: nothing from the previous one stays on screen.
         for (const leadId of Object.keys(editsRef.current)) queueRef.current?.cancel(leadId);
         removedRef.current = new Set();
+        searchSeqRef.current += 1;
         updateRows(() => []);
+        updateServerSearchRows(() => []);
+        setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
         updateEdits(() => ({}));
         setMeta(null);
         setProducts([]);
@@ -507,7 +537,7 @@ export function CustomerCrmPanel() {
         ? (partialStream ? crmRowsOnFirstPage(current, result.rows, false, removedRef.current) : crmRowsOnRefresh(current, result.rows, removedRef.current))
         : crmRowsOnFirstPage(current, result.rows, result.complete, removedRef.current)));
       if (!partialStream) {
-        const present = new Set(rowsRef.current.map((row) => row.leadId));
+        const present = new Set(mergeCrmSearchRows(rowsRef.current, serverSearchRowsRef.current).map((row) => row.leadId));
         for (const leadId of Object.keys(editsRef.current)) {
           if (!present.has(leadId)) queueRef.current?.cancel(leadId);
         }
@@ -579,7 +609,7 @@ export function CustomerCrmPanel() {
         setStreamingMore(false);
       }
     }
-  }, [dropAll, loadProducts, updateEdits, updateRows]);
+  }, [dropAll, loadProducts, updateEdits, updateRows, updateServerSearchRows]);
 
   const setRowError = useCallback((leadId: string, message: string) => {
     updateEdits((current) => (current[leadId] ? { ...current, [leadId]: { ...current[leadId], error: message } } : current));
@@ -588,7 +618,7 @@ export function CustomerCrmPanel() {
   /** One save for one row; the queue guarantees it is the only one in flight for that row. */
   const runSave = async (leadId: string, mode: 'auto' | 'explicit'): Promise<'done' | 'again'> => {
     const api = getCrmApi();
-    const row = rowsRef.current.find((item) => item.leadId === leadId);
+    const row = findKnownRow(leadId);
     const edit = editsRef.current[leadId];
     if (!api || !row || !edit) return 'done';
     const decision = crmSaveDecision(edit, row, Date.now());
@@ -609,11 +639,12 @@ export function CustomerCrmPanel() {
       const reload = crmReloadAfterSave(result);
       if (result.ok || result.error === 'profile_conflict') {
         if (result.workspaceId !== scopeRef.current) return 'done';
-        const known = rowsRef.current.find((item) => item.leadId === leadId);
+        const known = findKnownRow(leadId);
         if (!known) return 'done';
         // The answer carries the stored profile only; the row keeps the phone, messages and times it shows.
         const merged = crmRowWithProfile(known, result.profile);
         updateRows((current) => crmRowsOnSaved(current, merged));
+        updateServerSearchRows((current) => crmRowsOnSaved(current, merged));
         if (!result.ok) {
           updateEdits((current) => ({ ...current, [leadId]: crmEditOnConflict(current[leadId], merged) }));
           setDrawerId((current) => current ?? leadId);
@@ -818,7 +849,7 @@ export function CustomerCrmPanel() {
 
   const change = (row: CustomerCareCrmRow, profile: CustomerCareCrmProfileInput) => {
     // Always resolve against the canonical saved row so baseUpdatedAt and save comparison stay exact.
-    const baseRow = rowsRef.current.find((item) => item.leadId === row.leadId) ?? row;
+    const baseRow = findKnownRow(row.leadId) ?? row;
     if (crmRowReadOnly(baseRow)) return;
     updateEdits((current) => ({ ...current, [baseRow.leadId]: crmEditOnChange(current[baseRow.leadId], profile, baseRow) }));
     setNotice('');
@@ -985,6 +1016,7 @@ export function CustomerCrmPanel() {
       }
       if (result.workspaceId !== scopeRef.current) return false;
       updateRows((current) => crmRowsOnBulkAssigned(current, result.updated));
+      updateServerSearchRows((current) => crmRowsOnBulkAssigned(current, result.updated));
       if (result.updated.length > 0) {
         const byLead = new Map(result.updated.map((item) => [item.leadId, item]));
         updateEdits((current) => {
@@ -1025,7 +1057,7 @@ export function CustomerCrmPanel() {
     } finally {
       if (mountedRef.current) setSalerModalBusy(false);
     }
-  }, [dropAll, updateEdits, updateRows]);
+  }, [dropAll, updateEdits, updateRows, updateServerSearchRows]);
 
   const pageSources = meta?.pageSources ?? NO_PAGE_SOURCES;
   const fallbackPage = snapshotPages[0] ?? null;
@@ -1079,8 +1111,118 @@ export function CustomerCrmPanel() {
     [rows],
   );
 
-  const shown = crmVisibleRows(rows, filter, now, drawerId, salers);
-  const todayCount = crmCallTodayCount(rows, now);
+  const mergedRows = useMemo(
+    () => mergeCrmSearchRows(rows, serverSearchRows),
+    [rows, serverSearchRows],
+  );
+
+  const trimmedSearchQuery = (filter.query ?? '').trim();
+  const shouldUseServerSearch = Boolean(
+    visible
+    && scopeRef.current !== null
+    && trimmedSearchQuery.length >= 2
+    && serverSearchState.status !== 'unsupported'
+    && (streamingMore || Boolean(meta?.truncated)),
+  );
+
+  useEffect(() => {
+    if (trimmedSearchQuery.length < 2) {
+      searchSeqRef.current += 1;
+      const activeEditedIds = new Set(Object.keys(editsRef.current));
+      updateServerSearchRows((current) =>
+        reconcileServerSearchRows(current, [], rowsRef.current, activeEditedIds, removedRef.current),
+      );
+      setServerSearchState((current) =>
+        current.status === 'unsupported' || current.status === 'idle'
+          ? current
+          : { status: 'idle', scannedCount: 0, truncated: false },
+      );
+      return undefined;
+    }
+    if (!shouldUseServerSearch) {
+      searchSeqRef.current += 1;
+      setServerSearchState((current) =>
+        current.status === 'searching'
+          ? { status: 'idle', scannedCount: current.scannedCount, truncated: current.truncated }
+          : current,
+      );
+      return undefined;
+    }
+    const api = getCrmApi();
+    const expectedWorkspaceId = scopeRef.current;
+    if (!api?.searchCrm || !expectedWorkspaceId) return undefined;
+
+    const seq = ++searchSeqRef.current;
+    setServerSearchState((current) => ({ ...current, status: 'searching' }));
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await api.searchCrm!({
+            q: trimmedSearchQuery,
+            ...(filter.pageId && filter.pageId !== 'any' ? { pageId: filter.pageId } : {}),
+            ...(filter.stage !== 'any' ? { stage: filter.stage } : {}),
+            limit: 200,
+          });
+          if (!mountedRef.current || seq !== searchSeqRef.current) return;
+          if (!res.ok) {
+            if (crmShouldSkipNextTick(res)) skipTicksRef.current = 1;
+            const view = crmFailureView(res);
+            if (view.dropRows) {
+              dropAll(view.message);
+              return;
+            }
+            if (res.error === 'unsupported') {
+              setServerSearchState({ status: 'unsupported', scannedCount: 0, truncated: false });
+            } else if (res.reason === 'rate_limited') {
+              setServerSearchState((current) => ({ ...current, status: 'rate_limited' }));
+            } else {
+              setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
+            }
+            return;
+          }
+          if (!scopeRef.current || res.workspaceId !== expectedWorkspaceId || res.workspaceId !== scopeRef.current) {
+            return;
+          }
+          const activeEditedIds = new Set(Object.keys(editsRef.current));
+          updateServerSearchRows((current) =>
+            reconcileServerSearchRows(current, res.rows, rowsRef.current, activeEditedIds, removedRef.current),
+          );
+          setServerSearchState({ status: 'done', scannedCount: res.scannedCount, truncated: res.truncated });
+        } catch {
+          if (!mountedRef.current || seq !== searchSeqRef.current) return;
+          setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
+        }
+      })();
+    }, 600);
+
+    return () => clearTimeout(timer);
+  }, [
+    dropAll,
+    filter.pageId,
+    filter.stage,
+    shouldUseServerSearch,
+    trimmedSearchQuery,
+    updateServerSearchRows,
+  ]);
+
+  useEffect(() => {
+    if (trimmedSearchQuery.length >= 2 || serverSearchRowsRef.current.length === 0) return;
+    const activeEditedIds = new Set(Object.keys(edits));
+    const pruned = reconcileServerSearchRows(
+      serverSearchRowsRef.current,
+      [],
+      rowsRef.current,
+      activeEditedIds,
+      removedRef.current,
+    );
+    if (pruned.length !== serverSearchRowsRef.current.length) {
+      updateServerSearchRows(() => pruned);
+    }
+  }, [edits, trimmedSearchQuery, updateServerSearchRows]);
+
+  const shown = crmVisibleRows(mergedRows, filter, now, drawerId, salers);
+  const todayCount = crmCallTodayCount(mergedRows, now);
   const filterResetKey = `${filter.view}\n${filter.stage}\n${filter.pageId ?? 'any'}\n${filter.persona ?? 'any'}\n${filter.salerId ?? 'any'}\n${filter.careStep ?? 'any'}\n${filter.staleOnly ? '1' : '0'}\n${filter.query ?? ''}`;
   const [tablePager, setTablePager] = useState<{ key: string; limit: number }>(() => ({
     key: filterResetKey,
@@ -1094,13 +1236,13 @@ export function CustomerCrmPanel() {
    * locally composed identity must never replace it.
    */
   const liveRows = useMemo(
-    () => rows.map((row) => {
+    () => mergedRows.map((row) => {
       const draft = edits[row.leadId]?.draft;
       return draft && !crmRowReadOnly(row)
         ? { ...row, profile: { ...row.profile, ...draft, productFactIds: [...draft.productFactIds] } }
         : row;
     }),
-    [rows, edits],
+    [mergedRows, edits],
   );
 
   const stageFilteredLiveRows = useMemo(
@@ -1114,14 +1256,14 @@ export function CustomerCrmPanel() {
   );
 
   const troubledRow = useMemo(
-    () => rows.find((item) => Boolean(edits[item.leadId]?.rejected || edits[item.leadId]?.error)) ?? null,
-    [rows, edits],
+    () => mergedRows.find((item) => Boolean(edits[item.leadId]?.rejected || edits[item.leadId]?.error)) ?? null,
+    [mergedRows, edits],
   );
   const troubledEdit = troubledRow ? edits[troubledRow.leadId] ?? null : null;
 
   const drawerRow = useMemo(
-    () => (drawerId === null ? null : rows.find((item) => item.leadId === drawerId) ?? null),
-    [rows, drawerId],
+    () => (drawerId === null ? null : mergedRows.find((item) => item.leadId === drawerId) ?? null),
+    [mergedRows, drawerId],
   );
   const drawerIndex = drawerRow ? shown.findIndex((item) => item.leadId === drawerRow.leadId) : -1;
   const hasPrev = drawerIndex > 0;
@@ -1286,6 +1428,19 @@ export function CustomerCrmPanel() {
                     />
                   </label>
                 )}
+
+                {(display === 'table' || display === 'saler' || display === 'lifecycle')
+                  && trimmedSearchQuery.length >= 2
+                  && serverSearchState.status !== 'idle'
+                  && serverSearchState.status !== 'unsupported' && (
+                    <span style={{ fontSize: '12px', opacity: 0.78, whiteSpace: 'nowrap' }} aria-live="polite">
+                      {serverSearchState.status === 'searching'
+                        ? 'Đang tìm trên máy chủ…'
+                        : serverSearchState.status === 'rate_limited'
+                          ? 'Tìm máy chủ tạm giới hạn, đang lọc cục bộ'
+                          : ('Đã quét ' + serverSearchState.scannedCount.toLocaleString('vi-VN') + ' khách' + (serverSearchState.truncated ? ' (giới hạn)' : ''))}
+                    </span>
+                  )}
 
                 {pageOptions.length > 0 && (
                   <label className="v2-crm__inline-filter" htmlFor="v2-crm-page-filter">

@@ -32,7 +32,7 @@ import type {
   VaultSyncStatus,
 } from '../../shared/vault-sync-types';
 import type { AgentProfileActionInput, AgentProfilesResult } from '../../shared/agent-profile-types';
-import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../../shared/customer-care-types';
+import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmSearchInput, CustomerCareCrmSearchResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../../shared/customer-care-types';
 import type {
   AdsDatePreset,
   MarketingAdsAuditListResult,
@@ -80,6 +80,7 @@ import type {
   AdsWatchRunRecord,
   AdsWatchSaveScheduleInput,
   AdsWatchSchedulerSnapshot,
+  AdsOptimizerConfigSaveInput,
   AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
 import type {
@@ -839,6 +840,7 @@ declare global {
       getAutoReply(): Promise<CustomerCareAutoReplyResult>;
       setAutoReply(input: CustomerCareAutoReplyInput): Promise<CustomerCareAutoReplyResult>;
       listCrm(input: CustomerCareCrmListInput): Promise<CustomerCareCrmListResult>;
+      searchCrm?(input: CustomerCareCrmSearchInput): Promise<CustomerCareCrmSearchResult>;
       saveCrmProfile(input: CustomerCareCrmSaveInput): Promise<CustomerCareCrmSaveResult>;
       saveCrmTeam(input: CustomerCareCrmTeamSaveInput): Promise<CustomerCareCrmTeamSaveResult>;
       bulkAssignCrm(input: CustomerCareCrmBulkAssignInput): Promise<CustomerCareCrmBulkAssignResult>;
@@ -884,7 +886,7 @@ declare global {
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
       getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
-      saveOptimizerConfig(input: AdsWorkspaceOptimizerConfig): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
+      saveOptimizerConfig(input: AdsOptimizerConfigSaveInput): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
       listOptimizerSkills(): Promise<{ ok: true; skills: AdsOptimizerSkillSummary[] } | AdsOptimizerFailure>;
       analyzeWithPrompt(input: AdsPromptAnalysisInput): Promise<AdsOptimizationAnalysisResult | AdsOptimizerFailure>;
       saveOptimizerLesson(input: {

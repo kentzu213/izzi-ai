@@ -5,6 +5,7 @@
  *
  * @module main/marketing/marketing-ads-service
  */
+import { createHash } from 'node:crypto';
 import type { CustomerCareAuthority, CustomerCareAuthorityLookup, CustomerCareRole } from '../../shared/customer-care-types';
 import {
   AD_ACCOUNT_ID_PATTERN,
@@ -26,6 +27,7 @@ import {
   parseClientGooglePlacementExclusion,
   type AdsCampaignMutationAction,
   type AdsDatePreset,
+  type AdsOverviewPayload,
   type AdsProvider,
   type GoogleExclusionPlacementType,
   type GoogleNegativeKeywordMatchType,
@@ -127,6 +129,14 @@ export interface MarketingAdsServiceOptions {
    * so a compromised renderer can never execute spend mutations using only `confirm: true` (F5).
    */
   confirmMutation?: (request: MarketingAdsMutationConfirmRequest) => Promise<boolean>;
+  /** Optional SQLite settings store for identity+workspace-partitioned offline overview cache. */
+  settingsStore?: {
+    getSetting(key: string): string | null;
+    setSetting(key: string, value: string): void;
+    deleteSetting?(key: string): void;
+  };
+  /** Optional clock override for testing TTL expiration. */
+  now?: () => number;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -138,7 +148,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function parseOverviewInput(raw: unknown): MarketingAdsOverviewInput | null {
   if (raw === undefined || raw === null) return {};
   if (!isPlainRecord(raw)) return null;
-  const allowed = new Set(['datePreset', 'platform', 'accountId', 'pageId', 'refresh']);
+  const allowed = new Set(['datePreset', 'platform', 'accountId', 'pageId', 'refresh', 'cacheOnly']);
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) return null;
   }
@@ -173,6 +183,10 @@ function parseOverviewInput(raw: unknown): MarketingAdsOverviewInput | null {
   if (raw.refresh !== undefined) {
     if (typeof raw.refresh !== 'boolean') return null;
     out.refresh = raw.refresh;
+  }
+  if (raw.cacheOnly !== undefined) {
+    if (typeof raw.cacheOnly !== 'boolean') return null;
+    out.cacheOnly = raw.cacheOnly;
   }
   return out;
 }
@@ -452,9 +466,177 @@ function parseAuditListLimit(raw: unknown): number | null {
   return null;
 }
 
+const OVERVIEW_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const OVERVIEW_CACHE_MAX_SLICES = 16;
+const OVERVIEW_CACHE_KEY_PREFIX = 'marketing_ads_overview_cache:v1:';
+const OVERVIEW_CACHE_INDEX_PREFIX = 'marketing_ads_overview_cache_index:v1:';
+
+interface StoredOverviewCacheEnvelope {
+  version: 1;
+  savedAt: number;
+  overview: AdsOverviewPayload;
+}
+
+function sha256Hex(raw: string): string {
+  return createHash('sha256').update(raw).digest('hex');
+}
+
+function overviewCacheScopeIndexKey(identityId: string, workspaceId: string): string {
+  return `${OVERVIEW_CACHE_INDEX_PREFIX}${sha256Hex(`${identityId}\0${workspaceId}`)}`;
+}
+
+function overviewCacheSliceKey(identityId: string, workspaceId: string, input: MarketingAdsOverviewInput): string {
+  const canonical = [
+    identityId,
+    workspaceId,
+    input.datePreset ?? 'last_7d',
+    input.platform ?? 'all',
+    input.accountId ?? '',
+    input.pageId ?? '',
+  ].join('\0');
+  return `${OVERVIEW_CACHE_KEY_PREFIX}${sha256Hex(canonical)}`;
+}
+
+function parseOverviewCacheEnvelope(
+  raw: string | null,
+  expectedWorkspaceId: string,
+  nowMs: number,
+): StoredOverviewCacheEnvelope | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredOverviewCacheEnvelope> | null;
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return null;
+    if (typeof parsed.savedAt !== 'number' || !Number.isFinite(parsed.savedAt)) return null;
+    if (nowMs - parsed.savedAt > OVERVIEW_CACHE_TTL_MS || parsed.savedAt > nowMs + 60_000) return null;
+    const ov = parsed.overview as Partial<AdsOverviewPayload> | undefined;
+    if (
+      !ov
+      || typeof ov !== 'object'
+      || ov.workspaceId !== expectedWorkspaceId
+      || typeof ov.syncedAt !== 'string'
+      || !Array.isArray(ov.channels)
+      || !Array.isArray(ov.accounts)
+      || !Array.isArray(ov.pages)
+      || !Array.isArray(ov.campaigns)
+      || !Array.isArray(ov.daily)
+    ) {
+      return null;
+    }
+    return { version: 1, savedAt: parsed.savedAt, overview: ov as AdsOverviewPayload };
+  } catch {
+    return null;
+  }
+}
+
+function stripOfflineMetadata(overview: AdsOverviewPayload): AdsOverviewPayload {
+  const clone = { ...overview };
+  delete clone.offlineFallback;
+  delete clone.cacheSavedAt;
+  return clone;
+}
+
 export class MarketingAdsService {
   private readonly campaignMetaCache = new Map<string, { name: string; currency: string | null }>();
   private confirmInFlight = false;
+
+  private nowMs(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private removeSetting(key: string): void {
+    const store = this.options.settingsStore;
+    if (!store) return;
+    try {
+      if (store.deleteSetting) store.deleteSetting(key);
+      else store.setSetting(key, '');
+    } catch {
+      // Cache removal must never interrupt primary Ads flows.
+    }
+  }
+
+  private readCachedOverview(
+    identityId: string,
+    workspaceId: string,
+    input: MarketingAdsOverviewInput,
+  ): StoredOverviewCacheEnvelope | null {
+    const store = this.options.settingsStore;
+    if (!store) return null;
+    try {
+      const sliceKey = overviewCacheSliceKey(identityId, workspaceId, input);
+      const envelope = parseOverviewCacheEnvelope(store.getSetting(sliceKey), workspaceId, this.nowMs());
+      if (!envelope) {
+        if (store.getSetting(sliceKey)) this.removeSetting(sliceKey);
+        return null;
+      }
+      return envelope;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeCachedOverview(
+    identityId: string,
+    workspaceId: string,
+    input: MarketingAdsOverviewInput,
+    overview: AdsOverviewPayload,
+  ): void {
+    const store = this.options.settingsStore;
+    if (!store) return;
+    try {
+      const sliceKey = overviewCacheSliceKey(identityId, workspaceId, input);
+      const indexKey = overviewCacheScopeIndexKey(identityId, workspaceId);
+      const payload: StoredOverviewCacheEnvelope = {
+        version: 1,
+        savedAt: this.nowMs(),
+        overview: stripOfflineMetadata(overview),
+      };
+      store.setSetting(sliceKey, JSON.stringify(payload));
+      let tracked: string[] = [];
+      try {
+        const rawIdx = store.getSetting(indexKey);
+        const parsed = rawIdx ? JSON.parse(rawIdx) : [];
+        if (Array.isArray(parsed)) {
+          tracked = parsed.filter((k): k is string => typeof k === 'string' && k.startsWith(OVERVIEW_CACHE_KEY_PREFIX));
+        }
+      } catch {
+        tracked = [];
+      }
+      const nextTracked = [...tracked.filter((k) => k !== sliceKey), sliceKey];
+      while (nextTracked.length > OVERVIEW_CACHE_MAX_SLICES) {
+        const evicted = nextTracked.shift();
+        if (evicted) this.removeSetting(evicted);
+      }
+      store.setSetting(indexKey, JSON.stringify(nextTracked));
+    } catch {
+      // Cache write failure must never fail live overview responses.
+    }
+  }
+
+  private clearOverviewCacheForScope(identityId: string, workspaceId: string): void {
+    const store = this.options.settingsStore;
+    if (!store) return;
+    try {
+      const indexKey = overviewCacheScopeIndexKey(identityId, workspaceId);
+      const rawIdx = store.getSetting(indexKey);
+      if (rawIdx) {
+        try {
+          const parsed = JSON.parse(rawIdx);
+          if (Array.isArray(parsed)) {
+            for (const key of parsed) {
+              if (typeof key === 'string' && key.startsWith(OVERVIEW_CACHE_KEY_PREFIX)) {
+                this.removeSetting(key);
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed index entries and still delete the index key.
+        }
+        this.removeSetting(indexKey);
+      }
+    } catch {
+      // Cache invalidation is best-effort.
+    }
+  }
 
   constructor(private readonly options: MarketingAdsServiceOptions) {}
 
@@ -557,6 +739,7 @@ export class MarketingAdsService {
       () => this.options.client.saveMetaAccounts(g.authority.workspaceId, parsed),
     );
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return { ok: true, status: res.value };
   }
 
@@ -565,6 +748,7 @@ export class MarketingAdsService {
     if (!g.ok) return g;
     const res = await this.runCall(g.authority, () => this.options.client.disconnectMetaAds(g.authority.workspaceId));
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return res.value ? { ok: true, status: res.value } : { ok: true };
   }
 
@@ -625,6 +809,7 @@ export class MarketingAdsService {
     const save = this.options.client.saveGoogleAccounts.bind(this.options.client);
     const res = await this.runCall(g.authority, () => save(g.authority.workspaceId, parsed));
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return { ok: true, status: res.value };
   }
 
@@ -635,6 +820,7 @@ export class MarketingAdsService {
     const disconnect = this.options.client.disconnectGoogleAds.bind(this.options.client);
     const res = await this.runCall(g.authority, () => disconnect(g.authority.workspaceId));
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return res.value ? { ok: true, status: res.value } : { ok: true };
   }
 
@@ -695,6 +881,7 @@ export class MarketingAdsService {
     const save = this.options.client.saveTikTokAccounts.bind(this.options.client);
     const res = await this.runCall(g.authority, () => save(g.authority.workspaceId, parsed));
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return { ok: true, status: res.value };
   }
 
@@ -705,6 +892,7 @@ export class MarketingAdsService {
     const disconnect = this.options.client.disconnectTikTokAds.bind(this.options.client);
     const res = await this.runCall(g.authority, () => disconnect(g.authority.workspaceId));
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(g.authority.identityId, g.authority.workspaceId);
     return res.value ? { ok: true, status: res.value } : { ok: true };
   }
 
@@ -713,11 +901,45 @@ export class MarketingAdsService {
     if (!parsed) return { ok: false, error: 'invalid_input' };
     const g = await this.gate(ADS_READ_ROLES);
     if (!g.ok) return g;
+
+    const { cacheOnly, ...clientInput } = parsed;
+    if (cacheOnly === true) {
+      const hit = this.readCachedOverview(g.authority.identityId, g.authority.workspaceId, clientInput);
+      if (!hit) return { ok: false, error: 'unavailable', reason: 'cache_miss' };
+      // Security: never populate campaignMetaCache from disk cache (live network responses only).
+      return {
+        ok: true,
+        overview: {
+          ...stripOfflineMetadata(hit.overview),
+          cached: true,
+          cacheSavedAt: new Date(hit.savedAt).toISOString(),
+        },
+      };
+    }
+
     const res = await this.runCall(
       g.authority,
-      () => this.options.client.getOverview(g.authority.workspaceId, parsed),
+      () => this.options.client.getOverview(g.authority.workspaceId, clientInput),
     );
-    if (!res.ok) return res;
+    if (!res.ok) {
+      if (!clientInput.refresh && res.error === 'unavailable') {
+        const fallback = this.readCachedOverview(g.authority.identityId, g.authority.workspaceId, clientInput);
+        if (fallback) {
+          // Security: never populate campaignMetaCache from offline fallback disk cache.
+          return {
+            ok: true,
+            overview: {
+              ...stripOfflineMetadata(fallback.overview),
+              cached: true,
+              offlineFallback: true,
+              cacheSavedAt: new Date(fallback.savedAt).toISOString(),
+            },
+          };
+        }
+      }
+      return res;
+    }
+    this.writeCachedOverview(g.authority.identityId, g.authority.workspaceId, clientInput, res.value);
     // Cache server-verified campaign name & currency in main process for native confirmation dialogs (M5).
     const accList = Array.isArray(res.value.accounts) ? res.value.accounts : [];
     const campList = Array.isArray(res.value.campaigns) ? res.value.campaigns : [];
@@ -883,6 +1105,7 @@ export class MarketingAdsService {
     // result into an error and invite a duplicate retry.
     const res = await exec(g.authority.workspaceId, parsed);
     if (!res.ok) return res;
+    this.clearOverviewCacheForScope(postConfirmGate.authority.identityId, postConfirmGate.authority.workspaceId);
     return { ok: true, replayed: res.value.replayed, audit: res.value.audit };
   }
 

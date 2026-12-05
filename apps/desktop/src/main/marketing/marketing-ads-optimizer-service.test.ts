@@ -1481,4 +1481,39 @@ describe('MarketingAdsOptimizerService', () => {
       expect(afterBadSync.config.pancakeSync).toBeNull();
     }
   });
+
+    it('pins saveConfig to expectedWorkspaceId and fails closed on workspace mismatch (P2-C)', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    let liveWs = WORKSPACE;
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: liveWs, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      settingsStore,
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: {
+        createKnowledgeNode: vi.fn(),
+        recordHistory: vi.fn(),
+        listKnowledgeNodes: vi.fn(() => []),
+        close: vi.fn(),
+      } as never,
+      chat: { complete: vi.fn(async () => ({ ok: false, error: 'unavailable' })) } as never,
+      now: () => Date.parse('2026-12-05T00:00:00.000Z'),
+    });
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+
+    expect(await service.saveConfig({ ...cfg, expectedWorkspaceId: '' })).toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(await service.saveConfig({ ...cfg, expectedWorkspaceId: WORKSPACE })).toMatchObject({ ok: true });
+
+    liveWs = '99999999-9999-4999-8999-999999999999';
+    const snapshotSizeBefore = map.size;
+    const mismatch = await service.saveConfig({ ...cfg, expectedWorkspaceId: WORKSPACE });
+    expect(mismatch).toMatchObject({ ok: false, error: 'auth' });
+    expect(map.get(`ads_optimizer_config:${liveWs}`)).toBeUndefined();
+    expect(map.size).toBe(snapshotSizeBefore);
+  });
 });

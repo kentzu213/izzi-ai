@@ -580,6 +580,27 @@ export type CustomerCareCrmListResult =
   }
   | CustomerCareFacebookFailure;
 
+/** Bounded server-side encrypted CRM search (`GET /crm/search`). */
+export interface CustomerCareCrmSearchInput {
+  q: string;
+  pageId?: string;
+  stage?: CustomerCareCrmStage;
+  limit?: number;
+}
+
+export type CustomerCareCrmSearchResult =
+  | {
+    ok: true;
+    workspaceId: string;
+    role: CustomerCareCrmRole;
+    canDelete: boolean;
+    rows: CustomerCareCrmRow[];
+    scannedCount: number;
+    truncated: boolean;
+    assignees: CustomerCareCrmAssignee[];
+  }
+  | CustomerCareFacebookFailure;
+
 /** Save saler roster and routing config (`POST /crm/team`). */
 export interface CustomerCareCrmTeamSaveInput {
   expectedRevision: number;

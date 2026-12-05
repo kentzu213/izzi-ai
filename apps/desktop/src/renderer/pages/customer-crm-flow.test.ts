@@ -51,6 +51,8 @@ import {
   isCallToday,
   isoToLocalInput,
   loadCrmPages,
+  mergeCrmSearchRows,
+  reconcileServerSearchRows,
   localInputToIso,
   normalizeCrmProfile,
   profileFromRow,
@@ -976,5 +978,29 @@ describe('multi-Page source attribution and unified filter bar', () => {
     expect(crmShowReloadMode(NOW - 5_000, NOW, true)).toBeNull();
     expect(crmShowReloadMode(NOW - CRM_REFRESH_MS, NOW, true)).toBe('page1');
     expect(crmShowReloadMode(NOW - CRM_FULL_RELOAD_ON_SHOW_MS, NOW, true)).toBe('full');
+  });
+
+  it('merges paginated rows with server search hits while keeping paginated rows authoritative (P2-D)', () => {
+    const id1 = '11111111-1111-4111-8111-111111111101';
+    const id2 = '11111111-1111-4111-8111-111111111102';
+    const id3 = '11111111-1111-4111-8111-111111111103';
+    const paginated = [
+      row({}, { leadId: id1, customerName: 'Khách đã nạp đủ identity' }),
+      row({}, { leadId: id2, customerName: 'Khách 2' }),
+    ];
+    const searchHits = [
+      row({}, { leadId: id1, customerName: 'Bản search thiếu identity' }),
+      row({}, { leadId: id3, customerName: 'Khách cũ ở trang sâu > 200' }),
+    ];
+    const merged = mergeCrmSearchRows(paginated, searchHits);
+    expect(merged.map((r) => r.leadId)).toEqual([id1, id2, id3]);
+    expect(merged[0]?.customerName).toBe('Khách đã nạp đủ identity');
+    expect(merged[2]?.customerName).toBe('Khách cũ ở trang sâu > 200');
+
+    const editedDirty = row({ note: 'Đang sửa dở' }, { leadId: id3 });
+    const removedSet = new Set([id2]);
+    const editedSet = new Set([id3]);
+    const reconciled = reconcileServerSearchRows([editedDirty], [row({}, { leadId: id2 })], paginated, editedSet, removedSet);
+    expect(reconciled.map((r) => r.leadId)).toEqual([id3]);
   });
 });

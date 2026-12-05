@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AgentProfileActionInput, AgentProfilesResult } from '../shared/agent-profile-types';
-import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../shared/customer-care-types';
+import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmSearchInput, CustomerCareCrmSearchResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../shared/customer-care-types';
 import type {
   AdsDatePreset,
   MarketingAdsAuditListResult,
@@ -48,6 +48,7 @@ import type {
   AdsWatchRunRecord,
   AdsWatchSaveScheduleInput,
   AdsWatchSchedulerSnapshot,
+  AdsOptimizerConfigSaveInput,
   AdsWorkspaceOptimizerConfig,
 } from '../shared/marketing-ads-optimizer';
 import type {
@@ -804,6 +805,8 @@ const electronAPI = {
     // Care CRM S2: rows stay in renderer memory for display; main parses both inputs strictly.
     listCrm: (input: CustomerCareCrmListInput): Promise<CustomerCareCrmListResult> =>
       ipcRenderer.invoke('customerCare:listCrm', input),
+    searchCrm: (input: CustomerCareCrmSearchInput): Promise<CustomerCareCrmSearchResult> =>
+      ipcRenderer.invoke('customerCare:searchCrm', input),
     saveCrmProfile: (input: CustomerCareCrmSaveInput): Promise<CustomerCareCrmSaveResult> =>
       ipcRenderer.invoke('customerCare:saveCrmProfile', input),
     saveCrmTeam: (input: CustomerCareCrmTeamSaveInput): Promise<CustomerCareCrmTeamSaveResult> =>
@@ -882,7 +885,7 @@ const electronAPI = {
     },
     getOptimizerConfig: (): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> =>
       ipcRenderer.invoke('marketingAds:getOptimizerConfig'),
-    saveOptimizerConfig: (input: AdsWorkspaceOptimizerConfig): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> =>
+    saveOptimizerConfig: (input: AdsOptimizerConfigSaveInput): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> =>
       ipcRenderer.invoke('marketingAds:saveOptimizerConfig', input),
     listOptimizerSkills: (): Promise<{ ok: true; skills: AdsOptimizerSkillSummary[] } | AdsOptimizerFailure> =>
       ipcRenderer.invoke('marketingAds:listOptimizerSkills'),

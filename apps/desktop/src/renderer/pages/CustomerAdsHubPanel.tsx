@@ -593,6 +593,20 @@ function mergePageOptions(prev: PageOption[], incoming: PageOption[]): PageOptio
     .sort((a, b) => a.pageName.localeCompare(b.pageName, 'vi'));
 }
 
+export function shouldClearAdsErrorBeforeLoad(options?: { preserveError?: boolean }): boolean {
+  return options?.preserveError !== true;
+}
+
+export function resolvePostExecuteRefreshOptions(
+  shouldCloseModal: boolean,
+  errorMessage?: string | null,
+): { suppressCooldownError: true; preserveError: boolean } {
+  return {
+    suppressCooldownError: true,
+    preserveError: Boolean(shouldCloseModal && errorMessage),
+  };
+}
+
 export function CustomerAdsHubPanel({
   workspaceId,
   role,
@@ -739,7 +753,7 @@ export function CustomerAdsHubPanel({
 
   const loadData = useCallback(async (
     forceRefresh = false,
-    options?: { suppressCooldownError?: boolean },
+    options?: { suppressCooldownError?: boolean; preserveError?: boolean },
   ) => {
     const adsApi = getAdsApi();
     if (!adsApi) {
@@ -748,12 +762,32 @@ export function CustomerAdsHubPanel({
       return;
     }
     const seq = ++seqRef.current;
-    if (forceRefresh || hasOverviewRef.current) {
+    const isColdLoad = !forceRefresh && !hasOverviewRef.current;
+    if (!isColdLoad) {
       setRefreshing(true);
     } else {
       setLoading(true);
     }
-    setError(null);
+    if (shouldClearAdsErrorBeforeLoad(options)) {
+      setError(null);
+    }
+
+    let liveSettled = false;
+    const overviewQuery = {
+      datePreset,
+      platform,
+      accountId: accountId === 'all' ? undefined : accountId,
+      pageId: pageId === 'all' ? undefined : pageId,
+    };
+    if (isColdLoad) {
+      void adsApi.getOverview({ ...overviewQuery, cacheOnly: true }).then((cachedRes) => {
+        if (!cachedRes.ok || liveSettled || seq !== seqRef.current) return;
+        setOverview(cachedRes.overview);
+        setPageOptions((prev) => mergePageOptions(prev, normalizePageOptions(null, cachedRes.overview)));
+        setLoading(false);
+        setRefreshing(true);
+      }).catch(() => undefined);
+    }
 
     try {
       const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes, auditsRes] = await Promise.all([
@@ -772,6 +806,7 @@ export function CustomerAdsHubPanel({
         adsApi.getWatchSchedules?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.listCampaignActionAudits?.({ limit: 25 }).catch(() => null) ?? Promise.resolve(null),
       ]);
+      liveSettled = true;
       if (seq !== seqRef.current) return;
 
       if (statusRes.ok) {
@@ -798,12 +833,16 @@ export function CustomerAdsHubPanel({
         setOverview(overviewRes.overview);
         setPageOptions((prev) => mergePageOptions(prev, normalizePageOptions(snapshotRes, overviewRes.overview)));
       } else {
+        if (overviewRes.error === 'auth' || overviewRes.error === 'forbidden' || overviewRes.error === 'access_changed') {
+          setOverview(null);
+        }
         if (!(options?.suppressCooldownError && overviewRes.reason === 'refresh_too_soon')) {
           setError(formatAdsErrorMessage(overviewRes.error, overviewRes.reason));
         }
         setPageOptions((prev) => mergePageOptions(prev, normalizePageOptions(snapshotRes, null)));
       }
     } finally {
+      liveSettled = true;
       if (seq === seqRef.current) {
         setLoading(false);
         setRefreshing(false);
@@ -1151,7 +1190,9 @@ export function CustomerAdsHubPanel({
     setSavingKpiConfig(true);
     setError(null);
     try {
-      const res = await adsApi.saveOptimizerConfig(nextConfig);
+      const res = await adsApi.saveOptimizerConfig(
+        workspaceId ? { ...nextConfig, expectedWorkspaceId: workspaceId } : nextConfig,
+      );
       if (!res.ok) {
         setError(res.message);
         return false;
@@ -1167,7 +1208,7 @@ export function CustomerAdsHubPanel({
     } finally {
       setSavingKpiConfig(false);
     }
-  }, [canManage, invalidateInlineAnalysis]);
+  }, [canManage, invalidateInlineAnalysis, workspaceId]);
 
   const connectPancakePos = useCallback(async (input: { apiKey: string; shopId?: string }): Promise<boolean> => {
     const adsApi = getAdsApi();
@@ -1897,7 +1938,7 @@ export function CustomerAdsHubPanel({
           }
         }
         if (disposition.shouldRefreshOverview) {
-          void loadData(true, { suppressCooldownError: true });
+          void loadData(true, resolvePostExecuteRefreshOptions(disposition.shouldCloseModal, disposition.message));
         } else if (disposition.shouldRefreshAudits) {
           void refreshActionAudits();
         }
@@ -1909,6 +1950,9 @@ export function CustomerAdsHubPanel({
       if (outcome.shouldCloseModal) {
         setExecDraft(null);
         setExecError(null);
+        if (outcome.error) {
+          setError(outcome.error);
+        }
       } else {
         setExecError(outcome.error);
         if (outcome.shouldRotateKey) {
@@ -1919,7 +1963,7 @@ export function CustomerAdsHubPanel({
         setNotice(outcome.notice);
       }
       if (outcome.shouldRefreshOverview) {
-        void loadData(true, { suppressCooldownError: true });
+        void loadData(true, resolvePostExecuteRefreshOptions(outcome.shouldCloseModal, outcome.error));
         if (activeGoogleTelemetryTab) {
           void loadGoogleDrilldown(activeGoogleTelemetryTab, false);
         }
@@ -2164,7 +2208,9 @@ export function CustomerAdsHubPanel({
         <div className="v2-ads__header-actions">
           {overview?.syncedAt && (
             <span className="v2-ads__sync-meta">
-              Cập nhật {formatClock(overview.syncedAt)}{overview.cached ? ' (cache)' : ''}
+              {overview.offlineFallback
+                ? `Ngoại tuyến · dữ liệu ${new Date(overview.syncedAt).toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`
+                : `Cập nhật ${formatClock(overview.syncedAt)}${overview.cached ? ' (cache)' : ''}`}
             </span>
           )}
           <button

@@ -619,17 +619,44 @@ export class MarketingAdsOptimizerService {
   }
 
   async saveConfig(input: unknown): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure> {
+    let expectedWorkspaceId: string | undefined;
+    if (isPlainRecord(input) && input.expectedWorkspaceId !== undefined) {
+      if (typeof input.expectedWorkspaceId !== 'string') {
+        return {
+          ok: false,
+          error: 'invalid_input',
+          message: 'Thông số KPI hoặc workspace không hợp lệ.',
+        };
+      }
+      const trimmed = input.expectedWorkspaceId.trim();
+      if (!trimmed || trimmed.length > 128) {
+        return {
+          ok: false,
+          error: 'invalid_input',
+          message: 'Thông số KPI hoặc workspace không hợp lệ.',
+        };
+      }
+      expectedWorkspaceId = trimmed;
+    }
     const g = await this.gate(CONFIG_MANAGE_ROLES);
     if (!g.ok) return g;
-    // Strip any renderer-supplied Pancake POS fields before validation so malformed or stale
-    // client state can neither block KPI saves nor overwrite/inject server-side POS snapshots.
-    const sanitizedInput = isPlainRecord(input)
-      ? {
-        ...input,
-        pancakeSync: undefined,
-        pancakeSnapshotsByPreset: undefined,
-      }
-      : input;
+    if (expectedWorkspaceId && expectedWorkspaceId !== g.authority.workspaceId) {
+      return {
+        ok: false,
+        error: 'auth',
+        message: 'Workspace hiện tại đã thay đổi. Vui lòng tải lại trước khi lưu cấu hình KPI.',
+      };
+    }
+    // Strip any renderer-supplied workspace pin or Pancake POS fields before validation so
+    // malformed or stale client state can neither block KPI saves nor overwrite server POS snapshots.
+    let sanitizedInput: unknown = input;
+    if (isPlainRecord(input)) {
+      const rest = { ...input };
+      delete rest.expectedWorkspaceId;
+      delete rest.pancakeSync;
+      delete rest.pancakeSnapshotsByPreset;
+      sanitizedInput = rest;
+    }
     const validated = validateAdsOptimizerConfig(sanitizedInput);
     if (!validated) {
       return {

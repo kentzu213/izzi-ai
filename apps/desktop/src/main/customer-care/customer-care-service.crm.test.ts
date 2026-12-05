@@ -12,6 +12,7 @@ import type {
   CustomerCareCrmProfileInput,
   CustomerCareCrmRow,
   CustomerCareCrmSaveInput,
+  CustomerCareCrmSearchInput,
   CustomerCareCrmTeamSaveInput,
 } from '../../shared/customer-care-types';
 import { CustomerCareService, type CustomerCareSafeStorage } from './customer-care-service';
@@ -21,6 +22,7 @@ import type {
   CareCrmGateway,
   CareCrmPage,
   CareCrmSaveOutcome,
+  CareCrmSearchPage,
   CareCrmTeamSaveOutcome,
 } from './care-crm';
 import type { CareCrmIdentityOutcome, CareCrmRefreshOutcome } from './care-crm-identity';
@@ -527,5 +529,50 @@ describe('CustomerCareService.saveCrmTeam & bulkAssignCrm', () => {
     });
     expect(await f.service.saveCrmTeam({ ...TEAM_INPUT, workspaceId: WORKSPACE_B })).toEqual({ ok: false, error: 'invalid_input' });
     expect(await f.service.bulkAssignCrm({ assignments: [] })).toEqual({ ok: false, error: 'invalid_input' });
+  });
+});
+
+describe('CustomerCareService.searchCrm', () => {
+  it('validates queries strictly, uses read authority, returns copies with zero persistence, and supports unsupported gateways', async () => {
+    const f = fixture();
+    const searchPage: CareCrmSearchPage = {
+      role: 'owner',
+      canDelete: true,
+      rows: [ROW],
+      scannedCount: 340,
+      truncated: false,
+      assignees: [{ userId: OWNER_ID, label: 'Lan' }],
+    };
+    const searchSpy = vi.fn(async (_ws: string, _input: CustomerCareCrmSearchInput) => ({
+      ok: true as const,
+      value: searchPage,
+    }));
+    f.crm.searchCrm = searchSpy;
+
+    // Invalid inputs rejected before calling authority or gateway
+    for (const bad of [null, {}, { q: 'a' }, { q: 'x'.repeat(81) }, { q: 'ab\u0007' }, { q: 'ab', extra: 1 }]) {
+      expect(await f.service.searchCrm(bad)).toEqual({ ok: false, error: 'invalid_input' });
+    }
+    expect(searchSpy).not.toHaveBeenCalled();
+
+    // Editor loses canDelete locally even if server flag is true, and never writes SQLite
+    const fEditor = fixture({ authority: as('editor') });
+    fEditor.crm.searchCrm = searchSpy;
+    const editorRes = await fEditor.service.searchCrm({ q: '0901' });
+    expect(editorRes).toMatchObject({ ok: true, workspaceId: WORKSPACE_A, canDelete: false, scannedCount: 340, truncated: false });
+    if (editorRes.ok) {
+      expect(editorRes.rows).toEqual([ROW]);
+      expect(editorRes.rows[0]).not.toBe(ROW);
+    }
+    expect(fEditor.store.setSetting).not.toHaveBeenCalled();
+
+    // Viewer/reviewer blocked
+    const fViewer = fixture({ authority: as('viewer') });
+    fViewer.crm.searchCrm = searchSpy;
+    expect(await fViewer.service.searchCrm({ q: '0901' })).toEqual({ ok: false, error: 'forbidden' });
+
+    // Gateway without searchCrm returns unsupported
+    const fOld = fixture();
+    expect(await fOld.service.searchCrm({ q: '0901' })).toEqual({ ok: false, error: 'unsupported' });
   });
 });

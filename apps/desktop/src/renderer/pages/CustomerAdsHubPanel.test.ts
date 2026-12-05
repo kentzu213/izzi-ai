@@ -15,6 +15,8 @@ import {
   formatCampaignEffectiveStatus,
   formatMetaAccountStatus,
   formatOriginalSpendSummary,
+  resolvePostExecuteRefreshOptions,
+  shouldClearAdsErrorBeforeLoad,
   resolveAuthoritativeCampaignCurrency,
   resolveConfiguredCampaignStatus,
   sortAdAccountsForModal,
@@ -2639,5 +2641,63 @@ describe('CustomerAdsHubPanel', () => {
     expect(negModalHtml).toContain('[PHRASE]');
     expect(negModalHtml).toContain('validateOnly');
     expect(negModalHtml).not.toContain('—');
+  });
+
+    it('preserves banner error across post-execute state_changed overview reloads (P2-A)', () => {
+    // Normal load clears any previous error banner
+    expect(shouldClearAdsErrorBeforeLoad()).toBe(true);
+    expect(shouldClearAdsErrorBeforeLoad({ preserveError: false })).toBe(true);
+    expect(shouldClearAdsErrorBeforeLoad({ preserveError: true })).toBe(false);
+
+    // Direct 409 state_changed closes modal + keeps its banner message across reloadData
+    const direct409 = classifyExecuteFailure({ error: 'rejected', reason: 'state_changed' }, 'facebook_ads');
+    expect(direct409.shouldCloseModal).toBe(true);
+    expect(resolvePostExecuteRefreshOptions(direct409.shouldCloseModal, direct409.message)).toEqual({
+      suppressCooldownError: true,
+      preserveError: true,
+    });
+
+    // Transient failure that keeps modal open clears banner normally if refreshed
+    const retryable = classifyExecuteFailure({ error: 'unavailable' }, 'facebook_ads');
+    expect(retryable.shouldCloseModal).toBe(false);
+    expect(resolvePostExecuteRefreshOptions(retryable.shouldCloseModal, retryable.message)).toEqual({
+      suppressCooldownError: true,
+      preserveError: false,
+    });
+
+    // Success-envelope audit failure (status: failed + state_changed) closes modal + sets banner + preserves it
+    const auditStateChanged = classifyExecuteSuccess(
+      {
+        replayed: false,
+        audit: {
+          id: 'aud_sc_1',
+          workspaceId: '11111111-1111-4111-8111-111111111111',
+          actorUserId: '22222222-2222-4222-8222-222222222222',
+          idempotencyKey: 'ads-state-changed-012345',
+          provider: 'facebook_ads',
+          accountId: 'act_1',
+          campaignId: '100000101',
+          campaignName: 'Camp 1',
+          action: 'pause_campaign',
+          status: 'failed',
+          previousValue: { status: 'ACTIVE' },
+          newValue: { status: 'PAUSED' },
+          currency: 'VND',
+          reason: 'Pause test',
+          failureReason: 'state_changed',
+          revertsAuditId: null,
+          createdAt: '2026-12-04T08:00:00.000Z',
+          completedAt: '2026-12-04T08:00:01.000Z',
+        },
+      },
+      'facebook_ads',
+      false,
+    );
+    expect(auditStateChanged.shouldCloseModal).toBe(true);
+    expect(auditStateChanged.error).toContain('thay đổi');
+    expect(resolvePostExecuteRefreshOptions(auditStateChanged.shouldCloseModal, auditStateChanged.error)).toEqual({
+      suppressCooldownError: true,
+      preserveError: true,
+    });
   });
 });

@@ -1768,4 +1768,241 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
     expect(diag.accountSummary.evaluationsById['120200001']?.status).toBe('insufficient_data');
     expect(diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
   });
+
+    it('partitions offline SQLite overview cache by identity+workspace, enforces 24h TTL, invalidates on account/mutation changes, and never populates campaignMetaCache from disk cache', async () => {
+    const map = new Map<string, string>();
+    const settingsStore = {
+      getSetting: (k: string) => map.get(k) ?? null,
+      setSetting: (k: string, v: string) => { map.set(k, v); },
+      deleteSetting: (k: string) => { map.delete(k); },
+    };
+    const WS_A = '11111111-1111-4111-8111-111111111111';
+    const WS_B = '22222222-2222-4222-8222-222222222222';
+    let currentAuth = { identityId: 'u1', workspaceId: WS_A, role: 'owner' as const };
+    let nowMs = Date.parse('2026-12-05T00:00:00.000Z');
+    let networkAvailable = true;
+
+    const makeOverview = (ws: string, campName = 'Camp Live A') => ({
+      workspaceId: ws,
+      datePreset: 'last_7d' as const,
+      platform: 'facebook_ads' as const,
+      accountId: ACCOUNT_ID,
+      pageId: null,
+      syncedAt: '2026-12-05T00:00:00.000Z',
+      cached: false,
+      connectedProviders: ['facebook_ads' as const],
+      blended: {
+        spend: 1_000_000,
+        impressions: 10_000,
+        clicks: 200,
+        reach: 8_000,
+        ctr: 2,
+        cpc: 5_000,
+        cpm: 100_000,
+        messagingConversations: 20,
+        costPerMessagingConversation: 50_000,
+        crmPhoneLeads: 10,
+        costPerPhoneLead: 100_000,
+        phoneCaptureRate: 50,
+        crmDeposits: 1,
+        costPerDeposit: 1_000_000,
+      },
+      channels: [],
+      accounts: [{
+        id: ACCOUNT_ID,
+        accountId: '1234567890',
+        provider: 'facebook_ads' as const,
+        name: 'TK Test',
+        accountStatus: 1,
+        currency: 'VND',
+        amountSpent: 1_000_000,
+        timezoneName: 'Asia/Ho_Chi_Minh',
+        businessName: null,
+        enabled: true,
+        defaultPageId: PAGE_ID,
+      }],
+      pages: [],
+      campaigns: [{
+        id: '99887766',
+        provider: 'facebook_ads' as const,
+        adAccountId: ACCOUNT_ID,
+        adAccountName: 'TK Test',
+        name: campName,
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        dailyBudget: 500_000,
+        lifetimeBudget: null,
+        pageId: PAGE_ID,
+        pageName: 'Page Test',
+        spend: 1_000_000,
+        impressions: 10_000,
+        clicks: 200,
+        reach: 8_000,
+        ctr: 2,
+        cpc: 5_000,
+        cpm: 100_000,
+        frequency: 1.25,
+        messagingConversations: 20,
+        costPerMessagingConversation: 50_000,
+        health: 'good' as const,
+        healthReasons: [],
+      }],
+      daily: [],
+    });
+
+    const spyExec = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        replayed: false,
+        audit: {
+          id: '44444444-4444-4444-8444-444444444444',
+          workspaceId: WS_A,
+          actorUserId: '55555555-5555-4555-8555-555555555555',
+          idempotencyKey: 'ads-cache-test-01234567',
+          provider: 'facebook_ads' as const,
+          accountId: ACCOUNT_ID,
+          campaignId: '99887766',
+          campaignName: 'Camp Live A',
+          action: 'pause_campaign' as const,
+          status: 'succeeded' as const,
+          previousValue: { status: 'ACTIVE' },
+          newValue: { status: 'PAUSED' },
+          currency: 'VND',
+          reason: 'Pause test',
+          failureReason: null,
+          revertsAuditId: null,
+          createdAt: '2026-12-05T00:05:00.000Z',
+          completedAt: '2026-12-05T00:05:01.000Z',
+        },
+      },
+    }));
+
+    const clientMock = {
+      getStatus: vi.fn(async () => ({ ok: false as const, error: 'unavailable' as const })),
+      startMetaConnect: vi.fn(async () => ({ ok: false as const, error: 'unavailable' as const })),
+      completeMetaCallback: vi.fn(async () => ({ ok: false as const, error: 'unavailable' as const })),
+      saveMetaAccounts: vi.fn(async () => ({
+        ok: true as const,
+        value: { workspaceId: currentAuth.workspaceId, providers: {} as never, campaignPageMap: {} },
+      })),
+      disconnectMetaAds: vi.fn(async () => ({ ok: true as const, value: null })),
+      getOverview: vi.fn(async (ws: string) =>
+        networkAvailable
+          ? { ok: true as const, value: makeOverview(ws) }
+          : { ok: false as const, error: 'unavailable' as const },
+      ),
+      executeCampaignAction: spyExec,
+    };
+
+    const makeService = (confirmMutation?: (req: { campaignName: string | null }) => Promise<boolean>) =>
+      new MarketingAdsService({
+        client: clientMock,
+        resolveAuthority: async () => currentAuth,
+        currentIdentityId: () => currentAuth.identityId,
+        settingsStore,
+        now: () => nowMs,
+        killSwitchOptions: { env: {} },
+        confirmMutation,
+      });
+
+    const svc1 = makeService();
+    // Cold miss returns cache_miss
+    expect(await svc1.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+
+    // Live fetch succeeds & populates SQLite cache; cacheOnly was stripped before reaching client
+    const liveRes = await svc1.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID });
+    expect(liveRes.ok).toBe(true);
+    expect(clientMock.getOverview).toHaveBeenCalledWith(WS_A, {
+      datePreset: 'last_7d',
+      platform: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+    });
+
+    // Fresh service instance reads cacheOnly & offlineFallback without touching network OR populating campaignMetaCache
+    let seenMetaFromDialog: string | null = 'UNSET';
+    const svcCold = makeService(async (req) => {
+      seenMetaFromDialog = req.campaignName;
+      return false;
+    });
+    const cacheOnlyRes = await svcCold.getOverview({
+      datePreset: 'last_7d',
+      platform: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      cacheOnly: true,
+    });
+    expect(cacheOnlyRes).toMatchObject({
+      ok: true,
+      overview: { cached: true, workspaceId: WS_A, cacheSavedAt: '2026-12-05T00:00:00.000Z' },
+    });
+    expect(cacheOnlyRes.ok && cacheOnlyRes.overview.offlineFallback).toBeUndefined();
+
+    networkAvailable = false;
+    const offlineRes = await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID });
+    expect(offlineRes).toMatchObject({
+      ok: true,
+      overview: { cached: true, offlineFallback: true, workspaceId: WS_A },
+    });
+
+    // Explicit refresh: true must NOT fall back to stale offline disk cache
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, refresh: true }))
+      .toEqual({ ok: false, error: 'unavailable' });
+
+    // campaignMetaCache was NEVER populated from disk cache (dialog runs and receives campaignName: null)
+    const metaCheck = await svcCold.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '99887766',
+      action: 'pause_campaign',
+      confirm: true,
+      expectedCurrentStatus: 'ACTIVE',
+      idempotencyKey: 'ads-nocache-meta-0123456',
+      reason: 'Check cache isolation',
+    });
+    expect(metaCheck).toEqual({ ok: false, error: 'declined', reason: 'owner_cancelled' });
+    expect(seenMetaFromDialog).toBeNull();
+
+    // Identity & workspace isolation
+    currentAuth = { identityId: 'u2', workspaceId: WS_A, role: 'owner' };
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+    currentAuth = { identityId: 'u1', workspaceId: WS_B, role: 'owner' };
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+
+    // Restore u1/WS_A and verify 24h TTL expiration
+    currentAuth = { identityId: 'u1', workspaceId: WS_A, role: 'owner' };
+    nowMs += 24 * 60 * 60 * 1000 + 1;
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+
+    // Re-populate & verify saveMetaAccounts invalidates scope cache
+    nowMs = Date.parse('2026-12-05T01:00:00.000Z');
+    networkAvailable = true;
+    await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID });
+    expect((await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true })).ok).toBe(true);
+    expect(await svcCold.saveMetaAccounts({ accounts: [{ id: ACCOUNT_ID, enabled: true, defaultPageId: PAGE_ID }] }))
+      .toMatchObject({ ok: true });
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+
+    // Re-populate & verify disconnectMetaAds also invalidates scope cache
+    await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID });
+    expect((await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true })).ok)
+      .toBe(true);
+    expect(await svcCold.disconnectMetaAds()).toEqual({ ok: true });
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: ACCOUNT_ID, cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+
+    // LRU cap evicts slices beyond 16 per (identity, workspace)
+    for (let i = 0; i < 18; i += 1) {
+      const r = await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: `act_${1000000 + i}` });
+      expect(r.ok).toBe(true);
+    }
+    expect(await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: 'act_1000000', cacheOnly: true }))
+      .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
+    expect((await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: 'act_1000017', cacheOnly: true })).ok)
+      .toBe(true);
+  });
 });

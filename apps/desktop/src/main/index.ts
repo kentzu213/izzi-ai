@@ -1365,6 +1365,7 @@ function setupIPC() {
     client: marketingAdsClient,
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    settingsStore: dbManager,
     killSwitchOptions: {
       killSwitchFilePath: path.join(app.getPath('userData'), 'marketing-kill-switch'),
     },

@@ -1682,6 +1682,48 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     const creativeFinding = salesDiag.findings.find((f) => f.layer === 'creative_attention');
     expect(creativeFinding?.title).not.toContain('Giá/Tin nhắn đắt');
     expect(creativeFinding?.state).toBe('pass');
+
+    // P2-B: Layer 3 (messenger_crm_funnel) must emit 'unknown' instead of false 'pass' when 0 pages qualify for evaluation
+    const emptyPagesOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+    };
+    const diagEmptyPages = diagnoseAdsSnapshot(emptyPagesOverview, [], cfg, nowMs);
+    const funnelEmpty = diagEmptyPages.findings.find((f) => f.layer === 'messenger_crm_funnel');
+    expect(funnelEmpty?.state).toBe('unknown');
+
+    const nullRatePagesOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: buildRealisticOverview().pages.map((p) => ({
+        ...p,
+        messagingConversations: Math.max(0, cfg.kpi.minMessagesSample - 1),
+        phoneCaptureRate: null,
+      })),
+    };
+    const diagNullPages = diagnoseAdsSnapshot(nullRatePagesOverview, [], cfg, nowMs);
+    const funnelNull = diagNullPages.findings.find((f) => f.layer === 'messenger_crm_funnel');
+    expect(funnelNull?.state).toBe('unknown');
+
+    const healthyPagesOverview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      blended: {
+        ...buildRealisticOverview().blended,
+        crmPhoneLeads: 10,
+        attributedCrmPhoneLeads: 10,
+        unattributedCrmPhoneLeads: 0,
+      },
+      pages: [
+        {
+          ...buildRealisticOverview().pages[0],
+          messagingConversations: Math.max(cfg.kpi.minMessagesSample, 20),
+          crmPhoneLeads: 10,
+          phoneCaptureRate: Math.max(cfg.kpi.targetPhoneCaptureRatePct, 35),
+        },
+      ],
+    };
+    const diagHealthy = diagnoseAdsSnapshot(healthyPagesOverview, [], cfg, nowMs);
+    const funnelHealthy = diagHealthy.findings.find((f) => f.layer === 'messenger_crm_funnel');
+    expect(funnelHealthy?.state).toBe('pass');
   });
 
   it('closes R2-M1 & R3 INFO #2/#3/#4: classifies ODAX OUTCOME_ENGAGEMENT via optimizationGoal/destinationType, rejects delivered+returning > confirmed snapshots, dedupes COD maturity notes, and clamps live return rate at 80%', () => {

@@ -826,3 +826,50 @@ describe('CareCrmClient POST /crm/team and POST /crm/bulk-assign', () => {
     expect(calls).toBe(4);
   });
 });
+
+describe('CareCrmClient GET /crm/search', () => {
+  it('encodes query parameters, parses 8-key search responses, and maps 404/405/429 without logging q', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const body = {
+      success: true,
+      workspaceId: WORKSPACE,
+      role: 'owner',
+      canDelete: true,
+      rows: [ROW],
+      scannedCount: 512,
+      truncated: false,
+      assignees: LIST_BODY.assignees,
+    };
+    const { instance, fetchImpl } = client(json(body));
+    const ok = await instance.searchCrm(WORKSPACE, { q: '0901', pageId: '105252511858057', stage: 'consulting', limit: 50 });
+    expect(ok).toEqual({
+      ok: true,
+      value: {
+        role: 'owner',
+        canDelete: true,
+        rows: [ROW],
+        scannedCount: 512,
+        truncated: false,
+        assignees: LIST_BODY.assignees,
+      },
+    });
+    const [url, init] = call(fetchImpl);
+    expect(url).toBe(`${ROOT}/crm/search?workspaceId=${WORKSPACE}&q=0901&pageId=105252511858057&stage=consulting&limit=50`);
+    expect(init.redirect).toBe('error');
+
+    // 404/405 -> graceful unsupported without logging query text
+    for (const status of [404, 405] as const) {
+      const { instance: oldBe } = client(json({ success: false }, status));
+      expect(await oldBe.searchCrm(WORKSPACE, { q: 'BinhSecretQuery' })).toEqual({ ok: false, error: 'unsupported' });
+    }
+    expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('BinhSecretQuery');
+
+    // 429 -> unavailable/rate_limited
+    const { instance: rl } = client(json({ success: false, reason: 'rate_limited' }, 429));
+    expect(await rl.searchCrm(WORKSPACE, { q: 'tranh' })).toEqual({ ok: false, error: 'unavailable', reason: 'rate_limited' });
+
+    // Malformed envelope fails closed
+    const { instance: bad } = client(json({ ...body, extraField: true }));
+    expect(await bad.searchCrm(WORKSPACE, { q: 'tranh' })).toEqual({ ok: false, error: 'invalid-response' });
+  });
+});

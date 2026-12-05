@@ -31,6 +31,7 @@ import {
   type CustomerCareCrmSalerMember,
   type CustomerCareCrmSalerRoutingConfig,
   type CustomerCareCrmSaveInput,
+  type CustomerCareCrmSearchInput,
   type CustomerCareCrmStage,
   type CustomerCareCrmTeamSaveInput,
   type CustomerCareLeadMessage,
@@ -112,6 +113,16 @@ export interface CareCrmPage {
  * A save either stored the profile, or lost to a newer save and carries the current profile. Only the profile
  * is kept: the server may answer without the lead's phone and messages after the database step committed.
  */
+/** Bounded server-side encrypted CRM search result (`GET /crm/search`). */
+export interface CareCrmSearchPage {
+  role: CustomerCareCrmRole;
+  canDelete: boolean;
+  rows: CustomerCareCrmRow[];
+  scannedCount: number;
+  truncated: boolean;
+  assignees: CustomerCareCrmAssignee[];
+}
+
 export type CareCrmSaveOutcome =
   | { kind: 'saved'; leadId: string; profile: CustomerCareCrmProfile }
   | { kind: 'conflict'; leadId: string; profile: CustomerCareCrmProfile };
@@ -147,6 +158,7 @@ export interface CareCrmGateway {
   refreshIdentity(workspaceId: string, leadId: string): Promise<CareFacebookResult<CareCrmRefreshOutcome>>;
   saveTeam?(workspaceId: string, input: CustomerCareCrmTeamSaveInput): Promise<CareFacebookResult<CareCrmTeamSaveOutcome>>;
   bulkAssign?(workspaceId: string, input: CustomerCareCrmBulkAssignInput): Promise<CareFacebookResult<CareCrmBulkAssignOutcome>>;
+  searchCrm?(workspaceId: string, input: CustomerCareCrmSearchInput): Promise<CareFacebookResult<CareCrmSearchPage>>;
 }
 
 /** Mirrors the backend: owner, manager and editor read and edit profiles; a viewer or reviewer never does. */
@@ -250,6 +262,45 @@ function parseProductIds(value: unknown, unique: boolean): string[] | null {
  * `{ cursor }`: null for the first page, otherwise the opaque `nextCursor` main handed out. Care CRM S3: the first
  * page of "Làm mới" may add `retryIdentity: true` (and only `true`).
  */
+const CRM_SEARCH_INPUT_KEYS = ['q', 'pageId', 'stage', 'limit'] as const;
+const CRM_SEARCH_MIN_LEN = 2;
+const CRM_SEARCH_MAX_LEN = 80;
+
+/** Strict IPC guard for `GET /crm/search`; rejects empty, too-short, or control-char queries. */
+export function parseCareCrmSearchInput(input: unknown): CustomerCareCrmSearchInput | null {
+  const keys = CRM_SEARCH_INPUT_KEYS.filter((key) => hasOwn(input, key));
+  if (!keys.includes('q')) return null;
+  const record = exactRecord(input, keys);
+  if (!record || typeof record.q !== 'string') return null;
+  if (UNSAFE_LINE.test(record.q) || FORMAT_OR_SEPARATOR.test(record.q) || LONE_SURROGATE.test(record.q)) {
+    return null;
+  }
+  const q = record.q.trim();
+  if (q.length < CRM_SEARCH_MIN_LEN || q.length > CRM_SEARCH_MAX_LEN) return null;
+
+  const out: CustomerCareCrmSearchInput = { q };
+  if ('pageId' in record && record.pageId !== undefined) {
+    if (!isCareFacebookPageId(record.pageId)) return null;
+    out.pageId = record.pageId;
+  }
+  if ('stage' in record && record.stage !== undefined) {
+    if (!oneOf(CUSTOMER_CARE_CRM_STAGES, record.stage)) return null;
+    out.stage = record.stage;
+  }
+  if ('limit' in record && record.limit !== undefined) {
+    if (
+      typeof record.limit !== 'number'
+      || !Number.isInteger(record.limit)
+      || record.limit < 1
+      || record.limit > CARE_CRM_MAX_PAGE_SIZE
+    ) {
+      return null;
+    }
+    out.limit = record.limit;
+  }
+  return out;
+}
+
 export function parseCareCrmListInput(input: unknown): CustomerCareCrmListInput | null {
   if (hasOwn(input, 'retryIdentity')) {
     const retry = exactRecord(input, ['cursor', 'retryIdentity']);
@@ -560,6 +611,7 @@ function parsePageSources(value: unknown): CustomerCareCrmPageSource[] | null {
 }
 
 const ENVELOPE_KEYS = ['success', 'workspaceId', 'role', 'canDelete', 'rows', 'nextCursor', 'assignees'];
+const SEARCH_ENVELOPE_KEYS = ['success', 'workspaceId', 'role', 'canDelete', 'rows', 'scannedCount', 'truncated', 'assignees'] as const;
 /** Care CRM S3 + Multi-Page + Saler team keys: optional in the envelope. */
 const OPTIONAL_ENVELOPE_KEYS = ['identityEnabled', 'consentAsk', 'pages', 'salers', 'salerRouting', 'salerTeamRevision'];
 
@@ -611,6 +663,33 @@ export function parseCareCrmListBody(body: unknown, workspaceId: string): CareCr
     identityEnabled: withIdentity ? envelope.identityEnabled as boolean : null,
     identityUnavailable: unreadable,
     consentAsk: withIdentity ? parseCareCrmConsentAsk(envelope.consentAsk) : null,
+  };
+}
+
+/** `GET /crm/search` envelope for `workspaceId`: strict 8-key allowlist, no cursor, max CARE_CRM_MAX_PAGE_SIZE rows. */
+export function parseCareCrmSearchBody(body: unknown, workspaceId: string): CareCrmSearchPage | null {
+  const envelope = exactRecord(body, SEARCH_ENVELOPE_KEYS);
+  if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId) return null;
+  if (!oneOf(CUSTOMER_CARE_CRM_ROLES, envelope.role) || typeof envelope.canDelete !== 'boolean') return null;
+  if (!isNonNegInt(envelope.scannedCount) || typeof envelope.truncated !== 'boolean') return null;
+  if (!Array.isArray(envelope.rows) || envelope.rows.length > CARE_CRM_MAX_PAGE_SIZE) return null;
+  const rows: CustomerCareCrmRow[] = [];
+  const seen = new Set<string>();
+  for (const raw of envelope.rows as unknown[]) {
+    const row = parseCareCrmRow(raw, false);
+    if (!row || seen.has(row.leadId)) return null;
+    seen.add(row.leadId);
+    rows.push(row);
+  }
+  const assignees = parseAssignees(envelope.assignees);
+  if (!assignees) return null;
+  return {
+    role: envelope.role,
+    canDelete: envelope.canDelete,
+    rows,
+    scannedCount: envelope.scannedCount,
+    truncated: envelope.truncated,
+    assignees,
   };
 }
 
