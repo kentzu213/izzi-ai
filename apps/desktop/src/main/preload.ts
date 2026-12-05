@@ -1167,6 +1167,8 @@ const electronAPI = {
   workflows: {
     listTemplates: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listTemplates'),
     listSaved: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listSaved'),
+    listPendingApprovals: (): Promise<unknown[]> => ipcRenderer.invoke('workflow:listPendingApprovals'),
+    getRun: (runId: string): Promise<unknown> => ipcRenderer.invoke('workflow:getRun', runId),
     save: (definition: unknown): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
       ipcRenderer.invoke('workflow:save', definition),
     importJson: (rawJson: string): Promise<{ ok: boolean; saved?: any; revokedGrantsCount?: number; errors?: string[] }> =>
@@ -1196,7 +1198,7 @@ const electronAPI = {
       grantId: string;
       outcome: 'confirmed_applied' | 'confirmed_not_applied';
       reconciliationMarker: string;
-    }): Promise<{ ok: boolean; grant?: unknown; error?: string }> =>
+    }): Promise<{ ok: boolean; grant?: unknown; runResult?: any; error?: string }> =>
       ipcRenderer.invoke('workflow:reconcileInDoubt', input),
   },
 

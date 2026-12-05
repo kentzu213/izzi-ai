@@ -314,10 +314,10 @@ function isNonNegativeSafeInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 
-/** Sanitize untrusted strings for safe single-line display in native OS dialogs (P2 #3). */
+/** Sanitize untrusted strings for safe single-line display in native OS dialogs (strips controls + full bidi/invisible spoof chars). */
 export function sanitizeSingleLineForDialog(raw: string, maxLen = 200): string {
   return raw
-    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+    .replace(/[\r\n\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);
@@ -914,7 +914,10 @@ export class UnifiedActionGate {
       limits: clampedLimits,
       supportsIdempotencyKey: capRes.supportsIdempotencyKey,
     });
-    if (!confirmation || confirmation.approved !== true || !confirmation.reviewerId?.trim()) {
+    const sanitizedReviewerId = confirmation?.reviewerId
+      ? sanitizeSingleLineForDialog(confirmation.reviewerId, 80)
+      : '';
+    if (!confirmation || confirmation.approved !== true || !sanitizedReviewerId) {
       return { ok: false, code: 'owner_denied_confirmation', reason: 'Chủ doanh nghiệp từ chối xác nhận hành động' };
     }
 
@@ -932,7 +935,7 @@ export class UnifiedActionGate {
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const grantId = `uag-${randomUUID()}`;
-    const reviewerId = sanitizeSingleLineForDialog(confirmation.reviewerId, 80);
+    const reviewerId = sanitizedReviewerId;
     const reviewerNote = sanitizeSingleLineForDialog(confirmation.note ?? '', 300);
 
     const hmacSignature = this.computeGrantHmac({
@@ -1446,6 +1449,8 @@ export class UnifiedActionGate {
       outcome: 'confirmed_applied' | 'confirmed_not_applied';
       reconciliationMarker: string;
       nowMs?: number;
+      /** Optional atomic callback invoked inside the SAME SQLite transaction after grant finalization (G1 P2-A). */
+      afterGrantUpdatedInTx?: (grant: ActionGateGrantRecord) => void;
     },
   ): Promise<ActionGateGrantRecord> {
     if (!this.options.confirmReconcileWithOwner) {
@@ -1551,7 +1556,11 @@ export class UnifiedActionGate {
       }
 
       const updated = this.db.get<RawGrantRow>('SELECT * FROM action_gate_grants WHERE grant_id = ?', grantId);
-      return mapGrant(updated!);
+      const mapped = mapGrant(updated!);
+      if (input.afterGrantUpdatedInTx) {
+        input.afterGrantUpdatedInTx(mapped);
+      }
+      return mapped;
     });
   }
 
@@ -1646,6 +1655,8 @@ export class UnifiedActionGate {
   recoverInterruptedReservedGrants(staleAfterMs = 2 * 60_000, nowMs = Date.now()): {
     movedToInDoubt: number;
     movedToFailed: number;
+    inDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }>;
+    failedGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }>;
   } {
     const cutoffIso = new Date(nowMs - Math.max(0, staleAfterMs)).toISOString();
     const timestamp = new Date(nowMs).toISOString();
@@ -1656,6 +1667,8 @@ export class UnifiedActionGate {
       );
       let movedToInDoubt = 0;
       let movedToFailed = 0;
+      const inDoubtGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
+      const failedGrants: Array<{ grantId: string; workflowId: string; runId: string; stepId: string }> = [];
       for (const row of staleRows) {
         if (row.supports_idempotency_key === 0) {
           const upd = this.db.run(
@@ -1665,7 +1678,15 @@ export class UnifiedActionGate {
             timestamp,
             row.grant_id,
           );
-          if (Number(upd.changes ?? 0) === 1) movedToInDoubt += 1;
+          if (Number(upd.changes ?? 0) === 1) {
+            movedToInDoubt += 1;
+            inDoubtGrants.push({
+              grantId: row.grant_id,
+              workflowId: row.workflow_id,
+              runId: row.run_id,
+              stepId: row.step_id,
+            });
+          }
         } else {
           const upd = this.db.run(
             `UPDATE action_gate_grants
@@ -1674,10 +1695,35 @@ export class UnifiedActionGate {
             timestamp,
             row.grant_id,
           );
-          if (Number(upd.changes ?? 0) === 1) movedToFailed += 1;
+          if (Number(upd.changes ?? 0) === 1) {
+            movedToFailed += 1;
+            failedGrants.push({
+              grantId: row.grant_id,
+              workflowId: row.workflow_id,
+              runId: row.run_id,
+              stepId: row.step_id,
+            });
+            const hold = this.db.get<{ spend_vnd: number; items: number; recipients: number; run_id: string }>(
+              `SELECT spend_vnd, items, recipients, run_id FROM action_gate_window_ledger WHERE grant_id = ? AND entry_kind = 'reserve'`,
+              row.grant_id,
+            );
+            if (hold) {
+              this.db.run(
+                `INSERT OR IGNORE INTO action_gate_window_ledger (id, grant_id, run_id, entry_kind, spend_vnd, items, recipients, created_at)
+                 VALUES (?, ?, ?, 'refund', ?, ?, ?, ?)`,
+                `agl-${randomUUID()}`,
+                row.grant_id,
+                hold.run_id || row.run_id,
+                -Number(hold.spend_vnd),
+                -Number(hold.items),
+                -Number(hold.recipients),
+                timestamp,
+              );
+            }
+          }
         }
       }
-      return { movedToInDoubt, movedToFailed };
+      return { movedToInDoubt, movedToFailed, inDoubtGrants, failedGrants };
     });
   }
 
@@ -1708,5 +1754,15 @@ export class UnifiedActionGate {
   /** Renderer-safe grant listing with `hmacSignature` stripped (P2 #10). */
   listPublicGrants(workflowId?: string): PublicActionGateGrantRecord[] {
     return this.listGrants(workflowId).map(toPublicGrantRecord);
+  }
+
+  /** Dedicated query for `in_doubt` grants (never hidden behind 100 newer committed grants). */
+  listInDoubtPublicGrants(limit = 50): PublicActionGateGrantRecord[] {
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200);
+    const rows = this.db.all<RawGrantRow>(
+      `SELECT * FROM action_gate_grants WHERE status = 'in_doubt' ORDER BY created_at DESC LIMIT ?`,
+      safeLimit,
+    );
+    return rows.map((row) => toPublicGrantRecord(mapGrant(row)));
   }
 }

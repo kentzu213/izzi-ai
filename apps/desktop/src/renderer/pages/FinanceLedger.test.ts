@@ -24,6 +24,16 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).toContain('Kiểm tra chuỗi SHA-256');
     expect(html).toContain('Dòng Sự Kiện Liên Phòng Ban (Zero-PII Event Bus)');
 
+    // ZERO fake prefilled demo candidate values in expected-order form (G1)
+    expect(html).not.toContain('value="DH-1024"');
+    expect(html).not.toContain('value="1500000"');
+    expect(html).not.toContain('value="GIFT-SET-A"');
+    // G1 P2-2 & P2-4: unloaded overview shows em-dash (never fake "0 ₫"), and FX source defaults to owner_manual (never fabricated bank feed)
+    expect(html).not.toContain('0 ₫');
+    expect(html).not.toContain('value="vietcombank_sell"');
+    expect(html).toContain('value="owner_manual"');
+    expect(html).toContain('Chưa tải được số liệu doanh thu');
+
     // ZERO payment / transfer CTA buttons
     expect(html).not.toContain('Chuyển tiền ngay');
     expect(html).not.toContain('Thanh toán tự động');
@@ -44,6 +54,7 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     );
 
     expect(html).toContain('aria-label="Founder Command Center"');
+    expect(html).toContain('aria-label="Hàng chờ phê duyệt và đối chiếu in_doubt"');
     expect(html).toContain('Tổng Quan Điều Hành CEO');
     expect(html).toContain('Lợi nhuận ròng kỳ này (Net Profit)');
     expect(html).toContain('Chi phí AI Ops &amp; Quảng cáo');
@@ -51,6 +62,16 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(html).toContain('Workflow Studio');
     expect(html).toContain('Sổ Quản Trị');
     expect(html).toContain('Sự kiện liên phòng ban (Zero-PII Event Bus)');
+    // G1 P1-1 & P2-1 honesty: when snapshot is unloaded/null, NEVER fail open to "Hợp lệ",
+    // NEVER claim "Không có yêu cầu phê duyệt", NEVER render fake "0 duyệt" or "$0.0000", and ZERO fake static activity!
+    expect(html).toContain('Sổ quản trị SHA-256: Chưa kiểm tra được');
+    expect(html).toContain('Chưa tải được dữ liệu hàng chờ');
+    expect(html).not.toContain('Sổ quản trị SHA-256: Hợp lệ');
+    expect(html).not.toContain('Không có yêu cầu phê duyệt workflow');
+    expect(html).not.toContain('0 duyệt');
+    expect(html).not.toContain('$0.0000');
+    expect(html).not.toContain('Marketplace data đã được đồng bộ');
+    expect(html).not.toContain('5 phút trước');
     expect(html).not.toContain('Bạn là Socrates');
   });
 
@@ -67,6 +88,17 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     const dashTsx = readFileSync(fileURLToPath(new URL('./Dashboard.tsx', import.meta.url)), 'utf8');
     expect(flTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
     expect(dashTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
+    // G1 FinanceLedger: handleConfirmDraft preserves draft.productSku (never leaks candidateSku from form!) & debounces loadAll
+    const confirmFnStart = flTsx.indexOf('async function handleConfirmDraft(');
+    const confirmFnEnd = flTsx.indexOf('async function handleVerifyIntegrity(');
+    expect(confirmFnStart).toBeGreaterThan(-1);
+    expect(confirmFnEnd).toBeGreaterThan(confirmFnStart);
+    const confirmFnBody = flTsx.slice(confirmFnStart, confirmFnEnd);
+    expect(confirmFnBody).toContain('draft.productSku');
+    expect(confirmFnBody).not.toContain('candidateSku');
+    expect(flTsx).toContain('<th>SKU</th>');
+    expect(flTsx).toContain('window.setTimeout');
+    expect(flTsx).toContain('window.clearTimeout');
     // WCAG 2.1 landmark & accessible-name invariants across FinanceLedger & WorkflowStudio:
     expect(wfTsx).not.toContain('<main');
     expect(flTsx).toContain('role="group"');

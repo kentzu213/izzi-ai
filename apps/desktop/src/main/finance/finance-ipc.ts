@@ -25,9 +25,11 @@ import {
   validateFxProvenance,
   type DepartmentEventTopic,
   type FounderCommandCenterSnapshot,
+  type FounderInDoubtGrantItem,
   type FxRateProvenance,
   type PostJournalEntryInput,
 } from '../../shared/finance-types';
+import type { WorkflowPendingApprovalSummary } from '../../shared/workflow-types';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import { sanitizeSingleLineForDialog } from '../work/unified-action-gate';
 import type { DepartmentEventBus } from '../work/department-event-bus';
@@ -162,9 +164,14 @@ export function createElectronFinanceConfirmationPresenter(
     const res = win
       ? await dialog.showMessageBox(win, dialogOpts)
       : await dialog.showMessageBox(dialogOpts);
+    // Re-verify owner identity AFTER native modal closes to eliminate sign-out/switch TOCTOU!
+    const postOwnerId = (getOwnerId() ?? '').trim();
+    if (!postOwnerId || postOwnerId !== ownerId) {
+      return { approved: false, reviewerId: '' };
+    }
     return {
       approved: res.response === 1,
-      reviewerId: ownerId,
+      reviewerId: postOwnerId,
     };
   };
 }
@@ -172,14 +179,23 @@ export function createElectronFinanceConfirmationPresenter(
 export interface RegisterFinanceIpcDeps {
   ledger: ManagementLedger;
   eventBus: DepartmentEventBus;
-  getOwnerId: () => string;
-  getActionGateAlertCounts: () => { pendingApprovalCount: number; inDoubtGrantCount: number };
+  /** Fail-closed owner identity getter (returns null/empty when signed out). */
+  getOwnerId: () => string | null | undefined;
+  getActionGateAlertCounts?: () => { pendingApprovalCount: number; inDoubtGrantCount: number };
+  getPendingApprovals?: () => WorkflowPendingApprovalSummary[];
+  getPendingApprovalCount?: () => number;
+  getInDoubtGrants?: () => FounderInDoubtGrantItem[];
+  getInDoubtGrantCount?: () => number;
   getSavedWorkflowCount: () => number;
   getLatestPancakePosSnapshot?: () => Promise<Pick<AdsPancakePosSnapshot, 'deliveredRevenueVnd' | 'totalCogsVnd'> | null>;
 }
 
 export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
   const { ledger, eventBus } = deps;
+  const requireAuthenticatedOwner = (): string | null => {
+    const ownerId = (deps.getOwnerId() ?? '').trim();
+    return ownerId ? null : 'Chưa xác thực danh tính chủ sở hữu (owner_not_authenticated)';
+  };
 
   ipcMain.handle(
     'finance:getOverview',
@@ -218,6 +234,10 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
   ipcMain.handle('finance:postEntry', async (event, rawInput: unknown) => {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
+    }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
     }
     if (!isSafePlainRecord(rawInput)) {
       return { ok: false, error: 'Dữ liệu bút toán không hợp lệ' };
@@ -264,6 +284,10 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
     }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
+    }
     if (!isSafePlainRecord(rawInput) || typeof rawInput.entryId !== 'string' || typeof rawInput.reason !== 'string') {
       return { ok: false, error: 'Thiếu entryId hoặc lý do đảo bút toán' };
     }
@@ -281,6 +305,10 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
   ipcMain.handle('finance:importBankCsv', (event, rawInput: unknown) => {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
+    }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
     }
     if (!isSafePlainRecord(rawInput) || typeof rawInput.rawCsv !== 'string' || typeof rawInput.bankAccount !== 'string') {
       return { ok: false, error: 'Thiếu nội dung CSV hoặc mã tài khoản ngân hàng' };
@@ -311,6 +339,10 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
     }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
+    }
     if (!Array.isArray(rawCandidates) || rawCandidates.length > 500) {
       return { ok: false, error: 'Danh sách đơn đối chiếu phải là mảng tối đa 500 mục' };
     }
@@ -336,14 +368,37 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
     if (!assertTrustedFinanceSender(event)) {
       return { ok: false, error: 'Finance IPC sender không hợp lệ' };
     }
+    const authErr = requireAuthenticatedOwner();
+    if (authErr) {
+      return { ok: false, error: authErr };
+    }
     if (!isSafePlainRecord(rawInput) || typeof rawInput.draftId !== 'string' || typeof rawInput.approve !== 'boolean') {
       return { ok: false, error: 'Tham số xác nhận đối chiếu không hợp lệ' };
     }
+    if (
+      rawInput.productSku !== undefined &&
+      rawInput.productSku !== null &&
+      typeof rawInput.productSku !== 'string'
+    ) {
+      return { ok: false, error: 'productSku phải là chuỗi hoặc null' };
+    }
+    if (
+      rawInput.cogsVnd !== undefined &&
+      (typeof rawInput.cogsVnd !== 'number' || !Number.isSafeInteger(rawInput.cogsVnd) || rawInput.cogsVnd < 0)
+    ) {
+      return { ok: false, error: 'cogsVnd phải là số nguyên không âm' };
+    }
     try {
+      const productSku =
+        rawInput.productSku === undefined
+          ? undefined
+          : rawInput.productSku === null
+            ? null
+            : rawInput.productSku.trim() || null;
       const result = await ledger.confirmReconciliationDraft(rawInput.draftId.trim(), {
         approve: rawInput.approve,
-        productSku: typeof rawInput.productSku === 'string' ? rawInput.productSku.trim() : null,
-        cogsVnd: typeof rawInput.cogsVnd === 'number' ? rawInput.cogsVnd : undefined,
+        productSku,
+        cogsVnd: rawInput.cogsVnd,
       });
       return { ok: true, ...result };
     } catch (err) {
@@ -390,17 +445,32 @@ export function registerFinanceIpc(deps: RegisterFinanceIpcDeps): void {
           fx: fxRes.fx,
           pancakePosSnapshot: posSnapshot,
         });
-        const alerts = deps.getActionGateAlertCounts();
-        const pendingReconciliationDraftCount = ledger.listReconciliationDrafts('draft').length;
+        const pendingApprovals = deps.getPendingApprovals ? deps.getPendingApprovals() : [];
+        const inDoubtGrants = deps.getInDoubtGrants ? deps.getInDoubtGrants() : [];
+        const fallbackAlerts = deps.getActionGateAlertCounts ? deps.getActionGateAlertCounts() : null;
+        const pendingApprovalCount = deps.getPendingApprovalCount
+          ? deps.getPendingApprovalCount()
+          : deps.getPendingApprovals
+            ? pendingApprovals.length
+            : (fallbackAlerts?.pendingApprovalCount ?? 0);
+        const inDoubtGrantCount = deps.getInDoubtGrantCount
+          ? deps.getInDoubtGrantCount()
+          : deps.getInDoubtGrants
+            ? inDoubtGrants.length
+            : (fallbackAlerts?.inDoubtGrantCount ?? 0);
+        const pendingReconciliationDraftCount = ledger.countReconciliationDrafts('draft');
         const recentEvents = eventBus.listRecent(20);
-        const ledgerIntegrityOk = ledger.getCachedIntegrityOk();
+        // Perform fresh SHA-256 hash-chain + double-entry balance verification (never trust stale cache).
+        const ledgerIntegrityOk = ledger.verifyLedgerIntegrity().ok;
 
         const snapshot: FounderCommandCenterSnapshot = {
           generatedAt: new Date().toISOString(),
           unitEconomics,
-          pendingApprovalCount: alerts.pendingApprovalCount,
-          inDoubtGrantCount: alerts.inDoubtGrantCount,
+          pendingApprovalCount,
+          inDoubtGrantCount,
           pendingReconciliationDraftCount,
+          pendingApprovals,
+          inDoubtGrants,
           recentEvents,
           savedWorkflowCount: deps.getSavedWorkflowCount(),
           ledgerIntegrityOk,

@@ -202,6 +202,28 @@ export interface WorkflowExecutionResult {
   };
 }
 
+/** Restart-safe pending approval item surfaced to Founder Command Center & Workflow Studio. */
+export interface WorkflowPendingApprovalSummary {
+  runId: string;
+  workflowId: string;
+  workflowName: string;
+  department: string;
+  nodeId: string;
+  nodeKind: 'human_approval' | 'socrates_gate';
+  title: string;
+  instructions: string;
+  expectedGraphDigest: string;
+  expectedArtifactDigest: string;
+  /** True when the saved workflow definition changed after pause (approval must be cancelled/re-run). */
+  graphStale: boolean;
+  sensitivity: WorkflowSensitivity;
+  tainted: boolean;
+  workspaceId: string | null;
+  /** Secret/PII-redacted bounded single-line preview of the paused artifact. */
+  artifactPreview: string;
+  pausedAt: string;
+}
+
 /** Allowed outgoing target kinds per source node kind (typed port compatibility matrix). */
 export const WORKFLOW_PORT_COMPATIBILITY: Readonly<Record<WorkflowNodeKind, readonly WorkflowNodeKind[]>> =
   Object.freeze({
