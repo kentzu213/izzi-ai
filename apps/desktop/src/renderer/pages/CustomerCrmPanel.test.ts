@@ -246,7 +246,7 @@ describe('the CRM graph view adds no IPC and keeps the table untouched', () => {
     expect(methods).toEqual([
       "'getSnapshot'", "'saveSetup'", "'assist'", "'connectFacebookPage'", "'selectFacebookPage'", "'getBackfillStatus'",
       "'disconnectFacebookPage'", "'takeFacebookPageChoices'", "'getFacebookInbox'", "'setFacebookInbox'",
-      "'listLeads'", "'setLeadStatus'", "'purgeLead'", "'syncRecentLeads'", "'getAutoReply'", "'setAutoReply'", "'listCrm'", "'saveCrmProfile'",
+      "'listLeads'", "'setLeadStatus'", "'purgeLead'", "'syncRecentLeads'", "'getAutoReply'", "'setAutoReply'", "'listCrm'", "'searchCrm'", "'saveCrmProfile'",
       "'saveCrmTeam'", "'bulkAssignCrm'", "'identityAction'", "'refreshIdentity'",
     ]);
   });
