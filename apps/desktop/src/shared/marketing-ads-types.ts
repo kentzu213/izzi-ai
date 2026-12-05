@@ -1,9 +1,16 @@
 /**
  * Shared Unified Multi-Platform Ads Hub contract (`GET/POST /api/marketing/ads/*`).
  * Read-only reporting + campaign-to-Page attribution mapping + strictly guarded,
- * human-approved campaign mutations (`pause_campaign`, `enable_campaign`, `update_daily_budget`
- * with cumulative 24h +30% cap and zero delete). Autonomous background loops remain strictly
- * read-only (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
+ * human-approved mutations:
+ * - Meta & TikTok: `pause_campaign`, `enable_campaign`, `update_daily_budget` (+30% single-step
+ *   client cap, server-enforced +30%/24h rolling provider-campaign cap, zero campaign deletion).
+ * - Google & YouTube Ads: budget/status mutations remain fail-closed locked
+ *   (`google_phase0_readonly_lock`); ONLY 4 reversible campaign-level exclusion actions
+ *   (`add_campaign_negative_keyword`, `remove_campaign_negative_keyword`,
+ *   `exclude_youtube_placement`, `remove_youtube_placement_exclusion`) are permitted with
+ *   `validateOnly` + 1-click Undo and per-campaign 24h cap (`GOOGLE_MAX_DAILY_EXCLUSIONS_PER_CAMPAIGN`).
+ * Background Ads Watchdog & optimizer loops remain strictly read-only (`draft_only`), separate
+ * from the Customer Marketing Room action-gate boundary (`MKT-00`–`MKT-07`).
  */
 
 export const META_AD_ACCOUNT_ID_PATTERN = /^act_[0-9]{5,30}$/;
@@ -84,6 +91,7 @@ export function normalizeLegacyAdsProvider(raw: unknown): AdsProvider | null {
 }
 
 export const GOOGLE_ADS_PHASE0_LOCK_REASON = 'google_phase0_readonly_lock' as const;
+export const GOOGLE_MAX_DAILY_EXCLUSIONS_PER_CAMPAIGN = 20 as const;
 
 export const GOOGLE_EXCLUSION_MUTATION_ACTIONS = [
   'add_campaign_negative_keyword',

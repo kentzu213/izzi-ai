@@ -6,8 +6,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 - Repository: `kentzu213/izzi-ai`
 - Branch: `main`
-- Released desktop: `v1.14.0-beta.168`
-- Released desktop commit: `e370691efe8c93b6d59014f480ca924f60d7aa49`
+- Latest `main` prerelease: `v1.14.0-beta.170` (`92f9a63`, including `v1.14.0-beta.169` `2fe70e3` PR #103 Slice 5B legacy budget migration and `v1.14.0-beta.170` `92f9a63` Phase 3 GEO Prompt Portfolio); workstation verified installed baseline prior to this slice: `v1.14.0-beta.168` (`e370691efe8c93b6d59014f480ca924f60d7aa49`).
 - Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `e0b3d6bcd4673e1f8adbd7a1fe99b11d9aa75871` (descending from `54c7e7c` and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
 - Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.168`, `app.asar=1.14.0-beta.168`, `openclaw.db` `PRAGMA integrity_check=ok`).
 - Stable profile: `%APPDATA%\@openclaw\desktop`
@@ -30,7 +29,7 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 ## Current Next Action
 
-1. Ship the bounded `G2`–`G8` Ads defense-in-depth hardening slice (closing Socrates audit `agy-master-plan-socrates-reviewer-20261205` findings: transparent fallback model disclosure, server-cached confirm verification & Meta/TikTok revert audit checks, Google exclusion channel/daily-cap guard, `ads-04.v1` harness, honest missing-FX Watchdog headline, fail-closed `reportingCurrency`) coordinated cleanly with concurrent PRs (`#103`).
+1. Release and live-verify the `G2`–`G9` Ads defense-in-depth hardening + docs reconciliation slice on top of `v1.14.0-beta.170` (`92f9a63`).
 2. Start `ADS-04` (read-only Meta AdSet/Ad drill-down -> Telegram Watchdog delivery).
 3. Keep `MKT-05`–`MKT-07` external publishing disabled until explicit staging inputs and reviewer approval are provided.
 

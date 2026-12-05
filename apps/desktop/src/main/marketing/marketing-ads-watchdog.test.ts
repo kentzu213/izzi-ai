@@ -440,4 +440,50 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
     expect(await service.tick()).toBe(1);
     expect(notifyDesktop).toHaveBeenCalledTimes(2);
   });
+
+  it('closes G6: sets spendVnd=null and displays unconverted-currency wording instead of "Chi 0 đ" when FX rate is missing', async () => {
+    const store = new Map<string, string>();
+    const usdNoFxOverview: AdsOverviewPayload = {
+      ...buildAlertingOverview(),
+      reportingCurrency: 'USD',
+      fxRates: undefined,
+      blended: {
+        ...buildAlertingOverview().blended,
+        spend: 120,
+      },
+      campaigns: [
+        {
+          ...buildAlertingOverview().campaigns[0],
+          currency: 'USD',
+          spend: 120,
+        },
+      ],
+    };
+
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => ({ ok: true as const, overview: usdNoFxOverview }),
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      now: () => new Date(2026, 11, 5, 10, 5, 0).getTime(),
+    });
+
+    const runRes = await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(runRes.ok).toBe(true);
+    if (runRes.ok) {
+      expect(runRes.run.spendVnd).toBeNull();
+      expect(runRes.run.headline).toContain('USD chưa quy đổi VND');
+      expect(runRes.run.headline).not.toContain('Chi 0');
+    }
+    // Round-trip persistence through normalizeAdsWatchSchedulerSnapshot preserves null (never coerces back to 0)
+    const snap = await service.getSnapshot();
+    expect(snap.ok).toBe(true);
+    if (snap.ok) {
+      expect(snap.snapshot.recentRuns[0]?.spendVnd).toBeNull();
+    }
+  });
 });

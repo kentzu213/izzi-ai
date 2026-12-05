@@ -1665,4 +1665,72 @@ describe('MarketingAdsOptimizerService', () => {
     expect(sentSystem).not.toContain('Nguồn chưa kiểm chứng');
     expect(sentSystem).not.toContain('0912345678');
   });
+
+  it('closes G2 & G8: surfaces fallback model transparently instead of resetting fallbackUsed=false, and fails closed when reportingCurrency is missing', async () => {
+    // G8: Missing reportingCurrency MUST default to 'UNKNOWN' (never silently 'VND')
+    const noCurrencyRaw = {
+      ...makeOverview(),
+      reportingCurrency: undefined,
+    };
+    const sanitizedUnknown = sanitizeOverviewForOptimizer(noCurrencyRaw, WORKSPACE);
+    expect(sanitizedUnknown).not.toBeNull();
+    expect(sanitizedUnknown?.reportingCurrency).toBe('UNKNOWN');
+
+    // G2: When primary model errors and fallback model succeeds, result exposes modelUsed, modelFallbackUsed=true,
+    // fallbackUsed=true, non-null fallbackReason, and a visible fallback notice in aiSynthesis.
+    const store = new Map<string, string>();
+    const modelsCalled: string[] = [];
+    let failPrimary = true;
+    const svc = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-g2' })) } as never,
+      chat: async (req) => {
+        modelsCalled.push(req.model);
+        if (failPrimary && modelsCalled.length === 1) {
+          return { error: '503 upstream temporarily unavailable' };
+        }
+        return { reply: 'Phân tích chiến dịch: kiểm tra Giá/Tin nhắn và tần suất hiển thị trước khi tăng ngân sách.' };
+      },
+      now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    });
+
+    const fbRes = await svc.analyzeWithPrompt({
+      prompt: 'Đánh giá nhanh chiến dịch hôm nay',
+      selectedCampaignIds: [],
+      overview: makeOverview(),
+    });
+    expect(fbRes.ok).toBe(true);
+    if (fbRes.ok) {
+      expect(modelsCalled).toHaveLength(2);
+      expect(fbRes.modelUsed).toBe(modelsCalled[1]);
+      expect(fbRes.modelFallbackUsed).toBe(true);
+      expect(fbRes.fallbackUsed).toBe(true);
+      expect(fbRes.fallbackReason).toContain(modelsCalled[1]!);
+      expect(fbRes.aiSynthesis).toContain('mô hình dự phòng');
+    }
+
+    // Primary success path exposes primary modelUsed and modelFallbackUsed=false without fallback banner
+    failPrimary = false;
+    modelsCalled.length = 0;
+    const primaryRes = await svc.analyzeWithPrompt({
+      prompt: 'Đánh giá nhanh chiến dịch hôm nay',
+      selectedCampaignIds: [],
+      overview: makeOverview(),
+    });
+    expect(primaryRes.ok).toBe(true);
+    if (primaryRes.ok) {
+      expect(modelsCalled).toHaveLength(1);
+      expect(primaryRes.modelUsed).toBe(modelsCalled[0]);
+      expect(primaryRes.modelFallbackUsed).toBe(false);
+      expect(primaryRes.fallbackUsed).toBe(false);
+      expect(primaryRes.fallbackReason).toBeNull();
+      expect(primaryRes.aiSynthesis).not.toContain('mô hình dự phòng');
+    }
+  });
 });

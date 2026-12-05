@@ -433,7 +433,7 @@ export class AdsWatchdogService {
           status: 'error',
           redCampaignsCount: 0,
           draftActionsCount: 0,
-          spendVnd: 0,
+          spendVnd: null,
           phoneLeads: 0,
           costPerPhoneVnd: null,
           headline: `Chưa lấy được dữ liệu quảng cáo (${overviewRes.error}).`,
@@ -453,7 +453,7 @@ export class AdsWatchdogService {
             status: 'error',
             redCampaignsCount: 0,
             draftActionsCount: 0,
-            spendVnd: 0,
+            spendVnd: null,
             phoneLeads: 0,
             costPerPhoneVnd: null,
             headline: 'Không đọc được cấu hình KPI workspace.',
@@ -471,7 +471,7 @@ export class AdsWatchdogService {
             status: 'error',
             redCampaignsCount: 0,
             draftActionsCount: 0,
-            spendVnd: 0,
+            spendVnd: null,
             phoneLeads: 0,
             costPerPhoneVnd: null,
             headline: 'Bỏ qua chu kỳ quét do workspace vừa chuyển đổi.',
@@ -492,7 +492,7 @@ export class AdsWatchdogService {
               status: 'error',
               redCampaignsCount: 0,
               draftActionsCount: 0,
-              spendVnd: 0,
+              spendVnd: null,
               phoneLeads: 0,
               costPerPhoneVnd: null,
               headline: 'Dữ liệu quảng cáo trả về không hợp lệ.',
@@ -504,7 +504,8 @@ export class AdsWatchdogService {
           const diag = diagnoseAdsSnapshot(overview, [], config, this.now());
           const summary = diag.accountSummary;
           const fx = resolveVndMultiplier(overview.reportingCurrency, overview.fxRates);
-          const spendVnd = fx.multiplier !== null ? Math.round((overview.blended.spend || 0) * fx.multiplier) : 0;
+          // G6: Keep spendVnd null (never lie "Chi 0 đ") when non-VND reporting currency lacks an FX rate.
+          const spendVnd = fx.multiplier !== null ? Math.round((overview.blended.spend || 0) * fx.multiplier) : null;
           const redCampaignIds = Object.values(summary.evaluationsById)
             .filter((ev) => ev.status === 'not_met')
             .map((ev) => ev.campaignId)
@@ -562,13 +563,16 @@ export class AdsWatchdogService {
             alerts.unshift(`AI: ${aiSnippet}`);
           }
 
+          const spendLabel = spendVnd !== null
+            ? `Chi ${formatVndShort(spendVnd)}`
+            : `Chi tiêu (${fx.currency} chưa quy đổi VND)`;
           const headline = hasAlert
             ? safeCleanText(
-              `Phát hiện ${redCount} camp Đỏ & ${diag.draftActions.length} đề xuất nháp (Chi ${formatVndShort(spendVnd)}, ${summary.attributedLeads} SĐT).`,
+              `Phát hiện ${redCount} camp Đỏ & ${diag.draftActions.length} đề xuất nháp (${spendLabel}, ${summary.attributedLeads} SĐT).`,
               220,
             )
             : safeCleanText(
-              `Ổn định: 0 camp Đỏ (Chi ${formatVndShort(spendVnd)}, ${summary.attributedLeads} SĐT đối soát).`,
+              `Ổn định: 0 camp Đỏ (${spendLabel}, ${summary.attributedLeads} SĐT đối soát).`,
               220,
             );
 
@@ -605,6 +609,7 @@ export class AdsWatchdogService {
             && !overview.cached
             && !hasNonUtc7AdAccount(overview)
             && fx.multiplier !== null
+            && spendVnd !== null
             && Number.isSafeInteger(spendVnd)
             && spendVnd > 0
           ) {

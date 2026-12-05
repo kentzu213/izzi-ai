@@ -16,6 +16,7 @@ import {
   GOOGLE_AD_ACCOUNT_ID_PATTERN,
   GOOGLE_ADS_PHASE0_LOCK_REASON,
   GOOGLE_CAMPAIGN_ID_PATTERN,
+  GOOGLE_MAX_DAILY_EXCLUSIONS_PER_CAMPAIGN,
   isValidAdsCampaignIdForProvider,
   META_AD_ACCOUNT_ID_PATTERN,
   META_CAMPAIGN_ID_PATTERN,
@@ -29,6 +30,7 @@ import {
   type AdsDatePreset,
   type AdsOverviewPayload,
   type AdsProvider,
+  type GoogleAdsChannelType,
   type GoogleExclusionPlacementType,
   type GoogleNegativeKeywordMatchType,
   type MarketingAdsAuditListResult,
@@ -536,7 +538,16 @@ function stripOfflineMetadata(overview: AdsOverviewPayload): AdsOverviewPayload 
 }
 
 export class MarketingAdsService {
-  private readonly campaignMetaCache = new Map<string, { name: string; currency: string | null }>();
+  private readonly campaignMetaCache = new Map<
+    string,
+    {
+      name: string;
+      currency: string | null;
+      dailyBudget: number | null;
+      effectiveStatus: string | null;
+      channelType: GoogleAdsChannelType | null;
+    }
+  >();
   private confirmInFlight = false;
 
   private nowMs(): number {
@@ -940,14 +951,22 @@ export class MarketingAdsService {
       return res;
     }
     this.writeCachedOverview(g.authority.identityId, g.authority.workspaceId, clientInput, res.value);
-    // Cache server-verified campaign name & currency in main process for native confirmation dialogs (M5).
+    // Cache server-verified campaign name, currency, dailyBudget, effectiveStatus & channelType
+    // in main process for native confirmation & defense-in-depth guards (M5/G3/G5).
     const accList = Array.isArray(res.value.accounts) ? res.value.accounts : [];
     const campList = Array.isArray(res.value.campaigns) ? res.value.campaigns : [];
     const accCurrency = new Map(accList.map((a) => [a.id, a.currency]));
     for (const c of campList) {
       const key = `${g.authority.workspaceId}:${c.provider}:${c.adAccountId}:${c.id}`;
       const currency = (c.currency ?? accCurrency.get(c.adAccountId) ?? null)?.trim().toUpperCase() || null;
-      this.campaignMetaCache.set(key, { name: c.name, currency });
+      const dailyBudget = typeof c.dailyBudget === 'number' && Number.isFinite(c.dailyBudget) && c.dailyBudget > 0
+        ? Math.round(c.dailyBudget * 100) / 100
+        : null;
+      const effectiveStatus = typeof c.effectiveStatus === 'string' && c.effectiveStatus.trim()
+        ? c.effectiveStatus.trim().toUpperCase()
+        : null;
+      const channelType = c.channelType ?? null;
+      this.campaignMetaCache.set(key, { name: c.name, currency, dailyBudget, effectiveStatus, channelType });
       if (this.campaignMetaCache.size > 1_000) {
         const oldest = this.campaignMetaCache.keys().next().value as string | undefined;
         if (oldest) this.campaignMetaCache.delete(oldest);
@@ -973,12 +992,15 @@ export class MarketingAdsService {
     }
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
 
+    const metaKey = `${g.authority.workspaceId}:${parsed.provider}:${parsed.accountId}:${parsed.campaignId}`;
+    const cachedMeta = this.campaignMetaCache.get(metaKey) ?? null;
+
     let confirmedKeywordText = parsed.keywordText;
     let confirmedMatchType = parsed.matchType;
     let confirmedPlacement = parsed.placement;
     let confirmedPlacementType = parsed.placementType;
 
-    // H1 + M2: Enforce Google exclusion gate & Undo audit verification strictly in main process (never trust renderer).
+    // H1 + M2 + G5: Enforce Google exclusion gate, channelType binding, 24h cap & Undo audit verification strictly in main process.
     if (isGoogleExclusionMutationAction(parsed.action)) {
       const statusRes = await this.options.client.getStatus(g.authority.workspaceId);
       if (!statusRes.ok) return statusRes;
@@ -992,6 +1014,41 @@ export class MarketingAdsService {
       );
       if (!exclusionsAllowed) {
         return { ok: false, error: 'forbidden', reason: 'google_exclusions_disabled' };
+      }
+
+      if (
+        parsed.action === 'add_campaign_negative_keyword'
+        || parsed.action === 'exclude_youtube_placement'
+      ) {
+        // G5: Enforce ADR 3.2 channelType binding when server-cached campaign channelType is known.
+        if (parsed.action === 'add_campaign_negative_keyword' && cachedMeta?.channelType && cachedMeta.channelType !== 'SEARCH') {
+          return { ok: false, error: 'rejected', reason: 'channel_type_unsupported' };
+        }
+        if (parsed.action === 'exclude_youtube_placement' && cachedMeta?.channelType && cachedMeta.channelType !== 'VIDEO') {
+          return { ok: false, error: 'rejected', reason: 'channel_type_unsupported' };
+        }
+        // G5: Enforce main-process 24h rolling exclusion add cap (20/campaign/24h) before native confirmation.
+        if (this.options.client.listCampaignActionAudits) {
+          const auditsRes = await this.options.client.listCampaignActionAudits(g.authority.workspaceId, 100);
+          if (!auditsRes.ok) return auditsRes;
+          const nowMs = this.nowMs();
+          const recentExclCount = auditsRes.value.filter((a) => {
+            if (
+              a.provider !== parsed.provider
+              || a.accountId !== parsed.accountId
+              || a.campaignId !== parsed.campaignId
+              || (a.action !== 'add_campaign_negative_keyword' && a.action !== 'exclude_youtube_placement')
+              || (a.status !== 'succeeded' && a.status !== 'pending' && a.status !== 'unknown')
+            ) {
+              return false;
+            }
+            const createdMs = Date.parse(a.createdAt);
+            return Number.isFinite(createdMs) && nowMs - createdMs <= 24 * 60 * 60_000;
+          }).length;
+          if (recentExclCount >= GOOGLE_MAX_DAILY_EXCLUSIONS_PER_CAMPAIGN) {
+            return { ok: false, error: 'rejected', reason: 'exclusion_cap_exceeded' };
+          }
+        }
       }
 
       if (
@@ -1022,7 +1079,7 @@ export class MarketingAdsService {
           return { ok: false, error: 'rejected', reason: 'invalid_request' };
         }
         const createdMs = Date.parse(target.createdAt);
-        if (!Number.isFinite(createdMs) || Date.now() - createdMs > 30 * 24 * 60 * 60_000) {
+        if (!Number.isFinite(createdMs) || this.nowMs() - createdMs > 30 * 24 * 60 * 60_000) {
           return { ok: false, error: 'rejected', reason: 'expired' };
         }
         const alreadyReverted = audits.some(
@@ -1039,6 +1096,77 @@ export class MarketingAdsService {
         confirmedPlacement = target.newValue.placement ?? undefined;
         confirmedPlacementType = target.newValue.placementType ?? undefined;
       }
+    } else {
+      // G3a: When main process holds a live server-cached dailyBudget or effectiveStatus, reject forged/stale
+      // renderer expectations BEFORE opening the native confirmation dialog.
+      if (
+        parsed.action === 'update_daily_budget'
+        && cachedMeta?.dailyBudget !== null
+        && cachedMeta?.dailyBudget !== undefined
+        && typeof parsed.expectedCurrentDailyBudget === 'number'
+        && Math.abs(parsed.expectedCurrentDailyBudget - cachedMeta.dailyBudget) > 0.01
+      ) {
+        return { ok: false, error: 'rejected', reason: 'stale_state' };
+      }
+      if (
+        (parsed.action === 'pause_campaign' || parsed.action === 'enable_campaign')
+        && (cachedMeta?.effectiveStatus === 'ACTIVE' || cachedMeta?.effectiveStatus === 'PAUSED')
+        && parsed.expectedCurrentStatus !== cachedMeta.effectiveStatus
+      ) {
+        return { ok: false, error: 'rejected', reason: 'stale_state' };
+      }
+
+      // G3b: Verify Meta/TikTok `revertsAuditId` against immutable backend audit records in main process
+      // BEFORE opening confirmation so a compromised renderer can NEVER bypass the +30% cap with a random UUID.
+      if (parsed.revertsAuditId) {
+        if (!this.options.client.listCampaignActionAudits) {
+          return { ok: false, error: 'rejected', reason: 'invalid_request' };
+        }
+        const auditsRes = await this.options.client.listCampaignActionAudits(g.authority.workspaceId, 100);
+        if (!auditsRes.ok) return auditsRes;
+        const audits = auditsRes.value;
+        const target = audits.find((a) => a.id === parsed.revertsAuditId);
+        const expectedOriginalAction: AdsCampaignMutationAction =
+          parsed.action === 'pause_campaign'
+            ? 'enable_campaign'
+            : parsed.action === 'enable_campaign'
+              ? 'pause_campaign'
+              : 'update_daily_budget';
+        const budgetMatchesTarget =
+          parsed.action !== 'update_daily_budget'
+          || (
+            typeof target?.previousValue.dailyBudget === 'number'
+            && Number.isFinite(target.previousValue.dailyBudget)
+            && target.previousValue.dailyBudget > 0
+            && typeof parsed.nextDailyBudget === 'number'
+            && Math.abs(parsed.nextDailyBudget - target.previousValue.dailyBudget) <= 0.01
+          );
+        if (
+          !target
+          || target.status !== 'succeeded'
+          || target.revertsAuditId !== null
+          || target.action !== expectedOriginalAction
+          || target.provider !== parsed.provider
+          || target.accountId !== parsed.accountId
+          || target.campaignId !== parsed.campaignId
+          || !budgetMatchesTarget
+        ) {
+          return { ok: false, error: 'rejected', reason: 'invalid_request' };
+        }
+        const createdMs = Date.parse(target.createdAt);
+        const nowMs = this.nowMs();
+        if (!Number.isFinite(createdMs) || createdMs > nowMs + 5 * 60_000 || nowMs - createdMs > 24 * 60 * 60_000) {
+          return { ok: false, error: 'rejected', reason: 'expired' };
+        }
+        const alreadyReverted = audits.some(
+          (a) =>
+            a.revertsAuditId === target.id
+            && (a.status === 'succeeded' || a.status === 'pending' || a.status === 'unknown'),
+        );
+        if (alreadyReverted) {
+          return { ok: false, error: 'rejected', reason: 'already_reverted' };
+        }
+      }
     }
 
     // F5/M5: Main-process-owned owner confirmation with single-flight lock (fail-closed if omitted or busy).
@@ -1048,14 +1176,16 @@ export class MarketingAdsService {
     if (this.confirmInFlight) {
       return { ok: false, error: 'declined', reason: 'busy' };
     }
-    const metaKey = `${g.authority.workspaceId}:${parsed.provider}:${parsed.accountId}:${parsed.campaignId}`;
-    const cachedMeta = this.campaignMetaCache.get(metaKey) ?? null;
+    const verifiedCurrentDailyBudget =
+      parsed.action === 'update_daily_budget'
+        ? (cachedMeta?.dailyBudget ?? parsed.expectedCurrentDailyBudget)
+        : undefined;
     const budgetDeltaPct =
       parsed.action === 'update_daily_budget'
-      && typeof parsed.expectedCurrentDailyBudget === 'number'
-      && parsed.expectedCurrentDailyBudget > 0
+      && typeof verifiedCurrentDailyBudget === 'number'
+      && verifiedCurrentDailyBudget > 0
       && typeof parsed.nextDailyBudget === 'number'
-        ? Number((((parsed.nextDailyBudget - parsed.expectedCurrentDailyBudget) / parsed.expectedCurrentDailyBudget) * 100).toFixed(1))
+        ? Number((((parsed.nextDailyBudget - verifiedCurrentDailyBudget) / verifiedCurrentDailyBudget) * 100).toFixed(1))
         : null;
     let ownerApproved = false;
     this.confirmInFlight = true;
@@ -1070,7 +1200,7 @@ export class MarketingAdsService {
         action: parsed.action,
         reason: parsed.reason,
         expectedCurrentStatus: parsed.expectedCurrentStatus,
-        expectedCurrentDailyBudget: parsed.expectedCurrentDailyBudget,
+        expectedCurrentDailyBudget: verifiedCurrentDailyBudget,
         nextDailyBudget: parsed.nextDailyBudget,
         keywordText: confirmedKeywordText,
         matchType: confirmedMatchType,

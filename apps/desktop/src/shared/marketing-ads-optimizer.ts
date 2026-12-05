@@ -196,7 +196,8 @@ export interface AdsWatchRunRecord {
   status: 'ok' | 'alert' | 'error';
   redCampaignsCount: number;
   draftActionsCount: number;
-  spendVnd: number;
+  /** Spend converted to VND, or null when reporting currency lacks an FX rate or the run errored (G6). */
+  spendVnd: number | null;
   phoneLeads: number;
   costPerPhoneVnd: number | null;
   headline: string;
@@ -384,6 +385,10 @@ export interface AdsOptimizationAnalysisResult {
   skillsUsed: AdsOptimizerSkillSummary[];
   scheduleTemplates: AdsScheduleTemplatePreview[];
   aiSynthesis: string | null;
+  /** Exact model ID that generated `aiSynthesis`, or null when deterministic fallback ran (G2). */
+  modelUsed?: string | null;
+  /** True when the primary model failed and a fallback model or deterministic mode ran (G2). */
+  modelFallbackUsed?: boolean;
   fallbackUsed: boolean;
   fallbackReason: string | null;
 }
@@ -3663,7 +3668,9 @@ export function normalizeAdsWatchSchedulerSnapshot(raw: unknown): AdsWatchSchedu
           draftActionsCount: typeof item.draftActionsCount === 'number' && Number.isFinite(item.draftActionsCount)
             ? Math.max(0, Math.round(item.draftActionsCount))
             : 0,
-          spendVnd: typeof item.spendVnd === 'number' && Number.isFinite(item.spendVnd) ? Math.max(0, Math.round(item.spendVnd)) : 0,
+          spendVnd: typeof item.spendVnd === 'number' && Number.isFinite(item.spendVnd)
+            ? Math.max(0, Math.round(item.spendVnd))
+            : null,
           phoneLeads: typeof item.phoneLeads === 'number' && Number.isFinite(item.phoneLeads) ? Math.max(0, Math.round(item.phoneLeads)) : 0,
           costPerPhoneVnd: typeof item.costPerPhoneVnd === 'number' && Number.isFinite(item.costPerPhoneVnd)
             ? Math.max(0, Math.round(item.costPerPhoneVnd))

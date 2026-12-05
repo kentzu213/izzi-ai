@@ -178,9 +178,10 @@ export function sanitizeOverviewForOptimizer(raw: unknown, expectedWorkspaceId: 
   if (raw.campaigns.length > 500 || raw.pages.length > 200) return null;
 
   const b = raw.blended;
+  // G8: Fail closed on missing/invalid reportingCurrency instead of silently treating unknown currency as VND.
   const reportingCurrency = typeof raw.reportingCurrency === 'string' && /^[A-Z]{3}$/.test(raw.reportingCurrency.trim().toUpperCase())
     ? raw.reportingCurrency.trim().toUpperCase()
-    : 'VND';
+    : 'UNKNOWN';
   let fxRates: Record<string, number> | undefined;
   if (isPlainRecord(raw.fxRates)) {
     const cleanFx: Record<string, number> = {};
@@ -1322,6 +1323,8 @@ export class MarketingAdsOptimizerService {
     const cleanUserMessage = redactSensitiveText(llmPrompt.userMessage).text;
 
     let aiSynthesis: string | null = null;
+    let modelUsed: string | null = null;
+    let modelFallbackUsed = false;
     let fallbackUsed = false;
     let fallbackReason: string | null = null;
 
@@ -1343,6 +1346,7 @@ export class MarketingAdsOptimizerService {
         if (res.error) {
           if (QUOTA_RE.test(res.error)) {
             fallbackUsed = true;
+            modelFallbackUsed = true;
             fallbackReason = 'Hết hạn mức AI (402) - hiển thị chẩn đoán tất định 5 tầng.';
             break;
           }
@@ -1351,15 +1355,27 @@ export class MarketingAdsOptimizerService {
         }
         const reply = (res.reply ?? '').trim();
         if (reply.length >= 20) {
-          aiSynthesis = redactSensitiveText(reply).text.replace(/\u2014/g, '-');
-          fallbackUsed = false;
-          fallbackReason = null;
+          const cleanReply = redactSensitiveText(reply).text.replace(/\u2014/g, '-');
+          modelUsed = model;
+          if (model !== AGENT_PROFILE_MODEL) {
+            // G2: Never silently hide fallback model substitution — surface both structured flags and user-visible notice.
+            modelFallbackUsed = true;
+            fallbackUsed = true;
+            fallbackReason = `Mô hình chính (${AGENT_PROFILE_MODEL}) tạm gián đoạn - đang hiển thị phân tích từ mô hình dự phòng (${model}).`;
+            aiSynthesis = `> Lưu ý: Đang dùng mô hình dự phòng (${model}) do mô hình chính tạm gián đoạn.\n\n${cleanReply}`;
+          } else {
+            modelFallbackUsed = false;
+            fallbackUsed = false;
+            fallbackReason = null;
+            aiSynthesis = cleanReply;
+          }
           break;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
         if (QUOTA_RE.test(msg)) {
           fallbackUsed = true;
+          modelFallbackUsed = true;
           fallbackReason = 'Hết hạn mức AI (402) - hiển thị chẩn đoán tất định 5 tầng.';
           break;
         }
@@ -1384,6 +1400,8 @@ export class MarketingAdsOptimizerService {
     }
 
     if (!aiSynthesis) {
+      modelUsed = null;
+      modelFallbackUsed = true;
       fallbackUsed = true;
       fallbackReason = fallbackReason ?? 'Chạy ở chế độ chẩn đoán tất định (offline/fallback).';
     }
@@ -1400,6 +1418,8 @@ export class MarketingAdsOptimizerService {
       skillsUsed: selectedSkills.map(toPublicAdsSkillSummary),
       scheduleTemplates: [...ADS_SCHEDULE_TEMPLATE_PREVIEWS],
       aiSynthesis,
+      modelUsed,
+      modelFallbackUsed,
       fallbackUsed,
       fallbackReason,
     };

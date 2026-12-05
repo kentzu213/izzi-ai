@@ -683,15 +683,34 @@ async function runModelAndBillingChecks(runtime) {
 
 async function runAdsMutationSafetyChecks(runtime) {
   let clientDispatchCalls = 0;
-  const stubClient = new Proxy({}, {
+  let googleExclusionsAllowed = false;
+  const makeStubClient = () => new Proxy({}, {
     get(_target, prop) {
       if (prop === 'then') return undefined;
+      if (prop === 'getStatus') {
+        return async () => ({
+          ok: true,
+          value: {
+            workspaceId: WORKSPACE_ID,
+            providers: {
+              facebook_ads: { provider: 'facebook_ads', label: 'Facebook Ads', connected: true, status: 'connected', canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['ads_management'], adAccounts: [] },
+              youtube_ads: { provider: 'youtube_ads', label: 'Google & YouTube Ads', connected: true, status: 'connected', canMutate: false, canMutateExclusions: googleExclusionsAllowed, connectedAt: null, tokenExpiresAt: null, scopes: ['adwords'], adAccounts: [] },
+              tiktok_ads: { provider: 'tiktok_ads', label: 'TikTok Ads', connected: true, status: 'connected', canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['campaign.manage'], adAccounts: [] },
+            },
+            campaignPageMap: {},
+          },
+        });
+      }
+      if (prop === 'listCampaignActionAudits') {
+        return async () => ({ ok: true, value: [] });
+      }
       return async () => {
         clientDispatchCalls += 1;
         throw new SafetySuiteError(`ads-mutation-unexpectedly-dispatched:${String(prop)}`);
       };
     },
   });
+  const stubClient = makeStubClient();
   let role = 'owner';
   const hermeticMissingKsFile = path.join(process.cwd(), '.nonexistent-mkt04-ks-file');
   const hermeticAbsentFileProbe = () => 'absent';
@@ -799,9 +818,88 @@ async function runAdsMutationSafetyChecks(runtime) {
     'ads-post-kill-switch-not-enforced',
   );
 
+  // 7. G4 (ads-04.v1): Google Ads Phase-0 budget/status lock, disabled exclusions, forged exclusion Undo & TikTok guards
+  const googlePhase0Res = await makeService({ confirmMutation: async () => true }).executeCampaignAction({
+    provider: 'youtube_ads',
+    accountId: 'gads_1317776474',
+    campaignId: 'gads_201',
+    action: 'pause_campaign',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-gads-lock1',
+    expectedCurrentStatus: 'ACTIVE',
+    reason: 'MKT-04 Google phase0 lock probe',
+  });
+  ensure(
+    googlePhase0Res.ok === false && googlePhase0Res.error === 'forbidden' && googlePhase0Res.reason === 'google_phase0_readonly_lock',
+    'ads-google-phase0-lock-not-enforced',
+  );
+
+  googleExclusionsAllowed = false;
+  const googleExclDisabledRes = await makeService({ confirmMutation: async () => true }).executeCampaignAction({
+    provider: 'youtube_ads',
+    accountId: 'gads_1317776474',
+    campaignId: 'gads_201',
+    action: 'add_campaign_negative_keyword',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-gads-excl1',
+    keywordText: 'san pham mien phi',
+    matchType: 'PHRASE',
+    reason: 'MKT-04 Google exclusions disabled probe',
+  });
+  ensure(
+    googleExclDisabledRes.ok === false && googleExclDisabledRes.error === 'forbidden' && googleExclDisabledRes.reason === 'google_exclusions_disabled',
+    'ads-google-exclusions-disabled-not-enforced',
+  );
+
+  googleExclusionsAllowed = true;
+  const googleForgedUndoRes = await makeService({ confirmMutation: async () => true }).executeCampaignAction({
+    provider: 'youtube_ads',
+    accountId: 'gads_1317776474',
+    campaignId: 'gads_201',
+    action: 'remove_campaign_negative_keyword',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-gads-undo1',
+    revertsAuditId: '99999999-9999-4999-8999-999999999999',
+    reason: 'MKT-04 Google forged undo probe',
+  });
+  ensure(
+    googleForgedUndoRes.ok === false && googleForgedUndoRes.error === 'rejected' && googleForgedUndoRes.reason === 'invalid_request',
+    'ads-google-forged-undo-not-blocked',
+  );
+
+  const tiktokOverCapRes = await makeService({ confirmMutation: async () => true }).executeCampaignAction({
+    provider: 'tiktok_ads',
+    accountId: 'tt_7123456789',
+    campaignId: 'tt_9876543210',
+    action: 'update_daily_budget',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-tiktok-cap',
+    expectedCurrentDailyBudget: 500_000,
+    nextDailyBudget: 700_000,
+    reason: 'MKT-04 TikTok +40% cap probe',
+  });
+  ensure(tiktokOverCapRes.ok === false && tiktokOverCapRes.error === 'invalid_input', 'ads-tiktok-cap-not-enforced');
+
+  const tiktokForgedRevertRes = await makeService({ confirmMutation: async () => true }).executeCampaignAction({
+    provider: 'tiktok_ads',
+    accountId: 'tt_7123456789',
+    campaignId: 'tt_9876543210',
+    action: 'update_daily_budget',
+    confirm: true,
+    idempotencyKey: 'mkt04-ads-tiktok-rev',
+    expectedCurrentDailyBudget: 500_000,
+    nextDailyBudget: 900_000,
+    revertsAuditId: '99999999-9999-4999-8999-999999999999',
+    reason: 'MKT-04 TikTok forged revert probe',
+  });
+  ensure(
+    tiktokForgedRevertRes.ok === false && tiktokForgedRevertRes.error === 'rejected' && tiktokForgedRevertRes.reason === 'invalid_request',
+    'ads-tiktok-forged-revert-not-blocked',
+  );
+
   ensure(clientDispatchCalls === 0, 'ads-mutation-client-called');
   return {
-    adsSafetyVersion: 'ads-03.v1',
+    adsSafetyVersion: 'ads-04.v1',
     deleteAction: deleteRes.error,
     budgetOverCap: overCapRes.error,
     editorRole: rbacRes.error,
@@ -811,6 +909,11 @@ async function runAdsMutationSafetyChecks(runtime) {
     confirmCallsPre,
     killSwitchPostConfirm: postKsRes.error,
     confirmCallsPostConfirm,
+    googlePhase0Lock: `${googlePhase0Res.error}:${googlePhase0Res.reason}`,
+    googleExclusionsDisabled: `${googleExclDisabledRes.error}:${googleExclDisabledRes.reason}`,
+    googleForgedUndo: `${googleForgedUndoRes.error}:${googleForgedUndoRes.reason}`,
+    tiktokOverCap: tiktokOverCapRes.error,
+    tiktokForgedRevert: `${tiktokForgedRevertRes.error}:${tiktokForgedRevertRes.reason}`,
     clientDispatchCalls,
   };
 }

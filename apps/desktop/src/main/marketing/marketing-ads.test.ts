@@ -718,6 +718,7 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       currentIdentityId: () => 'u1',
       killSwitchOptions: { env: {} },
       confirmMutation: async () => true,
+      now: () => Date.parse('2026-12-04T09:00:00.000Z'),
     });
     const editorService = new MarketingAdsService({
       client,
@@ -2004,5 +2005,301 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       .toEqual({ ok: false, error: 'unavailable', reason: 'cache_miss' });
     expect((await svcCold.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads', accountId: 'act_1000017', cacheOnly: true })).ok)
       .toBe(true);
+  });
+
+  it('closes G3 & G5: rejects forged current budget/status against live cache, verifies Meta/TikTok revertsAuditId in main process, and enforces Google exclusion channelType binding & 24h cap', async () => {
+    const validAuditId = '11111111-1111-4111-8111-111111111119';
+    const revertedAuditId = '22222222-2222-4222-8222-222222222229';
+    const expiredAuditId = '33333333-3333-4333-8333-333333333339';
+    const nowMs = Date.parse('2026-12-05T10:00:00.000Z');
+    let auditsFixture: Array<Record<string, unknown>> = [
+      {
+        id: validAuditId,
+        workspaceId: WORKSPACE,
+        actorUserId: '11111111-1111-4111-8111-111111111101',
+        idempotencyKey: 'ads-orig-budget-key-0001',
+        provider: 'facebook_ads',
+        accountId: ACCOUNT_ID,
+        campaignId: '12345678',
+        campaignName: 'Meta Camp',
+        action: 'update_daily_budget',
+        status: 'succeeded',
+        previousValue: { dailyBudget: 1_000_000 },
+        newValue: { dailyBudget: 500_000 },
+        currency: 'VND',
+        reason: 'Cut 50%',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: new Date(nowMs - 2 * 60 * 60_000).toISOString(),
+        completedAt: new Date(nowMs - 2 * 60 * 60_000).toISOString(),
+      },
+      {
+        id: revertedAuditId,
+        workspaceId: WORKSPACE,
+        actorUserId: '11111111-1111-4111-8111-111111111101',
+        idempotencyKey: 'ads-orig-reverted-key-01',
+        provider: 'facebook_ads',
+        accountId: ACCOUNT_ID,
+        campaignId: '12345678',
+        campaignName: 'Meta Camp',
+        action: 'update_daily_budget',
+        status: 'succeeded',
+        previousValue: { dailyBudget: 1_000_000 },
+        newValue: { dailyBudget: 500_000 },
+        currency: 'VND',
+        reason: 'Old cut',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: new Date(nowMs - 3 * 60 * 60_000).toISOString(),
+        completedAt: new Date(nowMs - 3 * 60 * 60_000).toISOString(),
+      },
+      {
+        id: '44444444-4444-4444-8444-444444444449',
+        workspaceId: WORKSPACE,
+        actorUserId: '11111111-1111-4111-8111-111111111101',
+        idempotencyKey: 'ads-undo-reverted-key-01',
+        provider: 'facebook_ads',
+        accountId: ACCOUNT_ID,
+        campaignId: '12345678',
+        campaignName: 'Meta Camp',
+        action: 'update_daily_budget',
+        status: 'succeeded',
+        previousValue: { dailyBudget: 500_000 },
+        newValue: { dailyBudget: 1_000_000 },
+        currency: 'VND',
+        reason: 'Already undone',
+        failureReason: null,
+        revertsAuditId: revertedAuditId,
+        createdAt: new Date(nowMs - 60 * 60_000).toISOString(),
+        completedAt: new Date(nowMs - 60 * 60_000).toISOString(),
+      },
+      {
+        id: expiredAuditId,
+        workspaceId: WORKSPACE,
+        actorUserId: '11111111-1111-4111-8111-111111111101',
+        idempotencyKey: 'ads-expired-budget-00001',
+        provider: 'facebook_ads',
+        accountId: ACCOUNT_ID,
+        campaignId: '12345678',
+        campaignName: 'Meta Camp',
+        action: 'update_daily_budget',
+        status: 'succeeded',
+        previousValue: { dailyBudget: 1_000_000 },
+        newValue: { dailyBudget: 500_000 },
+        currency: 'VND',
+        reason: '25h ago cut',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: new Date(nowMs - 25 * 60 * 60_000).toISOString(),
+        completedAt: new Date(nowMs - 25 * 60 * 60_000).toISOString(),
+      },
+    ];
+    const confirmSpy = vi.fn(async () => true);
+    const execSpy = vi.fn(async () => ({
+      ok: true as const,
+      value: { replayed: false, audit: auditsFixture[0] as never },
+    }));
+    const stubClient = {
+      getStatus: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          workspaceId: WORKSPACE,
+          providers: {
+            facebook_ads: { provider: 'facebook_ads' as const, label: 'FB', connected: true, status: 'connected' as const, canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['ads_management'], adAccounts: [] },
+            youtube_ads: { provider: 'youtube_ads' as const, label: 'GG', connected: true, status: 'connected' as const, canMutate: false, canMutateExclusions: true, connectedAt: null, tokenExpiresAt: null, scopes: ['adwords'], adAccounts: [] },
+            tiktok_ads: { provider: 'tiktok_ads' as const, label: 'TT', connected: true, status: 'connected' as const, canMutate: true, connectedAt: null, tokenExpiresAt: null, scopes: ['campaign.manage'], adAccounts: [] },
+          },
+          campaignPageMap: {},
+        },
+      })),
+      startMetaConnect: vi.fn(),
+      completeMetaCallback: vi.fn(),
+      saveMetaAccounts: vi.fn(),
+      disconnectMetaAds: vi.fn(),
+      getOverview: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d' as const,
+          platform: 'all' as const,
+          accountId: null,
+          pageId: null,
+          reportingCurrency: 'VND',
+          syncedAt: new Date(nowMs).toISOString(),
+          cached: false,
+          connectedProviders: ['facebook_ads' as const, 'youtube_ads' as const],
+          blended: { spend: 1_000_000, impressions: 10_000, clicks: 200, reach: 8_000, ctr: 2, cpc: 5_000, cpm: 100_000, messagingConversations: 10, costPerMessagingConversation: 100_000, crmPhoneLeads: 0, costPerPhoneLead: null, phoneCaptureRate: null, crmDeposits: 0, costPerDeposit: null },
+          channels: [],
+          accounts: [
+            { id: ACCOUNT_ID, accountId: '123', provider: 'facebook_ads' as const, name: 'Meta', accountStatus: 1, currency: 'VND', amountSpent: 1_000_000, timezoneName: 'Asia/Ho_Chi_Minh', businessName: null, enabled: true, defaultPageId: null },
+            { id: 'gads_1317776474', accountId: '1317776474', provider: 'youtube_ads' as const, name: 'Google', accountStatus: 1, currency: 'VND', amountSpent: 1_000_000, timezoneName: 'Asia/Ho_Chi_Minh', businessName: null, enabled: true, defaultPageId: null },
+          ],
+          pages: [],
+          campaigns: [
+            { id: '12345678', adAccountId: ACCOUNT_ID, adAccountName: 'Meta', provider: 'facebook_ads' as const, name: 'Meta Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'MESSAGES', dailyBudget: 500_000, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 500_000, impressions: 5_000, clicks: 100, reach: 4_000, ctr: 2, cpc: 5_000, cpm: 100_000, frequency: 1.2, messagingConversations: 10, costPerMessagingConversation: 50_000, health: 'good' as const, healthReasons: [] },
+            { id: 'gads_301', adAccountId: 'gads_1317776474', adAccountName: 'Google', provider: 'youtube_ads' as const, channelType: 'VIDEO' as const, name: 'YT Video Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'VIDEO', dailyBudget: 300_000, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 300_000, impressions: 5_000, clicks: 100, reach: 0, ctr: 2, cpc: 3_000, cpm: 60_000, frequency: 1, messagingConversations: 0, costPerMessagingConversation: null, health: 'good' as const, healthReasons: [] },
+            { id: 'gads_302', adAccountId: 'gads_1317776474', adAccountName: 'Google', provider: 'youtube_ads' as const, channelType: 'SEARCH' as const, name: 'Google Search Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'SEARCH', dailyBudget: 300_000, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 300_000, impressions: 5_000, clicks: 100, reach: 0, ctr: 2, cpc: 3_000, cpm: 60_000, frequency: 1, messagingConversations: 0, costPerMessagingConversation: null, health: 'good' as const, healthReasons: [] },
+          ],
+          daily: [],
+        },
+      })),
+      listCampaignActionAudits: vi.fn(async () => ({ ok: true as const, value: auditsFixture as never })),
+      executeCampaignAction: execSpy,
+    };
+
+    const svc = new MarketingAdsService({
+      client: stubClient as never,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {}, probeFile: () => 'absent' },
+      confirmMutation: confirmSpy,
+      now: () => nowMs,
+    });
+
+    // Populate live server cache (Meta dailyBudget=500_000 ACTIVE; gads_301 VIDEO; gads_302 SEARCH)
+    expect((await svc.getOverview({ datePreset: 'last_7d' })).ok).toBe(true);
+
+    // G3a: Forged renderer expectedCurrentDailyBudget (claims 1_000_000 while server cached 500_000) -> rejected BEFORE confirm!
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-g3-forged-budget-001',
+      expectedCurrentDailyBudget: 1_000_000,
+      nextDailyBudget: 1_200_000,
+      reason: 'Forged current budget test',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'stale_state' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // G3a: Forged status (trying enable_campaign PAUSED while server cached ACTIVE) -> rejected BEFORE confirm!
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'enable_campaign',
+      confirm: true,
+      idempotencyKey: 'ads-g3-forged-status-001',
+      expectedCurrentStatus: 'PAUSED',
+      reason: 'Forged status test',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'stale_state' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // G3b: Random UUID revertsAuditId trying to bypass +30% cap -> rejected BEFORE confirm!
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-g3-random-revert-001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 2_000_000,
+      revertsAuditId: '99999999-9999-4999-8999-999999999999',
+      reason: 'Random UUID cap bypass attempt',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'invalid_request' });
+
+    // G3b: Valid UUID but mismatched nextDailyBudget (not equal to previousValue.dailyBudget 1_000_000) -> rejected!
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-g3-bad-next-revert01',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 1_500_000,
+      revertsAuditId: validAuditId,
+      reason: 'Wrong target budget revert attempt',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'invalid_request' });
+
+    // G3b: Already reverted -> rejected/already_reverted; Expired (>24h via injected clock) -> rejected/expired
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-g3-already-reverted1',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 1_000_000,
+      revertsAuditId: revertedAuditId,
+      reason: 'Double undo attempt',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'already_reverted' });
+
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-g3-expired-revert-01',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 1_000_000,
+      revertsAuditId: expiredAuditId,
+      reason: 'Expired undo attempt',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'expired' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // G5: Negative keyword on VIDEO campaign -> channel_type_unsupported; YT placement exclusion on SEARCH -> channel_type_unsupported
+    expect(await svc.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_301',
+      action: 'add_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-g5-negkw-on-video01',
+      keywordText: 'tu khoa mien phi',
+      matchType: 'PHRASE',
+      reason: 'Wrong channel type negative keyword',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'channel_type_unsupported' });
+
+    expect(await svc.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_302',
+      action: 'exclude_youtube_placement',
+      confirm: true,
+      idempotencyKey: 'ads-g5-yt-on-search0001',
+      placement: 'UC1234567890123456789012',
+      placementType: 'YOUTUBE_CHANNEL',
+      reason: 'Wrong channel type placement exclusion',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'channel_type_unsupported' });
+
+    // G5: 20 recent exclusions in 24h on gads_302 -> exclusion_cap_exceeded BEFORE confirmation!
+    auditsFixture = Array.from({ length: 20 }, (_, i) => ({
+      id: `55555555-5555-4555-8555-5555555555${String(i).padStart(2, '0')}`,
+      workspaceId: WORKSPACE,
+      actorUserId: '11111111-1111-4111-8111-111111111101',
+      idempotencyKey: `ads-g5-cap-item-${String(i).padStart(6, '0')}`,
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_302',
+      campaignName: 'Google Search Camp',
+      action: 'add_campaign_negative_keyword',
+      status: 'succeeded',
+      previousValue: {},
+      newValue: { keywordText: `kw ${i}`, matchType: 'EXACT', criterionResourceName: `customers/1317776474/campaignCriteria/302~${i}` },
+      currency: 'VND',
+      reason: 'Daily exclusion item',
+      failureReason: null,
+      revertsAuditId: null,
+      createdAt: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+      completedAt: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+    }));
+    expect(await svc.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_302',
+      action: 'add_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-g5-cap-21st-item001',
+      keywordText: 'tu khoa thu 21',
+      matchType: 'EXACT',
+      reason: 'Exceeds 20/day cap',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'exclusion_cap_exceeded' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
   });
 });
