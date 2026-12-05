@@ -1507,5 +1507,153 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(poRes.value.gscLinked).toBe(true);
       expect(poRes.value.rows).toHaveLength(1);
     }
+
+    // R1 H1 + M2: Main-process enforces live `canMutateExclusions + adwords` gate AND Undo audit verification
+    // before invoking native confirmMutation or dispatching to backend.
+    let allowExclusions = false;
+    let auditsFixture: AdsCampaignActionAuditEntry[] = [];
+    const confirmSpy = vi.fn(async () => true);
+    const executeSpy = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        replayed: false,
+        audit: {
+          id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          workspaceId: WORKSPACE,
+          actorUserId: 'user-1',
+          idempotencyKey: 'ads-excl-test-key-00001',
+          provider: 'youtube_ads' as const,
+          accountId: 'gads_1317776474',
+          campaignId: 'gads_201',
+          campaignName: 'Search Camp',
+          action: 'remove_campaign_negative_keyword' as const,
+          status: 'succeeded' as const,
+          previousValue: { keywordText: 'đồ đồng miễn phí', matchType: 'PHRASE' as const },
+          newValue: {},
+          currency: 'VND',
+          reason: 'Hoàn tác thử nghiệm',
+          failureReason: null,
+          revertsAuditId: '11111111-1111-4111-8111-111111111112',
+          createdAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+        },
+      },
+    }));
+
+    const guardedService = new MarketingAdsService({
+      client: {
+        getStatus: vi.fn(async () => ({
+          ok: true as const,
+          value: {
+            workspaceId: WORKSPACE,
+            campaignPageMap: {},
+            providers: {
+              facebook_ads: { provider: 'facebook_ads', label: 'Meta', connected: false, status: 'ready_to_connect', connectedAt: null, tokenExpiresAt: null, scopes: [], adAccounts: [] },
+              youtube_ads: {
+                provider: 'youtube_ads',
+                label: 'Google & YouTube Ads',
+                connected: true,
+                status: 'connected',
+                canMutate: false,
+                canMutateExclusions: allowExclusions,
+                connectedAt: '2026-12-05T00:00:00.000Z',
+                tokenExpiresAt: null,
+                scopes: ['adwords'],
+                adAccounts: [],
+              },
+              tiktok_ads: { provider: 'tiktok_ads', label: 'TikTok', connected: false, status: 'ready_to_connect', connectedAt: null, tokenExpiresAt: null, scopes: [], adAccounts: [] },
+            },
+          },
+        })),
+        startMetaConnect: vi.fn(),
+        completeMetaCallback: vi.fn(),
+        saveMetaAccounts: vi.fn(),
+        disconnectMeta: vi.fn(),
+        getOverview: vi.fn(),
+        executeCampaignAction: executeSpy,
+        listCampaignActionAudits: vi.fn(async () => ({ ok: true as const, value: auditsFixture })),
+      },
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, role: 'owner', identityId: 'user-1' }),
+      currentIdentityId: () => 'user-1',
+      confirmMutation: confirmSpy,
+    });
+
+    // H1: Fails closed when canMutateExclusions is false — never reaches confirmMutation or executeCampaignAction
+    const blockedExcl = await guardedService.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_201',
+      action: 'add_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-excl-blocked-00001',
+      reason: 'Loại trừ thử nghiệm',
+      keywordText: 'đồ đồng miễn phí',
+      matchType: 'PHRASE',
+    });
+    expect(blockedExcl).toEqual({ ok: false, error: 'forbidden', reason: 'google_exclusions_disabled' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(executeSpy).not.toHaveBeenCalled();
+
+    // M2: Rejects forged/mismatched revertsAuditId even when exclusions are enabled
+    allowExclusions = true;
+    auditsFixture = [
+      {
+        id: '11111111-1111-4111-8111-111111111112',
+        workspaceId: WORKSPACE,
+        actorUserId: 'user-1',
+        idempotencyKey: 'ads-orig-add-key-00001',
+        provider: 'youtube_ads',
+        accountId: 'gads_1317776474',
+        campaignId: 'gads_201',
+        campaignName: 'Search Camp',
+        action: 'add_campaign_negative_keyword',
+        status: 'succeeded',
+        previousValue: {},
+        newValue: {
+          criterionResourceName: 'customers/1317776474/campaignCriteria/201~999',
+          keywordText: 'đồ đồng miễn phí',
+          matchType: 'PHRASE',
+        },
+        currency: 'VND',
+        reason: 'Loại trừ gốc',
+        failureReason: null,
+        revertsAuditId: null,
+        createdAt: new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+      },
+    ];
+
+    const forgedUndo = await guardedService.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_201',
+      action: 'remove_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-forged-undo-00001',
+      reason: 'Thử hoàn tác ID giả',
+      revertsAuditId: '99999999-9999-4999-8999-999999999999',
+    });
+    expect(forgedUndo).toEqual({ ok: false, error: 'rejected', reason: 'invalid_request' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // M2: Valid Undo populates verified keywordText/matchType from immutable audit into native confirmMutation
+    const validUndo = await guardedService.executeCampaignAction({
+      provider: 'youtube_ads',
+      accountId: 'gads_1317776474',
+      campaignId: 'gads_201',
+      action: 'remove_campaign_negative_keyword',
+      confirm: true,
+      idempotencyKey: 'ads-valid-undo-000001',
+      reason: 'Hoàn tác từ khóa hợp lệ',
+      revertsAuditId: '11111111-1111-4111-8111-111111111112',
+    });
+    expect(validUndo.ok).toBe(true);
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'remove_campaign_negative_keyword',
+        keywordText: 'đồ đồng miễn phí',
+        matchType: 'PHRASE',
+      }),
+    );
   });
 });

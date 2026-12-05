@@ -97,6 +97,28 @@ function isFiniteNonNeg(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+const SEO_ALLOWED_SCOPES = new Set([
+  'openid',
+  'email',
+  'profile',
+  'webmasters.readonly',
+  'https://www.googleapis.com/auth/webmasters.readonly',
+  'analytics.readonly',
+  'https://www.googleapis.com/auth/analytics.readonly',
+]);
+
+const SEO_REQUIRED_READONLY_SCOPES = new Set([
+  'webmasters.readonly',
+  'https://www.googleapis.com/auth/webmasters.readonly',
+  'analytics.readonly',
+  'https://www.googleapis.com/auth/analytics.readonly',
+]);
+
+function clampPct(value: unknown): number {
+  if (!isFiniteNonNeg(value)) return 0;
+  return Math.min(100, value);
+}
+
 function parseGoogleAuthorizeUrl(rawUrl: unknown, expectedState: string): string | null {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 4096) return null;
   let parsed: URL;
@@ -108,8 +130,17 @@ function parseGoogleAuthorizeUrl(rawUrl: unknown, expectedState: string): string
   if (parsed.protocol !== 'https:' || parsed.hostname !== 'accounts.google.com') return null;
   if (!/^\/o\/oauth2\/v2\/auth\/?$/.test(parsed.pathname)) return null;
   if (parsed.searchParams.get('state') !== expectedState) return null;
-  const scope = parsed.searchParams.get('scope') ?? '';
-  if (scope.toLowerCase().includes('adwords')) return null; // Never allow ads write scope via SEO flow!
+  // Reject incremental authorization so shared Google clients cannot fold `adwords` into SEO grants.
+  if (parsed.searchParams.has('include_granted_scopes')) {
+    const inc = (parsed.searchParams.get('include_granted_scopes') ?? '').trim().toLowerCase();
+    if (inc !== 'false') return null;
+  }
+  const scopeRaw = (parsed.searchParams.get('scope') ?? '').trim();
+  if (!scopeRaw) return null;
+  const scopeTokens = scopeRaw.split(/\s+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (scopeTokens.length === 0) return null;
+  if (!scopeTokens.every((tok) => SEO_ALLOWED_SCOPES.has(tok))) return null;
+  if (!scopeTokens.some((tok) => SEO_REQUIRED_READONLY_SCOPES.has(tok))) return null;
   return parsed.toString();
 }
 
@@ -125,7 +156,9 @@ function parseStatusPayload(body: unknown, workspaceId: string): SeoGeoStatusPay
   if (Array.isArray(env.scopes)) {
     for (const s of env.scopes.slice(0, 16)) {
       const clean = sanitizeText(s, 80);
-      if (clean) scopes.push(clean);
+      if (!clean) continue;
+      if (!SEO_ALLOWED_SCOPES.has(clean.toLowerCase())) return null;
+      scopes.push(clean);
     }
   }
   const gscSites: SeoGscSiteEntry[] = [];
@@ -182,7 +215,7 @@ function parseOverviewPayload(body: unknown, workspaceId: string): SeoGeoOvervie
         query: redactSensitiveText(q).text,
         clicks: isFiniteNonNeg(r?.clicks) ? Math.round(r.clicks) : 0,
         impressions: isFiniteNonNeg(r?.impressions) ? Math.round(r.impressions) : 0,
-        ctr: isFiniteNonNeg(r?.ctr) ? r.ctr : 0,
+        ctr: clampPct(r?.ctr),
         position: isFiniteNonNeg(r?.position) ? r.position : 0,
         opportunity: opp,
       });
@@ -198,7 +231,7 @@ function parseOverviewPayload(body: unknown, workspaceId: string): SeoGeoOvervie
         page: redactSensitiveText(page).text,
         clicks: isFiniteNonNeg(r?.clicks) ? Math.round(r.clicks) : 0,
         impressions: isFiniteNonNeg(r?.impressions) ? Math.round(r.impressions) : 0,
-        ctr: isFiniteNonNeg(r?.ctr) ? r.ctr : 0,
+        ctr: clampPct(r?.ctr),
         position: isFiniteNonNeg(r?.position) ? r.position : 0,
       });
     }
@@ -230,7 +263,7 @@ function parseOverviewPayload(body: unknown, workspaceId: string): SeoGeoOvervie
       totals: {
         clicks: isFiniteNonNeg(totals.clicks) ? Math.round(totals.clicks) : 0,
         impressions: isFiniteNonNeg(totals.impressions) ? Math.round(totals.impressions) : 0,
-        ctr: isFiniteNonNeg(totals.ctr) ? totals.ctr : 0,
+        ctr: clampPct(totals.ctr),
         avgPosition: isFiniteNonNeg(totals.avgPosition) ? totals.avgPosition : null,
       },
       topQueries,

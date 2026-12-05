@@ -1026,7 +1026,7 @@ export function DirectorComposer({
 
   useEffect(() => {
     if (draftPrefill && draftPrefill.text.trim()) {
-      setGoal(draftPrefill.text);
+      setGoal((current) => (current.trim().length > 0 ? `${current.trim()}\n\n${draftPrefill.text}` : draftPrefill.text));
     }
   }, [draftPrefill]);
 
@@ -3472,8 +3472,10 @@ function CustomerRoom({
   // B: channels chosen for the next brief. Seeded from onboarding, editable per brief.
   const [directorChannels, setDirectorChannels] = useState<CustomerChannel[]>(() => form.channels);
   const [directorPrefill, setDirectorPrefill] = useState<{ id: number; text: string } | null>(null);
-  const pushSeoBriefToDirector = useCallback((_keyword: string, context: string) => {
-    setDirectorPrefill({ id: Date.now(), text: context });
+  const pushSeoBriefToDirector = useCallback((keyword: string, context: string) => {
+    const cleanKw = keyword.trim();
+    const text = cleanKw && !context.includes(cleanKw) ? `[Brief SEO/GEO: ${cleanKw}]\n${context}` : context;
+    setDirectorPrefill({ id: Date.now(), text });
     setDirectorChannels((prev) => (prev.includes('seo') ? prev : [...prev, 'seo']));
     setV2Tab('conversation');
   }, []);

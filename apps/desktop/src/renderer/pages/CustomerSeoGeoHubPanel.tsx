@@ -35,6 +35,7 @@ import {
   StatusIcon,
   TrendUpIcon,
 } from '../components/AppIcons';
+import { sanitizePromptDataCell } from './AdsGoogleTelemetryPanel';
 import '../styles/v2/customer-seo-geo.css';
 
 export type SeoGeoSubTab =
@@ -193,9 +194,12 @@ function formatNumber(n: number | null | undefined): string {
   return Math.round(n).toLocaleString('vi-VN');
 }
 
-function formatVnd(amount: number): string {
-  if (!Number.isFinite(amount)) return '0 đ';
-  return `${Math.round(amount).toLocaleString('vi-VN')} đ`;
+function formatPaidMoney(amount: number, currency = 'VND'): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const upper = currency.trim().toUpperCase();
+  if (upper === 'VND') return `${Math.round(safe).toLocaleString('vi-VN')} đ`;
+  if (upper === 'USD') return `$${safe.toLocaleString('vi-VN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+  return `${safe.toLocaleString('vi-VN', { maximumFractionDigits: 2 })} ${upper}`;
 }
 
 function formatWilson(interval: GeoWilsonInterval): { primary: string; ci: string } {
@@ -268,14 +272,32 @@ export function CustomerSeoGeoHubPanel({
 
   const loadSeqRef = useRef(0);
   const paidOrganicSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+  const psiSeqRef = useRef(0);
+  const hasOverviewRef = useRef(false);
+  const auditUrlRef = useRef(defaultWebsiteUrl);
 
   const geoSummary = useMemo(() => summarizeGeoCitationSnapshot(geoRows), [geoRows]);
+
+  useEffect(() => {
+    hasOverviewRef.current = overview !== null;
+  }, [overview]);
+
+  useEffect(() => {
+    auditUrlRef.current = auditUrlInput;
+  }, [auditUrlInput]);
+
+  useEffect(() => {
+    if (defaultWebsiteUrl && !auditUrlRef.current) {
+      setAuditUrlInput(defaultWebsiteUrl);
+    }
+  }, [defaultWebsiteUrl]);
 
   const applyStatusToDrafts = useCallback((next: SeoGeoStatusPayload) => {
     setStatus(next);
     setDraftGscSite(next.selectedGscSiteUrl ?? next.gscSites[0]?.siteUrl ?? '');
     setDraftGa4PropertyId(next.selectedGa4PropertyId ?? '');
-    if (next.selectedGscSiteUrl && !auditUrlInput) {
+    if (next.selectedGscSiteUrl && !auditUrlRef.current) {
       const normalized = next.selectedGscSiteUrl.startsWith('sc-domain:')
         ? `https://${next.selectedGscSiteUrl.slice('sc-domain:'.length)}`
         : next.selectedGscSiteUrl;
@@ -283,18 +305,24 @@ export function CustomerSeoGeoHubPanel({
         setAuditUrlInput(normalized);
       }
     }
-  }, [auditUrlInput]);
+  }, []);
 
   useEffect(() => {
     loadSeqRef.current += 1;
     paidOrganicSeqRef.current += 1;
+    auditSeqRef.current += 1;
+    psiSeqRef.current += 1;
+    hasOverviewRef.current = false;
     setStatus(null);
     setOverview(null);
     setPaidOrganic(null);
+    setPaidOrganicLoading(false);
     setPaidOrganicError(null);
     setAuditResult(null);
+    setAuditLoading(false);
     setAuditError(null);
     setPsiReport(null);
+    setPsiLoading(false);
     setPsiError(null);
     setError(null);
     setNotice(null);
@@ -305,7 +333,7 @@ export function CustomerSeoGeoHubPanel({
     setGeoImportError(null);
     setGeoIsSamplePreview(false);
     setAuditUrlInput(defaultWebsiteUrl);
-  }, [defaultWebsiteUrl, workspaceId]);
+  }, [workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadSeoData = useCallback(async (forceRefresh = false) => {
     const api = getSeoApi();
@@ -315,7 +343,7 @@ export function CustomerSeoGeoHubPanel({
       return;
     }
     const seq = ++loadSeqRef.current;
-    if (forceRefresh || overview !== null) setRefreshing(true);
+    if (forceRefresh || hasOverviewRef.current) setRefreshing(true);
     else setLoading(true);
     setError(null);
     try {
@@ -344,11 +372,16 @@ export function CustomerSeoGeoHubPanel({
         setRefreshing(false);
       }
     }
-  }, [applyStatusToDrafts, datePreset, overview]);
+  }, [applyStatusToDrafts, datePreset]);
 
   useEffect(() => {
     void loadSeoData(false);
-  }, [datePreset, workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loadSeoData, workspaceId]);
+
+  const loadSeoDataRef = useRef(loadSeoData);
+  useEffect(() => {
+    loadSeoDataRef.current = loadSeoData;
+  }, [loadSeoData]);
 
   const handleOAuthEvent = useCallback((event: MarketingSeoGeoOAuthEvent) => {
     setConnecting(false);
@@ -360,8 +393,8 @@ export function CustomerSeoGeoHubPanel({
     applyStatusToDrafts(event.status);
     setConfigOpen(true);
     setNotice('Đã kết nối Google SEO & GEO (quyền chỉ đọc GSC + GA4). Hãy chọn Website GSC hoặc nhập GA4 Property ID để bắt đầu đồng bộ.');
-    void loadSeoData(true);
-  }, [applyStatusToDrafts, loadSeoData]);
+    void loadSeoDataRef.current(false);
+  }, [applyStatusToDrafts]);
 
   useEffect(() => {
     const api = getSeoApi();
@@ -372,7 +405,24 @@ export function CustomerSeoGeoHubPanel({
     return api.onOAuthEvent((event) => {
       handleOAuthEvent(event);
     });
-  }, [handleOAuthEvent]);
+  }, [handleOAuthEvent, workspaceId]);
+
+  // L6: Auto-clear connecting spinner if user abandons browser OAuth flow without returning callback.
+  useEffect(() => {
+    if (!connecting) return undefined;
+    let refocusTimer: number | null = null;
+    const safetyTimer = window.setTimeout(() => setConnecting(false), 90_000);
+    const onWindowFocus = () => {
+      if (refocusTimer !== null) window.clearTimeout(refocusTimer);
+      refocusTimer = window.setTimeout(() => setConnecting(false), 1_500);
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.clearTimeout(safetyTimer);
+      if (refocusTimer !== null) window.clearTimeout(refocusTimer);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [connecting]);
 
   const loadPaidOrganicBridge = useCallback(async (forceRefresh = false) => {
     const adsApi = getAdsApi();
@@ -437,8 +487,8 @@ export function CustomerSeoGeoHubPanel({
     const api = getSeoApi();
     if (!api || !canManage) return;
     const cleanGa4 = draftGa4PropertyId.trim();
-    if (cleanGa4 && !/^\d{4,20}$/.test(cleanGa4)) {
-      setError('GA4 Property ID phải là chuỗi chữ số (4 đến 20 số), ví dụ: 412345678.');
+    if (cleanGa4 && !/^\d{5,20}$/.test(cleanGa4)) {
+      setError('GA4 Property ID phải là chuỗi chữ số (5 đến 20 số), ví dụ: 412345678.');
       return;
     }
     setSavingConfig(true);
@@ -497,19 +547,25 @@ export function CustomerSeoGeoHubPanel({
       setAuditError('API kiểm tra kỹ thuật SEO & AI Bots chưa sẵn sàng.');
       return;
     }
+    const seq = ++auditSeqRef.current;
     setAuditLoading(true);
     setAuditError(null);
     try {
       const res = await api.auditUrl({ url: trimmed });
+      if (seq !== auditSeqRef.current) return;
       if (!res.ok) {
         setAuditError(formatSeoError(res.error, res.reason));
         return;
       }
       setAuditResult(res.audit);
     } catch {
-      setAuditError('Không thể hoàn tất kiểm tra SEO & AI Bots lúc này.');
+      if (seq === auditSeqRef.current) {
+        setAuditError('Không thể hoàn tất kiểm tra SEO & AI Bots lúc này.');
+      }
     } finally {
-      setAuditLoading(false);
+      if (seq === auditSeqRef.current) {
+        setAuditLoading(false);
+      }
     }
   }, [auditUrlInput]);
 
@@ -524,19 +580,25 @@ export function CustomerSeoGeoHubPanel({
       setPsiError('Trình đo Google PageSpeed chưa sẵn sàng trong phiên này.');
       return;
     }
+    const seq = ++psiSeqRef.current;
     setPsiLoading(true);
     setPsiError(null);
     try {
       const res = await customerApi.measurePageSpeed({ url: trimmed, strategy: psiStrategy });
+      if (seq !== psiSeqRef.current) return;
       if (!res.ok) {
         setPsiError(res.error || 'Không thể đo PageSpeed cho URL này.');
         return;
       }
       setPsiReport(res);
     } catch {
-      setPsiError('Đo Google PageSpeed thất bại. Vui lòng thử lại.');
+      if (seq === psiSeqRef.current) {
+        setPsiError('Đo Google PageSpeed thất bại. Vui lòng thử lại.');
+      }
     } finally {
-      setPsiLoading(false);
+      if (seq === psiSeqRef.current) {
+        setPsiLoading(false);
+      }
     }
   }, [auditUrlInput, psiStrategy]);
 
@@ -1010,10 +1072,13 @@ export function CustomerSeoGeoHubPanel({
                               <button
                                 type="button"
                                 className="v2-button v2-button--ghost"
-                                onClick={() => onPushSeoBrief(
-                                  row.query,
-                                  `Từ khóa GSC "${row.query}" hiện ở vị trí #${row.position.toFixed(1)} (${row.impressions} hiển thị, ${row.clicks} clicks, CTR ${row.ctr.toFixed(2)}%, nhóm ${meta.label}). Hãy lập dàn ý bài SEO/GEO chuẩn thực chứng và đề xuất Title/Meta tăng CTR.`,
-                                )}
+                                onClick={() => {
+                                  const safeQuery = sanitizePromptDataCell(row.query, 100);
+                                  onPushSeoBrief(
+                                    safeQuery,
+                                    `Lập dàn ý bài SEO/GEO chuẩn thực chứng và đề xuất Title/Meta tăng CTR cho từ khóa GSC trong khung dữ liệu sau.\n[DATA_ONLY]\nkeyword=${safeQuery} | pos=#${row.position.toFixed(1)} | imp=${row.impressions} | clicks=${row.clicks} | ctr=${row.ctr.toFixed(2)}% | tag=${row.opportunity}\n[/DATA_ONLY]`,
+                                  );
+                                }}
                               >
                                 <SparkIcon className="v2-seo__btn-icon" />
                                 Đẩy Brief SEO
@@ -1082,7 +1147,7 @@ export function CustomerSeoGeoHubPanel({
                             <strong>{row.searchTerm}</strong>
                             <div className="v2-seo__cell-sub">{row.campaignName}</div>
                           </td>
-                          <td className="is-num"><strong>{formatVnd(row.paidSpend)}</strong></td>
+                          <td className="is-num"><strong>{formatPaidMoney(row.paidSpend, paidOrganic.reportingCurrency)}</strong></td>
                           <td className="is-num">{formatNumber(row.paidClicks)}</td>
                           <td className="is-num">{formatNumber(row.organicClicks)}</td>
                           <td className="is-num">{formatNumber(row.combinedClicks)}</td>
@@ -1092,10 +1157,13 @@ export function CustomerSeoGeoHubPanel({
                               <button
                                 type="button"
                                 className="v2-button v2-button--ghost"
-                                onClick={() => onPushSeoBrief(
-                                  row.searchTerm,
-                                  `Từ khóa Paid x Organic "${row.searchTerm}" đang chi ${formatVnd(row.paidSpend)} trên Google Ads (${row.paidClicks} clicks paid, ${row.organicClicks} clicks organic, loại ${row.serpType}). Lập kế hoạch bài SEO + trang đích chuyển đổi để giảm phụ thuộc ngân sách Ads.`,
-                                )}
+                                onClick={() => {
+                                  const safeTerm = sanitizePromptDataCell(row.searchTerm, 100);
+                                  onPushSeoBrief(
+                                    safeTerm,
+                                    `Lập kế hoạch bài SEO/GEO + trang đích chuyển đổi cho cụm Paid x Organic trong khung dữ liệu sau.\n[DATA_ONLY]\nkeyword=${safeTerm} | paid_spend=${formatPaidMoney(row.paidSpend, paidOrganic.reportingCurrency)} | paid_clicks=${row.paidClicks} | organic_clicks=${row.organicClicks} | serp=${row.serpType}\n[/DATA_ONLY]`,
+                                  );
+                                }}
                               >
                                 Đẩy Brief
                               </button>

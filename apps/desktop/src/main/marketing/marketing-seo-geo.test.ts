@@ -60,20 +60,36 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
           outcome: true,
           evidence_ref: 'timeout',
         },
+        {
+          query: 'prompt rate limited row',
+          engine: 'Gemini',
+          status: 'rate_limited',
+          mention: false,
+          linked: false,
+          entailed: false,
+          recommended: false,
+          outcome: false,
+          evidence_ref: 'https://example.com/2026/12/04/post-12345678',
+          observed_at: '2026-12-04 10:20',
+        },
       ],
     });
     const parsed = parseGeoSnapshotJson(raw);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.rows).toHaveLength(3);
+    expect(parsed.rows).toHaveLength(4);
     expect(parsed.rows[0]!.query).toContain('[redacted:phone]');
     expect(parsed.rows[0]!.query).toContain('[redacted:email]');
     expect(parsed.rows[0]!.query).not.toContain('0912345678');
+    // M4: Unknown statuses (`rate_limited`) excluded from denominator; ISO timestamp & HTTPS evidence URL preserved
+    expect(parsed.rows[3]!.status).toBe('error');
+    expect(parsed.rows[3]!.evidenceRef).toBe('https://example.com/2026/12/04/post-12345678');
+    expect(parsed.rows[3]!.observedAt).toBe('2026-12-04 10:20');
 
     const summary = summarizeGeoCitationSnapshot(parsed.rows);
-    expect(summary.totalRows).toBe(3);
+    expect(summary.totalRows).toBe(4);
     expect(summary.validDenominator).toBe(2);
-    expect(summary.errorCount).toBe(1);
+    expect(summary.errorCount).toBe(2);
     expect(summary.states.mention.count).toBe(2);
     expect(summary.states.mention.ratePct).toBe(100);
     expect(summary.states.linked.count).toBe(1);
@@ -85,21 +101,55 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(computeGeoWilson95Interval(0, 0).ratePct).toBeNull();
   });
 
-  it('rejects any authorizeUrl carrying adwords scope and validates strict allowlists in SEO/GEO client', async () => {
-    const pollutedClient = new MarketingSeoGeoClient(
+  it('enforces strict read-only scope allowlist, blocks include_granted_scopes, and rejects non-readonly returned scopes (M1)', async () => {
+    const makeUrlClient = (authorizeUrl: string) => new MarketingSeoGeoClient(
       { getAccessToken: async () => 'jwt-token' },
       {
         baseUrl: 'https://api.izziapi.com',
         fetchImpl: (async () => jsonResponse({
           success: true,
           workspaceId: WORKSPACE,
-          authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&scope=https://www.googleapis.com/auth/adwords',
+          authorizeUrl,
           state: 'st1234567890abcdef',
           expiresAt: '2026-12-05T02:00:00.000Z',
         })) as unknown as typeof fetch,
       },
     );
-    expect(await pollutedClient.startGoogleConnect(WORKSPACE)).toEqual({
+    // Rejects adwords, write webmasters, analytics.edit, drive, and include_granted_scopes=true
+    for (const badUrl of [
+      'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&scope=https://www.googleapis.com/auth/adwords',
+      'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&scope=https://www.googleapis.com/auth/webmasters',
+      'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&scope=https://www.googleapis.com/auth/analytics.edit',
+      'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&scope=https://www.googleapis.com/auth/webmasters.readonly+https://www.googleapis.com/auth/drive',
+      'https://accounts.google.com/o/oauth2/v2/auth?state=st1234567890abcdef&include_granted_scopes=true&scope=https://www.googleapis.com/auth/webmasters.readonly',
+    ]) {
+      expect(await makeUrlClient(badUrl).startGoogleConnect(WORKSPACE)).toEqual({
+        ok: false,
+        error: 'invalid-response',
+      });
+    }
+
+    // Rejects non-readonly scope returned in completeGoogleCallback / getStatus
+    const badStatusClient = new MarketingSeoGeoClient(
+      { getAccessToken: async () => 'jwt-token' },
+      {
+        baseUrl: 'https://api.izziapi.com',
+        fetchImpl: (async () => jsonResponse({
+          success: true,
+          workspaceId: WORKSPACE,
+          oauthConfigured: true,
+          connected: true,
+          status: 'connected',
+          scopes: ['webmasters.readonly', 'adwords'],
+          connectedAt: '2026-12-05T00:00:00.000Z',
+          tokenExpiresAt: null,
+          gscSites: [],
+          selectedGscSiteUrl: null,
+          selectedGa4PropertyId: null,
+        })) as unknown as typeof fetch,
+      },
+    );
+    expect(await badStatusClient.getStatus(WORKSPACE)).toEqual({
       ok: false,
       error: 'invalid-response',
     });
@@ -243,13 +293,16 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
       error: 'invalid_input',
     });
 
-    // OAuth coordinator ignores unrelated platforms (`youtube_ads`) and handles `seo_google`
+    // OAuth coordinator delivers live event EXACTLY ONCE (M3) and rejects non-seo_google platform (L1)
     const openExternal = vi.fn(async () => undefined);
     const receivedEvents: unknown[] = [];
     const oauth = new MarketingSeoGeoOAuthCoordinator({
       service,
       openExternal,
-      notify: (ev) => receivedEvents.push(ev),
+      notify: (ev) => {
+        receivedEvents.push(ev);
+        return true;
+      },
       currentIdentityId: () => 'user-1',
     });
 
@@ -263,6 +316,15 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(client.completeGoogleCallback).toHaveBeenCalledWith(WORKSPACE, 'state-seo-1234567890', 'validcode123456');
     expect(receivedEvents).toHaveLength(1);
+    // M3: Because notify returned true, takeOAuthEvent must return null (no duplicate replay!)
+    expect(oauth.takeOAuthEvent()).toBeNull();
+
+    // L1: platform=youtube with a valid SEO state is rejected rather than completing OAuth
+    await oauth.connect();
+    expect(
+      oauth.handleCallbackUrl('openclaw://marketing/oauth/callback?platform=youtube&code=validcode123456&state=state-seo-1234567890'),
+    ).toBe(true);
+    expect(receivedEvents[receivedEvents.length - 1]).toEqual({ ok: false, error: 'rejected' });
   });
 
   it('renders CustomerSeoGeoHubPanel SSR cleanly with zero em-dashes and zero ad-mutation primitives', () => {

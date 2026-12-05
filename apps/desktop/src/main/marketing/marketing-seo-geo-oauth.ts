@@ -32,7 +32,8 @@ export class MarketingSeoGeoOAuthCoordinator {
     private readonly options: {
       service: Pick<MarketingSeoGeoService, 'beginGoogleConnect' | 'completeGoogleConnect'>;
       openExternal: (url: string) => Promise<void>;
-      notify: (event: MarketingSeoGeoOAuthEvent) => void;
+      /** Returns true when delivered directly to a live renderer; false/void keeps the event buffered for mount pickup. */
+      notify: (event: MarketingSeoGeoOAuthEvent) => boolean | void;
       currentIdentityId: () => string | null;
       now?: () => number;
     },
@@ -96,12 +97,16 @@ export class MarketingSeoGeoOAuthCoordinator {
     this.pending.delete(state);
 
     const emit = (event: MarketingSeoGeoOAuthEvent) => {
-      this.buffered = { event, identityId: pending.identityId, expiresAtMs: this.now() + PENDING_MAX_MS };
+      let delivered = false;
       try {
-        this.options.notify(event);
+        delivered = this.options.notify(event) === true;
       } catch {
-        // Ignore renderer closed
+        delivered = false;
       }
+      // Buffer ONLY if no live renderer received the event (prevents duplicate replay on takeOAuthEvent).
+      this.buffered = delivered
+        ? null
+        : { event, identityId: pending.identityId, expiresAtMs: this.now() + PENDING_MAX_MS };
     };
 
     if (this.now() >= pending.expiresAtMs) {
@@ -113,7 +118,7 @@ export class MarketingSeoGeoOAuthCoordinator {
       return true;
     }
     const platform = parsed.searchParams.get('platform');
-    if (platform !== null && platform !== 'seo_google' && platform !== 'youtube') {
+    if (platform !== 'seo_google') {
       emit({ ok: false, error: 'rejected' });
       return true;
     }

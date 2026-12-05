@@ -1406,8 +1406,14 @@ function setupIPC() {
         );
       } else if (req.action === 'add_campaign_negative_keyword' && req.keywordText) {
         detailLines.push(`Từ khóa phủ định: "${sanitizeLine(req.keywordText, 80)}" [${req.matchType ?? 'EXACT'}]`);
+      } else if (req.action === 'remove_campaign_negative_keyword') {
+        const kwText = req.keywordText ? `"${sanitizeLine(req.keywordText, 80)}" [${req.matchType ?? 'EXACT'}]` : '(theo nhật ký gốc)';
+        detailLines.push(`Gỡ từ khóa phủ định: ${kwText}`);
       } else if (req.action === 'exclude_youtube_placement' && req.placement) {
         detailLines.push(`Vị trí loại trừ: ${sanitizeLine(req.placement, 160)} (${req.placementType ?? 'YOUTUBE_CHANNEL'})`);
+      } else if (req.action === 'remove_youtube_placement_exclusion') {
+        const plText = req.placement ? `${sanitizeLine(req.placement, 160)} (${req.placementType ?? 'YOUTUBE_CHANNEL'})` : '(theo nhật ký gốc)';
+        detailLines.push(`Gỡ loại trừ vị trí: ${plText}`);
       } else if (req.expectedCurrentStatus) {
         const nextStatus = req.action === 'pause_campaign' ? 'PAUSED' : 'ACTIVE';
         detailLines.push(`Trạng thái: ${req.expectedCurrentStatus} -> ${nextStatus}`);
@@ -1514,7 +1520,9 @@ function setupIPC() {
     notify: (event) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('marketingSeoGeo:oauthEvent', event);
+        return true;
       }
+      return false;
     },
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
   });
@@ -3019,8 +3027,9 @@ function handleProtocolUrl(url: string): void {
     return;
   }
   if (url.startsWith('openclaw://marketing/oauth/callback')) {
+    // Dedicated SEO & GEO coordinator claims its own state (`platform=seo_google`) first,
+    // then Care, then Ads, otherwise Native Marketing handles it.
     if (marketingSeoGeoOAuth?.handleCallbackUrl(url)) return;
-    // Care claims its own state first, then Meta Ads, otherwise Native Marketing handles it.
     routeMarketingOAuthCallback(url, careFacebookOAuth, handleNativeMarketingOAuthCallback, marketingAdsOAuth);
     return;
   }

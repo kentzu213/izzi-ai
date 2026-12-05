@@ -289,24 +289,30 @@ export function summarizeGeoCitationSnapshot(rows: readonly GeoCitationObservati
 
 const UNSAFE_JSON_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const PHONE_RE = /(?<![A-Za-z0-9])\+?\(?\d(?:[\s.()\-\u2010-\u2015/_,·]*\d){8,14}\)?(?![A-Za-z0-9])/g;
+// Avoid redacting ISO dates (YYYY-MM-DD[ HH:MM[:SS]]) or numeric URL path segments while still catching phone numbers.
+const PHONE_RE = /(?<![A-Za-z0-9/])(?!20\d{2}[-/]\d{2}[-/]\d{2})(?:\+|0)(?:\d[\s.()\-\u2010-\u2015]*){8,13}\d(?![A-Za-z0-9])/g;
 
-function cleanGeoCell(raw: unknown, maxLen: number): string | null {
+function cleanGeoCell(raw: unknown, maxLen: number, redactPhone = true): string | null {
   if (typeof raw !== 'string') return null;
-  const s = raw
+  let s = raw
     .normalize('NFKC')
     .replace(UNSAFE_JSON_TEXT, ' ')
-    .replace(EMAIL_RE, '[redacted:email]')
-    .replace(PHONE_RE, '[redacted:phone]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
+    .replace(EMAIL_RE, '[redacted:email]');
+  if (redactPhone) {
+    s = s.replace(PHONE_RE, '[redacted:phone]');
+  }
+  s = s.replace(/\s+/g, ' ').trim().slice(0, maxLen);
   return s.length > 0 ? s : null;
 }
+
+const VALID_GEO_OK_STATUSES = new Set(['', 'ok', 'success']);
 
 /**
  * Safely parses a local JSON snapshot exported by `growth.py`, Peec AI, or Otterly AI
  * into strict `GeoCitationObservation[]` (capped at 500 rows, Zero-PII scrubbed).
+ * Uses a strict status allowlist (`ok`/`success`/omitted); any other status (`error`, `failed`,
+ * `timeout`, `skipped`, `blocked`, `rate_limited`, `pending`, typos) is marked `'error'` so
+ * failed/incomplete runs never inflate denominator `n` with false negatives.
  */
 export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCitationObservation[] } | { ok: false; error: string } {
   if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
@@ -335,13 +341,17 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
   for (const item of rawList.slice(0, 500)) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const query = cleanGeoCell(rec.query ?? rec.prompt, 180);
+    const query = cleanGeoCell(rec.query ?? rec.prompt, 180, true);
     if (!query) continue;
-    const engine = cleanGeoCell(rec.engine ?? rec.platform ?? 'unknown', 48) ?? 'unknown';
-    const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : 'ok';
-    const status: 'ok' | 'error' = rawStatus === 'error' || rawStatus === 'failed' || rawStatus === 'timeout'
-      ? 'error'
-      : 'ok';
+    const engine = cleanGeoCell(rec.engine ?? rec.platform ?? 'unknown', 48, true) ?? 'unknown';
+    const status: 'ok' | 'error' =
+      rec.status === undefined || rec.status === null
+        ? 'ok'
+        : (typeof rec.status === 'string' && VALID_GEO_OK_STATUSES.has(rec.status.trim().toLowerCase())
+          ? 'ok'
+          : 'error');
+    const rawEvidence = rec.evidenceRef ?? rec.evidence_ref ?? rec.url;
+    const isHttpsEvidence = typeof rawEvidence === 'string' && /^https:\/\//i.test(rawEvidence.trim());
     rows.push({
       query,
       engine,
@@ -351,8 +361,8 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
       entailed: rec.entailed === true,
       recommended: rec.recommended === true,
       outcome: rec.outcome === true || rec.converted === true,
-      evidenceRef: cleanGeoCell(rec.evidenceRef ?? rec.evidence_ref ?? rec.url, 260),
-      observedAt: cleanGeoCell(rec.observedAt ?? rec.observed_at ?? rec.timestamp, 40),
+      evidenceRef: cleanGeoCell(rawEvidence, 260, !isHttpsEvidence),
+      observedAt: cleanGeoCell(rec.observedAt ?? rec.observed_at ?? rec.timestamp, 40, false),
     });
   }
   if (rows.length === 0) {

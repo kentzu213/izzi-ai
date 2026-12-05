@@ -1484,7 +1484,7 @@ export function AdsAiCommandView({
                                     type="button"
                                     className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
                                     aria-label={isActive ? `Tạm dừng ${camp.name}` : `Bật lại ${camp.name}`}
-                                    onClick={() => onQuickCampaignAction(camp, isActive ? 'pause_campaign' : 'enable_campaign')}
+                                    onClick={() => onQuickCampaignAction?.(camp, isActive ? 'pause_campaign' : 'enable_campaign')}
                                   >
                                     {isActive ? 'Tạm dừng' : 'Bật lại'}
                                   </button>
@@ -1494,7 +1494,7 @@ export function AdsAiCommandView({
                                     type="button"
                                     className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
                                     aria-label={`Sửa ngân sách ${camp.name}`}
-                                    onClick={() => onQuickCampaignAction(camp, 'update_daily_budget')}
+                                    onClick={() => onQuickCampaignAction?.(camp, 'update_daily_budget')}
                                   >
                                     Sửa NS
                                   </button>

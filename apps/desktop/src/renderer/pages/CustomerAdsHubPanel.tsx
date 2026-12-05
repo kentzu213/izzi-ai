@@ -1699,9 +1699,8 @@ export function CustomerAdsHubPanel({
       currentDailyBudget: null,
       baseline24hBudget: null,
       suggestedDailyBudget: null,
-      channelType: row.channelType,
       keywordText: row.searchTerm,
-      defaultMatchType: 'EXACT',
+      matchType: 'EXACT',
       defaultReason: `Loại trừ cụm tìm kiếm lãng phí "${row.searchTerm.slice(0, 60)}" trên chiến dịch Search "${row.campaignName.slice(0, 60)}"`,
       revertsAuditId: null,
       idempotencyKey: makeClientIdempotencyKey(),
@@ -1737,7 +1736,6 @@ export function CustomerAdsHubPanel({
       currentDailyBudget: null,
       baseline24hBudget: null,
       suggestedDailyBudget: null,
-      channelType: row.channelType,
       placement: row.placement,
       placementDisplayName: row.displayName,
       placementType: row.placementType,
@@ -1772,6 +1770,20 @@ export function CustomerAdsHubPanel({
       reverseAction === 'remove_campaign_negative_keyword'
       || reverseAction === 'remove_youtube_placement_exclusion'
     ) {
+      const createdMs = Date.parse(audit.createdAt);
+      if (!Number.isFinite(createdMs) || Date.now() - createdMs > 30 * 24 * 60 * 60_000) {
+        setError('Lệnh loại trừ này đã vượt quá cửa sổ hoàn tác 30 ngày.');
+        return;
+      }
+      const alreadyRevertedOrPending = actionAudits.some(
+        (a) =>
+          a.revertsAuditId === audit.id
+          && (a.status === 'succeeded' || a.status === 'pending' || a.status === 'unknown'),
+      );
+      if (alreadyRevertedOrPending) {
+        setError('Lệnh loại trừ này đã được hoàn tác hoặc đang chờ đối chiếu.');
+        return;
+      }
       const criterionResourceName = audit.newValue.criterionResourceName;
       if (!criterionResourceName) {
         setError('Thiếu mã định danh criterionResourceName trong nhật ký để hoàn tác an toàn.');
@@ -1791,10 +1803,9 @@ export function CustomerAdsHubPanel({
         baseline24hBudget: null,
         suggestedDailyBudget: null,
         keywordText: audit.newValue.keywordText ?? undefined,
-        defaultMatchType: audit.newValue.matchType ?? undefined,
+        matchType: audit.newValue.matchType ?? undefined,
         placement: audit.newValue.placement ?? undefined,
         placementType: audit.newValue.placementType ?? undefined,
-        criterionResourceName,
         defaultReason: `Hoàn tác lệnh loại trừ trước (${audit.reason.slice(0, 120)})`,
         revertsAuditId: audit.id,
         idempotencyKey: makeClientIdempotencyKey(),
@@ -1910,7 +1921,7 @@ export function CustomerAdsHubPanel({
       if (outcome.shouldRefreshOverview) {
         void loadData(true, { suppressCooldownError: true });
         if (activeGoogleTelemetryTab) {
-          void loadGoogleDrilldown(activeGoogleTelemetryTab, true);
+          void loadGoogleDrilldown(activeGoogleTelemetryTab, false);
         }
       }
     } catch {
@@ -2698,8 +2709,7 @@ export function CustomerAdsHubPanel({
             placements={googlePlacements}
             paidOrganic={googlePaidOrganic}
             canAnalyze={canAnalyze}
-            canManage={canManage}
-            canMutateExclusions={canMutateGoogleExclusions}
+            canManageExclusions={canManage && canMutateGoogleExclusions}
             analyzingAi={analyzingAi}
             formatCurrency={formatAdsCurrency}
             formatMetricCost={formatAdsMetricCost}
@@ -2708,8 +2718,8 @@ export function CustomerAdsHubPanel({
               openOptimizerFor(campaignIds ?? []);
               void runOptimizerPrompt(prompt, campaignIds ?? []);
             }}
-            onExcludeSearchTerm={openExcludeKeywordModal}
-            onExcludePlacement={openExcludePlacementModal}
+            onRequestExcludeKeyword={openExcludeKeywordModal}
+            onRequestExcludePlacement={openExcludePlacementModal}
             onOpenSeoGeo={onOpenSeoGeo}
             onPushSeoBrief={onPushSeoBrief}
           />

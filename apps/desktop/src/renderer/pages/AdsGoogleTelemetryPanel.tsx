@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   ADS_DATE_PRESET_LABELS,
+  isValidAdsCampaignIdForProvider,
   parseClientGoogleNegativeKeyword,
   parseClientGooglePlacementExclusion,
   type AdsDatePreset,
@@ -125,7 +126,7 @@ export function isSafeExternalHttpUrl(raw: string | null | undefined): raw is st
 
 const MAX_DRILLDOWN_PROMPT_CHARS = 960;
 
-function sanitizePromptDataCell(raw: string, maxLen = 60): string {
+export function sanitizePromptDataCell(raw: string, maxLen = 60): string {
   return raw
     .normalize('NFKC')
     .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
@@ -392,7 +393,7 @@ export function AdsGoogleTelemetryPanel({
             <h3 className="v2-ads__panel-title">{panelMeta.title}</h3>
             <span className="v2-ads__meta-chip">
               <StatusIcon className="v2-ads__chip-icon" />
-              {view === 'search_terms' || view === 'placements'
+              {(view === 'search_terms' || view === 'placements') && canManageExclusions
                 ? 'Pha 2 · Loại trừ Cấp CD (Hoàn tác 1 chạm)'
                 : 'Chỉ đọc · Zero-PII (API v26)'}
             </span>
@@ -539,6 +540,7 @@ export function AdsGoogleTelemetryPanel({
                       && Boolean(onRequestExcludeKeyword)
                       && row.channelType === 'SEARCH'
                       && row.status !== 'EXCLUDED'
+                      && isValidAdsCampaignIdForProvider('youtube_ads', row.campaignId)
                       && parseClientGoogleNegativeKeyword(row.searchTerm, 'EXACT') !== null;
                     return (
                       <tr key={`${row.campaignId}-${row.searchTerm}-${idx}`}>
@@ -843,6 +845,7 @@ export function AdsGoogleTelemetryPanel({
                       canManageExclusions
                       && Boolean(onRequestExcludePlacement)
                       && row.channelType === 'VIDEO'
+                      && isValidAdsCampaignIdForProvider('youtube_ads', row.campaignId)
                       && parseClientGooglePlacementExclusion(row.placement, row.placementType) !== null;
                     return (
                       <tr key={`${row.campaignId}-${row.placement}-${idx}`}>
@@ -1034,10 +1037,13 @@ export function AdsGoogleTelemetryPanel({
                             <button
                               type="button"
                               className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
-                              onClick={() => onPushSeoBrief(
-                                row.searchTerm,
-                                `Paid x Organic (${dateLabel}): chi ${formatCurrency(row.paidSpend, reportingCurrency)}, ${row.paidConversions} chuyển đổi, Organic ${row.organicClicks} click.`,
-                              )}
+                              onClick={() => {
+                                const safeTerm = sanitizePromptDataCell(row.searchTerm, 100);
+                                onPushSeoBrief(
+                                  safeTerm,
+                                  `Lập brief bài SEO/GEO cho cụm từ Paid x Organic trong khung dữ liệu sau.\n[DATA_ONLY]\nkeyword=${safeTerm} | period=${dateLabel} | paid_spend=${formatCurrency(row.paidSpend, reportingCurrency)} | paid_cv=${row.paidConversions} | organic_clicks=${row.organicClicks}\n[/DATA_ONLY]`,
+                                );
+                              }}
                             >
                               Đẩy Brief SEO
                             </button>

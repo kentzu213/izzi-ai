@@ -744,11 +744,81 @@ export class MarketingAdsService {
     const g = await this.gate(ADS_MANAGE_ROLES);
     if (!g.ok) return g;
     // Phase 0/2 Security Gate (ADR 2026-12-04): fail-closed main-process mutation lock for Google & YouTube
-    // budget/status mutations; strictly reversible campaign-level exclusions pass into native owner confirmation.
+    // budget/status mutations; strictly reversible campaign-level exclusions pass into main-process status +
+    // audit verification and native owner confirmation.
     if (isGoogleAdsMutationLocked(parsed.provider, parsed.action)) {
       return { ok: false, error: 'forbidden', reason: GOOGLE_ADS_PHASE0_LOCK_REASON };
     }
     if (!this.options.client.executeCampaignAction) return { ok: false, error: 'unsupported' };
+
+    let confirmedKeywordText = parsed.keywordText;
+    let confirmedMatchType = parsed.matchType;
+    let confirmedPlacement = parsed.placement;
+    let confirmedPlacementType = parsed.placementType;
+
+    // H1 + M2: Enforce Google exclusion gate & Undo audit verification strictly in main process (never trust renderer).
+    if (isGoogleExclusionMutationAction(parsed.action)) {
+      const statusRes = await this.options.client.getStatus(g.authority.workspaceId);
+      if (!statusRes.ok) return statusRes;
+      const gg = statusRes.value.providers.youtube_ads;
+      const exclusionsAllowed = Boolean(
+        gg
+        && gg.connected
+        && gg.status === 'connected'
+        && gg.canMutateExclusions === true
+        && gg.scopes.includes('adwords'),
+      );
+      if (!exclusionsAllowed) {
+        return { ok: false, error: 'forbidden', reason: 'google_exclusions_disabled' };
+      }
+
+      if (
+        parsed.action === 'remove_campaign_negative_keyword'
+        || parsed.action === 'remove_youtube_placement_exclusion'
+      ) {
+        if (!this.options.client.listCampaignActionAudits || !parsed.revertsAuditId) {
+          return { ok: false, error: 'rejected', reason: 'invalid_request' };
+        }
+        const auditsRes = await this.options.client.listCampaignActionAudits(g.authority.workspaceId, 100);
+        if (!auditsRes.ok) return auditsRes;
+        const audits = auditsRes.value;
+        const expectedAddAction =
+          parsed.action === 'remove_campaign_negative_keyword'
+            ? 'add_campaign_negative_keyword'
+            : 'exclude_youtube_placement';
+        const target = audits.find((a) => a.id === parsed.revertsAuditId);
+        if (
+          !target
+          || target.status !== 'succeeded'
+          || target.action !== expectedAddAction
+          || target.provider !== parsed.provider
+          || target.accountId !== parsed.accountId
+          || target.campaignId !== parsed.campaignId
+          || typeof target.newValue.criterionResourceName !== 'string'
+          || target.newValue.criterionResourceName.length === 0
+        ) {
+          return { ok: false, error: 'rejected', reason: 'invalid_request' };
+        }
+        const createdMs = Date.parse(target.createdAt);
+        if (!Number.isFinite(createdMs) || Date.now() - createdMs > 30 * 24 * 60 * 60_000) {
+          return { ok: false, error: 'rejected', reason: 'expired' };
+        }
+        const alreadyReverted = audits.some(
+          (a) =>
+            a.revertsAuditId === target.id
+            && (a.status === 'succeeded' || a.status === 'pending' || a.status === 'unknown'),
+        );
+        if (alreadyReverted) {
+          return { ok: false, error: 'rejected', reason: 'already_reverted' };
+        }
+        // Populate verified target value from immutable audit record so native OS dialog shows exact removal target.
+        confirmedKeywordText = target.newValue.keywordText ?? undefined;
+        confirmedMatchType = target.newValue.matchType ?? undefined;
+        confirmedPlacement = target.newValue.placement ?? undefined;
+        confirmedPlacementType = target.newValue.placementType ?? undefined;
+      }
+    }
+
     // F5/M5: Main-process-owned owner confirmation with single-flight lock (fail-closed if omitted or busy).
     if (!this.options.confirmMutation) {
       return { ok: false, error: 'declined', reason: 'confirmation_unavailable' };
@@ -780,10 +850,10 @@ export class MarketingAdsService {
         expectedCurrentStatus: parsed.expectedCurrentStatus,
         expectedCurrentDailyBudget: parsed.expectedCurrentDailyBudget,
         nextDailyBudget: parsed.nextDailyBudget,
-        keywordText: parsed.keywordText,
-        matchType: parsed.matchType,
-        placement: parsed.placement,
-        placementType: parsed.placementType,
+        keywordText: confirmedKeywordText,
+        matchType: confirmedMatchType,
+        placement: confirmedPlacement,
+        placementType: confirmedPlacementType,
         budgetDeltaPct,
         revertsAuditId: parsed.revertsAuditId ?? null,
       })) === true;

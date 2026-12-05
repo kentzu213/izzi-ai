@@ -1178,12 +1178,14 @@ function parseGooglePaidOrganicPayload(body: unknown, workspaceId: string): Goog
     const opportunity: GooglePaidOrganicOpportunity = VALID_PAID_ORGANIC_OPPORTUNITIES.has(rawOpp)
       ? (rawOpp as GooglePaidOrganicOpportunity)
       : 'balanced';
+    const rawAccountName = sanitizeText(item.adAccountName, 160);
+    const rawCampaignName = sanitizeText(item.campaignName, 200);
     rows.push({
       searchTerm,
       adAccountId,
-      adAccountName: sanitizeText(item.adAccountName, 160) ?? adAccountId,
+      adAccountName: rawAccountName ? redactSensitiveText(rawAccountName).text : adAccountId,
       campaignId,
-      campaignName: sanitizeText(item.campaignName, 200) ?? campaignId,
+      campaignName: rawCampaignName ? redactSensitiveText(rawCampaignName).text : campaignId,
       serpType,
       paidClicks: isFiniteNumber(item.paidClicks) && item.paidClicks >= 0 ? Math.round(item.paidClicks) : 0,
       paidImpressions: isFiniteNumber(item.paidImpressions) && item.paidImpressions >= 0 ? Math.round(item.paidImpressions) : 0,
@@ -1200,27 +1202,33 @@ function parseGooglePaidOrganicPayload(body: unknown, workspaceId: string): Goog
     typeof envelope.reportingCurrency === 'string' && CURRENCY_CODE_PATTERN.test(envelope.reportingCurrency.trim().toUpperCase())
       ? envelope.reportingCurrency.trim().toUpperCase()
       : 'VND';
+  let accountId: string | null = null;
+  if (envelope.accountId !== null && envelope.accountId !== undefined) {
+    if (typeof envelope.accountId !== 'string' || !GOOGLE_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)) return null;
+    accountId = envelope.accountId;
+  }
+  let campaignId: string | null = null;
+  if (envelope.campaignId !== null && envelope.campaignId !== undefined) {
+    if (typeof envelope.campaignId !== 'string' || !CAMPAIGN_ID_PATTERN.test(envelope.campaignId)) return null;
+    campaignId = envelope.campaignId;
+  }
   return {
     workspaceId,
     datePreset,
-    accountId: typeof envelope.accountId === 'string' && GOOGLE_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)
-      ? envelope.accountId
-      : null,
-    campaignId: typeof envelope.campaignId === 'string' && CAMPAIGN_ID_PATTERN.test(envelope.campaignId)
-      ? envelope.campaignId
-      : null,
+    accountId,
+    campaignId,
     reportingCurrency,
     syncedAt: envelope.syncedAt,
     cached: envelope.cached,
     gscLinked: envelope.gscLinked === true,
     gscLinkNote: sanitizeOptionalText(envelope.gscLinkNote, 320) ?? null,
     summary: {
-      totalTermsCount: isFiniteNumber(summary.totalTermsCount) ? Math.round(summary.totalTermsCount) : rows.length,
-      paidAndTopOrganicCount: isFiniteNumber(summary.paidAndTopOrganicCount) ? Math.round(summary.paidAndTopOrganicCount) : 0,
-      paidConvertingNoOrganicCount: isFiniteNumber(summary.paidConvertingNoOrganicCount) ? Math.round(summary.paidConvertingNoOrganicCount) : 0,
-      paidOverlapSpendVnd: isFiniteNumber(summary.paidOverlapSpendVnd) ? summary.paidOverlapSpendVnd : 0,
-      totalPaidSpendVnd: isFiniteNumber(summary.totalPaidSpendVnd) ? summary.totalPaidSpendVnd : 0,
-      totalOrganicClicks: isFiniteNumber(summary.totalOrganicClicks) ? Math.round(summary.totalOrganicClicks) : 0,
+      totalTermsCount: isFiniteNumber(summary.totalTermsCount) && summary.totalTermsCount >= 0 ? Math.round(summary.totalTermsCount) : rows.length,
+      paidAndTopOrganicCount: isFiniteNumber(summary.paidAndTopOrganicCount) && summary.paidAndTopOrganicCount >= 0 ? Math.round(summary.paidAndTopOrganicCount) : 0,
+      paidConvertingNoOrganicCount: isFiniteNumber(summary.paidConvertingNoOrganicCount) && summary.paidConvertingNoOrganicCount >= 0 ? Math.round(summary.paidConvertingNoOrganicCount) : 0,
+      paidOverlapSpendVnd: isFiniteNumber(summary.paidOverlapSpendVnd) && summary.paidOverlapSpendVnd >= 0 ? summary.paidOverlapSpendVnd : 0,
+      totalPaidSpendVnd: isFiniteNumber(summary.totalPaidSpendVnd) && summary.totalPaidSpendVnd >= 0 ? summary.totalPaidSpendVnd : 0,
+      totalOrganicClicks: isFiniteNumber(summary.totalOrganicClicks) && summary.totalOrganicClicks >= 0 ? Math.round(summary.totalOrganicClicks) : 0,
     },
     rows,
   };

@@ -46,6 +46,19 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const GSC_DOMAIN_PROP_PATTERN = /^sc-domain:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function isValidGscSiteUrlInput(raw: string): boolean {
+  if (raw.length < 5 || raw.length > 240) return false;
+  if (GSC_DOMAIN_PROP_PATTERN.test(raw)) return true;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function parseConfigInput(raw: unknown): MarketingSeoGeoConfigInput | null {
   if (!isPlainRecord(raw)) return null;
   const allowed = new Set(['selectedGscSiteUrl', 'selectedGa4PropertyId']);
@@ -56,7 +69,7 @@ function parseConfigInput(raw: unknown): MarketingSeoGeoConfigInput | null {
   if ('selectedGscSiteUrl' in raw) {
     if (raw.selectedGscSiteUrl === null || raw.selectedGscSiteUrl === '') {
       out.selectedGscSiteUrl = null;
-    } else if (typeof raw.selectedGscSiteUrl === 'string' && raw.selectedGscSiteUrl.trim().length >= 5 && raw.selectedGscSiteUrl.trim().length <= 240) {
+    } else if (typeof raw.selectedGscSiteUrl === 'string' && isValidGscSiteUrlInput(raw.selectedGscSiteUrl.trim())) {
       out.selectedGscSiteUrl = raw.selectedGscSiteUrl.trim();
     } else {
       return null;
@@ -187,10 +200,8 @@ export class MarketingSeoGeoService {
     if (g.authority.workspaceId !== pending.workspaceId || g.authority.identityId !== pending.identityId) {
       return { ok: false, error: 'access_changed' };
     }
-    const res = await this.runCall(
-      g.authority,
-      () => this.options.client.completeGoogleCallback(g.authority.workspaceId, state, code),
-    );
+    // Do not mask a completed OAuth state-consuming callback behind a transient post-call authority outage.
+    const res = await this.options.client.completeGoogleCallback(g.authority.workspaceId, state, code);
     return res.ok ? { ok: true, status: res.value } : res;
   }
 
@@ -199,14 +210,14 @@ export class MarketingSeoGeoService {
     if (!parsed) return { ok: false, error: 'invalid_input' };
     const g = await this.gate(MANAGE_ROLES);
     if (!g.ok) return g;
-    const res = await this.runCall(g.authority, () => this.options.client.updateConfig(g.authority.workspaceId, parsed));
+    const res = await this.options.client.updateConfig(g.authority.workspaceId, parsed);
     return res.ok ? { ok: true, status: res.value } : res;
   }
 
   async disconnect(): Promise<MarketingSeoGeoDisconnectResult> {
     const g = await this.gate(MANAGE_ROLES);
     if (!g.ok) return g;
-    const res = await this.runCall(g.authority, () => this.options.client.disconnect(g.authority.workspaceId));
+    const res = await this.options.client.disconnect(g.authority.workspaceId);
     return res.ok ? { ok: true } : res;
   }
 

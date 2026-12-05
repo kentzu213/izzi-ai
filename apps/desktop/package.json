@@ -14,7 +14,7 @@
     "dev": "concurrently \"pnpm dev:main\" \"pnpm dev:renderer\"",
     "dev:main": "tsc -p tsconfig.main.json --watch",
     "dev:renderer": "vite",
-    "build": "tsc -p tsconfig.main.json && vite build",
+    "build": "tsc -p tsconfig.main.json && tsc -p tsconfig.json --noEmit && vite build",
     "start": "electron .",
     "pack": "pnpm build:icon:win && pnpm build && pnpm rebuild:native:electron && electron-builder --dir --config.npmRebuild=false",
     "dist": "pnpm build:icon:win && pnpm build && pnpm rebuild:native:electron && electron-builder --win --config.npmRebuild=false",

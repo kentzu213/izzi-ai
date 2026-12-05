@@ -2296,8 +2296,63 @@ describe('CustomerAdsHubPanel', () => {
     expect(stHtml).toContain('Cụm từ tìm kiếm thực tế');
     expect(stHtml).toContain('đồ đồng miễn phí');
     expect(stHtml).toContain('Ý định sai VN');
-    expect(stHtml).toContain('Pha 2 · Loại trừ Cấp CD (Hoàn tác 1 chạm)');
+    expect(stHtml).toContain('Chỉ đọc · Zero-PII (API v26)');
+    expect(stHtml).not.toContain('Loại trừ (Cấp CD)');
     expect(stHtml).not.toContain('—');
+
+    // R1 H2: With canManageExclusions=true and valid gads_<digits> campaignId, exclusion button & Phase 2 badge render
+    const stEnabledHtml = renderToStaticMarkup(
+      createElement(AdsGoogleTelemetryPanel, {
+        ...commonProps,
+        view: 'search_terms',
+        canManageExclusions: true,
+        onRequestExcludeKeyword: () => undefined,
+        searchTerms: {
+          workspaceId: ytOverview.workspaceId,
+          datePreset: 'last_7d',
+          accountId: null,
+          campaignId: null,
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-04T12:00:00.000Z',
+          cached: true,
+          summary: {
+            totalTermsCount: 1,
+            zeroConversionTermsCount: 1,
+            negativeIntentTermsCount: 1,
+            totalSpendVnd: 250_000,
+            wastedSpendVnd: 250_000,
+            wastedSpendPct: 100,
+          },
+          rows: [
+            {
+              searchTerm: 'đồ đồng miễn phí',
+              status: 'NONE',
+              adAccountId: 'gads_1317776474',
+              adAccountName: 'Google Ads 1317776474',
+              campaignId: 'gads_201',
+              campaignName: 'Search Đồ Đồng v26',
+              channelType: 'SEARCH',
+              adGroupId: null,
+              adGroupName: null,
+              impressions: 200,
+              clicks: 15,
+              ctr: 7.5,
+              spend: 250_000,
+              cpc: 16_667,
+              conversions: 0,
+              conversionsValue: 0,
+              costPerConversion: null,
+              wasteFlag: 'negative_intent_vn',
+            },
+          ],
+        },
+        keywords: null,
+        placements: null,
+      }),
+    );
+    expect(stEnabledHtml).toContain('Pha 2 · Loại trừ Cấp CD (Hoàn tác 1 chạm)');
+    expect(stEnabledHtml).toContain('Loại trừ (Cấp CD)');
+    expect(stEnabledHtml).not.toContain('—');
 
     const kwHtml = renderToStaticMarkup(
       createElement(AdsGoogleTelemetryPanel, {
@@ -2533,8 +2588,7 @@ describe('CustomerAdsHubPanel', () => {
           ],
         },
         canAnalyze: true,
-        canManage: true,
-        canMutateExclusions: true,
+        canManageExclusions: true,
         analyzingAi: false,
         formatCurrency: formatAdsCurrency,
         formatMetricCost: formatAdsMetricCost,
@@ -2549,14 +2603,14 @@ describe('CustomerAdsHubPanel', () => {
     expect(paidOrgHtml).toContain('Đẩy Brief SEO');
     expect(paidOrgHtml).not.toContain('—');
 
-    // Phase 2: AdsCampaignExecuteModal renders campaign-level negative keyword modal cleanly with zero em-dashes
+    // Phase 2: AdsCampaignExecuteModal renders campaign-level negative keyword modal & PHRASE Undo preview cleanly
     const negModalHtml = renderToStaticMarkup(
       createElement(AdsCampaignExecuteModal, {
         open: true,
         draft: {
           provider: 'youtube_ads',
           accountId: 'gads_1317776474',
-          campaignId: 'gads_search_v26',
+          campaignId: 'gads_201',
           campaignName: 'Search Đồ Đồng v26',
           action: 'add_campaign_negative_keyword',
           currency: 'VND',
@@ -2564,9 +2618,8 @@ describe('CustomerAdsHubPanel', () => {
           currentDailyBudget: null,
           baseline24hBudget: null,
           suggestedDailyBudget: null,
-          channelType: 'SEARCH',
           keywordText: 'đồ đồng miễn phí',
-          defaultMatchType: 'EXACT',
+          matchType: 'PHRASE',
           defaultReason: 'Loại trừ cụm tìm kiếm lãng phí trên Search',
           revertsAuditId: null,
           idempotencyKey: 'ads-phase2-test-key',
@@ -2583,6 +2636,7 @@ describe('CustomerAdsHubPanel', () => {
     );
     expect(negModalHtml).toContain('Xác nhận thêm từ khóa phủ định (Cấp Chiến dịch)');
     expect(negModalHtml).toContain('đồ đồng miễn phí');
+    expect(negModalHtml).toContain('[PHRASE]');
     expect(negModalHtml).toContain('validateOnly');
     expect(negModalHtml).not.toContain('—');
   });
