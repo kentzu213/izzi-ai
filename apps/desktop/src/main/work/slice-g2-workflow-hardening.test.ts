@@ -291,12 +291,16 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     let activeWorkspace: string | null = 'ws-alpha';
     const gate = new UnifiedActionGate(db, {
       hmacSecret: Buffer.alloc(32, 0x42),
-      enabledConnectorActions: ['social_draft_sandbox:social_draft_sandbox'],
+      enabledConnectorActions: [
+        'social_draft_sandbox:social_draft_sandbox',
+        'webhook_outbound:webhook_post',
+      ],
       confirmWithOwner: async () => ({
         approved: true,
         reviewerId: 'owner-1',
         note: 'approved with token sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 and phone 0912345678',
       }),
+      confirmReconcileWithOwner: async () => true,
     });
 
     const seenWorkspaces: Array<string | undefined> = [];
@@ -306,6 +310,12 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       ledger,
       actionGate: gate,
       resolveWorkspaceId: () => activeWorkspace,
+      ssrfOptions: () => ({
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async () => {
+          throw new Error('simulated_mid_flight_network_drop');
+        },
+      }),
       executeAgentNode: async (input) => {
         seenWorkspaces.push(input.workspaceId);
         return {
@@ -318,13 +328,18 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     });
 
     const wf = makeSimpleApprovalWorkflow('wf-g2-ipc');
+    const wfInDoubt = makeSimpleApprovalWorkflow('wf-g2-indoubt', { webhookUrl: 'https://hooks.example.com/flaky' });
     expect(engine.saveWorkflow(wf).ok).toBe(true);
+    expect(engine.saveWorkflow(wfInDoubt).ok).toBe(true);
 
     registerWorkflowIpc(engine, gate, {
       getOwnerId: () => 'owner-1',
       resolveActiveWorkspaceId: () => activeWorkspace,
     });
 
+    const listTemplatesHandler = ipcHandlers.get('workflow:listTemplates')!;
+    const listSavedHandler = ipcHandlers.get('workflow:listSaved')!;
+    const listPendingHandler = ipcHandlers.get('workflow:listPendingApprovals')!;
     const saveHandler = ipcHandlers.get('workflow:save')!;
     const importHandler = ipcHandlers.get('workflow:importJson')!;
     const exportHandler = ipcHandlers.get('workflow:exportJson')!;
@@ -335,11 +350,18 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     const listGrantsHandler = ipcHandlers.get('workflow:listGrants')!;
     const reconcileHandler = ipcHandlers.get('workflow:reconcileInDoubt')!;
 
-    // T-1 (pre-grant): Untrusted sender MUST be rejected across mutating handlers!
+    // T-1 (pre-grant): Untrusted sender MUST fail closed with exact sender-rejection message!
+    const expectedSenderErr = 'Workflow IPC sender không hợp lệ';
     mockTrustedSender = false;
-    expect((saveHandler({}, wf) as { ok: boolean }).ok).toBe(false);
-    expect((importHandler({}, JSON.stringify(wf)) as { ok: boolean }).ok).toBe(false);
-    expect(((await runHandler({}, { workflowId: wf.id })) as { ok: boolean }).ok).toBe(false);
+    const badSave = saveHandler({}, wf) as { ok: boolean; errors?: string[] };
+    expect(badSave.ok).toBe(false);
+    expect(badSave.errors).toEqual([expectedSenderErr]);
+    const badImport = importHandler({}, JSON.stringify(wf)) as { ok: boolean; errors?: string[] };
+    expect(badImport.ok).toBe(false);
+    expect(badImport.errors).toEqual([expectedSenderErr]);
+    const badRun = (await runHandler({}, { workflowId: wf.id })) as { ok: boolean; error?: string };
+    expect(badRun.ok).toBe(false);
+    expect(badRun.error).toBe(expectedSenderErr);
     mockTrustedSender = true;
 
     // Engine-R2 N-2: Shared-reference DAG bomb on workflow:save MUST reject in O(<=3000) BEFORE JSON.stringify!
@@ -447,29 +469,108 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('sk-proj-');
     expect(String(grantsAlpha[0]!['reviewerNote'])).not.toContain('0912345678');
 
-    // P2-A (T-1 post-grant, mutation-proof!): NOW that real run + grant EXIST in ws-alpha,
-    // an untrusted sender MUST be blocked on EVERY read & mutating handler without altering state!
-    mockTrustedSender = false;
-    expect(listGrantsHandler({}, wf.id)).toEqual([]);
-    expect(getRunHandler({}, resRunA.result!.runId)).toBeNull();
-    expect((exportHandler({}, wf.id) as { ok: boolean }).ok).toBe(false);
-    expect(((await resolveHandler({}, {
-      runId: resRunA.result!.runId,
-      nodeId: resRunA.result!.pendingApproval!.nodeId,
-      expectedGraphDigest: resRunA.result!.pendingApproval!.graphDigest,
-      expectedArtifactDigest: resRunA.result!.pendingApproval!.artifactDigest,
+    // G2 R3 P2-A (100% mutation-proof!):
+    // Create BOTH (1) a LIVE pending run in ws-alpha AND (2) a REAL in_doubt grant in ws-alpha so that
+    // deleting the sender guard in ANY IPC handler immediately causes the call to succeed or mutate state!
+    const resRunPending = (await runHandler({}, {
+      workflowId: wf.id,
+      triggerPayload: { source: 'pending-for-sender-test' },
+    })) as {
+      ok: boolean;
+      result?: { runId: string; status: string; pendingApproval?: { nodeId: string; graphDigest: string; artifactDigest: string } };
+    };
+    expect(resRunPending.ok).toBe(true);
+    expect(resRunPending.result!.status).toBe('awaiting_approval');
+
+    const resRunFlaky = (await runHandler({}, {
+      workflowId: wfInDoubt.id,
+      triggerPayload: { source: 'indoubt-for-sender-test' },
+    })) as {
+      ok: boolean;
+      result?: { runId: string; pendingApproval?: { nodeId: string; graphDigest: string; artifactDigest: string } };
+    };
+    expect(resRunFlaky.ok).toBe(true);
+    const resIndoubtExec = (await resolveHandler({}, {
+      runId: resRunFlaky.result!.runId,
+      nodeId: resRunFlaky.result!.pendingApproval!.nodeId,
+      expectedGraphDigest: resRunFlaky.result!.pendingApproval!.graphDigest,
+      expectedArtifactDigest: resRunFlaky.result!.pendingApproval!.artifactDigest,
       approved: true,
-    })) as { ok: boolean }).ok).toBe(false);
-    expect((cancelHandler({}, resRunA.result!.runId, 'untrusted_cancel') as { ok: boolean }).ok).toBe(false);
-    expect(((await reconcileHandler({}, {
-      grantId,
+    })) as { ok: boolean; result?: { status: string } };
+    expect(resIndoubtExec.ok).toBe(true);
+    expect(resIndoubtExec.result!.status).toBe('in_doubt');
+    const realInDoubtGrants = engine.listInDoubtGrants({ workspaceId: 'ws-alpha' });
+    expect(realInDoubtGrants).toHaveLength(1);
+    const inDoubtGrantId = realInDoubtGrants[0]!.grantId;
+
+    // Now flip mockTrustedSender = false and hit ALL 12 IPC handlers on live valid targets!
+    mockTrustedSender = false;
+    expect(listTemplatesHandler({})).toEqual([]);
+    expect(listSavedHandler({})).toEqual([]);
+    expect(listPendingHandler({})).toEqual([]);
+    expect(listGrantsHandler({}, wf.id)).toEqual([]);
+    expect(getRunHandler({}, resRunPending.result!.runId)).toBeNull();
+
+    const untrustedExport = exportHandler({}, wf.id) as { ok: boolean; error?: string };
+    expect(untrustedExport.ok).toBe(false);
+    expect(untrustedExport.error).toBe(expectedSenderErr);
+
+    const untrustedResolve = (await resolveHandler({}, {
+      runId: resRunPending.result!.runId,
+      nodeId: resRunPending.result!.pendingApproval!.nodeId,
+      expectedGraphDigest: resRunPending.result!.pendingApproval!.graphDigest,
+      expectedArtifactDigest: resRunPending.result!.pendingApproval!.artifactDigest,
+      approved: true,
+    })) as { ok: boolean; error?: string };
+    expect(untrustedResolve.ok).toBe(false);
+    expect(untrustedResolve.error).toBe(expectedSenderErr);
+
+    const untrustedCancel = cancelHandler({}, resRunPending.result!.runId, 'untrusted_cancel') as {
+      ok: boolean;
+      error?: string;
+    };
+    expect(untrustedCancel.ok).toBe(false);
+    expect(untrustedCancel.error).toBe(expectedSenderErr);
+
+    const untrustedReconcile = (await reconcileHandler({}, {
+      grantId: inDoubtGrantId,
       outcome: 'confirmed_applied',
-      reconciliationMarker: 'spoof',
-    })) as { ok: boolean }).ok).toBe(false);
+      reconciliationMarker: 'spoof-marker',
+    })) as { ok: boolean; error?: string };
+    expect(untrustedReconcile.ok).toBe(false);
+    expect(untrustedReconcile.error).toBe(expectedSenderErr);
+
+    // Flip back to trusted sender and run POSITIVE CONTROLS proving EVERY target stayed untouched AND succeeds when trusted!
     mockTrustedSender = true;
-    // Trusted state remains intact after rejected untrusted calls
+    expect((listTemplatesHandler({}) as unknown[]).length).toBeGreaterThan(0);
+    expect((listSavedHandler({}) as unknown[]).length).toBeGreaterThanOrEqual(2);
+    const trustedPending = listPendingHandler({}) as Array<{ runId: string }>;
+    expect(trustedPending.some((p) => p.runId === resRunPending.result!.runId)).toBe(true);
     expect((listGrantsHandler({}, wf.id) as unknown[]).length).toBe(1);
-    expect(getRunHandler({}, resRunA.result!.runId)).not.toBeNull();
+    const trustedExport = exportHandler({}, wf.id) as { ok: boolean; json?: string };
+    expect(trustedExport.ok).toBe(true);
+    expect(trustedExport.json).toContain(wf.id);
+    const pendingStillAwaiting = getRunHandler({}, resRunPending.result!.runId) as { status: string } | null;
+    expect(pendingStillAwaiting?.status).toBe('awaiting_approval');
+
+    const trustedResolvePending = (await resolveHandler({}, {
+      runId: resRunPending.result!.runId,
+      nodeId: resRunPending.result!.pendingApproval!.nodeId,
+      expectedGraphDigest: resRunPending.result!.pendingApproval!.graphDigest,
+      expectedArtifactDigest: resRunPending.result!.pendingApproval!.artifactDigest,
+      approved: true,
+    })) as { ok: boolean; result?: { status: string } };
+    expect(trustedResolvePending.ok).toBe(true);
+    expect(trustedResolvePending.result!.status).toBe('completed');
+
+    const trustedReconcile = (await reconcileHandler({}, {
+      grantId: inDoubtGrantId,
+      outcome: 'confirmed_applied',
+      reconciliationMarker: 'owner-verified-webhook-log-42',
+    })) as { ok: boolean; grant?: { status: string }; runResult?: { status: string } };
+    expect(trustedReconcile.ok).toBe(true);
+    expect(trustedReconcile.grant?.status).toBe('committed');
+    expect(trustedReconcile.runResult?.status).toBe('completed');
 
     // Switching to ws-beta OR null workspace returns 0 grants from ws-alpha!
     activeWorkspace = 'ws-beta';
@@ -948,32 +1049,53 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
       }),
     ).rejects.toThrow('socrates_model_truncated');
 
-    // Upstream errors MUST redact secret AND omit raw secret for BOTH Agent and Socrates!
+    // Upstream errors MUST reject AND redact secret while omitting raw secret for BOTH Agent and Socrates!
     mode = 'error';
-    const agentErr = await executeAgentNode(baseAgentInput).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
-    expect(agentErr).toContain('«redacted»');
-    expect(agentErr).not.toContain(rawFakeSecret);
-    const socErr = await executeSocratesReview({
+    await expect(executeAgentNode(baseAgentInput)).rejects.toThrow('«redacted»');
+    await expect(executeAgentNode(baseAgentInput)).rejects.not.toThrow(rawFakeSecret);
+    seenWorkspaceId = undefined;
+    const socErrorCall = () =>
+      executeSocratesReview({
+        route: baseAgentInput.route,
+        prompt: 'Verify',
+        roleId: 'socrates',
+        estimatedInputTokens: 800,
+        maxOutputTokens: 400,
+        signal: ac2.signal,
+      });
+    await expect(socErrorCall()).rejects.toThrow('«redacted»');
+    expect(seenWorkspaceId).toBe('__no_ws__'); // Socrates omitted workspaceId falls back cleanly!
+    await expect(socErrorCall()).rejects.not.toThrow(rawFakeSecret);
+
+    // Missing execution.usage OR missing execution entirely MUST NOT crash for EITHER Agent or Socrates!
+    mode = 'no_usage';
+    const noUsageRes = await executeAgentNode(baseAgentInput);
+    expect(noUsageRes.actualInputTokens).toBeGreaterThanOrEqual(1_000);
+    expect(noUsageRes.actualMicroUsd).toBeGreaterThan(0);
+    const socNoUsageRes = await executeSocratesReview({
       route: baseAgentInput.route,
       prompt: 'Verify',
       roleId: 'socrates',
       estimatedInputTokens: 800,
       maxOutputTokens: 400,
       signal: ac2.signal,
-    }).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
-    expect(socErr).toContain('«redacted»');
-    expect(socErr).not.toContain(rawFakeSecret);
-
-    // Missing execution.usage OR missing execution entirely MUST NOT crash!
-    mode = 'no_usage';
-    const noUsageRes = await executeAgentNode(baseAgentInput);
-    expect(noUsageRes.actualInputTokens).toBeGreaterThanOrEqual(1_000);
-    expect(noUsageRes.actualMicroUsd).toBeGreaterThan(0);
+    });
+    expect(socNoUsageRes.actualMicroUsd).toBeGreaterThan(0);
 
     mode = 'no_execution';
     const noExecRes = await executeAgentNode(baseAgentInput);
     expect(noExecRes.servedModel).toBe('gemini-2.5-flash');
     expect(noExecRes.actualMicroUsd).toBeGreaterThan(0);
+    const socNoExecRes = await executeSocratesReview({
+      route: baseAgentInput.route,
+      prompt: 'Verify',
+      roleId: 'socrates',
+      estimatedInputTokens: 800,
+      maxOutputTokens: 400,
+      signal: ac2.signal,
+    });
+    expect(socNoExecRes.servedModel).toBe('gemini-2.5-flash');
+    expect(socNoExecRes.actualMicroUsd).toBeGreaterThan(0);
 
     // Engine-R2 N-1 & P2-2b: Legacy DB row with hostToolsEnabled=true is sanitized on boot AND forced false at runtime;
     // raw secret thrown in executor is redacted in BOTH getRunResult AND onRunProgress snapshots!
@@ -1049,7 +1171,25 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     expect(legacyRun.status).toBe('completed');
     expect(observedHostTools).toEqual([false]);
 
-    // P2-2b: Raw secret thrown inside executor is redacted in BOTH getRunResult AND onRunProgress!
+    // Independent runtime defense check: insert a SECOND legacy hostToolsEnabled=true row AFTER boot migration already ran!
+    const runtimeLegacyWf: WorkflowDefinition = { ...legacyWf, id: 'wf-runtime-legacy-host-tools' };
+    db.run(
+      `INSERT INTO workflow_definitions (id, name, department, version, graph_digest, definition_json, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'runtime-legacy-digest', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+      runtimeLegacyWf.id,
+      runtimeLegacyWf.name,
+      runtimeLegacyWf.department,
+      JSON.stringify(runtimeLegacyWf),
+    );
+    const runtimeLegacyRun = await bootedEngine.runWorkflow({
+      workflowId: runtimeLegacyWf.id,
+      workspaceId: 'ws-a',
+      triggerTainted: true,
+    });
+    expect(runtimeLegacyRun.status).toBe('completed');
+    expect(observedHostTools).toEqual([false, false]); // Runtime override blocked hostTools even without boot migration!
+
+    // P2-2b: Raw secret & phone thrown inside executor are redacted in getRunResult AND EVERY onRunProgress snapshot!
     throwSecretOnAgent = true;
     const failedRun = await bootedEngine.runWorkflow({ workflowId: legacyWf.id, workspaceId: 'ws-a', triggerTainted: false });
     expect(failedRun.status).toBe('failed');
@@ -1058,38 +1198,61 @@ describe('Slice G2 — Workflow Studio & IPC/SSRF/Costing Hardening', () => {
     expect(persistedErr).toContain('«redacted»');
     expect(persistedErr).not.toContain(rawFakeSecret);
     expect(persistedErr).not.toContain('0912345678');
+    expect(streamedSnapshots.length).toBeGreaterThan(0);
+    expect(
+      streamedSnapshots.every((s) => {
+        const joined = s.errors.join(' ');
+        return !joined.includes(rawFakeSecret) && !joined.includes('0912345678');
+      }),
+    ).toBe(true);
     const lastStreamErr = streamedSnapshots[streamedSnapshots.length - 1]?.errors.join(' ') ?? '';
     expect(lastStreamErr).toContain('«redacted»');
-    expect(lastStreamErr).not.toContain(rawFakeSecret);
 
-    // P3-1: createWorkspaceScopedProgressSender filters cross-workspace, checks destroyed window & absorbs throws!
+    // P3-1: createWorkspaceScopedProgressSender asserts exact channel, cross-workspace, null workspace, null/destroyed window & webContents, and absorbs throws!
     let activeWs: string | null = 'ws-a';
+    let winPresent = true;
     let winDestroyed = false;
+    let wcDestroyed = false;
     let shouldThrowSend = false;
-    const sentPayloads: unknown[] = [];
+    const sentRecords: Array<{ channel: string; payload: unknown }> = [];
     const sender = createWorkspaceScopedProgressSender(
-      () => ({
-        isDestroyed: () => winDestroyed,
-        webContents: {
-          isDestroyed: () => false,
-          send: (_ch, payload) => {
-            if (shouldThrowSend) throw new Error('clone_error');
-            sentPayloads.push(payload);
-          },
-        },
-      }),
+      () =>
+        winPresent
+          ? {
+              isDestroyed: () => winDestroyed,
+              webContents: {
+                isDestroyed: () => wcDestroyed,
+                send: (ch, payload) => {
+                  if (shouldThrowSend) throw new Error('clone_error');
+                  sentRecords.push({ channel: ch, payload });
+                },
+              },
+            }
+          : null,
       () => activeWs,
     );
     sender({ ...failedRun, workspaceId: 'ws-a' });
-    expect(sentPayloads).toHaveLength(1);
+    expect(sentRecords).toHaveLength(1);
+    expect(sentRecords[0]!.channel).toBe('workflow:runProgress');
     activeWs = 'ws-b';
-    sender({ ...failedRun, workspaceId: 'ws-a' }); // Cross-workspace MUST be suppressed!
-    expect(sentPayloads).toHaveLength(1);
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Cross-workspace suppressed
+    expect(sentRecords).toHaveLength(1);
+    activeWs = null;
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Null active workspace suppressed
+    expect(sentRecords).toHaveLength(1);
     activeWs = 'ws-a';
+    winPresent = false;
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Null window suppressed
+    expect(sentRecords).toHaveLength(1);
+    winPresent = true;
     winDestroyed = true;
-    sender({ ...failedRun, workspaceId: 'ws-a' }); // Destroyed window MUST be suppressed!
-    expect(sentPayloads).toHaveLength(1);
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Destroyed window suppressed
+    expect(sentRecords).toHaveLength(1);
     winDestroyed = false;
+    wcDestroyed = true;
+    sender({ ...failedRun, workspaceId: 'ws-a' }); // Destroyed webContents suppressed
+    expect(sentRecords).toHaveLength(1);
+    wcDestroyed = false;
     shouldThrowSend = true;
     expect(() => sender({ ...failedRun, workspaceId: 'ws-a' })).not.toThrow();
   });

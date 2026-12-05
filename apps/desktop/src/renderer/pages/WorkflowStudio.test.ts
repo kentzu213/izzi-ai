@@ -200,6 +200,89 @@ describe('WorkflowStudioPage & WorkflowStudioStore (Phase 3a/3b UI smoke, real s
     cleanup();
   });
 
+  it('G2 R3 P2: late deferred cancelRun reply for retired run-1 cannot hijack run-2 Kill Switch or activeRunId', async () => {
+    let emitProgress!: (snap: WorkflowExecutionResult) => void;
+    let resolveRun1!: (v: { ok: boolean; result?: WorkflowExecutionResult }) => void;
+    let resolveRun2!: (v: { ok: boolean; result?: WorkflowExecutionResult }) => void;
+    let resolveDeferredCancel1!: (v: { ok: boolean; result?: WorkflowExecutionResult }) => void;
+    let runSeq = 0;
+    const cancelTargets: string[] = [];
+
+    const mockApi: WorkflowStudioIpcBridge = {
+      save: vi.fn(async (def) => ({
+        ok: true,
+        saved: { id: def.id, version: def.version, graphDigest: 'dig-1', definition: def },
+      })),
+      run: vi.fn(async () => {
+        runSeq += 1;
+        return new Promise<{ ok: boolean; result?: WorkflowExecutionResult }>((resolve) => {
+          if (runSeq === 1) resolveRun1 = resolve;
+          else resolveRun2 = resolve;
+        });
+      }),
+      resolveApproval: vi.fn(async () => ({ ok: true })),
+      cancelRun: vi.fn(async (runId) => {
+        cancelTargets.push(runId);
+        if (runId === 'run-1') {
+          return new Promise<{ ok: boolean; result?: WorkflowExecutionResult }>((resolve) => {
+            resolveDeferredCancel1 = resolve;
+          });
+        }
+        return { ok: true, result: makeRunSnap(runId, BUILT_IN_WORKFLOW_TEMPLATES[0]!.id, 'cancelled') };
+      }),
+      onRunProgress: (listener) => {
+        emitProgress = listener;
+        return () => {};
+      },
+    };
+
+    const store = new WorkflowStudioStore(() => mockApi);
+    const cleanup = store.mount();
+    const wfId = store.getState().workflow.id;
+
+    // 1. Start run-1, bind via stream, click Kill Switch (deferred reply), then api.run resolves cancelled first.
+    const pRun1 = store.runWorkflow();
+    await Promise.resolve();
+    emitProgress(makeRunSnap('run-1', wfId, 'running'));
+    const pCancel1 = store.cancelRun();
+    expect(store.getState().cancelling).toBe(true);
+
+    resolveRun1({ ok: true, result: makeRunSnap('run-1', wfId, 'cancelled') });
+    await pRun1;
+
+    // Defense 1: While cancel-1 is still pending, starting run-2 is blocked cleanly by cancelling guard.
+    expect(await store.runWorkflow()).toBe(false);
+
+    // Defense 2 (mutation-proof!): Reload same workflow while cancel-1 is STILL deferred (retires run-1, clears activeRunId & runResult).
+    // Now resolve the deferred cancel-1 reply -> applyAuthoritativeRunResult MUST reject retired run-1 instead of resurrecting it!
+    expect(store.commitLoadWorkflow(BUILT_IN_WORKFLOW_TEMPLATES[0]!, 'Reload while cancel-1 deferred')).toBe(true);
+    expect(store.getState().activeRunId).toBeNull();
+    expect(store.getState().runResult).toBeNull();
+
+    resolveDeferredCancel1({ ok: true, result: makeRunSnap('run-1', wfId, 'cancelled') });
+    await pCancel1;
+    expect(store.getState().activeRunId).toBeNull();
+    expect(store.getState().runResult).toBeNull();
+    expect(store.getState().cancelling).toBe(false);
+
+    // Start run-2 -> late stream from run-1 is rejected, run-2 claims Kill Switch cleanly and cancelRun targets run-2!
+    const pRun2 = store.runWorkflow();
+    await Promise.resolve();
+    expect(store.getState().activeRunId).toBeNull();
+
+    emitProgress(makeRunSnap('run-1', wfId, 'cancelled'));
+    expect(store.getState().activeRunId).toBeNull();
+    expect(store.handleRunProgressSnapshot(makeRunSnap('run-2', wfId, 'running'))).toBe(true);
+    expect(store.getState().activeRunId).toBe('run-2');
+
+    await store.cancelRun();
+    expect(cancelTargets).toEqual(['run-1', 'run-2']);
+
+    resolveRun2({ ok: true, result: makeRunSnap('run-2', wfId, 'cancelled') });
+    await pRun2;
+    cleanup();
+  });
+
   it('P2-1 & P3-1 (stateful controller): mid-save edits are never overwritten and abort auto-save launch cleanly', async () => {
     let resolveSave!: (v: { ok: boolean; saved?: { id: string; version: number; graphDigest: string; definition: WorkflowDefinition } }) => void;
     const runSpy = vi.fn(async () => ({ ok: true }));

@@ -553,6 +553,18 @@ export class WorkflowStudioStore {
   }
 
   private applyAuthoritativeRunResult(result: WorkflowExecutionResult): void {
+    if (result.workflowId !== this.state.workflow.id) return;
+    // G2 R3 P2: Reject late authoritative replies (e.g. deferred cancelRun) for already-retired or non-active runs!
+    if (this.state.activeRunId && this.state.activeRunId !== result.runId) {
+      return;
+    }
+    if (
+      this.retiredRunIds.has(result.runId) &&
+      this.state.activeRunId !== result.runId &&
+      this.state.runResult?.runId !== result.runId
+    ) {
+      return;
+    }
     if (
       this.state.runResult &&
       this.state.runResult.runId === result.runId &&
@@ -842,7 +854,7 @@ export class WorkflowStudioStore {
   }
 
   async runWorkflow(): Promise<boolean> {
-    if (this.hasLiveRun()) return false;
+    if (this.hasLiveRun() || this.state.cancelling || this.state.busy) return false;
     const validation = validateWorkflowDefinition(this.state.workflow);
     if (!validation.ok) {
       this.setState({ errorMessage: validation.errors.join(' | ') });
@@ -953,6 +965,7 @@ export class WorkflowStudioStore {
   }
 
   async cancelRun(): Promise<boolean> {
+    if (this.state.cancelling) return false;
     const targetRunId = this.state.activeRunId ?? this.state.runResult?.runId;
     if (!targetRunId) return false;
     const api = this.getApi();
@@ -969,9 +982,11 @@ export class WorkflowStudioStore {
       } else {
         this.retiredRunIds.add(targetRunId);
       }
-      this.setState({
-        statusMessage: 'Đã kích hoạt Kill Switch dừng khẩn cấp workflow và gửi tín hiệu hủy tác vụ đang chạy.',
-      });
+      if (this.state.activeRunId === targetRunId || this.state.runResult?.runId === targetRunId) {
+        this.setState({
+          statusMessage: 'Đã kích hoạt Kill Switch dừng khẩn cấp workflow và gửi tín hiệu hủy tác vụ đang chạy.',
+        });
+      }
       return true;
     } catch (err) {
       this.setState({ errorMessage: err instanceof Error ? err.message : 'Lỗi IPC khi kích hoạt Kill Switch' });
@@ -1217,32 +1232,26 @@ export function WorkflowStudioPage() {
 
   const handleNodesChange = useCallback(
     (changes: NodeChange<StudioRfNode>[]) => {
-      if (hasLiveRun && changes.some((ch) => ch.type === 'remove')) return;
-      onNodesChange(changes);
       const removedIds = new Set<string>();
       for (const ch of changes) {
         if (ch.type === 'remove') removedIds.add(ch.id);
       }
-      if (removedIds.size > 0) {
-        store.removeNodesByIds(removedIds);
-      }
+      if (removedIds.size > 0 && !store.removeNodesByIds(removedIds)) return;
+      onNodesChange(changes);
     },
-    [hasLiveRun, onNodesChange, store],
+    [onNodesChange, store],
   );
 
   const handleEdgesChange = useCallback(
     (changes: EdgeChange<Edge>[]) => {
-      if (hasLiveRun && changes.some((ch) => ch.type === 'remove')) return;
-      onEdgesChange(changes);
       const removedIds = new Set<string>();
       for (const ch of changes) {
         if (ch.type === 'remove') removedIds.add(ch.id);
       }
-      if (removedIds.size > 0) {
-        store.removeEdgesByIds(removedIds);
-      }
+      if (removedIds.size > 0 && !store.removeEdgesByIds(removedIds)) return;
+      onEdgesChange(changes);
     },
-    [hasLiveRun, onEdgesChange, store],
+    [onEdgesChange, store],
   );
 
   const validation = useMemo(() => validateWorkflowDefinition(workflow), [workflow]);
@@ -1377,7 +1386,7 @@ export function WorkflowStudioPage() {
             type="button"
             className="wf-studio__btn wf-studio__btn--primary"
             onClick={() => void store.runWorkflow()}
-            disabled={busy || hasLiveRun || !validation.ok}
+            disabled={busy || cancelling || hasLiveRun || !validation.ok}
           >
             {isRunning ? 'Đang chạy…' : 'Chạy Workflow'}
           </button>
