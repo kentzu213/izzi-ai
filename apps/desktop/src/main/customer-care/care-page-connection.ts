@@ -48,7 +48,15 @@ export function copyCrmSyncedPages(
     if (excludePrimaryPageId && page.pageId === excludePrimaryPageId) continue;
     if (seen.has(page.pageId)) continue;
     seen.add(page.pageId);
-    out.push({ pageId: page.pageId, pageName: page.pageName, verifiedAt: page.verifiedAt });
+    const entry: CustomerCareCrmSyncedPage = {
+      pageId: page.pageId,
+      pageName: page.pageName,
+      verifiedAt: page.verifiedAt,
+    };
+    if (page.status !== undefined) entry.status = page.status;
+    if (page.missingScopes !== undefined) entry.missingScopes = [...page.missingScopes];
+    if (page.errorReason !== undefined) entry.errorReason = page.errorReason;
+    out.push(entry);
   }
   return out;
 }
@@ -156,6 +164,14 @@ export function derivePageBlockers(
       if (connection.missingScopes.length > 0) blockers.push(missingScopesBlocker(connection.missingScopes));
       if (!manualPageId) blockers.push(CARE_BLOCKER_PAGE_NOT_SAVED);
       else if (setup.pageId !== connection.pageId) blockers.push(CARE_BLOCKER_PAGE_MISMATCH);
+      for (const crmPage of connection.crmPages ?? []) {
+        const crmLabel = crmPage.pageName ?? `Page ${crmPage.pageId}`;
+        if (crmPage.missingScopes && crmPage.missingScopes.length > 0) {
+          blockers.push(`Page đồng bộ CRM “${crmLabel}” thiếu quyền: ${crmPage.missingScopes.join(', ')}. Hãy kết nối lại 1 chạm.`);
+        } else if (crmPage.status === 'needs_reauth' || (crmPage.errorReason !== undefined && crmPage.errorReason !== null)) {
+          blockers.push(`Page đồng bộ CRM “${crmLabel}” cần kết nối lại để tiếp tục đồng bộ.`);
+        }
+      }
       return blockers;
     }
     case 'not_connected':

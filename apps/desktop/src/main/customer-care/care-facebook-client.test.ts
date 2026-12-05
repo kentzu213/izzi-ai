@@ -4,7 +4,7 @@
  * exact allowlist, and failures collapse to bounded codes (404 => unsupported, 5xx/network => unavailable).
  */
 import { describe, expect, it, vi } from 'vitest';
-import { CARE_FACEBOOK_CALLBACK_TIMEOUT_MS, CareFacebookClient } from './care-facebook-client';
+import { CARE_FACEBOOK_CALLBACK_TIMEOUT_MS, CareFacebookClient, parseCrmSyncedPages } from './care-facebook-client';
 import type { NativeMarketingTokenProvider } from '../marketing/native-marketing-client';
 
 const ORIGIN = 'https://api.izziapi.com';
@@ -93,7 +93,7 @@ describe('CareFacebookClient requests', () => {
       success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: null, crmPages: [],
     }));
     await c.getStatus(WORKSPACE);
-    expect(fc.mock.calls[0][0]).toBe(`${ROOT}/status?workspaceId=${WORKSPACE}&include=crmPages`);
+    expect(fc.mock.calls[0][0]).toBe(`${ROOT}/status?workspaceId=${WORKSPACE}&include=crmPagesHealth`);
     expect((fc.mock.calls[0] as unknown as [string, RequestInit])[1].method ?? 'GET').toBe('GET');
 
     const { instance: d, fetchImpl: fd } = client(json({ success: true, workspaceId: WORKSPACE, connection: null }));
@@ -337,8 +337,9 @@ describe('CareFacebookClient strict response parsing', () => {
     });
     expect(await client(json({ ...noneV1, extra: 1 })).instance.getStatus(WORKSPACE)).toEqual({ ok: false, error: 'invalid-response' });
 
-    // Older server rejecting ?include=crmPages with HTTP 400 falls back to plain /status?workspaceId=...
+    // Older server rejecting ?include=crmPagesHealth and ?include=crmPages with HTTP 400 falls back to plain /status?workspaceId=...
     const fallbackFetch = vi.fn()
+      .mockResolvedValueOnce(json({ success: false, error: 'Invalid query', reason: 'invalid_request' }, 400))
       .mockResolvedValueOnce(json({ success: false, error: 'Invalid query', reason: 'invalid_request' }, 400))
       .mockResolvedValueOnce(json({ success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION }));
     const fallbackClient = new CareFacebookClient(tokens(), { fetchImpl: fallbackFetch as unknown as typeof fetch });
@@ -347,19 +348,62 @@ describe('CareFacebookClient strict response parsing', () => {
       value: { success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION, crmPages: [] },
     });
     expect(fallbackFetch.mock.calls.map((c) => c[0])).toEqual([
+      `${ROOT}/status?workspaceId=${WORKSPACE}&include=crmPagesHealth`,
       `${ROOT}/status?workspaceId=${WORKSPACE}&include=crmPages`,
       `${ROOT}/status?workspaceId=${WORKSPACE}`,
     ]);
 
-    // Malformed crmPages on include=crmPages also falls back safely to plain /status, while extra token key is rejected
-    const badCrmFetch = vi.fn()
-      .mockResolvedValueOnce(json({ ...connectedV2, crmPages: [{ pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, pageToken: 'EAAB' }] }))
-      .mockResolvedValueOnce(json({ success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION }));
-    const badCrmClient = new CareFacebookClient(tokens(), { fetchImpl: badCrmFetch as unknown as typeof fetch });
-    expect(await badCrmClient.getStatus(WORKSPACE)).toEqual({
+    // P4 include=crmPagesHealth parses 6-key CRM health fields cleanly and falls back if malformed/extra token key
+    const healthCrmPages = [
+      { pageId: '631891669999823', pageName: 'Xưởng tranh đồng Đại Long', verifiedAt: ISO, status: 'needs_reauth' as const, missingScopes: ['pages_messaging'], errorReason: 'permission_missing' as const },
+      { pageId: '741891669999824', pageName: 'Đồ đồng Đại Long', verifiedAt: ISO, status: 'active' as const, missingScopes: [], errorReason: null },
+    ];
+    expect(await client(json({ ...connectedV2, crmPages: healthCrmPages })).instance.getStatus(WORKSPACE)).toEqual({
       ok: true,
-      value: { success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION, crmPages: [] },
+      value: { ...connectedV2, crmPages: healthCrmPages },
     });
+
+    // Server supporting only 3-key include=crmPages after rejecting include=crmPagesHealth with 400 works seamlessly
+    const downgradeFetch = vi.fn()
+      .mockResolvedValueOnce(json({ success: false, error: 'Invalid query', reason: 'invalid_request' }, 400))
+      .mockResolvedValueOnce(json(connectedV2));
+    const downgradeClient = new CareFacebookClient(tokens(), { fetchImpl: downgradeFetch as unknown as typeof fetch });
+    expect(await downgradeClient.getStatus(WORKSPACE)).toEqual({ ok: true, value: connectedV2 });
+
+    // Malformed crmPages (extra token key, unknown errorReason, or active+errorReason contradiction) is rejected, logged label-only, and falls back
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const badCrmFetch = vi.fn()
+        .mockResolvedValueOnce(json({ ...connectedV2, crmPages: [{ pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, pageToken: 'EAAB' }] }))
+        .mockResolvedValueOnce(json({ ...connectedV2, crmPages: [{ pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'active', missingScopes: [], errorReason: 'token_invalid' }] }))
+        .mockResolvedValueOnce(json({ success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION }));
+      const badCrmClient = new CareFacebookClient(tokens(), { fetchImpl: badCrmFetch as unknown as typeof fetch });
+      expect(await badCrmClient.getStatus(WORKSPACE)).toEqual({
+        ok: true,
+        value: { success: true, workspaceId: WORKSPACE, requiredScopes: ['pages_messaging'], connection: CONNECTION, crmPages: [] },
+      });
+      const logged = warnSpy.mock.calls.map((c) => String(c[0]));
+      expect(logged).toContain('[CareFacebookClient] status-crm-schema: unavailable');
+      expect(logged.join(' ')).not.toContain('EAAB');
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // Direct allowHealth=true cross-field validation (never masked by 3-key attempt #2)
+    expect(parseCrmSyncedPages([
+      { pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'active', missingScopes: [], errorReason: 'token_invalid' },
+    ], true)).toBeNull();
+    expect(parseCrmSyncedPages([
+      { pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'active', missingScopes: ['pages_messaging'], errorReason: null },
+    ], true)).toBeNull();
+    expect(parseCrmSyncedPages([
+      { pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'needs_reauth', missingScopes: [], errorReason: 'token_invalid' },
+    ], false)).toBeNull();
+    expect(parseCrmSyncedPages([
+      { pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'needs_reauth', missingScopes: [], errorReason: 'token_invalid' },
+    ], true)).toEqual([
+      { pageId: '631891669999823', pageName: 'X', verifiedAt: ISO, status: 'needs_reauth', missingScopes: [], errorReason: 'token_invalid' },
+    ]);
   });
 
   it('parses callback v2 missing_messaging_scope reason and 5-key v2 envelope', async () => {

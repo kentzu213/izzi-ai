@@ -257,10 +257,79 @@
   background: rgba(57, 217, 138, 0.1);
 }
 
+.ccw__page-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ccw__health-summary {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ccw__health-summary--ok {
+  border: 1px solid rgba(57, 217, 138, 0.42);
+  color: #8cf0b8;
+  background: rgba(57, 217, 138, 0.12);
+}
+
+.ccw__health-summary--degraded {
+  border: 1px solid rgba(255, 107, 129, 0.55);
+  color: #ffb8c3;
+  background: rgba(255, 107, 129, 0.16);
+}
+
+.ccw__health-summary--unknown {
+  border: 1px solid rgba(240, 183, 95, 0.48);
+  color: #f5d39b;
+  background: rgba(240, 183, 95, 0.12);
+}
+
+.ccw__health-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 107, 129, 0.55);
+  border-radius: 7px;
+  background: rgba(255, 76, 106, 0.12);
+  color: #ffd0d8;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ccw__health-alert-body {
+  display: flex;
+  flex: 1 1 280px;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ccw__health-alert-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
 .ccw__connected-chip--crm {
   border-color: rgba(186, 138, 255, 0.42);
   color: #d6baff;
   background: rgba(186, 138, 255, 0.1);
+}
+
+.ccw__connected-chip--danger {
+  border-color: rgba(255, 107, 129, 0.55);
+  color: #ffb8c3;
+  background: rgba(255, 76, 106, 0.14);
 }
 
 .ccw__backfill-progress {

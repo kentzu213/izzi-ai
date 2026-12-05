@@ -8,7 +8,12 @@ import type {
   CustomerCarePageConnection,
   CustomerCareSetup,
 } from '../../shared/customer-care-types';
-import { formatBackfillProgressText } from './customer-care-page-flow';
+import {
+  formatBackfillProgressText,
+  formatPageHealthReason,
+  isCrmPageUnhealthy,
+  summarizeConnectedPagesHealth,
+} from './customer-care-page-flow';
 
 /** Same bound the main-process setup parser applies to `pageName`. */
 const MAX_SETUP_PAGE_NAME = 120;
@@ -369,6 +374,7 @@ export function CustomerCareFacebookPagePanel(props: CustomerCareFacebookPagePan
   const crmPages = extraCrmPages(connection);
   const totalConnectedPages = connected ? 1 + crmPages.length : 0;
   const backfillRunning = backfillJob?.status === 'running';
+  const healthSummary = summarizeConnectedPagesHealth(connection);
   return (
     <section className="ccw__section ccw__page" aria-labelledby="ccw-page-title">
       <div className="ccw__section-heading">
@@ -408,19 +414,79 @@ export function CustomerCareFacebookPagePanel(props: CustomerCareFacebookPagePan
           </div>
         )}
       </div>
-      <p className="ccw__page-status" role="status">{describeConnection(connection)}</p>
+      <div className="ccw__page-status-row">
+        <p className="ccw__page-status" role="status">{describeConnection(connection)}</p>
+        {connected && healthSummary.totalPages > 0 && (
+          <span
+            className={
+              healthSummary.unhealthyPages.length > 0
+                ? 'ccw__health-summary ccw__health-summary--degraded'
+                : (healthSummary.unknownCount > 0
+                  ? 'ccw__health-summary ccw__health-summary--unknown'
+                  : 'ccw__health-summary ccw__health-summary--ok')
+            }
+          >
+            {healthSummary.badgeText}
+          </span>
+        )}
+      </div>
+      {connected && healthSummary.unhealthyPages.length > 0 && (
+        <div className="ccw__health-alert" role="alert">
+          <div className="ccw__health-alert-body">
+            <strong>
+              {`Cảnh báo kết nối (${healthSummary.unhealthyPages.length}/${healthSummary.totalPages} Page cần cấp phép lại):`}
+            </strong>
+            <ul className="ccw__health-alert-list">
+              {healthSummary.unhealthyPages.map((issue) => (
+                <li key={issue.pageId}>
+                  <strong>{pageDisplayName(issue.pageId, issue.pageName)}</strong>
+                  {` (${issue.role === 'primary' ? 'Trực trả lời' : 'Đồng bộ CRM'}): ${formatPageHealthReason(issue)}.`}
+                </li>
+              ))}
+            </ul>
+          </div>
+          {canManage && (
+            <button
+              type="button"
+              className="cmr-button cmr-button--primary"
+              disabled={busy || backfillRunning}
+              onClick={props.onConnect}
+            >
+              Kết nối lại 1 chạm
+            </button>
+          )}
+        </div>
+      )}
       {connected && crmPages.length > 0 && (
         <ul className="ccw__connected-pages" aria-label="Danh sách Page đã kết nối">
-          <li className="ccw__connected-chip ccw__connected-chip--primary">
-            {connection.status === 'active'
+          <li
+            className={
+              connection.status === 'active' && connection.missingScopes.length === 0
+                ? 'ccw__connected-chip ccw__connected-chip--primary'
+                : 'ccw__connected-chip ccw__connected-chip--danger'
+            }
+          >
+            {connection.status === 'active' && connection.missingScopes.length === 0
               ? `🟢 ${pageDisplayName(connection.pageId, connection.pageName)} · Đang trực trả lời`
               : `🟠 ${pageDisplayName(connection.pageId, connection.pageName)} · Cần kết nối lại`}
           </li>
-          {crmPages.map((crmPage) => (
-            <li key={crmPage.pageId} className="ccw__connected-chip ccw__connected-chip--crm">
-              {`🟣 ${pageDisplayName(crmPage.pageId, crmPage.pageName)} · Đồng bộ CRM`}
-            </li>
-          ))}
+          {crmPages.map((crmPage) => {
+            const unhealthy = isCrmPageUnhealthy(crmPage);
+            return (
+              <li
+                key={crmPage.pageId}
+                className={
+                  unhealthy
+                    ? 'ccw__connected-chip ccw__connected-chip--danger'
+                    : 'ccw__connected-chip ccw__connected-chip--crm'
+                }
+              >
+                {unhealthy
+                  ? `🔴 ${pageDisplayName(crmPage.pageId, crmPage.pageName)} · Cần kết nối lại`
+                  : `🟣 ${pageDisplayName(crmPage.pageId, crmPage.pageName)} · Đồng bộ CRM`}
+              </li>
+            );
+          })}
         </ul>
       )}
       {backfillRunning && backfillJob && (

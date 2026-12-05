@@ -7,9 +7,12 @@ import type {
   CustomerCareBackfillJobSnapshot,
   CustomerCareBackfillSkipReason,
   CustomerCareBackfillSummary,
+  CustomerCareCrmPageErrorReason,
+  CustomerCareCrmSyncedPage,
   CustomerCareFacebookActionResult,
   CustomerCareFacebookChoicesEvent,
   CustomerCareFacebookConnectResult,
+  CustomerCarePageConnection,
   CustomerCareSetup,
   CustomerCareSnapshot,
 } from '../../shared/customer-care-types';
@@ -240,6 +243,86 @@ export function pageFlowOnFailure(flow: CarePageFlowState, message: string): Car
 /** The setup sent on save: Page ID and name always come from the verified connection. */
 export function savePayload(setup: CustomerCareSetup, snapshot: CustomerCareSnapshot | null): CustomerCareSetup {
   return setupForSave(setup, snapshot?.pageConnection);
+}
+
+export interface ConnectedPageHealthIssue {
+  pageId: string;
+  pageName: string | null;
+  role: 'primary' | 'crm';
+  missingScopes: string[];
+  errorReason: CustomerCareCrmPageErrorReason | null;
+}
+
+export interface ConnectedPagesHealthSummary {
+  totalPages: number;
+  healthyCount: number;
+  unknownCount: number;
+  unhealthyPages: ConnectedPageHealthIssue[];
+  badgeText: string;
+}
+
+export function formatPageHealthReason(issue: ConnectedPageHealthIssue): string {
+  if (issue.missingScopes.length > 0) return `thiếu quyền ${issue.missingScopes.join(', ')}`;
+  if (issue.errorReason === 'permission_missing') return 'thiếu quyền Tin nhắn (pages_messaging)';
+  if (issue.errorReason === 'token_app_mismatch' || issue.errorReason === 'token_page_mismatch') {
+    return 'quyền truy cập không khớp Page hoặc ứng dụng';
+  }
+  return 'phiên quyền Facebook đã hết hạn hoặc bị thu hồi';
+}
+
+export function isCrmPageUnhealthy(page: CustomerCareCrmSyncedPage): boolean {
+  return page.status === 'needs_reauth'
+    || (page.missingScopes?.length ?? 0) > 0
+    || (page.errorReason !== undefined && page.errorReason !== null);
+}
+
+/** Summarizes overall Page health across primary + secondary CRM-synced Pages (`3/3 Page khoẻ`, degraded, or unchecked). */
+export function summarizeConnectedPagesHealth(connection: CustomerCarePageConnection): ConnectedPagesHealthSummary {
+  if (connection.state !== 'connected') {
+    return { totalPages: 0, healthyCount: 0, unknownCount: 0, unhealthyPages: [], badgeText: '' };
+  }
+  const seen = new Set<string>([connection.pageId]);
+  const crmPages: CustomerCareCrmSyncedPage[] = [];
+  for (const page of connection.crmPages ?? []) {
+    if (seen.has(page.pageId)) continue;
+    seen.add(page.pageId);
+    crmPages.push(page);
+  }
+  let healthyCount = 0;
+  let unknownCount = 0;
+  const unhealthyPages: ConnectedPageHealthIssue[] = [];
+  if (connection.status === 'needs_reauth' || connection.missingScopes.length > 0) {
+    unhealthyPages.push({
+      pageId: connection.pageId,
+      pageName: connection.pageName,
+      role: 'primary',
+      missingScopes: [...connection.missingScopes],
+      errorReason: connection.missingScopes.length > 0 ? 'permission_missing' : 'token_invalid',
+    });
+  } else {
+    healthyCount += 1;
+  }
+  for (const page of crmPages) {
+    const missing = page.missingScopes ?? [];
+    if (isCrmPageUnhealthy(page)) {
+      unhealthyPages.push({
+        pageId: page.pageId,
+        pageName: page.pageName,
+        role: 'crm',
+        missingScopes: [...missing],
+        errorReason: page.errorReason ?? (missing.length > 0 ? 'permission_missing' : 'token_invalid'),
+      });
+    } else if (page.status === 'active') {
+      healthyCount += 1;
+    } else {
+      unknownCount += 1;
+    }
+  }
+  const totalPages = 1 + crmPages.length;
+  const parts = [`${healthyCount}/${totalPages} Page khoẻ`];
+  if (unhealthyPages.length > 0) parts.push(`${unhealthyPages.length} Page cần kết nối lại`);
+  if (unknownCount > 0) parts.push(`${unknownCount} Page chưa kiểm tra`);
+  return { totalPages, healthyCount, unknownCount, unhealthyPages, badgeText: parts.join(' · ') };
 }
 
 export function isSaveDisabled(input: {

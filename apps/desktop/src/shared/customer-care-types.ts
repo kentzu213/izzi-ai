@@ -40,11 +40,25 @@ export interface CustomerCareAuthority {
  */
 export type CustomerCareAuthorityLookup = CustomerCareAuthority | 'unavailable' | null;
 
+export type CustomerCareCrmPageHealthStatus = 'active' | 'needs_reauth';
+
+export const CUSTOMER_CARE_CRM_PAGE_ERROR_REASONS = [
+  'token_invalid',
+  'token_app_mismatch',
+  'token_page_mismatch',
+  'permission_missing',
+] as const;
+
+export type CustomerCareCrmPageErrorReason = (typeof CUSTOMER_CARE_CRM_PAGE_ERROR_REASONS)[number];
+
 /** One secondary Facebook Page verified for CRM sync/backfill in this workspace. */
 export interface CustomerCareCrmSyncedPage {
   pageId: string;
   pageName: string | null;
   verifiedAt: string;
+  status?: CustomerCareCrmPageHealthStatus;
+  missingScopes?: string[];
+  errorReason?: CustomerCareCrmPageErrorReason | null;
 }
 
 /**

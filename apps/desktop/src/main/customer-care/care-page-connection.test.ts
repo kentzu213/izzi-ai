@@ -175,4 +175,87 @@ describe('toCustomerCarePageConnection', () => {
     coordinator.clearWorkspace('ws-1');
     expect(coordinator.getCrmPages('ws-1')).toEqual([]);
   });
+
+  it('preserves secondary CRM health fields across copy/status and reports secondary blockers in derivePageBlockers', () => {
+    const coordinator = new CarePageConnectionCoordinator();
+    const unhealthyConn = coordinator.applyStatus('ws-p4', {
+      ok: true,
+      value: {
+        success: true,
+        workspaceId: 'ws-p4',
+        requiredScopes: ['pages_messaging'],
+        connection: {
+          pageId: PAGE,
+          pageName: 'Đồng Thờ Hồng Hưng',
+          status: 'active',
+          grantedScopes: ['pages_messaging'],
+          missingScopes: [],
+          verifiedAt: VERIFIED_AT,
+          tokenExpiresAt: null,
+        },
+        crmPages: [
+          {
+            pageId: '631891669999823',
+            pageName: 'Xưởng tranh đồng Đại Long',
+            verifiedAt: VERIFIED_AT,
+            status: 'needs_reauth',
+            missingScopes: ['pages_messaging'],
+            errorReason: 'permission_missing',
+          },
+          {
+            pageId: '741891669999824',
+            pageName: 'Đồ đồng Đại Long',
+            verifiedAt: VERIFIED_AT,
+            status: 'needs_reauth',
+            missingScopes: [],
+            errorReason: 'token_invalid',
+          },
+        ],
+      },
+    });
+    expect(unhealthyConn.state).toBe('connected');
+    if (unhealthyConn.state !== 'connected') throw new Error('Expected connected state');
+    expect(unhealthyConn.crmPages).toEqual([
+      {
+        pageId: '631891669999823',
+        pageName: 'Xưởng tranh đồng Đại Long',
+        verifiedAt: VERIFIED_AT,
+        status: 'needs_reauth',
+        missingScopes: ['pages_messaging'],
+        errorReason: 'permission_missing',
+      },
+      {
+        pageId: '741891669999824',
+        pageName: 'Đồ đồng Đại Long',
+        verifiedAt: VERIFIED_AT,
+        status: 'needs_reauth',
+        missingScopes: [],
+        errorReason: 'token_invalid',
+      },
+    ]);
+    const blockers = derivePageBlockers(unhealthyConn, setup(PAGE));
+    expect(blockers).toHaveLength(2);
+    expect(blockers[0]).toContain('Xưởng tranh đồng Đại Long');
+    expect(blockers[0]).toContain('pages_messaging');
+    expect(blockers[1]).toContain('Đồ đồng Đại Long');
+    expect(blockers[1]).toContain('kết nối lại');
+
+    const errorOnlyBlockers = derivePageBlockers(
+      connected({
+        crmPages: [
+          {
+            pageId: '741891669999824',
+            pageName: 'Đồ đồng Đại Long',
+            verifiedAt: VERIFIED_AT,
+            status: 'active',
+            missingScopes: [],
+            errorReason: 'token_invalid',
+          },
+        ],
+      }),
+      setup(PAGE),
+    );
+    expect(errorOnlyBlockers).toHaveLength(1);
+    expect(errorOnlyBlockers[0]).toContain('Đồ đồng Đại Long');
+  });
 });

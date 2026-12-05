@@ -21,6 +21,7 @@ import {
   CUSTOMER_CARE_AUTO_REPLY_PROBLEMS,
   CUSTOMER_CARE_BACKFILL_JOB_STATUSES,
   CUSTOMER_CARE_BACKFILL_SKIP_REASONS,
+  CUSTOMER_CARE_CRM_PAGE_ERROR_REASONS,
   CUSTOMER_CARE_FACEBOOK_REJECT_REASONS,
   CUSTOMER_CARE_LEAD_STATUSES,
   type CustomerCareAutoReplyProblem,
@@ -30,6 +31,8 @@ import {
   type CustomerCareBackfillSkipReason,
   type CustomerCareBackfillSkippedPage,
   type CustomerCareBackfillSummary,
+  type CustomerCareCrmPageErrorReason,
+  type CustomerCareCrmPageHealthStatus,
   type CustomerCareCrmSyncedPage,
   type CustomerCareFactTopic,
   type CustomerCareFacebookPageChoice,
@@ -353,19 +356,39 @@ function hasOwn(value: unknown, key: string): boolean {
     && Object.prototype.hasOwnProperty.call(value, key);
 }
 
-export function parseCrmSyncedPages(value: unknown): CustomerCareCrmSyncedPage[] | null {
+export function parseCrmSyncedPages(value: unknown, allowHealth = false): CustomerCareCrmSyncedPage[] | null {
   if (!Array.isArray(value) || value.length > CARE_FACEBOOK_MAX_PAGES) return null;
   const pages: CustomerCareCrmSyncedPage[] = [];
   const seen = new Set<string>();
+  const baseKeys = ['pageId', 'pageName', 'verifiedAt'] as const;
+  const healthKeys = ['pageId', 'pageName', 'verifiedAt', 'status', 'missingScopes', 'errorReason'] as const;
   for (const raw of value as unknown[]) {
-    const item = exactRecord(raw, ['pageId', 'pageName', 'verifiedAt']);
+    const withHealth = allowHealth && hasOwn(raw, 'status');
+    const item = exactRecord(raw, withHealth ? healthKeys : baseKeys);
     if (!item || !isCareFacebookPageId(item.pageId) || seen.has(item.pageId) || !isIso(item.verifiedAt)) {
       return null;
     }
     const pageName = parseName(item.pageName);
     if (pageName === undefined) return null;
+    const entry: CustomerCareCrmSyncedPage = { pageId: item.pageId, pageName, verifiedAt: item.verifiedAt };
+    if (withHealth) {
+      if (item.status !== 'active' && item.status !== 'needs_reauth') return null;
+      const missingScopes = parseScopes(item.missingScopes);
+      if (!missingScopes) return null;
+      const errorReason = item.errorReason === null
+        ? null
+        : (typeof item.errorReason === 'string'
+          && (CUSTOMER_CARE_CRM_PAGE_ERROR_REASONS as readonly string[]).includes(item.errorReason)
+          ? item.errorReason as CustomerCareCrmPageErrorReason
+          : undefined);
+      if (errorReason === undefined) return null;
+      if (item.status === 'active' && (errorReason !== null || missingScopes.length > 0)) return null;
+      entry.status = item.status as CustomerCareCrmPageHealthStatus;
+      entry.missingScopes = missingScopes;
+      entry.errorReason = errorReason;
+    }
     seen.add(item.pageId);
-    pages.push({ pageId: item.pageId, pageName, verifiedAt: item.verifiedAt });
+    pages.push(entry);
   }
   return pages;
 }
@@ -503,7 +526,12 @@ function parseCallbackBody(body: unknown, workspaceId: string): CareFacebookCall
   };
 }
 
-function parseStatusBody(body: unknown, workspaceId: string, allowCrmPages = true): CareFacebookStatus | null {
+function parseStatusBody(
+  body: unknown,
+  workspaceId: string,
+  allowCrmPages = true,
+  allowHealth = false,
+): CareFacebookStatus | null {
   const withCrmPages = allowCrmPages && hasOwn(body, 'crmPages');
   const envelope = parseSuccessEnvelope(
     body,
@@ -514,7 +542,7 @@ function parseStatusBody(body: unknown, workspaceId: string, allowCrmPages = tru
   const requiredScopes = parseScopes(envelope.requiredScopes);
   const connection = envelope.connection === null ? null : parseCareFacebookConnection(envelope.connection);
   if (!requiredScopes || (envelope.connection !== null && !connection)) return null;
-  const crmPages = withCrmPages ? parseCrmSyncedPages(envelope.crmPages) : [];
+  const crmPages = withCrmPages ? parseCrmSyncedPages(envelope.crmPages, allowHealth) : [];
   if (!crmPages) return null;
   return { success: true, workspaceId, requiredScopes, connection, crmPages };
 }
@@ -858,24 +886,31 @@ export class CareFacebookClient {
     return job ? { ok: true, value: job } : INVALID_RESPONSE;
   }
 
-  /** GET /status — the verified connection, plus CRM-synced Pages (falling back cleanly on older servers). */
+  /** GET /status — the verified connection, plus CRM-synced Page health (falling back cleanly on older servers). */
   async getStatus(workspaceId: string): Promise<CareFacebookResult<CareFacebookStatus>> {
     if (!isCareFacebookChoiceId(workspaceId)) return INVALID_REQUEST;
     const encoded = encodeURIComponent(workspaceId);
-    const first = await this.request('status', `/status?workspaceId=${encoded}&include=crmPages`);
-    if (first.ok) {
-      const parsed = parseStatusBody(first.body, workspaceId, true);
-      if (parsed) return { ok: true, value: parsed };
-      if (!hasOwn(first.body, 'crmPages')) return INVALID_RESPONSE;
-    } else if (
-      first.error !== 'invalid-response'
-      && !(first.error === 'rejected' && (first.reason === undefined || first.reason === 'invalid_request'))
-    ) {
-      return first;
+    const attempts: ReadonlyArray<{ path: string; allowCrmPages: boolean; allowHealth: boolean }> = [
+      { path: `/status?workspaceId=${encoded}&include=crmPagesHealth`, allowCrmPages: true, allowHealth: true },
+      { path: `/status?workspaceId=${encoded}&include=crmPages`, allowCrmPages: true, allowHealth: false },
+    ];
+    for (const attempt of attempts) {
+      const res = await this.request('status', attempt.path);
+      if (res.ok) {
+        const parsed = parseStatusBody(res.body, workspaceId, attempt.allowCrmPages, attempt.allowHealth);
+        if (parsed) return { ok: true, value: parsed };
+        if (!hasOwn(res.body, 'crmPages')) return INVALID_RESPONSE;
+        logFailure('status-crm-schema');
+      } else if (
+        res.error !== 'invalid-response'
+        && !(res.error === 'rejected' && (res.reason === undefined || res.reason === 'invalid_request'))
+      ) {
+        return res;
+      }
     }
     const retry = await this.request('status', `/status?workspaceId=${encoded}`);
     if (!retry.ok) return retry;
-    const fallback = parseStatusBody(retry.body, workspaceId, false);
+    const fallback = parseStatusBody(retry.body, workspaceId, false, false);
     return fallback ? { ok: true, value: fallback } : INVALID_RESPONSE;
   }
 

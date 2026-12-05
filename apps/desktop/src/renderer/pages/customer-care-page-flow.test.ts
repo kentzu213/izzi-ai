@@ -12,6 +12,7 @@ import {
   INITIAL_PAGE_FLOW,
   backfillPollStep,
   formatBackfillProgressText,
+  formatPageHealthReason,
   isSaveDisabled,
   pageFlowOnActionResult,
   pageFlowOnChoices,
@@ -20,6 +21,7 @@ import {
   pageFlowOnStart,
   pageFlowOnWaitTimeout,
   savePayload,
+  summarizeConnectedPagesHealth,
   type CarePageFlowState,
 } from './customer-care-page-flow';
 
@@ -304,5 +306,61 @@ describe('Care setup save wiring', () => {
     expect(isSaveDisabled({ ...ready, assisting: true })).toBe(true);
     expect(isSaveDisabled({ ...ready, encryptedStorageAvailable: false })).toBe(true);
     expect(isSaveDisabled({ ...ready, shadowSafe: false })).toBe(true);
+  });
+});
+
+describe('summarizeConnectedPagesHealth (P4 multi-page watchdog)', () => {
+  it('computes 3/3 Page khoẻ vs 2/3 Page khoẻ · 1 Page cần kết nối lại and explains reasons in Vietnamese', () => {
+    expect(summarizeConnectedPagesHealth({ state: 'not_connected' })).toEqual({
+      totalPages: 0,
+      healthyCount: 0,
+      unknownCount: 0,
+      unhealthyPages: [],
+      badgeText: '',
+    });
+
+    const unchecked3Key = summarizeConnectedPagesHealth({
+      ...CONNECTED,
+      crmPages: [
+        { pageId: '631891669999823', pageName: 'Xưởng Tranh', verifiedAt: '2026-12-05T00:00:00.000Z' },
+        { pageId: '741891669999824', pageName: 'Đồ Đồng', verifiedAt: '2026-12-05T00:00:00.000Z' },
+      ],
+    });
+    expect(unchecked3Key.healthyCount).toBe(1);
+    expect(unchecked3Key.unknownCount).toBe(2);
+    expect(unchecked3Key.badgeText).toBe('1/3 Page khoẻ · 2 Page chưa kiểm tra');
+
+    const healthy3 = summarizeConnectedPagesHealth({
+      ...CONNECTED,
+      crmPages: [
+        { pageId: PAGE, pageName: 'Trùng chính', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+        { pageId: '631891669999823', pageName: 'Xưởng Tranh', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+        { pageId: '741891669999824', pageName: 'Đồ Đồng', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+      ],
+    });
+    expect(healthy3.totalPages).toBe(3);
+    expect(healthy3.healthyCount).toBe(3);
+    expect(healthy3.unknownCount).toBe(0);
+    expect(healthy3.unhealthyPages).toEqual([]);
+    expect(healthy3.badgeText).toBe('3/3 Page khoẻ');
+
+    const degradedSecondary = summarizeConnectedPagesHealth({
+      ...CONNECTED,
+      crmPages: [
+        {
+          pageId: '631891669999823',
+          pageName: 'Xưởng Tranh',
+          verifiedAt: '2026-12-05T00:00:00.000Z',
+          status: 'needs_reauth',
+          missingScopes: ['pages_messaging'],
+          errorReason: 'permission_missing',
+        },
+        { pageId: '741891669999824', pageName: 'Đồ Đồng', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+      ],
+    });
+    expect(degradedSecondary.healthyCount).toBe(2);
+    expect(degradedSecondary.badgeText).toBe('2/3 Page khoẻ · 1 Page cần kết nối lại');
+    expect(degradedSecondary.unhealthyPages).toHaveLength(1);
+    expect(formatPageHealthReason(degradedSecondary.unhealthyPages[0])).toBe('thiếu quyền pages_messaging');
   });
 });

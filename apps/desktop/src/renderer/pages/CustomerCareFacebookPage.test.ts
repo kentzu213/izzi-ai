@@ -208,6 +208,8 @@ describe('CustomerCareFacebookPagePanel picker', () => {
     expect(html).toContain(
       'Đã kết nối 3 Page: Đồng Thờ Hồng Hưng (Trực trả lời) · Xưởng tranh đồng Đại Long, Đồ đồng Đại Long (Đồng bộ CRM)',
     );
+    expect(html).toContain('ccw__health-summary--unknown');
+    expect(html).toContain('1/3 Page khoẻ · 2 Page chưa kiểm tra');
     expect(html).toContain('🟢 Đồng Thờ Hồng Hưng · Đang trực trả lời');
     expect(html).toContain('🟣 Xưởng tranh đồng Đại Long · Đồng bộ CRM');
     expect(html).toContain('🟣 Đồ đồng Đại Long · Đồng bộ CRM');
@@ -369,5 +371,48 @@ describe('CustomerCareFacebookPage helpers', () => {
     });
     expect(completedHtml).not.toContain('ccw__backfill-progress');
     expect(button(completedHtml, 'Đồng bộ khách cũ \\(3 Page · 90 ngày\\)')).not.toMatch(/disabled/);
+  });
+
+  it('shows 3/3 Page khoẻ when all Pages are active, and shows a red alert banner + 1-click reconnect when a secondary Page needs reauth', () => {
+    const allHealthy: CustomerCarePageConnection = {
+      ...CONNECTED,
+      pageName: 'Đồng Thờ Hồng Hưng',
+      crmPages: [
+        { pageId: '631891669999823', pageName: 'Xưởng Tranh Đồng Đại Long Nam Định', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+        { pageId: '741891669999824', pageName: 'Đồ Đồng Đại Long', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+      ],
+    };
+    const healthyHtml = render({ connection: allHealthy });
+    expect(healthyHtml).toContain('3/3 Page khoẻ');
+    expect(healthyHtml).not.toContain('ccw__health-alert');
+    expect(button(healthyHtml, 'Kết nối lại 1 chạm')).toBeNull();
+
+    const oneDegraded: CustomerCarePageConnection = {
+      ...CONNECTED,
+      pageName: 'Đồng Thờ Hồng Hưng',
+      crmPages: [
+        {
+          pageId: '631891669999823',
+          pageName: 'Xưởng Tranh Đồng Đại Long Nam Định',
+          verifiedAt: '2026-12-05T00:00:00.000Z',
+          status: 'needs_reauth',
+          missingScopes: ['pages_messaging'],
+          errorReason: 'permission_missing',
+        },
+        { pageId: '741891669999824', pageName: 'Đồ Đồng Đại Long', verifiedAt: '2026-12-05T00:00:00.000Z', status: 'active', missingScopes: [], errorReason: null },
+      ],
+    };
+    const degradedHtml = render({ connection: oneDegraded, canManage: true });
+    expect(degradedHtml).toContain('2/3 Page khoẻ · 1 Page cần kết nối lại');
+    expect(degradedHtml).toContain('class="ccw__health-alert" role="alert"');
+    expect(degradedHtml).toContain('🔴 Xưởng Tranh Đồng Đại Long Nam Định · Cần kết nối lại');
+    expect(degradedHtml).toContain('🟣 Đồ Đồng Đại Long · Đồng bộ CRM');
+    expect(degradedHtml).toContain('thiếu quyền pages_messaging');
+    expect(button(degradedHtml, 'Kết nối lại 1 chạm')).not.toMatch(/disabled/);
+
+    // Read-only roles see the alert banner but not the 1-click reconnect button
+    const viewerHtml = render({ connection: oneDegraded, canManage: false });
+    expect(viewerHtml).toContain('class="ccw__health-alert" role="alert"');
+    expect(button(viewerHtml, 'Kết nối lại 1 chạm')).toBeNull();
   });
 });
