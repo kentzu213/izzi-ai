@@ -692,15 +692,15 @@ function setupIPC() {
   const workDb = dbManager.getWorkDb();
   const workKernel = new WorkKernel(workDb);
   const budgetLedger = new BudgetLedger(workDb);
-  // Roadmap §5B P3: One-time idempotent startup import of legacy `budget_entry` rows
+  // Roadmap §5B P3: Idempotent startup import of legacy `budget_entry` rows
   // onto the same SQLite handle so historical AI spend flows into BudgetLedger & True P&L.
   try {
     const legacyBudgetEntries = budgetService.listEntries();
     if (legacyBudgetEntries.length > 0) {
       budgetLedger.migrateLegacyBudgetEntries(legacyBudgetEntries);
     }
-  } catch {
-    // Best-effort idempotent startup import — never blocks app boot.
+  } catch (err) {
+    console.warn('[BudgetLedger] Legacy budget_entry import failed:', err);
   }
   // P2 #2: Persist 32-byte main-process HMAC key in Electron safeStorage when available
   // so unconsumed grants survive restarts without weakening main-process isolation.

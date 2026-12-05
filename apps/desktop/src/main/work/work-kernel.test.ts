@@ -385,7 +385,7 @@ describe('BudgetLedger — Integer micro-USD Reserve/Settle & 5-Axis Circuit Bre
     }
   });
 
-  it('wires BudgetService.listEntries() -> BudgetLedger.migrateLegacyBudgetEntries() -> ManagementLedger.computeTruePnl() idempotently', () => {
+  it('wires BudgetService.listEntries() -> BudgetLedger.migrateLegacyBudgetEntries() -> ManagementLedger.computeTrueUnitEconomics() idempotently', () => {
     const { workDb, ledger, close } = createHarness();
     try {
       const settings = new Map<string, string>();
@@ -403,13 +403,14 @@ describe('BudgetLedger — Integer micro-USD Reserve/Settle & 5-Axis Circuit Bre
       const listed = budgetService.listEntries();
       expect(listed).toHaveLength(2);
       expect(ledger.migrateLegacyBudgetEntries(listed)).toEqual({ imported: 2, skipped: 0 });
-      // Simulating a second app boot must NOT double-import legacy spend:
+      // Simulating a second app boot must NOT double-import legacy spend or mutate legacy storage:
       expect(ledger.migrateLegacyBudgetEntries(budgetService.listEntries())).toEqual({ imported: 0, skipped: 2 });
+      expect(rows.size).toBe(2);
       expect(ledger.getRunSnapshot('legacy').netMicroUsd).toBe(2_500_000);
 
       // Verify ManagementLedger.computeTrueUnitEconomics() reads migrated legacy AI spend cleanly on the same WorkDb:
       const mgmt = new ManagementLedger(workDb, {
-        confirmWithOwner: async () => ({ approved: false, reviewerId: '' }),
+        confirmOwnerAction: async () => ({ approved: false, reviewerId: '' }),
       });
       const pnl = mgmt.computeTrueUnitEconomics({
         fromDate: '2026-12-04',
