@@ -449,6 +449,8 @@ export type SocratesModelExecutor = (params: {
   estimatedInputTokens: number;
   maxOutputTokens: number;
   signal?: AbortSignal;
+  /** Run-bound workspace id so Socrates review NEVER reads an ambient switched workspace. */
+  workspaceId?: string;
 }) => Promise<SocratesModelCallResult>;
 
 export interface RunSocratesGateInput {

@@ -101,6 +101,8 @@ const SEO_ALLOWED_SCOPES = new Set([
   'openid',
   'email',
   'profile',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
   'webmasters.readonly',
   'https://www.googleapis.com/auth/webmasters.readonly',
   'analytics.readonly',
@@ -135,6 +137,7 @@ function parseGoogleAuthorizeUrl(rawUrl: unknown, expectedState: string): string
     const inc = (parsed.searchParams.get('include_granted_scopes') ?? '').trim().toLowerCase();
     if (inc !== 'false') return null;
   }
+  if (parsed.searchParams.getAll('scope').length !== 1) return null;
   const scopeRaw = (parsed.searchParams.get('scope') ?? '').trim();
   if (!scopeRaw) return null;
   const scopeTokens = scopeRaw.split(/\s+/).map((s) => s.trim().toLowerCase()).filter(Boolean);

@@ -41,6 +41,11 @@ import {
 } from '../../shared/marketing-ads-optimizer';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import { sanitizeOverviewForOptimizer } from './marketing-ads-optimizer-service';
+import type { DepartmentEventPayloadMap } from '../../shared/finance-types';
+import {
+  opaqueEventEntityId,
+  type DepartmentEventPublisher,
+} from '../work/department-event-bus';
 
 export const ADS_WATCHDOG_TICK_MS = 60_000;
 const MAX_RECENT_RUNS = 12;
@@ -70,6 +75,8 @@ export interface AdsWatchdogServiceOptions {
   }) => Promise<{ ok: true; aiSynthesis: string | null } | AdsOptimizerFailure>;
   notifyRenderer?: (event: AdsWatchEvent) => void;
   notifyDesktop?: (title: string, body: string) => void;
+  /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for `ads.spend_synced` & `ads.anomaly_detected`. */
+  eventBus?: DepartmentEventPublisher;
   now?: () => number;
   log?: (message: string, error?: unknown) => void;
 }
@@ -84,6 +91,49 @@ export type AdsWatchRunResult =
 
 function storageKey(workspaceId: string): string {
   return `ads_watch_scheduler:v1:${workspaceId}`;
+}
+
+function eventWatermarkKey(workspaceId: string): string {
+  return `ads_watch_event_watermarks:v1:${workspaceId}`;
+}
+
+/** Account business date in Vietnam timezone (UTC+7) so daily high-water marks align with VN ad accounts. */
+function localVnBusinessDateIso(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  return new Date(safeMs + 7 * 3_600_000).toISOString().slice(0, 10);
+}
+
+const MAX_FUTURE_SKEW_MS = 24 * 3_600_000;
+const UTC7_ACCOUNT_TIMEZONES = new Set([
+  'asia/ho_chi_minh',
+  'asia/saigon',
+  'asia/bangkok',
+  'asia/jakarta',
+  'asia/phnom_penh',
+  'asia/vientiane',
+  'asia/pontianak',
+  'etc/gmt-7',
+  'utc+7',
+  '+07:00',
+]);
+
+/** True when any enabled ad account declares an explicit non-UTC+7 timezone (skip VN-midnight spend delta). */
+function hasNonUtc7AdAccount(overview: AdsOverviewPayload): boolean {
+  if (!Array.isArray(overview.accounts) || overview.accounts.length === 0) return false;
+  for (const acct of overview.accounts) {
+    if (acct?.enabled === false) continue;
+    const tz = typeof acct?.timezoneName === 'string' ? acct.timezoneName.trim().toLowerCase() : '';
+    if (tz.length > 0 && !UTC7_ACCOUNT_TIMEZONES.has(tz)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface AdsEventWatermarkState {
+  date: string;
+  emittedSpendVnd: number;
+  emittedAnomalyKeys: string[];
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -187,6 +237,65 @@ export class AdsWatchdogService {
     const normalized = normalizeAdsWatchSchedulerSnapshot(snapshot);
     this.options.settingsStore.setSetting(storageKey(workspaceId), JSON.stringify(normalized));
     return normalized;
+  }
+
+  private readEventWatermark(
+    workspaceId: string,
+    businessDate: string,
+  ): { state: AdsEventWatermarkState; isOlderDate: boolean } {
+    const raw = this.options.settingsStore.getSetting(eventWatermarkKey(workspaceId));
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (
+          isPlainRecord(parsed)
+          && typeof parsed.date === 'string'
+          && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)
+          && typeof parsed.emittedSpendVnd === 'number'
+          && Number.isSafeInteger(parsed.emittedSpendVnd)
+          && parsed.emittedSpendVnd >= 0
+          && Array.isArray(parsed.emittedAnomalyKeys)
+        ) {
+          const persisted: AdsEventWatermarkState = {
+            date: parsed.date,
+            emittedSpendVnd: parsed.emittedSpendVnd,
+            emittedAnomalyKeys: parsed.emittedAnomalyKeys.filter((k): k is string => typeof k === 'string').slice(-100),
+          };
+          const maxAllowedDate = localVnBusinessDateIso(this.now() + MAX_FUTURE_SKEW_MS);
+          // Corrupt far-future watermark (> 1 day ahead of clock) resets cleanly instead of freezing events forever!
+          if (parsed.date > maxAllowedDate) {
+            return {
+              state: { date: businessDate, emittedSpendVnd: 0, emittedAnomalyKeys: [] },
+              isOlderDate: false,
+            };
+          }
+          // Date-monotonic guard: NEVER let an older/cached D-1 snapshot overwrite day D's watermark!
+          if (parsed.date > businessDate) {
+            return { state: persisted, isOlderDate: true };
+          }
+          if (parsed.date === businessDate) {
+            return { state: persisted, isOlderDate: false };
+          }
+        }
+      } catch {
+        // Corrupt watermark falls back cleanly to fresh state for this date.
+      }
+    }
+    return {
+      state: { date: businessDate, emittedSpendVnd: 0, emittedAnomalyKeys: [] },
+      isOlderDate: false,
+    };
+  }
+
+  private writeEventWatermark(workspaceId: string, state: AdsEventWatermarkState): void {
+    this.options.settingsStore.setSetting(
+      eventWatermarkKey(workspaceId),
+      JSON.stringify({
+        date: state.date,
+        emittedSpendVnd: Math.max(0, Math.trunc(state.emittedSpendVnd)),
+        emittedAnomalyKeys: state.emittedAnomalyKeys.slice(-100),
+      }),
+    );
   }
 
   async getSnapshot(): Promise<AdsWatchSnapshotResult> {
@@ -298,6 +407,15 @@ export class AdsWatchdogService {
 
     let run: AdsWatchRunRecord;
     let nextAlertSignature: string | null | undefined = undefined;
+    let pendingSpendCandidate: {
+      businessDate: string;
+      platform: string;
+      cumulativeSpendVnd: number;
+      fxRateVndPerUsd?: number;
+      fxRateSource?: string;
+    } | null = null;
+    let pendingAnomalyBusinessDate = localVnBusinessDateIso(this.now());
+    const pendingAnomalyEvents: Array<DepartmentEventPayloadMap['ads.anomaly_detected']> = [];
     try {
       const overviewRes = await this.options.getOverview({
         datePreset,
@@ -471,6 +589,87 @@ export class AdsWatchdogService {
             topAlerts: alerts.slice(0, 4),
             errorMessage: null,
           };
+          // Prepare strictly Zero-PII cross-department telemetry (published ONLY after post-await authority + stop re-check).
+          const nowMs = this.now();
+          const syncedMs = Date.parse(overview.syncedAt);
+          // Clamp far-future `syncedAt` (> 1 day ahead of clock) so clock skew never poisons the watermark date!
+          const clampedSyncedMs =
+            Number.isFinite(syncedMs) && syncedMs <= nowMs + MAX_FUTURE_SKEW_MS ? syncedMs : nowMs;
+          const businessDate = localVnBusinessDateIso(clampedSyncedMs);
+          pendingAnomalyBusinessDate = businessDate;
+          const platformToken = overview.connectedProviders.length === 1 ? overview.connectedProviders[0]! : 'blended';
+          // Emit `ads.spend_synced` ONLY for fresh `today` snapshots on UTC+7-compatible accounts
+          // (never 7d/14d cumulative windows, cached data, or non-UTC+7 ad account day boundaries!).
+          if (
+            datePreset === 'today'
+            && !overview.cached
+            && !hasNonUtc7AdAccount(overview)
+            && fx.multiplier !== null
+            && Number.isSafeInteger(spendVnd)
+            && spendVnd > 0
+          ) {
+            const reportingCurrency = (overview.reportingCurrency ?? 'VND').toUpperCase();
+            // P2-2: Only stamp `fxRateVndPerUsd` when reportingCurrency is strictly `USD` (never EUR/SGD/etc.!).
+            const roundedUsdFx = reportingCurrency === 'USD' ? Math.round(fx.multiplier) : undefined;
+            const validUsdFx =
+              roundedUsdFx !== undefined
+              && Number.isSafeInteger(roundedUsdFx)
+              && roundedUsdFx >= 1_000
+              && roundedUsdFx <= 1_000_000
+                ? roundedUsdFx
+                : undefined;
+            pendingSpendCandidate = {
+              businessDate,
+              platform: platformToken,
+              cumulativeSpendVnd: spendVnd,
+              ...(validUsdFx !== undefined
+                ? { fxRateVndPerUsd: validUsdFx, fxRateSource: 'ads-overview-fx' }
+                : {}),
+            };
+          }
+          if (hasAlert) {
+            const totalEvaluated =
+              summary.counts.not_met
+              + summary.counts.met
+              + summary.counts.good
+              + summary.counts.insufficient_data;
+            // Clamp strictly to 0..10_000 basis points (0 when no campaigns evaluated — never fabricate!).
+            const redRatioBp =
+              totalEvaluated > 0
+                ? Math.min(10_000, Math.max(0, Math.round((redCount / totalEvaluated) * 10_000)))
+                : 0;
+            const metricByCategory: Record<string, string> = {
+              budget: 'budget_pacing',
+              tracking: 'tracking_drop',
+              creative: 'creative_fatigue',
+              sales_funnel: 'funnel_conversion_drop',
+              scale: 'scale_opportunity',
+            };
+            const alertCards = actionableCriticalDrafts.slice(0, 3);
+            if (alertCards.length > 0) {
+              for (const card of alertCards) {
+                pendingAnomalyEvents.push({
+                  campaignId: card.targetCampaignId
+                    ? opaqueEventEntityId('camp', authority.workspaceId, card.targetCampaignId)
+                    : opaqueEventEntityId('acct', authority.workspaceId),
+                  platform: platformToken,
+                  metric: metricByCategory[card.category] ?? 'red_campaign_alert',
+                  observedRatioBp: redRatioBp,
+                  severity: card.priority === 'critical' ? 'critical' : 'warn',
+                  department: 'growth',
+                });
+              }
+            } else {
+              pendingAnomalyEvents.push({
+                campaignId: opaqueEventEntityId('acct', authority.workspaceId),
+                platform: platformToken,
+                metric: 'red_campaign_alert',
+                observedRatioBp: redRatioBp,
+                severity: redCount >= 2 ? 'critical' : 'warn',
+                department: 'growth',
+              });
+            }
+          }
           }
         }
       }
@@ -499,9 +698,12 @@ export class AdsWatchdogService {
       return { ok: false, error: 'unavailable', message: 'Lịch theo dõi AI đã dừng.' };
     }
 
-    // Re-verify live authority before writing so a logout/workspace switch mid-run never corrupts another tenant.
+    // Re-verify live authority AND stopped flag after await so stop()/logout/workspace switch never writes or publishes.
     const afterAuth = await this.options.resolveAuthority().catch(() => 'unavailable' as const);
     const afterIdentity = this.options.currentIdentityId();
+    if (this.stopped) {
+      return { ok: false, error: 'unavailable', message: 'Lịch theo dõi AI đã dừng.' };
+    }
     if (
       !afterAuth
       || afterAuth === 'unavailable'
@@ -545,6 +747,49 @@ export class AdsWatchdogService {
       });
     } catch {
       // Closed renderer window must never crash main.
+    }
+
+    if (this.options.eventBus && (run.status === 'ok' || run.status === 'alert')) {
+      try {
+        const wmDate = pendingSpendCandidate?.businessDate ?? pendingAnomalyBusinessDate;
+        const { state: wm, isOlderDate } = this.readEventWatermark(authority.workspaceId, wmDate);
+        if (!isOlderDate) {
+          if (pendingSpendCandidate) {
+            const deltaSpendVnd = Math.max(0, pendingSpendCandidate.cumulativeSpendVnd - wm.emittedSpendVnd);
+            if (deltaSpendVnd > 0) {
+              this.options.eventBus.publish('ads.spend_synced', {
+                campaignId: opaqueEventEntityId('acct', authority.workspaceId),
+                platform: pendingSpendCandidate.platform,
+                spendVnd: deltaSpendVnd,
+                periodDate: pendingSpendCandidate.businessDate,
+                ...(pendingSpendCandidate.fxRateVndPerUsd !== undefined
+                  ? {
+                    fxRateVndPerUsd: pendingSpendCandidate.fxRateVndPerUsd,
+                    fxRateSource: pendingSpendCandidate.fxRateSource,
+                  }
+                  : {}),
+                department: 'growth',
+              });
+              wm.emittedSpendVnd = pendingSpendCandidate.cumulativeSpendVnd;
+              // Persist watermark immediately after each successful publish so a later anomaly
+              // throw can NEVER cause the next run to double-emit spend or earlier anomalies!
+              this.writeEventWatermark(authority.workspaceId, wm);
+            }
+          }
+
+          const seenAnomalies = new Set(wm.emittedAnomalyKeys);
+          for (const anomaly of pendingAnomalyEvents) {
+            const dedupKey = `${anomaly.campaignId}:${anomaly.metric}:${anomaly.severity}`;
+            if (seenAnomalies.has(dedupKey)) continue;
+            this.options.eventBus.publish('ads.anomaly_detected', anomaly);
+            seenAnomalies.add(dedupKey);
+            wm.emittedAnomalyKeys.push(dedupKey);
+            this.writeEventWatermark(authority.workspaceId, wm);
+          }
+        }
+      } catch {
+        // Zero-PII telemetry errors never crash watchdog.
+      }
     }
 
     // F6: Emit OS desktop notification only on scheduled alerts whose actionable alert state changed.

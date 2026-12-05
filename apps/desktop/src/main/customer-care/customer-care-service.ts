@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import type {
-  CustomerCareAssistInput,
+import {
+  CUSTOMER_CARE_CRM_LOST_REASONS,
+  type CustomerCareAssistInput,
   CustomerCareAssistResult,
   CustomerCareAuthority,
   CustomerCareAuthorityLookup,
@@ -93,6 +94,10 @@ import { carePageState, countCareFacts, type CareCrmSegmentSummary, type CareGra
 import { summarizeCareCrmSegments } from '../../shared/customer-crm-enterprise';
 import { OAUTH_CODE_PATTERN, OAUTH_STATE_PATTERN } from '../marketing/native-marketing-client';
 import {
+  opaqueEventEntityId,
+  type DepartmentEventPublisher,
+} from '../work/department-event-bus';
+import {
   CUSTOMER_CARE_ACCESS_CHANGED_ERROR,
   CUSTOMER_CARE_AUTH_ERROR,
   CUSTOMER_CARE_ENCRYPTION_ERROR,
@@ -145,8 +150,10 @@ export interface CustomerCareServiceOptions {
   autoReply?: CareAutoReplyGateway;
   /** Called after a setup save or an automatic-reply switch succeeded, so the Care graph nodes refresh. */
   onCareChanged?: () => void;
-  /** Care CRM S2 routes. Absent ⇒ every CRM call answers `unsupported`. CRM data never reaches the store. */
+  /** Care CRM S2 routes. Absent ⇒ every CRM call answers `unsupported`. CRM PII never reaches the settings store (only opaque non-PII `deal_lost` dedup hashes, purged on `purgeLead`). */
   crm?: CareCrmGateway;
+  /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for opaque hashed `crm.deal_lost` telemetry (0% PII). */
+  eventBus?: DepartmentEventPublisher;
 }
 
 /** Main-only result of starting a connect: the state never reaches the renderer. */
@@ -736,6 +743,9 @@ export class CustomerCareService {
   private readonly autoReply?: CareAutoReplyGateway;
   private readonly onCareChanged?: () => void;
   private readonly crm?: CareCrmGateway;
+  private readonly eventBus?: DepartmentEventPublisher;
+  /** Bounded in-memory stage tracker keyed by opaque lead hash so note edits on already-lost server leads never spuriously emit `crm.deal_lost`. */
+  private readonly observedCrmStages = new Map<string, string>();
   private readonly currentWorkspaceId?: () => string | null;
   private readonly authorityReadCacheMs: number;
   private readonly monotonicNowMs: () => number;
@@ -765,6 +775,7 @@ export class CustomerCareService {
     this.autoReply = options.autoReply;
     this.onCareChanged = options.onCareChanged;
     this.crm = options.crm;
+    this.eventBus = options.eventBus;
   }
 
   /** Drops any cached read authority and prevents in-flight lookups from populating the cache. */
@@ -1262,6 +1273,8 @@ export class CustomerCareService {
     const { authority, leads } = gate;
     const result = await this.runFacebookCall(authority, () => leads.purgeLead(authority.workspaceId, parsed.leadId));
     if (!result.ok) return result;
+    // Erasure hygiene (R3d P2-4): purge any linkable opaque deal_lost dedup hash for this deleted lead!
+    this.removeLeadFromLostDedup(authority.workspaceId, result.value.leadId);
     return { ok: true, workspaceId: authority.workspaceId, leadId: result.value.leadId };
   }
 
@@ -1313,6 +1326,14 @@ export class CustomerCareService {
     );
     if (!result.ok) return result;
     const page = result.value;
+    if (this.eventBus) {
+      for (const row of page.rows) {
+        this.rememberObservedCrmStage(
+          opaqueEventEntityId('lead', authority.workspaceId, row.leadId),
+          row.profile.stage,
+        );
+      }
+    }
     return {
       ok: true,
       workspaceId: authority.workspaceId,
@@ -1398,7 +1419,90 @@ export class CustomerCareService {
     if (result.value.kind === 'conflict') {
       return { ok: false, error: 'profile_conflict', workspaceId: authority.workspaceId, leadId, profile };
     }
+    if (this.eventBus) {
+      try {
+        const dedupKey = `crm_lost_event_dedup:v1:${authority.workspaceId}`;
+        const opaqueDealId = opaqueEventEntityId('lead', authority.workspaceId, leadId);
+        const prevObservedStage = this.observedCrmStages.get(opaqueDealId);
+        let storedIds: string[] = [];
+        const rawStored = this.store.getSetting(dedupKey);
+        if (rawStored) {
+          try {
+            const parsedIds = JSON.parse(rawStored) as unknown;
+            if (Array.isArray(parsedIds)) {
+              storedIds = parsedIds.filter((v): v is string => typeof v === 'string').slice(-2000);
+            }
+          } catch {
+            storedIds = [];
+          }
+        }
+        const seen = new Set(storedIds);
+        if (profile.stage === 'lost') {
+          if (seen.has(opaqueDealId)) {
+            // Refresh LRU recency so active lost leads are not evicted by older entries.
+            const refreshed = [...storedIds.filter((id) => id !== opaqueDealId), opaqueDealId].slice(-2000);
+            this.store.setSetting(dedupKey, JSON.stringify(refreshed));
+          } else if (prevObservedStage !== 'lost') {
+            // Strict enum validation for lostReasonCode + write-before-publish with rollback on publish failure!
+            const safeReason =
+              typeof profile.lostReason === 'string'
+              && (CUSTOMER_CARE_CRM_LOST_REASONS as readonly string[]).includes(profile.lostReason)
+                ? profile.lostReason
+                : 'other';
+            const nextIds = [...storedIds, opaqueDealId].slice(-2000);
+            this.store.setSetting(dedupKey, JSON.stringify(nextIds));
+            try {
+              this.eventBus.publish('crm.deal_lost', {
+                dealId: opaqueDealId,
+                lostReasonCode: safeReason,
+                channel: 'facebook-care',
+                department: 'sales',
+              });
+            } catch (pubErr) {
+              // Roll back dedup persistence if the event bus rejected or failed to persist.
+              this.store.setSetting(dedupKey, rawStored ?? '[]');
+              throw pubErr;
+            }
+          }
+        } else if (seen.has(opaqueDealId)) {
+          this.store.setSetting(
+            dedupKey,
+            JSON.stringify(storedIds.filter((id) => id !== opaqueDealId)),
+          );
+        }
+        this.rememberObservedCrmStage(opaqueDealId, profile.stage);
+      } catch {
+        // Event bus telemetry never fails a committed CRM profile save.
+      }
+    }
     return { ok: true, workspaceId: authority.workspaceId, leadId, profile };
+  }
+
+  private rememberObservedCrmStage(opaqueDealId: string, stage: string): void {
+    this.observedCrmStages.delete(opaqueDealId);
+    if (this.observedCrmStages.size >= 2000) {
+      const oldest = this.observedCrmStages.keys().next().value;
+      if (oldest !== undefined) this.observedCrmStages.delete(oldest);
+    }
+    this.observedCrmStages.set(opaqueDealId, stage);
+  }
+
+  private removeLeadFromLostDedup(workspaceId: string, leadId: string): void {
+    try {
+      const opaqueDealId = opaqueEventEntityId('lead', workspaceId, leadId);
+      this.observedCrmStages.delete(opaqueDealId);
+      const dedupKey = `crm_lost_event_dedup:v1:${workspaceId}`;
+      const rawStored = this.store.getSetting(dedupKey);
+      if (!rawStored) return;
+      const parsedIds = JSON.parse(rawStored) as unknown;
+      if (!Array.isArray(parsedIds)) return;
+      const filtered = parsedIds.filter((v): v is string => typeof v === 'string' && v !== opaqueDealId);
+      if (filtered.length !== parsedIds.length) {
+        this.store.setSetting(dedupKey, JSON.stringify(filtered));
+      }
+    } catch {
+      // Best-effort dedup erasure never fails a committed lead purge.
+    }
   }
 
   /**

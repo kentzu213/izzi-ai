@@ -14,7 +14,7 @@
  *
  * @module main/agents/izzi-agent
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ipcMain } from 'electron';
 import type { AuthManager } from '../auth/auth-manager';
 import { buildIzziRequestHeaders, isOfficialIzziApiUrl, modelSupportsTools } from '../agent/izzi-request-headers';
@@ -36,7 +36,11 @@ import type { AgentRecallContextProvider } from './session-distiller';
 import { canAgentReadPersonaProfile } from '../../shared/agent-role-contracts';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
-import { isValidProcedureId, type InjectedProcedureRef } from '../../shared/memory-loop-types';
+import {
+  NO_ACTIVE_WORKSPACE_SCOPE,
+  isValidProcedureId,
+  type InjectedProcedureRef,
+} from '../../shared/memory-loop-types';
 
 const TRANSIENT_INFRA_ERROR_RE =
   /^(?:network|aborted|canceled|cancelled|timeout|timed out|http 5\d\d|http 429|rate[_ -]?limit)/i;
@@ -135,6 +139,10 @@ export interface IzziAgentChatResult {
   execution?: IzziAgentModelExecution;
   /** True when the model stopped because it hit the output budget, not because it finished. */
   truncated?: boolean;
+  /** Main-process-only: true when this turn recalled or read tainted local knowledge. */
+  tainted?: boolean;
+  /** Main-process-only: true when this turn consumed external/graph/extension/history context. */
+  externalTaint?: boolean;
 }
 
 export interface IzziAgentChatRequestOptions {
@@ -333,6 +341,25 @@ function buildUserContent(message: string, images: string[]): unknown {
   ];
 }
 
+function hashCleanHistoryKey(
+  scopeKey: string,
+  messages: ReadonlyArray<{ role: string; content: string }>,
+): string {
+  const h = createHash('sha256');
+  const feed = (s: string): void => {
+    const buf = Buffer.from(s, 'utf8');
+    h.update(`${buf.byteLength}:`, 'utf8');
+    h.update(buf);
+    h.update('\n', 'utf8');
+  };
+  feed(scopeKey);
+  for (const m of messages) {
+    feed(m.role);
+    feed(m.content.trim());
+  }
+  return h.digest('hex');
+}
+
 export class IzziAgent {
   constructor(
     private readonly auth: AuthManager,
@@ -398,11 +425,23 @@ export class IzziAgent {
           )
           .slice(-10)
       : [];
-    // Fail-closed anti-laundering (P2-b): renderer-supplied prior `history` has no cryptographic
-    // provenance and may carry restated web/CRM/cloud text from an earlier turn, so any turn
-    // with non-empty history is marked externally tainted (caps distilled confidence at 0.45).
+    // Fail-closed anti-laundering (P2-b + R4b P2-1): renderer-supplied prior `history` has no
+    // cryptographic provenance. Bind clean-history verification to the exact SHA-256 digest of
+    // (scopeKey + normalized messages) so neither an app restart nor LRU eviction nor an unrelated
+    // clean new chat can ever clear local taint on a previously tainted conversation history!
     const hasPriorHistory = history.length > 0;
     const normalizedAgentId = payload.agentId?.trim().toLowerCase() ?? '';
+    const effectiveWorkspaceId = payload.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE;
+    const taintScopeKey = `${normalizedAgentId || 'izzi-agent'}:${effectiveWorkspaceId.toLowerCase()}`;
+    const incomingHistoryKey = hasPriorHistory ? hashCleanHistoryKey(taintScopeKey, history) : null;
+    let turnTaintedLocal = Boolean(
+      hasPriorHistory && (!incomingHistoryKey || !this.knownCleanHistoryDigests.has(incomingHistoryKey)),
+    );
+    let turnExternalTaint = hasPriorHistory;
+    let turnUsedExtensionTool = false;
+    if (!turnTaintedLocal && incomingHistoryKey) {
+      this.markHistoryDigestClean(incomingHistoryKey);
+    }
     // Strict opt-in allowlist (AgentRoleRegistry): only registered interactive personas
     // with `readsProfile: true` receive MyGraph recall (unknown roles, external containers,
     // public content agents, and omitted-agentId internal callers all fail closed).
@@ -416,7 +455,7 @@ export class IzziAgent {
           scopeKey: payload.agentId || 'izzi-agent',
           queryText: message,
           agentId: payload.agentId,
-          workspaceId: payload.workspaceId,
+          workspaceId: effectiveWorkspaceId,
           ...(canUseMemoryTools ? { hasMemoryTools: true } : {}),
         };
         const recallMeta = this.recallProvider.getBriefingWithMeta
@@ -424,11 +463,15 @@ export class IzziAgent {
           : {
               briefing: await this.recallProvider.getBriefing(recallOpts),
               hadExternalContext: true,
+              hadTaintedLocal: true,
               injectedProcedureIds: [],
               injectedProcedures: [],
             };
+        turnExternalTaint = turnExternalTaint || Boolean(recallMeta.hadExternalContext);
+        turnTaintedLocal = turnTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
         if (turnId) {
-          this.rememberTurnExternalTaint(turnId, recallMeta.hadExternalContext || hasPriorHistory);
+          this.rememberTurnExternalTaint(turnId, turnExternalTaint);
+          this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
           this.rememberTurnInjectedProcedures(
             turnId,
             recallMeta.injectedProcedures ??
@@ -440,13 +483,16 @@ export class IzziAgent {
         }
       } catch {
         // Recall is strictly best-effort and must never fail a chat turn.
+        turnExternalTaint = true;
         if (turnId) {
           this.rememberTurnExternalTaint(turnId, true);
+          this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
           this.rememberTurnInjectedProcedures(turnId, []);
         }
       }
     } else if (turnId) {
-      this.rememberTurnExternalTaint(turnId, hasPriorHistory);
+      this.rememberTurnExternalTaint(turnId, turnExternalTaint);
+      this.rememberTurnTaintedLocal(turnId, turnTaintedLocal);
       this.rememberTurnInjectedProcedures(turnId, []);
     }
     const requestedIdempotencyKey = requestOptions.idempotencyKey?.trim();
@@ -510,13 +556,26 @@ export class IzziAgent {
         // No tools available or model returned a final answer → done.
         if (!tools || !Array.isArray(toolCalls) || toolCalls.length === 0) {
           const content = msg?.content;
+          if (!turnTaintedLocal && typeof content === 'string' && content.length > 0) {
+            const nextHistory = [
+              ...history,
+              ...(message ? [{ role: 'user', content: message }] : []),
+              { role: 'assistant', content },
+            ].slice(-10);
+            this.markHistoryDigestClean(hashCleanHistoryKey(taintScopeKey, nextHistory));
+          }
+          const taintFields = {
+            ...(turnTaintedLocal ? { tainted: true } : {}),
+            ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
+          };
           return typeof content === 'string' && content.length > 0
             ? {
               reply: content,
               execution: parseModelExecution(data, model),
+              ...taintFields,
               ...(truncated ? { truncated: true } : {}),
             }
-            : { reply: '', error: 'empty-response' };
+            : { reply: '', error: 'empty-response', ...taintFields };
         }
 
         // Execute each requested tool and feed results back.
@@ -543,10 +602,21 @@ export class IzziAgent {
                 ? (args as Record<string, unknown>)
                 : {};
               resultStr = await executeMemoryTool(this.memoryToolDeps, toolName, objArgs, {
-                workspaceId: payload.workspaceId,
+                workspaceId: effectiveWorkspaceId,
                 agentId: payload.agentId,
+                onTaintedRead: () => {
+                  turnTaintedLocal = true;
+                  if (turnId) this.rememberTurnTaintedLocal(turnId, true);
+                },
+                onExternalRead: () => {
+                  turnExternalTaint = true;
+                  if (turnId) this.rememberTurnExternalTaint(turnId, true);
+                },
               });
             } else if (toolIndex && this.toolHost) {
+              // Extension tools fetch external/remote/CRM data -> tracked via step origin='extension'
+              // AND exposed via `externalTaint` on the chat result for workflow callers.
+              turnUsedExtensionTool = true;
               const result = await executeExtensionTool(this.toolHost, toolIndex, toolName, args);
               resultStr = JSON.stringify(result ?? null);
             } else {
@@ -603,7 +673,13 @@ export class IzziAgent {
         if (res.ok) {
           const data = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
           const content = data?.choices?.[0]?.message?.content;
-          if (typeof content === 'string' && content.trim().length > 0) return { reply: content };
+          if (typeof content === 'string' && content.trim().length > 0) {
+            return {
+              reply: content,
+              ...(turnTaintedLocal ? { tainted: true } : {}),
+              ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
+            };
+          }
         }
       } catch {
         /* fall through to a static wrap-up */
@@ -611,6 +687,8 @@ export class IzziAgent {
       return {
         reply:
           'Mình đã chạy nhiều bước cho tác vụ này nhưng chưa xong trong một lượt. Nhắn "tiếp tục" để mình làm tiếp.',
+        ...(turnTaintedLocal ? { tainted: true } : {}),
+        ...(turnExternalTaint || turnUsedExtensionTool ? { externalTaint: true } : {}),
       };
     } catch {
       return { reply: '', error: 'network' };
@@ -618,7 +696,18 @@ export class IzziAgent {
   }
 
   private turnExternalTaint = new Map<string, boolean>();
+  private turnTaintedLocal = new Map<string, boolean>();
+  private knownCleanHistoryDigests = new Set<string>();
   private turnInjectedProcedures = new Map<string, InjectedProcedureRef[]>();
+
+  private markHistoryDigestClean(digest: string): void {
+    this.knownCleanHistoryDigests.delete(digest);
+    if (this.knownCleanHistoryDigests.size >= 256) {
+      const oldest = this.knownCleanHistoryDigests.values().next().value;
+      if (oldest !== undefined) this.knownCleanHistoryDigests.delete(oldest);
+    }
+    this.knownCleanHistoryDigests.add(digest);
+  }
 
   private rememberTurnExternalTaint(turnId: string, hadExternal: boolean): void {
     this.turnExternalTaint.delete(turnId);
@@ -627,6 +716,15 @@ export class IzziAgent {
       if (oldest !== undefined) this.turnExternalTaint.delete(oldest);
     }
     this.turnExternalTaint.set(turnId, hadExternal);
+  }
+
+  private rememberTurnTaintedLocal(turnId: string, hadTaintedLocal: boolean): void {
+    this.turnTaintedLocal.delete(turnId);
+    if (this.turnTaintedLocal.size >= 256) {
+      const oldest = this.turnTaintedLocal.keys().next().value;
+      if (oldest !== undefined) this.turnTaintedLocal.delete(oldest);
+    }
+    this.turnTaintedLocal.set(turnId, hadTaintedLocal);
   }
 
   private rememberTurnInjectedProcedures(turnId: string, procedures: readonly InjectedProcedureRef[]): void {
@@ -659,6 +757,17 @@ export class IzziAgent {
     if (!turnId || !this.turnExternalTaint.has(turnId)) return true;
     const val = this.turnExternalTaint.get(turnId)!;
     this.turnExternalTaint.delete(turnId);
+    return val;
+  }
+
+  /**
+   * Race-free per-turn lookup of whether `turnId`'s briefing or memory-tool reads carried tainted
+   * local knowledge. Defaults fail-closed (`true`) if `turnId` is omitted or unknown.
+   */
+  consumeTurnBriefingTaintedLocal(turnId: string): boolean {
+    if (!turnId || !this.turnTaintedLocal.has(turnId)) return true;
+    const val = this.turnTaintedLocal.get(turnId)!;
+    this.turnTaintedLocal.delete(turnId);
     return val;
   }
 
@@ -696,11 +805,17 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
   ipcMain.handle('izziAgent:chat', async (event, payload: IzziAgentChatPayload) => {
     if (!isTrustedMarketingSender(event)) return { reply: '', error: 'untrusted-sender' };
     const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+    const effectiveTurnId = turnId || `internal-${randomUUID()}`;
     const startedAt = new Date().toISOString();
-    // Forward live process events to the renderer; collect steps for the record.
-    const collector = createStreamCollector((evt) => event.sender.send('agentStream:event', evt));
+    // Always collect tool steps (including origin='extension' even when turnId is omitted),
+    // while forwarding live stream events to the renderer ONLY when the caller supplied a turnId.
+    const collector = createStreamCollector((evt) => {
+      if (turnId) event.sender.send('agentStream:event', evt);
+    });
     // The record keeps the owner's own request; main's additions only go to the model.
-    const result = await agent.chat(withMainContext(payload, options), turnId ? collector.onEvent : undefined);
+    const augmentedPayload = withMainContext(payload, options);
+    const chatPayload = turnId ? augmentedPayload : { ...augmentedPayload, turnId: effectiveTurnId };
+    const result = await agent.chat(chatPayload, collector.onEvent);
 
     // Record the finished turn into the unified surfaces (my-graph + Replay tasks).
     const steps = collector.steps();
@@ -708,11 +823,15 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
     // Consume per-turn recall metadata unconditionally so early-error turns never leak map entries.
     const briefingHadExternalContext =
       typeof agent.consumeTurnBriefingExternalTaint === 'function'
-        ? agent.consumeTurnBriefingExternalTaint(turnId)
+        ? agent.consumeTurnBriefingExternalTaint(effectiveTurnId)
         : undefined;
+    const briefingHadTaintedLocal =
+      typeof agent.consumeTurnBriefingTaintedLocal === 'function'
+        ? agent.consumeTurnBriefingTaintedLocal(effectiveTurnId)
+        : false;
     const usedProcedures =
       typeof agent.consumeTurnInjectedProcedures === 'function'
-        ? agent.consumeTurnInjectedProcedures(turnId)
+        ? agent.consumeTurnInjectedProcedures(effectiveTurnId)
         : [];
     const usedProcedureIds = usedProcedures.map((p) => p.id);
     // A turn that ran tools but then failed is still worth remembering (L1/L2), with a redacted summary.
@@ -729,8 +848,9 @@ export function registerIzziAgentIpc(agent: IzziAgent, recorder?: SessionRecorde
           : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
         steps,
         ...(failedToolRun ? { outcome: 'failed' as const } : {}),
-        ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+        workspaceId: payload.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
         ...(briefingHadExternalContext !== undefined ? { briefingHadExternalContext } : {}),
+        ...(briefingHadTaintedLocal ? { tainted: true } : {}),
         ...(usedProcedureIds.length > 0 ? { usedProcedureIds, usedProcedures } : {}),
         ...(skipProcedureFeedback ? { skipProcedureFeedback: true } : {}),
         startedAt,

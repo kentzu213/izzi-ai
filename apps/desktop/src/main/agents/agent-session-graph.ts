@@ -54,6 +54,8 @@ export interface AgentSessionInput {
   turnId?: string;
   /** True when this turn's auto-briefing contained cloud insights/sessions or graph hints (caps distilled confidence at 0.45). */
   briefingHadExternalContext?: boolean;
+  /** True when this turn recalled tainted local knowledge — blocks cloud L4/L5 sync & tags derived local candidates tainted. */
+  tainted?: boolean;
   /** IDs of current L5 procedures actually rendered into this turn's briefing (used for closed-loop run outcome feedback). */
   usedProcedureIds?: string[];
   /** Rich metadata for rendered L5 procedures so feedback requires actual turn relevance/tool overlap. */
@@ -144,6 +146,10 @@ export class AgentSessionCapturer {
   constructor(private readonly graph: GraphWriter) {}
 
   async capture(input: AgentSessionInput): Promise<{ ok: boolean; nodeId?: string; reason?: string }> {
+    // Defense-in-depth (taint-across-memory): never upload tainted turns to cloud MyGraph nodes.
+    if (Boolean(input.tainted)) {
+      return { ok: false, reason: 'tainted-local-only' };
+    }
     try {
       const hubId = await this.ensureHub(input.agentId, input.agentName);
       const node = await this.graph.createNode(buildSessionNode(input));

@@ -26,6 +26,7 @@ import {
   resolveEffectiveCostPerPhoneCap,
   resolveManualOrdersDatePreset,
   validateAdsOptimizerConfig,
+  validatePancakePosSnapshot,
 } from './marketing-ads-optimizer';
 
 function buildRealisticOverview(): AdsOverviewPayload {
@@ -1681,5 +1682,153 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     const creativeFinding = salesDiag.findings.find((f) => f.layer === 'creative_attention');
     expect(creativeFinding?.title).not.toContain('Giá/Tin nhắn đắt');
     expect(creativeFinding?.state).toBe('pass');
+  });
+
+  it('closes R2-M1 & R3 INFO #2/#3/#4: classifies ODAX OUTCOME_ENGAGEMENT via optimizationGoal/destinationType, rejects delivered+returning > confirmed snapshots, dedupes COD maturity notes, and clamps live return rate at 80%', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z');
+
+    // R2-M1: ODAX OUTCOME_ENGAGEMENT optimizing for ThruPlay/ON_VIDEO with 2 stray messages MUST NOT get not_met or executable cut/pause!
+    const r2m1Overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000501',
+          name: 'ODAX Video ThruPlay With Stray Msgs',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'THRUPLAY',
+          destinationType: 'ON_VIDEO',
+          spend: 2_000_000,
+          impressions: 90_000,
+          clicks: 2_800,
+          ctr: 3.1,
+          frequency: 1.5,
+          messagingConversations: 2, // stray messages -> 1,000,000 VND/msg!
+          costPerMessagingConversation: 1_000_000,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000502',
+          name: 'ODAX Messenger Conversations 0 Msgs',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'CONVERSATIONS',
+          destinationType: 'MESSENGER',
+          spend: 1_200_000,
+          impressions: 20_000,
+          clicks: 400,
+          ctr: 2.0,
+          frequency: 1.5,
+          messagingConversations: 0, // true Messenger campaign spending heavily with 0 msgs -> properly flagged not_met!
+          costPerMessagingConversation: null,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000503',
+          name: 'ODAX Unlisted Meta Enum With Stray Msgs',
+          objective: 'OUTCOME_ENGAGEMENT',
+          optimizationGoal: 'PROFILE_AND_PAGE_ENGAGEMENT', // unlisted non-messaging enum MUST fail closed!
+          destinationType: 'FACEBOOK_PAGE',
+          spend: 1_800_000,
+          impressions: 50_000,
+          clicks: 1_500,
+          ctr: 3.0,
+          frequency: 1.4,
+          messagingConversations: 2,
+          costPerMessagingConversation: 900_000,
+        },
+      ],
+    };
+    const r2m1Diag = diagnoseAdsSnapshot(r2m1Overview, [], cfg, nowMs);
+    expect(r2m1Diag.accountSummary.evaluationsById['100000501']?.status).toBe('insufficient_data');
+    expect(r2m1Diag.accountSummary.evaluationsById['100000501']?.reasons.some((r) => r.includes('THRUPLAY') && r.includes('ON_VIDEO'))).toBe(true);
+    expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000501' && Boolean(d.executableAction))).toBe(false);
+    expect(r2m1Diag.accountSummary.evaluationsById['100000502']?.status).toBe('not_met');
+    expect(r2m1Diag.accountSummary.evaluationsById['100000502']?.costPerMessageRedFlag).toBe(true);
+    expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000502' && Boolean(d.executableAction))).toBe(true);
+    // M1: Unlisted Meta enum fails closed to insufficient_data (allowlist semantics), zero executableAction
+    expect(r2m1Diag.accountSummary.evaluationsById['100000503']?.status).toBe('insufficient_data');
+    expect(r2m1Diag.draftActions.some((d) => d.targetCampaignId === '100000503' && Boolean(d.executableAction))).toBe(false);
+
+    // R3 INFO #2 + M2: validatePancakePosSnapshot rejects delivered + returning > confirmed,
+    // while validateAdsOptimizerConfig drops invalid snapshots WITHOUT resetting owner's custom KPI/economics config!
+    const malformedSnap = {
+      shopId: '6036602',
+      shopName: 'Bad Snap',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      totalOrdersFetched: 100,
+      truncated: false,
+      confirmedOrders: 10,
+      deliveredOrders: 8,
+      returningOrReturnedOrders: 4, // 8 + 4 = 12 > 10 confirmed!
+      canceledOrders: 0,
+      grossRevenueVnd: 10_000_000,
+      deliveredRevenueVnd: 8_000_000,
+      totalCogsVnd: 5_000_000,
+      cogsCoveredOrders: 10,
+      avgOrderValueVnd: 1_000_000,
+      observedReturnRatePct: 33.3,
+      observedGrossMarginPct: 50,
+    };
+    expect(validatePancakePosSnapshot(malformedSnap)).toBeNull();
+    const customCfg = {
+      ...cfg,
+      kpi: { ...cfg.kpi, targetCostPerMessageVnd: 77_000 },
+      economics: { ...cfg.economics, returnRatePct: 14 },
+      pancakeSync: malformedSnap,
+      pancakeSnapshotsByPreset: { last_7d: malformedSnap },
+    };
+    const validatedWithBad = validateAdsOptimizerConfig(customCfg);
+    expect(validatedWithBad).not.toBeNull();
+    expect(validatedWithBad?.kpi.targetCostPerMessageVnd).toBe(77_000);
+    expect(validatedWithBad?.economics.returnRatePct).toBe(14);
+    expect(validatedWithBad?.pancakeSync).toBeNull();
+    expect(validatedWithBad?.pancakeSnapshotsByPreset).toEqual({});
+
+    // R3 INFO #3: Immature ratio on last_7d emits ONLY ONE COD-maturity assumption note (no duplicate second note)
+    const last7dOv: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      platform: 'all',
+      datePreset: 'last_7d',
+      syncedAt: '2026-12-02T03:00:00.000Z',
+    };
+    const dedupeEcon = computeAdsUnitEconomics(
+      last7dOv,
+      { ...cfg.economics, codMaturityDays: 7, returnRatePct: 8 },
+      {
+        ...malformedSnap,
+        confirmedOrders: 100,
+        deliveredOrders: 40,
+        returningOrReturnedOrders: 2,
+        deliveredRevenueVnd: 40_000_000,
+        grossRevenueVnd: 100_000_000,
+        cogsCoveredOrders: 100,
+        observedReturnRatePct: 4.8,
+      },
+      nowMs,
+    );
+    const codMaturityNotes = dedupeEcon.assumptions.filter((a) => a.includes('độ trễ COD') || a.includes('cửa sổ độ trễ'));
+    expect(codMaturityNotes).toHaveLength(1);
+
+    // R3 INFO #4: Mature snapshot with >80% observed return rate is clamped to 80% matching applyToEconomics
+    const extremeReturnEcon = computeAdsUnitEconomics(
+      last7dOv,
+      { ...cfg.economics, codMaturityDays: 5, returnRatePct: 8 },
+      {
+        ...malformedSnap,
+        confirmedOrders: 100,
+        deliveredOrders: 10,
+        returningOrReturnedOrders: 90, // 100% settled, 90% return rate > 80% clamp
+        deliveredRevenueVnd: 10_000_000,
+        grossRevenueVnd: 100_000_000,
+        cogsCoveredOrders: 100,
+        observedReturnRatePct: 90,
+      },
+      nowMs,
+    );
+    expect(extremeReturnEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 80%'))).toBe(true);
+    expect(extremeReturnEcon.assumptions.some((a) => a.includes('vượt trần mô hình 80%'))).toBe(true);
   });
 });

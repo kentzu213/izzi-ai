@@ -766,7 +766,7 @@ export class MarketingAdsService {
         && gg.connected
         && gg.status === 'connected'
         && gg.canMutateExclusions === true
-        && gg.scopes.includes('adwords'),
+        && gg.scopes.some((s) => s === 'adwords' || s === 'https://www.googleapis.com/auth/adwords'),
       );
       if (!exclusionsAllowed) {
         return { ok: false, error: 'forbidden', reason: 'google_exclusions_disabled' };

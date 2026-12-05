@@ -31,6 +31,7 @@ import {
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import { sanitizeSingleLineForDialog } from '../work/unified-action-gate';
 import type { DepartmentEventBus } from '../work/department-event-bus';
+import { MAX_LINES_PER_ENTRY } from './management-ledger';
 import type {
   ExpectedOrderMatchCandidate,
   FinanceOwnerConfirmationPresenter,
@@ -109,18 +110,36 @@ function resolveFxOrDefault(rawFx: unknown): { ok: true; fx: FxRateProvenance } 
   return { ok: true, fx };
 }
 
+const FINANCE_DIALOG_MAX_DETAIL_LINES = MAX_LINES_PER_ENTRY + 8;
+const FINANCE_DIALOG_MAX_LINE_CHARS = 320;
+
 /** Main-process-owned Electron native confirmation presenter for manual entries, reversals & reconciliation drafts. */
 export function createElectronFinanceConfirmationPresenter(
   getParentWindow: () => BrowserWindow | null,
-  getOwnerId: () => string,
+  getOwnerId: () => string | null | undefined,
 ): FinanceOwnerConfirmationPresenter {
   return async (request: FinanceOwnerConfirmationRequest) => {
+    const ownerId = (getOwnerId() ?? '').trim();
+    // Fail closed when owner identity is unavailable (never silently fall back to a synthetic owner).
+    if (!ownerId) {
+      return { approved: false, reviewerId: '' };
+    }
     const win = getParentWindow();
-    // Preserve up to 28 detail lines (header + all MAX_LINES_PER_ENTRY=20 Dr/Cr lines + FX provenance)
-    // so NO journal line can ever be silently truncated from the owner confirmation dialog!
-    const safeLines = request.detailLines
-      .slice(0, 28)
-      .map((line) => sanitizeSingleLineForDialog(line, 200));
+    // Fail closed if detailLines would ever be silently truncated from the owner confirmation dialog!
+    if (request.detailLines.length > FINANCE_DIALOG_MAX_DETAIL_LINES) {
+      return { approved: false, reviewerId: '' };
+    }
+    const safeLines: string[] = [];
+    for (const rawLine of request.detailLines) {
+      if (rawLine.length > FINANCE_DIALOG_MAX_LINE_CHARS) {
+        return { approved: false, reviewerId: '' };
+      }
+      const normalized = sanitizeSingleLineForDialog(rawLine, FINANCE_DIALOG_MAX_LINE_CHARS + 1);
+      if (normalized.length > FINANCE_DIALOG_MAX_LINE_CHARS) {
+        return { approved: false, reviewerId: '' };
+      }
+      safeLines.push(normalized);
+    }
     safeLines.push('Lưu ý: Sổ Quản Trị nội bộ — không thực hiện chuyển tiền hay thanh toán ra ngân hàng.');
 
     const confirmButtonLabel =
@@ -145,7 +164,7 @@ export function createElectronFinanceConfirmationPresenter(
       : await dialog.showMessageBox(dialogOpts);
     return {
       approved: res.response === 1,
-      reviewerId: getOwnerId() || 'desktop-owner',
+      reviewerId: ownerId,
     };
   };
 }

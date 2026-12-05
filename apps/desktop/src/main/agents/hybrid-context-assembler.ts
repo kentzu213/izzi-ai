@@ -152,6 +152,7 @@ export function assembleHybridAgentBriefingWithMeta(input: {
   const provisionalEligible = (input.provisionalRecords ?? []).filter(
     (rec) =>
       rec.state === 'candidate' &&
+      !rec.tainted &&
       rec.confidence >= 0.7 &&
       !containsSensitiveMaterial({ title: rec.title, summary: rec.summary }),
   );
@@ -222,7 +223,8 @@ export function assembleHybridAgentBriefingWithMeta(input: {
     localEligible.slice(0, 6).flatMap((rec) => {
       const title = sanitizeRecalledLine(rec.title, 100);
       const summary = sanitizeRecalledLine(rec.summary, 200);
-      return title || summary ? [`- [${rec.kind}] ${title}: ${summary}`] : [];
+      const taintPrefix = rec.tainted ? '[TAINTED]' : '';
+      return title || summary ? [`- ${taintPrefix}[${rec.kind}] ${title}: ${summary}`] : [];
     }),
   );
 
@@ -324,7 +326,8 @@ export function retrieveSalesPlaybookKnowledge(
   const rawById = new Map<string, KnowledgeRecord>();
   const addRecords = (recs: readonly KnowledgeRecord[]) => {
     for (const r of recs) {
-      if (isEligibleActiveRecord(r) && !rawById.has(r.id)) {
+      // Never inject tainted external records into customer-facing Sales Coach reply drafts.
+      if (!r.tainted && isEligibleActiveRecord(r) && !rawById.has(r.id)) {
         rawById.set(r.id, r);
       }
     }

@@ -15,6 +15,7 @@ import type { ProviderTestResult } from './chat-provider';
 import { CustomOpenAIProvider } from './custom-openai-provider';
 import type { AgentRecallContextProvider } from '../agents/session-distiller';
 import type { SessionRecorder } from '../agents/agent-session-recorder';
+import { NO_ACTIVE_WORKSPACE_SCOPE } from '../../shared/memory-loop-types';
 import type {
   AgentBootstrapPayload,
   AgentMemory,
@@ -48,6 +49,58 @@ export class AgentService extends EventEmitter {
   private activeRequestId: string | null = null;
   private recallProvider: AgentRecallContextProvider | null = null;
   private sessionRecorder: SessionRecorder | null = null;
+  private getActiveWorkspaceId: (() => string | null | undefined) | null = null;
+  private readonly taintedSessions = new Set<string>();
+  private readonly taintPersistFailedSessions = new Set<string>();
+
+  private markSessionTainted(sessionId: string): void {
+    this.taintedSessions.delete(sessionId);
+    if (this.taintedSessions.size >= 256) {
+      const oldest = this.taintedSessions.values().next().value;
+      if (oldest !== undefined) this.taintedSessions.delete(oldest);
+    }
+    this.taintedSessions.add(sessionId);
+    try {
+      if (typeof this.db.setSetting === 'function') {
+        this.db.setSetting(`agent_session_taint:v1:${sessionId}`, '1');
+        this.taintPersistFailedSessions.delete(sessionId);
+      }
+    } catch {
+      this.taintPersistFailedSessions.add(sessionId);
+    }
+  }
+
+  private isSessionTaintedOrUnknown(sessionId: string, hasPriorHistory: boolean): boolean {
+    if (this.taintedSessions.has(sessionId) || this.taintPersistFailedSessions.has(sessionId)) return true;
+    try {
+      if (typeof this.db.getSetting === 'function') {
+        const persisted = this.db.getSetting(`agent_session_taint:v1:${sessionId}`);
+        if (persisted === '1') {
+          this.markSessionTainted(sessionId);
+          return true;
+        }
+        if (persisted === '0') return false;
+      }
+    } catch {
+      return hasPriorHistory;
+    }
+    // Fail closed after app restart or LRU eviction whenever persisted history exists without clean proof.
+    return hasPriorHistory;
+  }
+
+  private markSessionCleanIfUntainted(sessionId: string): void {
+    if (this.taintedSessions.has(sessionId) || this.taintPersistFailedSessions.has(sessionId)) return;
+    try {
+      if (typeof this.db.getSetting === 'function' && this.db.getSetting(`agent_session_taint:v1:${sessionId}`) === '1') {
+        return;
+      }
+      if (typeof this.db.setSetting === 'function') {
+        this.db.setSetting(`agent_session_taint:v1:${sessionId}`, '0');
+      }
+    } catch {
+      // Best-effort clean marker; absence fails closed on future restarts.
+    }
+  }
 
   constructor(options: { db: DatabaseManager; auth: AuthManager }) {
     super();
@@ -65,9 +118,11 @@ export class AgentService extends EventEmitter {
   setMemoryLoop(loop: {
     recallProvider?: AgentRecallContextProvider | null;
     sessionRecorder?: SessionRecorder | null;
+    getActiveWorkspaceId?: (() => string | null | undefined) | null;
   }): void {
     this.recallProvider = loop.recallProvider ?? null;
     this.sessionRecorder = loop.sessionRecorder ?? null;
+    this.getActiveWorkspaceId = loop.getActiveWorkspaceId ?? null;
   }
 
   async bootstrap(): Promise<AgentBootstrapPayload> {
@@ -356,20 +411,41 @@ export class AgentService extends EventEmitter {
           content: message.content,
         }));
 
+      const recallWorkspaceId = this.getActiveWorkspaceId?.()?.trim() || NO_ACTIVE_WORKSPACE_SCOPE;
+      const hasPriorMessages = history.length > 1;
+      let briefingHadExternalContext = history.length > 0;
+      let briefingHadTaintedLocal = this.isSessionTaintedOrUnknown(input.sessionId, hasPriorMessages);
       if (this.recallProvider) {
         try {
-          const briefing = await this.recallProvider.getBriefing({
-            scopeKey: input.sessionId,
+          const recallOpts = {
+            scopeKey: `${input.sessionId}:${recallWorkspaceId}`,
             queryText: input.message,
             agentId: 'izzi-main',
             sessionId: input.sessionId,
-          });
-          if (briefing) {
-            history.unshift({ role: 'system', content: briefing });
+            workspaceId: recallWorkspaceId,
+          };
+          const recallMeta = this.recallProvider.getBriefingWithMeta
+            ? await this.recallProvider.getBriefingWithMeta(recallOpts)
+            : {
+                briefing: await this.recallProvider.getBriefing(recallOpts),
+                hadExternalContext: true,
+                hadTaintedLocal: true,
+              };
+          briefingHadExternalContext = briefingHadExternalContext || recallMeta.hadExternalContext;
+          briefingHadTaintedLocal = briefingHadTaintedLocal || Boolean(recallMeta.hadTaintedLocal);
+          if (briefingHadTaintedLocal) {
+            this.markSessionTainted(input.sessionId);
+          }
+          if (recallMeta.briefing) {
+            history.unshift({ role: 'system', content: recallMeta.briefing });
           }
         } catch {
+          briefingHadExternalContext = true;
           // Best-effort L4–L5 recall; never block chat.
         }
+      }
+      if (!briefingHadTaintedLocal) {
+        this.markSessionCleanIfUntainted(input.sessionId);
       }
 
       this.emitStatus(input.requestId, input.sessionId, 'running');
@@ -482,8 +558,11 @@ export class AgentService extends EventEmitter {
               agentId: 'izzi-main',
               agentName: 'Izzi Assistant',
               sessionId: input.sessionId,
+              workspaceId: recallWorkspaceId,
               request: input.message,
               reply: assistantReplyText,
+              briefingHadExternalContext,
+              ...(briefingHadTaintedLocal ? { tainted: true } : {}),
               startedAt,
               finishedAt: new Date().toISOString(),
               turnId: input.assistantMessage.id,
@@ -517,8 +596,11 @@ export class AgentService extends EventEmitter {
             agentId: 'izzi-main',
             agentName: 'Izzi Assistant',
             sessionId: input.sessionId,
+            workspaceId: recallWorkspaceId,
             request: input.message,
             reply: assistantReplyText,
+            briefingHadExternalContext,
+            ...(briefingHadTaintedLocal ? { tainted: true } : {}),
             startedAt,
             finishedAt: new Date().toISOString(),
             turnId: input.assistantMessage.id,

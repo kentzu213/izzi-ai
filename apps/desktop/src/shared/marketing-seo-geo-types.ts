@@ -289,8 +289,8 @@ export function summarizeGeoCitationSnapshot(rows: readonly GeoCitationObservati
 
 const UNSAFE_JSON_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-// Avoid redacting ISO dates (YYYY-MM-DD[ HH:MM[:SS]]) or numeric URL path segments while still catching phone numbers.
-const PHONE_RE = /(?<![A-Za-z0-9/])(?!20\d{2}[-/]\d{2}[-/]\d{2})(?:\+|0)(?:\d[\s.()\-\u2010-\u2015]*){8,13}\d(?![A-Za-z0-9])/g;
+// Avoid redacting ISO dates or numeric URL path segments while still catching +/0/84 Vietnamese & intl phone numbers.
+const PHONE_RE = /(?<![A-Za-z0-9/])(?:(?:\+|0)(?:\d[\s.()\-\u2010-\u2015]*){8,13}\d|84[35789](?:[\s.()\-\u2010-\u2015]*\d){8})(?![A-Za-z0-9])/g;
 
 function cleanGeoCell(raw: unknown, maxLen: number, redactPhone = true): string | null {
   if (typeof raw !== 'string') return null;

@@ -199,6 +199,8 @@ export interface HostAgentTurnOptions {
   deniedRoots: readonly string[];
   /** Marks the turn as already carrying untrusted external data (blocks auto-risky). */
   initiallyTainted?: boolean;
+  /** Optional callback fired whenever the turn's taint flag becomes true (initially or mid-turn). */
+  onTaintChanged?: (tainted: boolean) => void;
   turnId: string;
   requestApproval: RequestApproval;
   emit?: (evt: AgentTurnEvent) => void;
@@ -400,10 +402,17 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
   ];
 
   // "Allow all for this turn" applies ONLY while the turn remains untainted.
-  // Untrusted/external inputs (memory briefing, images, initiallyTainted, extra tools,
-  // or network shell commands) flip `tainted = true` stickily for the remainder of the turn.
+  // Untrusted/external inputs (prior renderer history, memory briefing, images, initiallyTainted,
+  // extra tools, or network shell commands) flip `tainted = true` stickily for the remainder of the turn.
   let allowAllThisTurn = false;
-  let tainted = Boolean(opts.initiallyTainted || delimitedBriefing || images.length > 0);
+  let tainted = Boolean(opts.initiallyTainted || delimitedBriefing || images.length > 0 || history.length > 0);
+  const markTurnTainted = (): void => {
+    tainted = true;
+    opts.onTaintChanged?.(true);
+  };
+  if (tainted) {
+    opts.onTaintChanged?.(true);
+  }
   // Some codex-lb / Codex(ChatGPT-account) models reject streaming+tools with a 400
   // (e.g. gpt-5.6-sol). Flip to non-streaming for the rest of the turn once we hit
   // it, so the same request succeeds instead of dead-ending.
@@ -633,7 +642,7 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
             resultText = extraRes ?? `error [unknown_tool]: ${name}`;
             isErr = resultText.startsWith('error:');
             // Extra tools pull from external/graph/remote channels -> stickily taint remainder of turn.
-            tainted = true;
+            markTurnTainted();
           }
         } else {
           const hostRes = await executeHostTool(name, args, {
@@ -652,7 +661,7 @@ export async function runHostAgentTurn(opts: HostAgentTurnOptions): Promise<{ re
           resultText = hostRes.ok ? hostRes.data : `error [${hostRes.code}]: ${hostRes.error}`;
           // Only commands touching network/external sources taint a trusted local workspace run.
           if (name === 'run_command' && commandTouchesExternalSource(args.command)) {
-            tainted = true;
+            markTurnTainted();
           }
         }
 

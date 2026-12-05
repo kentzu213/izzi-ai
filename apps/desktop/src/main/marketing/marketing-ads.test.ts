@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MarketingAdsClient } from './marketing-ads-client';
 import { MarketingAdsService } from './marketing-ads-service';
+import { sanitizeOverviewForOptimizer } from './marketing-ads-optimizer-service';
+import { diagnoseAdsSnapshot, getDefaultAdsOptimizerConfig } from '../../shared/marketing-ads-optimizer';
 import { MarketingAdsOAuthCoordinator } from './marketing-ads-oauth';
 import { routeMarketingOAuthCallback } from '../customer-care/care-facebook-oauth';
 import type { NativeMarketingTokenProvider } from './native-marketing-client';
@@ -1655,5 +1657,115 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
         matchType: 'PHRASE',
       }),
     );
+  });
+
+  it('closes H1/R2-M1 end-to-end: preserves Meta optimizationGoal and destinationType from raw HTTP JSON through MarketingAdsClient, MarketingAdsService, sanitizeOverviewForOptimizer, and diagnoseAdsSnapshot', async () => {
+    const rawOverviewBody = {
+      success: true,
+      workspaceId: WORKSPACE,
+      datePreset: 'last_7d',
+      platform: 'all',
+      accountId: null,
+      pageId: null,
+      reportingCurrency: 'VND',
+      fxRates: { VND: 1 },
+      hasMixedCurrencies: false,
+      syncedAt: '2026-12-04T17:00:00.000Z',
+      cached: false,
+      connectedProviders: ['facebook_ads'],
+      blended: {
+        spend: 2_000_000,
+        impressions: 80_000,
+        clicks: 2_400,
+        reach: 50_000,
+        ctr: 3.0,
+        cpc: 833,
+        cpm: 25_000,
+        frequency: 1.6,
+        messagingConversations: 2,
+        costPerMessagingConversation: 1_000_000,
+        crmPhoneLeads: 0,
+        costPerPhoneLead: null,
+        phoneCaptureRate: null,
+        crmDeposits: 0,
+        costPerDeposit: null,
+      },
+      channels: [],
+      accounts: [{
+        id: ACCOUNT_ID,
+        accountId: '1234567890',
+        provider: 'facebook_ads',
+        name: 'TK Meta',
+        accountStatus: 1,
+        currency: 'VND',
+        amountSpent: 2_000_000,
+        timezoneName: 'Asia/Ho_Chi_Minh',
+        businessName: null,
+        enabled: true,
+        defaultPageId: PAGE_ID,
+      }],
+      pages: [],
+      campaigns: [{
+        id: '120200001',
+        adAccountId: ACCOUNT_ID,
+        adAccountName: 'TK Meta',
+        provider: 'facebook_ads',
+        name: 'ODAX Video ThruPlay Live JSON',
+        status: 'ACTIVE',
+        effectiveStatus: 'ACTIVE',
+        objective: 'OUTCOME_ENGAGEMENT',
+        optimizationGoal: 'THRUPLAY',
+        destinationType: 'ON_VIDEO',
+        dailyBudget: 500_000,
+        lifetimeBudget: null,
+        pageId: PAGE_ID,
+        pageName: 'Page Main',
+        currency: 'VND',
+        spend: 2_000_000,
+        impressions: 80_000,
+        clicks: 2_400,
+        reach: 50_000,
+        ctr: 3.0,
+        cpc: 833,
+        cpm: 25_000,
+        frequency: 1.6,
+        messagingConversations: 2,
+        costPerMessagingConversation: 1_000_000,
+        health: 'high_cost',
+        healthReasons: ['high_cost'],
+      }],
+      daily: [],
+    };
+
+    const client = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      { fetchImpl: vi.fn(async () => json(rawOverviewBody)) as unknown as typeof fetch },
+    );
+    const service = new MarketingAdsService({
+      client,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {} },
+    });
+
+    const ovRes = await service.getOverview({ datePreset: 'last_7d' });
+    expect(ovRes.ok).toBe(true);
+    if (!ovRes.ok) return;
+    expect(ovRes.overview.campaigns[0]).toMatchObject({
+      id: '120200001',
+      optimizationGoal: 'THRUPLAY',
+      destinationType: 'ON_VIDEO',
+    });
+
+    // Both Watchdog and Optimizer route through sanitizeOverviewForOptimizer -> diagnoseAdsSnapshot
+    const sanitized = sanitizeOverviewForOptimizer(ovRes.overview, WORKSPACE);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.campaigns[0]).toMatchObject({
+      optimizationGoal: 'THRUPLAY',
+      destinationType: 'ON_VIDEO',
+    });
+    const diag = diagnoseAdsSnapshot(sanitized!, [], getDefaultAdsOptimizerConfig('messenger_lead_vn'));
+    expect(diag.accountSummary.evaluationsById['120200001']?.status).toBe('insufficient_data');
+    expect(diag.draftActions.some((d) => Boolean(d.executableAction))).toBe(false);
   });
 });
