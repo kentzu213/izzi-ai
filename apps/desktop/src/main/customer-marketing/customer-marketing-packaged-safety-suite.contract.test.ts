@@ -38,6 +38,7 @@ describe('MKT-04 packaged Customer Marketing safety suite contract', () => {
     expect(core).toContain('confirmCallsPre');
     expect(core).toContain('confirmCallsPostConfirm');
     expect(core).toContain('clientDispatchCalls');
+    expect(core).toContain('probeFile');
     expect(core).toContain('parseNativeMarketingProviderRoutes');
     expect(core).toContain('recoverStaleJobs');
     expect(core).toContain('billingQuotaReconciled');

@@ -864,6 +864,7 @@ export function validatePancakePosSnapshot(raw: unknown): AdsPancakePosSnapshot 
     || (raw.observedGrossMarginPct !== null && raw.observedGrossMarginPct !== undefined && observedGrossMarginPct === null)
     || deliveredOrders > confirmedOrders
     || (deliveredOrders + returningOrReturnedOrders) > confirmedOrders
+    || cogsCoveredOrders > confirmedOrders
   ) return null;
 
   return {
@@ -1791,51 +1792,21 @@ export const EXPLICIT_MESSAGING_DESTINATION_TYPES: ReadonlySet<string> = new Set
   'MESSAGING_MESSENGER_WHATSAPP',
 ]);
 
-export const NON_MESSAGING_OPTIMIZATION_GOALS: ReadonlySet<string> = new Set([
-  'THRUPLAY',
-  'TWO_SECOND_CONTINUOUS_VIDEO_VIEWS',
-  'POST_ENGAGEMENT',
-  'PAGE_LIKES',
-  'EVENT_RESPONSES',
-  'LINK_CLICKS',
-  'LANDING_PAGE_VIEWS',
-  'REACH',
-  'IMPRESSIONS',
-  'AD_RECALL_LIFT',
-  'OFFSITE_CONVERSIONS',
-  'VALUE',
-  'LEAD_GENERATION',
-  'QUALITY_LEAD',
-  'APP_INSTALLS',
-  'VISIT_INSTAGRAM_PROFILE',
-]);
-
-export const NON_MESSAGING_DESTINATION_TYPES: ReadonlySet<string> = new Set([
-  'WEBSITE',
-  'APP',
-  'ON_AD',
-  'ON_POST',
-  'ON_EVENT',
-  'ON_VIDEO',
-  'ON_PAGE',
-  'SHOP_AUTOMATIC',
-  'FACEBOOK_LIVE',
-  'INSTAGRAM_PROFILE',
-  'PHONE_CALL',
-]);
-
 /**
- * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3/R2-M1).
+ * Determines whether a campaign should be scored by Messenger Cost-per-Message KPIs (F1/H1/M3/R2-M1/LOW-2).
  * - Google/YouTube & TikTok: NEVER messaging-optimized.
- * - Explicit non-messaging Facebook objectives: NEVER messaging-optimized (even if incidental messages occurred - M3).
- * - When backend ad set metadata (`optimizationGoal` or `destinationType`) is present (R2-M1/M1):
- *   STRICT ALLOWLIST ONLY — returns `true` ONLY for explicit messaging signals (`CONVERSATIONS`, `MESSENGER`,
- *   `WHATSAPP`, `INSTAGRAM_DIRECT`, `MESSAGING_*`); ALL other ad set goals/destinations (including unlisted
- *   or future Meta enums such as `PROFILE_AND_PAGE_ENGAGEMENT`, `FACEBOOK_PAGE`, `THRUPLAY`, `ON_VIDEO`)
+ * - When backend ad set metadata (`optimizationGoal` or `destinationType`) is present (R2-M1/M1/LOW-2):
+ *   EVALUATED FIRST with a STRICT ALLOWLIST — returns `true` ONLY for explicit messaging signals
+ *   (`CONVERSATIONS`, `MESSENGER`, `WHATSAPP`, `INSTAGRAM_DIRECT`, `MESSAGING_*`), allowing Vietnam
+ *   Click-to-Messenger campaigns running under ODAX `OUTCOME_SALES` / `OUTCOME_LEADS` to be scored
+ *   accurately; ALL other ad set goals/destinations (including `OFFSITE_CONVERSIONS`/`WEBSITE`,
+ *   `THRUPLAY`/`ON_VIDEO`, or unlisted future Meta enums such as `PROFILE_AND_PAGE_ENGAGEMENT`)
  *   fail closed to `false` (`insufficient_data`) even with incidental stray messages.
- * - Explicit `MESSAGES` objective (when no non-messaging ad set signal overrides it): ALWAYS messaging-optimized.
- * - Legacy payloads lacking ad set metadata with ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`):
- *   ONLY messaging-optimized when `messagingConversations > 0`; at 0 messages, fail-closed to `false`.
+ * - When ad set metadata is absent:
+ *   - Explicit non-messaging Facebook objectives (`OUTCOME_SALES`, `OUTCOME_LEADS`, etc.): NEVER messaging-optimized (M3).
+ *   - Explicit `MESSAGES` objective: ALWAYS messaging-optimized.
+ *   - Ambiguous/ODAX/null objectives (`OUTCOME_ENGAGEMENT`, `null`): ONLY messaging-optimized when
+ *     `messagingConversations > 0`; at 0 messages, fail-closed to `false`.
  */
 export function isMessagingOptimizedCampaign(
   campaign: Pick<UnifiedAdCampaign, 'provider' | 'objective' | 'messagingConversations'> & {
@@ -1844,12 +1815,6 @@ export function isMessagingOptimizedCampaign(
   },
 ): boolean {
   if (campaign.provider !== 'facebook_ads') return false;
-  const normalizedObj = typeof campaign.objective === 'string'
-    ? campaign.objective.trim().toUpperCase()
-    : '';
-  if (normalizedObj && NON_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
-    return false;
-  }
   const normalizedGoal = typeof campaign.optimizationGoal === 'string'
     ? campaign.optimizationGoal.trim().toUpperCase()
     : '';
@@ -1864,6 +1829,12 @@ export function isMessagingOptimizedCampaign(
         || normalizedDest.startsWith('MESSAGING_')
       ))
     );
+  }
+  const normalizedObj = typeof campaign.objective === 'string'
+    ? campaign.objective.trim().toUpperCase()
+    : '';
+  if (normalizedObj && NON_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
+    return false;
   }
   if (normalizedObj && EXPLICIT_MESSAGING_FACEBOOK_OBJECTIVES.has(normalizedObj)) {
     return true;

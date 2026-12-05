@@ -1048,7 +1048,6 @@ export class MarketingAdsOptimizerService {
         config: current,
       };
     }
-    this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
 
     // F7/R2-H1: Enforce the exact >=80% COGS coverage gate before persisting grossMarginPct,
     // and enforce BOTH COD maturity window AND >=85% settled order ratio (`isPancakeReturnRateMature`)
@@ -1087,7 +1086,26 @@ export class MarketingAdsOptimizerService {
       },
       updatedAt: new Date(this.now()).toISOString(),
     };
-    this.options.settingsStore.setSetting(configStorageKey(workspaceId), JSON.stringify(updatedConfig));
+    try {
+      this.options.settingsStore.setSetting(configStorageKey(workspaceId), JSON.stringify(updatedConfig));
+    } catch {
+      const persistErr = 'Không thể lưu dữ liệu đồng bộ Pancake POS vào cấu hình workspace.';
+      try {
+        this.pancakeStore.updateSyncOutcome(workspaceId, { errorMessage: persistErr });
+      } catch {
+        // Best-effort failure notice if storage itself is unavailable.
+      }
+      return {
+        ok: false,
+        error: 'unavailable',
+        message: persistErr,
+      };
+    }
+    try {
+      this.pancakeStore.updateSyncOutcome(workspaceId, { snapshot, errorMessage: null });
+    } catch {
+      // Config is already persisted; metadata summary update is best-effort.
+    }
 
     // P1-2 & P2-3: Emit strictly Zero-PII `crm.deal_won` using a durable per-(shop, VN local date)
     // emitted high-water mark so COD return dips/recoveries, UTC rollovers, and 7d/14d windows NEVER

@@ -1482,7 +1482,7 @@ describe('MarketingAdsOptimizerService', () => {
     }
   });
 
-    it('pins saveConfig to expectedWorkspaceId and fails closed on workspace mismatch (P2-C)', async () => {
+  it('pins saveConfig to expectedWorkspaceId and fails closed on workspace mismatch (P2-C)', async () => {
     const map = new Map<string, string>();
     const settingsStore = {
       getSetting: (k: string) => map.get(k) ?? null,
@@ -1515,5 +1515,91 @@ describe('MarketingAdsOptimizerService', () => {
     expect(mismatch).toMatchObject({ ok: false, error: 'auth' });
     expect(map.get(`ads_optimizer_config:${liveWs}`)).toBeUndefined();
     expect(map.size).toBe(snapshotSizeBefore);
+  });
+
+  it('closes R2 INFO #1: handles settingsStore.setSetting write failure cleanly without updating pancakeStore snapshot or emitting deal_won', async () => {
+    const store = new Map<string, string>();
+    let failConfigWrite = false;
+    const eventPublish = vi.fn();
+    const fakeCrypto = {
+      isEncryptionAvailable: () => true,
+      encryptString: (v: string) => Buffer.from(v, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const validSnap = {
+      shopId: '6036602',
+      shopName: 'Healthy Shop',
+      datePreset: 'today' as const,
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      totalOrdersFetched: 25,
+      truncated: false,
+      confirmedOrders: 20,
+      deliveredOrders: 15,
+      returningOrReturnedOrders: 2,
+      canceledOrders: 3,
+      grossRevenueVnd: 20_000_000,
+      deliveredRevenueVnd: 15_000_000,
+      totalCogsVnd: 7_500_000,
+      cogsCoveredOrders: 20,
+      avgOrderValueVnd: 1_000_000,
+      observedReturnRatePct: 11.8,
+      observedGrossMarginPct: 50,
+    };
+    const client = {
+      listShops: vi.fn(async () => ({ ok: true as const, value: [{ id: '6036602', name: 'Healthy Shop', currency: 'VND' }] })),
+      getShopCurrency: vi.fn(async () => ({ ok: true as const, value: 'VND' })),
+      syncOrdersAggregate: vi.fn(async () => ({ ok: true as const, value: validSnap })),
+    };
+    const svc = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => {
+          if (failConfigWrite && k.startsWith('ads_optimizer_config:')) {
+            throw new Error('SQLITE_FULL: disk full');
+          }
+          store.set(k, v);
+        },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-info1' })) } as never,
+      chat: vi.fn(),
+      pancakeClient: client as never,
+      pancakeCrypto: fakeCrypto,
+      eventBus: { publish: eventPublish } as never,
+      now: () => Date.parse('2026-12-02T03:00:00.000Z'),
+    });
+
+    // Connect initially while config writes fail so we verify clean failure without snapshot drift
+    failConfigWrite = true;
+    const connRes = await svc.connectPancakePos({ apiKey: 'pk_live_1234567890abcdef', shopId: '6036602', datePreset: 'today' });
+    expect(connRes.ok).toBe(true);
+    if (connRes.ok && connRes.status === 'connected') {
+      expect(connRes.summary.lastSnapshot).toBeNull();
+      expect(connRes.summary.lastSyncError).toContain('Không thể lưu dữ liệu đồng bộ Pancake POS');
+    }
+
+    const syncRes = await svc.syncPancakePos({ datePreset: 'today', applyToEconomics: true });
+    expect(syncRes).toMatchObject({ ok: false, error: 'unavailable' });
+    const statusAfterFail = await svc.getPancakePosStatus();
+    expect(statusAfterFail.ok).toBe(true);
+    if (statusAfterFail.ok) {
+      expect(statusAfterFail.summary.lastSnapshot).toBeNull();
+      expect(statusAfterFail.summary.lastSyncError).toContain('Không thể lưu dữ liệu đồng bộ Pancake POS');
+    }
+    expect(eventPublish).not.toHaveBeenCalled();
+
+    // Recovery: once storage is writable again, sync persists config, updates lastSnapshot, and emits crm.deal_won once.
+    failConfigWrite = false;
+    const recoverRes = await svc.syncPancakePos({ datePreset: 'today', applyToEconomics: true });
+    expect(recoverRes.ok).toBe(true);
+    if (recoverRes.ok) {
+      expect(recoverRes.summary.lastSnapshot?.shopId).toBe('6036602');
+      expect(recoverRes.summary.lastSyncError).toBeNull();
+    }
+    expect(eventPublish).toHaveBeenCalledTimes(1);
+    expect(eventPublish).toHaveBeenCalledWith('crm.deal_won', expect.objectContaining({ grossAmountVnd: 15_000_000 }));
   });
 });

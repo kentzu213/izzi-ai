@@ -1873,4 +1873,121 @@ describe('Deterministic Ads Optimizer Engine (Phase 1)', () => {
     expect(extremeReturnEcon.assumptions.some((a) => a.includes('tỷ lệ hoàn COD 80%'))).toBe(true);
     expect(extremeReturnEcon.assumptions.some((a) => a.includes('vượt trần mô hình 80%'))).toBe(true);
   });
+
+  it('closes LOW-2 & LOW-5: prioritizes explicit Meta ad set messaging signals under OUTCOME_SALES/OUTCOME_LEADS and rejects cogsCoveredOrders > confirmedOrders', () => {
+    const cfg = getDefaultAdsOptimizerConfig('messenger_lead_vn');
+    const nowMs = Date.parse('2026-12-02T03:05:00.000Z');
+
+    const overview: AdsOverviewPayload = {
+      ...buildRealisticOverview(),
+      pages: [],
+      campaigns: [
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000701',
+          name: 'VN Click-to-Messenger Under OUTCOME_SALES',
+          objective: 'OUTCOME_SALES',
+          optimizationGoal: 'CONVERSATIONS',
+          destinationType: 'MESSENGER',
+          spend: 1_200_000,
+          impressions: 25_000,
+          clicks: 500,
+          ctr: 2.0,
+          frequency: 1.4,
+          messagingConversations: 0, // genuine Click-to-Messenger burning budget with 0 msgs -> not_met
+          costPerMessagingConversation: null,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000702',
+          name: 'VN Click-to-WhatsApp Under OUTCOME_LEADS',
+          objective: 'OUTCOME_LEADS',
+          optimizationGoal: 'CONVERSATIONS',
+          destinationType: 'WHATSAPP',
+          spend: 1_000_000,
+          impressions: 22_000,
+          clicks: 440,
+          ctr: 2.0,
+          frequency: 1.3,
+          messagingConversations: 40, // 25,000 VND/msg <= 85% of target -> good
+          costPerMessagingConversation: 25_000,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000703',
+          name: 'Website Conversion OUTCOME_SALES With Stray Msgs',
+          objective: 'OUTCOME_SALES',
+          optimizationGoal: 'OFFSITE_CONVERSIONS',
+          destinationType: 'WEBSITE',
+          spend: 2_000_000,
+          impressions: 60_000,
+          clicks: 1_800,
+          ctr: 3.0,
+          frequency: 1.5,
+          messagingConversations: 2,
+          costPerMessagingConversation: 1_000_000,
+        },
+        {
+          ...buildRealisticOverview().campaigns[0],
+          id: '100000704',
+          name: 'Legacy OUTCOME_SALES No AdSet Metadata With Stray Msgs',
+          objective: 'OUTCOME_SALES',
+          optimizationGoal: null,
+          destinationType: null,
+          spend: 2_000_000,
+          impressions: 60_000,
+          clicks: 1_800,
+          ctr: 3.0,
+          frequency: 1.5,
+          messagingConversations: 2,
+          costPerMessagingConversation: 1_000_000,
+        },
+      ],
+    };
+
+    const diag = diagnoseAdsSnapshot(overview, [], cfg, nowMs);
+    expect(diag.accountSummary.evaluationsById['100000701']?.status).toBe('not_met');
+    expect(diag.accountSummary.evaluationsById['100000701']?.costPerMessageRedFlag).toBe(true);
+    expect(diag.draftActions.some((d) => d.targetCampaignId === '100000701' && Boolean(d.executableAction))).toBe(true);
+    expect(diag.accountSummary.evaluationsById['100000702']?.status).toBe('good');
+    expect(diag.accountSummary.evaluationsById['100000702']?.costPerMessageVnd).toBe(25_000);
+    // Non-messaging ad set metadata AND absent metadata under OUTCOME_SALES stay fail-closed (M3)
+    expect(diag.accountSummary.evaluationsById['100000703']?.status).toBe('insufficient_data');
+    expect(diag.draftActions.some((d) => d.targetCampaignId === '100000703' && Boolean(d.executableAction))).toBe(false);
+    expect(diag.accountSummary.evaluationsById['100000704']?.status).toBe('insufficient_data');
+    expect(diag.draftActions.some((d) => d.targetCampaignId === '100000704' && Boolean(d.executableAction))).toBe(false);
+
+    // LOW-5: cogsCoveredOrders > confirmedOrders MUST be rejected by validatePancakePosSnapshot
+    // and dropped non-destructively by validateAdsOptimizerConfig.
+    const badCogsSnap = {
+      shopId: '6036602',
+      shopName: 'Bad COGS Coverage Snap',
+      datePreset: 'last_7d' as const,
+      syncedAt: '2026-12-02T03:00:00.000Z',
+      totalOrdersFetched: 20,
+      truncated: false,
+      confirmedOrders: 10,
+      deliveredOrders: 8,
+      returningOrReturnedOrders: 1,
+      canceledOrders: 0,
+      grossRevenueVnd: 10_000_000,
+      deliveredRevenueVnd: 8_000_000,
+      totalCogsVnd: 4_000_000,
+      cogsCoveredOrders: 12, // > confirmedOrders (10)!
+      avgOrderValueVnd: 1_000_000,
+      observedReturnRatePct: 11.1,
+      observedGrossMarginPct: 60,
+    };
+    expect(validatePancakePosSnapshot(badCogsSnap)).toBeNull();
+    const preserved = validateAdsOptimizerConfig({
+      ...cfg,
+      kpi: { ...cfg.kpi, targetCostPerMessageVnd: 66_000 },
+      pancakeSync: badCogsSnap,
+      pancakeSnapshotsByPreset: { last_7d: badCogsSnap },
+    });
+    expect(preserved).not.toBeNull();
+    expect(preserved?.kpi.targetCostPerMessageVnd).toBe(66_000);
+    expect(preserved?.pancakeSync).toBeNull();
+    expect(preserved?.pancakeSnapshotsByPreset).toEqual({});
+  });
 });

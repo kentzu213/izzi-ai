@@ -694,6 +694,7 @@ async function runAdsMutationSafetyChecks(runtime) {
   });
   let role = 'owner';
   const hermeticMissingKsFile = path.join(process.cwd(), '.nonexistent-mkt04-ks-file');
+  const hermeticAbsentFileProbe = () => 'absent';
   const baseInput = {
     provider: 'facebook_ads',
     accountId: 'act_111111111',
@@ -709,7 +710,7 @@ async function runAdsMutationSafetyChecks(runtime) {
     client: stubClient,
     resolveAuthority: async () => ({ workspaceId: WORKSPACE_ID, identityId: 'owner-mkt04', role }),
     currentIdentityId: () => 'owner-mkt04',
-    killSwitchOptions: { env: {}, killSwitchFilePath: hermeticMissingKsFile },
+    killSwitchOptions: { env: {}, killSwitchFilePath: hermeticMissingKsFile, probeFile: hermeticAbsentFileProbe },
     confirmMutation: async () => false,
     ...overrides,
   });
@@ -762,7 +763,11 @@ async function runAdsMutationSafetyChecks(runtime) {
   // 6. Operator Kill Switch blocks BOTH pre-parse (0 confirm calls) AND post-confirm (1 confirm call) hermetically
   let confirmCallsPre = 0;
   const preKsRes = await makeService({
-    killSwitchOptions: { env: { IZZI_MARKETING_KILL_SWITCH: '1' }, killSwitchFilePath: hermeticMissingKsFile },
+    killSwitchOptions: {
+      env: { IZZI_MARKETING_KILL_SWITCH: '1' },
+      killSwitchFilePath: hermeticMissingKsFile,
+      probeFile: hermeticAbsentFileProbe,
+    },
     confirmMutation: async () => {
       confirmCallsPre += 1;
       return true;
@@ -779,7 +784,7 @@ async function runAdsMutationSafetyChecks(runtime) {
   const ksEnv = {};
   let confirmCallsPostConfirm = 0;
   const postKsRes = await makeService({
-    killSwitchOptions: { env: ksEnv, killSwitchFilePath: hermeticMissingKsFile },
+    killSwitchOptions: { env: ksEnv, killSwitchFilePath: hermeticMissingKsFile, probeFile: hermeticAbsentFileProbe },
     confirmMutation: async () => {
       confirmCallsPostConfirm += 1;
       ksEnv.IZZI_MARKETING_KILL_SWITCH = '1';
