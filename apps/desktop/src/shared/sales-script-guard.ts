@@ -14,12 +14,13 @@
  * @module shared/sales-script-guard
  */
 
-import type {
-  CustomerCareCrmObjectionCode,
-  CustomerCareCrmOccasion,
-  CustomerCareCrmRow,
-  CustomerCareCrmStage,
-  CustomerCareFact,
+import {
+  CUSTOMER_CARE_CRM_OBJECTION_CODES,
+  type CustomerCareCrmObjectionCode,
+  type CustomerCareCrmOccasion,
+  type CustomerCareCrmRow,
+  type CustomerCareCrmStage,
+  type CustomerCareFact,
 } from './customer-care-types';
 import {
   buildCustomerPortrait,
@@ -70,6 +71,25 @@ export const OBJECTION_LABELS: Readonly<Record<CustomerCareCrmObjectionCode, str
   just_browsing: 'Mới xem tham khảo',
 };
 
+/**
+ * Return only verified, display-eligible Order-Layer objection codes (never `low` confidence,
+ * never `rejected`, and strictly filtered to the known `CUSTOMER_CARE_CRM_OBJECTION_CODES` enum).
+ */
+export function shownObjectionCodes(row: CustomerCareCrmRow | null | undefined): CustomerCareCrmObjectionCode[] {
+  const field = row?.identity?.objectionCodes;
+  if (!field || (field.status as string) === 'rejected' || field.confidence === 'low') return [];
+  if (!Array.isArray(field.value)) return [];
+  const allowed = new Set<string>(CUSTOMER_CARE_CRM_OBJECTION_CODES);
+  const out: CustomerCareCrmObjectionCode[] = [];
+  for (const code of field.value) {
+    if (typeof code === 'string' && allowed.has(code) && !out.includes(code as CustomerCareCrmObjectionCode)) {
+      out.push(code as CustomerCareCrmObjectionCode);
+    }
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 export interface SalesCoachFeedbackInput {
   outcome: 'applied' | 'effective' | 'needs_edit';
   channel: SalesScriptChannel;
@@ -105,13 +125,17 @@ export interface SalesCoachPromptPayload {
 }
 
 const PRICE_CLAIM_RE =
-  /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:triệu|trieu|tr|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
 const DISCOUNT_CLAIM_RE =
-  /(?:giảm|giam|chiết\s*khấu|chiet\s*khau|sale|ưu\s*đãi|uu\s*dai|khuyến\s*mãi|khuyen\s*mai|bớt|bot)(?:\s+(?:ngay|tới|đến|riêng|thêm|lên\s+tới|lên\s+đến)){0,2}\s*\d+(?:[.,]\d+)*\s*(?:%|triệu|trieu|tr|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:giảm|giam|chiết\s*khấu|chiet\s*khau|sale|ưu\s*đãi|uu\s*dai|khuyến\s*mãi|khuyen\s*mai|bớt|bot|trả\s*góp|tra\s*gop)(?:\s+[\p{L}]+){0,2}\s*\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram|triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
+const STANDALONE_PERCENT_RE =
+  /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram)(?![\p{L}\d])/giu;
+const GIFT_CLAIM_RE =
+  /(?<![\p{L}\d])(?:tặng\s*kèm|tang\s*kem|tặng\s*ngay|tang\s*ngay|tặng\s*thêm|tang\s*them|quà\s*tặng\s*(?:kèm|miễn\s*phí|trị\s*giá)|qua\s*tang\s*(?:kem|mien\s*phi|tri\s*gia))(?![\p{L}\d])/giu;
 const FREESHIP_CLAIM_RE =
   /(?<![\p{L}\d])(?:freeship|free\s*ship|miễn\s*phí\s*(?:vận\s*chuyển|giao\s*hàng|ship)|mien\s*phi\s*(?:van\s*chuyen|giao\s*hang|ship))(?![\p{L}\d])/giu;
 const WARRANTY_CLAIM_RE =
-  /(?:bảo\s*hành|bao\s*hanh)\s*(?:lên\s*đến\s*|tới\s*)?(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:bảo\s*hành|bao\s*hanh|bh)\s*(?:lên\s*đến\s*|tới\s*)?(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi|vĩnh\s*viễn|vinh\s*vien)(?![\p{L}\d])/giu;
 const NON_CURRENCY_PHONE_RE =
   /(?<!\d)(?:\+?84|0)\d(?:[\s._-]{0,2}\d){7,9}(?!\s*(?:đ|₫|vnđ|vnd|triệu|trieu|tr|k|nghìn|nghin|ngàn|ngan))(?![\p{L}\d])/giu;
 
@@ -159,9 +183,12 @@ export function auditSalesScriptAgainstFacts(
 
   const allowedPrices = extractNormalizedSet(factsCorpus, PRICE_CLAIM_RE, normalizePriceToken);
   const allowedDiscounts = extractNormalizedSet(factsCorpus, DISCOUNT_CLAIM_RE, (s) => foldVi(s).replace(/\s+/g, ''));
+  const allowedPercents = extractNormalizedSet(factsCorpus, STANDALONE_PERCENT_RE, (s) => foldVi(s).replace(/phan\s*tram/g, '%').replace(/\s+/g, ''));
+  const hasGiftFact = GIFT_CLAIM_RE.test(factsCorpus);
+  GIFT_CLAIM_RE.lastIndex = 0;
   const hasFreeshipFact = FREESHIP_CLAIM_RE.test(factsCorpus);
   FREESHIP_CLAIM_RE.lastIndex = 0;
-  const allowedWarranties = extractNormalizedSet(factsCorpus, WARRANTY_CLAIM_RE, (s) => foldVi(s).replace(/\s+/g, ''));
+  const allowedWarranties = extractNormalizedSet(factsCorpus, WARRANTY_CLAIM_RE, (s) => foldVi(s).replace(/^bh\b/, 'baohanh').replace(/\s+/g, ''));
 
   let text = String(rawText ?? '').normalize('NFC').trim();
 
@@ -177,9 +204,9 @@ export function auditSalesScriptAgainstFacts(
     text = maskedAfter;
   }
 
-  // 2. Discounts / Promos (check BEFORE generic price so "giảm 500k" is caught as discount).
+  // 2. Discounts / Promos / Percentages / Freebies (check BEFORE generic price so "giảm giá 10%" or "giảm 500k" is caught as discount).
   text = text.replace(new RegExp(DISCOUNT_CLAIM_RE.source, DISCOUNT_CLAIM_RE.flags), (match) => {
-    const norm = foldVi(match).replace(/\s+/g, '');
+    const norm = foldVi(match).replace(/phan\s*tram/g, '%').replace(/\s+/g, '');
     if (allowedDiscounts.has(norm) || foldedFacts.includes(foldVi(match))) return match;
     findings.push({
       kind: 'ungrounded_discount',
@@ -187,6 +214,27 @@ export function auditSalesScriptAgainstFacts(
       reason: 'Ưu đãi/giảm giá chưa có trong Shop Facts đã duyệt — đã thay bằng placeholder an toàn.',
     });
     return '[theo chính sách ưu đãi hiện hành của shop]';
+  });
+
+  text = text.replace(new RegExp(STANDALONE_PERCENT_RE.source, STANDALONE_PERCENT_RE.flags), (match) => {
+    const norm = foldVi(match).replace(/phan\s*tram/g, '%').replace(/\s+/g, '');
+    if (allowedPercents.has(norm)) return match;
+    findings.push({
+      kind: 'ungrounded_discount',
+      snippet: match,
+      reason: 'Tỷ lệ phần trăm ưu đãi/trả góp chưa có trong Shop Facts đã duyệt — đã thay bằng placeholder an toàn.',
+    });
+    return '[theo chính sách hiện hành của shop]';
+  });
+
+  text = text.replace(new RegExp(GIFT_CLAIM_RE.source, GIFT_CLAIM_RE.flags), (match) => {
+    if (hasGiftFact || foldedFacts.includes(foldVi(match))) return match;
+    findings.push({
+      kind: 'ungrounded_discount',
+      snippet: match,
+      reason: 'Cam kết quà tặng kèm chưa có trong Shop Facts đã duyệt — đã thay bằng placeholder an toàn.',
+    });
+    return '[ưu đãi theo chính sách hiện hành của shop]';
   });
 
   // 3. Explicit Prices.
@@ -214,7 +262,7 @@ export function auditSalesScriptAgainstFacts(
 
   // 5. Warranty duration claims.
   text = text.replace(new RegExp(WARRANTY_CLAIM_RE.source, WARRANTY_CLAIM_RE.flags), (match) => {
-    const norm = foldVi(match).replace(/\s+/g, '');
+    const norm = foldVi(match).replace(/^bh\b/, 'baohanh').replace(/\s+/g, '');
     if (allowedWarranties.has(norm) || foldedFacts.includes(foldVi(match))) return match;
     findings.push({
       kind: 'ungrounded_warranty',
@@ -244,8 +292,8 @@ export function buildFallbackSalesCoachOutput(
   const diagnosisParts: string[] = [];
   if (portrait.layer_4_interests.occasionLabel) diagnosisParts.push(`Dịp: ${portrait.layer_4_interests.occasionLabel}`);
   if (portrait.layer_4_interests.timelineLabel) diagnosisParts.push(`Tiến độ: ${portrait.layer_4_interests.timelineLabel}`);
-  const objectionLabels = (row.identity?.objectionCodes?.value ?? [])
-    .map((code) => OBJECTION_LABELS[code] ?? code);
+  const objectionLabels = shownObjectionCodes(row)
+    .map((code) => OBJECTION_LABELS[code]);
   if (objectionLabels.length > 0) {
     diagnosisParts.push(`Rào cản: ${objectionLabels.join(', ')}`);
   }
@@ -313,8 +361,8 @@ export function buildSalesCoachPrompt(input: {
     `Bước chăm sóc: ${row.profile.careStep ?? 'step1_uncalled'}`,
     ...(portrait.layer_4_interests.occasionLabel ? [`Dịp mua (Order Layer): ${portrait.layer_4_interests.occasionLabel}`] : []),
     ...(portrait.layer_4_interests.timelineLabel ? [`Tiến độ cần (Order Layer): ${portrait.layer_4_interests.timelineLabel}`] : []),
-    ...((row.identity?.objectionCodes?.value?.length ?? 0) > 0
-      ? [`Rào cản mua khách đã nêu (Order Layer): ${(row.identity!.objectionCodes!.value).map((c) => OBJECTION_LABELS[c] ?? c).join(', ')}`]
+    ...(shownObjectionCodes(row).length > 0
+      ? [`Rào cản mua khách đã nêu (Order Layer): ${shownObjectionCodes(row).map((c) => OBJECTION_LABELS[c]).join(', ')}`]
       : []),
     ...(row.profile.neededBy ? [`Mốc ngày cần: ${row.profile.neededBy}`] : []),
     ...(row.profile.lostReason ? [`Lý do từng chưa chốt: ${row.profile.lostReason}`] : []),
@@ -426,16 +474,12 @@ export function parseSalesCoachModelOutput(input: {
   const call = guardField(callRaw);
   const messenger = guardField(messengerRaw);
   const objectionStrategy = guardField(objectionRaw || 'Tư vấn đúng nhu cầu thực tế và gửi ảnh/video kiểm chứng tại xưởng.');
-  const buyerDiagnosis = redactSensitiveText(maskCrmPhones(diagnosisRaw || 'Đã tổng hợp theo tín hiệu đơn hàng hiện tại.')).text;
-  const nextBestAction = redactSensitiveText(maskCrmPhones(nextRaw || 'Gọi/nhắn Zalo tư vấn theo kịch bản trên.')).text;
+  const buyerDiagnosis = guardField(diagnosisRaw || 'Đã tổng hợp theo tín hiệu đơn hàng hiện tại.');
+  const nextBestAction = guardField(nextRaw || 'Gọi/nhắn Zalo tư vấn theo kịch bản trên.');
 
-  // Final defense-in-depth PII sweep.
-  if (containsSensitiveMaterial({ zalo, call, messenger, buyerDiagnosis, objectionStrategy })) {
-    allFindings.push({
-      kind: 'pii_leak',
-      snippet: '[REDACTED]',
-      reason: 'Phát hiện dấu hiệu dữ liệu nhạy cảm — đã tự động làm sạch.',
-    });
+  // Final defense-in-depth PII sweep (fail closed if any residual sensitive material survives sanitization).
+  if (containsSensitiveMaterial({ zalo, call, messenger, buyerDiagnosis, objectionStrategy, nextBestAction })) {
+    return null;
   }
 
   return {

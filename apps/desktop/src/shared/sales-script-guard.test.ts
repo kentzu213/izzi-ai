@@ -199,5 +199,61 @@ describe('sales-script-guard (Slice B)', () => {
       expect(l.summary).not.toContain('0912345678');
       expect(l.summary).not.toContain('Anh Minh');
     }
+
+    // Low-confidence & rejected objectionCodes must NEVER be shown, injected, or distilled (R2-B P2-3)
+    const lowConf = makeRow({
+      identity: {
+        ...withObjections.identity!,
+        objectionCodes: {
+          ...withObjections.identity!.objectionCodes!,
+          confidence: 'low',
+        },
+      },
+    });
+    const lowPrompt = buildSalesCoachPrompt({ row: lowConf, portrait, approvedFacts: FACTS, vaultPlaybooks: [] });
+    expect(lowPrompt.userPrompt).not.toContain('Ngại giá / xin bớt');
+    const lowCohort = [1, 2, 3].map((i) => ({ ...lowConf, leadId: `lead-low-${i}` }));
+    expect(distillAnonymizedSalesLessons(lowCohort, { minSampleCount: 3, identityEnabled: true }).some(
+      (l) => l.topicKey.startsWith('sales-objection:'),
+    )).toBe(false);
+  });
+
+  it('catches Vietnamese discount, shorthand price, percentage, BH/vinh vien warranty, and gift claims (R2-B P1-1) plus guards buyerDiagnosis/nextBestAction (P2-1)', () => {
+    const cases: Array<[string, string]> = [
+      ['Dạ shop giảm giá 10% cho anh hôm nay ạ.', 'ungrounded_discount'],
+      ['Dạ bên em giảm 10 phần trăm cho khách đặt sớm.', 'ungrounded_discount'],
+      ['Chiết khấu thêm 15 phần trăm khi đặt 2 bộ.', 'ungrounded_discount'],
+      ['Hỗ trợ trả góp 0% qua thẻ tín dụng ạ.', 'ungrounded_discount'],
+      ['Bộ này bên em báo giá 15tr5 anh nhé.', 'ungrounded_price'],
+      ['Cam kết BH 5 năm cho anh yên tâm.', 'ungrounded_warranty'],
+      ['Sản phẩm được bảo hành vĩnh viễn toàn quốc.', 'ungrounded_warranty'],
+      ['Đặt hôm nay shop tặng kèm lư đốt trầm ạ.', 'ungrounded_discount'],
+    ];
+    for (const [phrase, expectedKind] of cases) {
+      const res = auditSalesScriptAgainstFacts(phrase, FACTS);
+      expect(res.findings.map((f) => f.kind), phrase).toContain(expectedKind);
+    }
+
+    // Ungrounded promises in buyerDiagnosis or nextBestAction must fail factGuardPassed (P2-1)
+    const parsed = parseSalesCoachModelOutput({
+      rawReply: JSON.stringify({
+        buyerDiagnosis: 'Khách chờ giảm giá 20% để chốt đơn.',
+        evidenceQuotes: [],
+        objectionStrategy: 'Tư vấn theo Shop Facts chuẩn.',
+        scripts: {
+          zalo: 'Dạ em chào anh, em gửi ảnh thực tế tại xưởng cho anh xem nhé.',
+          call: 'Dạ em chào anh, em gọi tư vấn mẫu đỉnh đồng 60cm ạ.',
+          messenger: 'Dạ em nhắn Zalo gửi mẫu cho anh ngay ạ.',
+        },
+        nextBestAction: 'Hứa tặng kèm bình hoa khi khách cọc',
+      }),
+      maskedCorpus: '',
+      approvedFacts: FACTS,
+      vaultPlaybooks: [],
+    });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.factGuardPassed).toBe(false);
+    expect(parsed?.buyerDiagnosis).not.toContain('20%');
+    expect(parsed?.nextBestAction).not.toContain('tặng kèm');
   });
 });

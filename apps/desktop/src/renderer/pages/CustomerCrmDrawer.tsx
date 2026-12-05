@@ -47,7 +47,7 @@ import { crmIdentityView } from './customer-crm-graph';
 import { CustomerCrmIdentity, type CrmIdentityHandlers } from './CustomerCrmIdentity';
 import type { CrmSalesCoachHandlers } from './CustomerCrmEnterpriseViews';
 import { updateCrmRowFreeNote } from './CustomerCrmRow';
-import type { SalesCoachOutput, SalesScriptChannel } from '../../shared/sales-script-guard';
+import { shownObjectionCodes, type SalesCoachOutput, type SalesScriptChannel } from '../../shared/sales-script-guard';
 
 export type CrmDrawerTab = 'profile' | 'identity' | 'messages';
 
@@ -177,9 +177,9 @@ export function CustomerCrmDrawer({
         channel: coachChannel,
         outcome,
         stage: row.profile.stage,
-        objectionCodes: row.identity?.objectionCodes?.value ?? [],
+        objectionCodes: shownObjectionCodes(row),
         usedKnowledgeIds: activeCoach.usedKnowledgeIds,
-        dedupKey: `${row.leadId}:${coachChannel}`,
+        dedupKey: `${row.leadId}:${coachChannel}:${outcome}`,
       });
       if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
         setCoachFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));
@@ -268,6 +268,12 @@ export function CustomerCrmDrawer({
   const erasePending = Boolean(row.identity?.consent?.eraseRequestedAt);
   const activeSaler = resolveCrmRowSaler(salers, profile);
   const salerPalette = activeSaler ? CRM_SALER_COLOR_PALETTE[activeSaler.color] : null;
+  const canUseDrawerCoach = !readOnly
+    && profile.stage !== 'do_not_contact'
+    && !erasePending
+    && !row.identity?.consent?.noMarketing
+    && row.identity?.consent?.state !== 'declined'
+    && row.identity?.consent?.state !== 'withdrawn';
 
   const toggleProduct = (productId: string, checked: boolean) => set({
     productFactIds: checked
@@ -627,7 +633,7 @@ export function CustomerCrmDrawer({
               </label>
             )}
 
-            {!readOnly && salesCoachHandlers?.generateScript && (
+            {canUseDrawerCoach && salesCoachHandlers?.generateScript && (
               <div className="v2-crm-saler-card__block" style={{ marginTop: 10 }} role="region" aria-label={`AI Kịch bản Sale cho ${name}`}>
                 <div className="v2-crm-saler-card__script-head">
                   <span className="v2-field__label">✨ AI Kịch bản Sale (Vault + Shop Facts)</span>

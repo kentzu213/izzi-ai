@@ -274,7 +274,15 @@ export class CareSalesCoachService {
       rows?: CustomerCareCrmRow[];
       products?: CrmEnterpriseProduct[];
       identityEnabled?: boolean;
+      expectedWorkspaceId?: string;
     };
+    if (
+      typeof payload.expectedWorkspaceId === 'string'
+      && payload.expectedWorkspaceId.trim().length > 0
+      && payload.expectedWorkspaceId !== authority.workspaceId
+    ) {
+      return { ok: false, error: 'Workspace vừa thay đổi trong lúc xử lý — đã hủy chưng cất để tránh trộn dữ liệu.' };
+    }
     const rows = Array.isArray(payload.rows) ? payload.rows : [];
     const products = Array.isArray(payload.products) ? payload.products : [];
     const identityEnabled = Boolean(payload.identityEnabled);

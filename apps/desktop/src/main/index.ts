@@ -1433,6 +1433,7 @@ function setupIPC() {
     const distilled = await careSalesCoachService.distillLessonsFromCrm({
       rows: allRows,
       identityEnabled,
+      ...(pinnedWorkspaceId ? { expectedWorkspaceId: pinnedWorkspaceId } : {}),
     });
     const distillNote = distilled.ok
       ? `Chưng cất kinh nghiệm ẩn danh vào Hộp duyệt: +${distilled.queuedCount} mẫu mới (${distilled.candidates.length} quy luật đạt ngưỡng).`

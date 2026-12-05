@@ -28,6 +28,7 @@ import type {
   CustomerCareSyncRecentResult,
 } from '../../shared/customer-care-types';
 import { CRM_PERSONA_OPTIONS, type CrmMetaAudienceTarget } from '../../shared/customer-crm-enterprise';
+import { shownObjectionCodes } from '../../shared/sales-script-guard';
 import {
   CRM_BULK_ASSIGN_CHUNK,
   type CrmAutoDistributionMode,
@@ -675,18 +676,19 @@ export function CustomerCrmPanel() {
         const next = crmEditAfterSaved(editsRef.current[leadId], merged);
         updateEdits((current) => (next ? { ...current, [leadId]: next } : withoutKey(current, leadId)));
         if (mode === 'explicit') setNotice(`Đã lưu hồ sơ của ${leadDisplayName(merged)}.`);
-        // Auto-record anonymized outcome telemetry when a coached lead transitions to won/lost (0% PII).
+        // Auto-record anonymized outcome telemetry ONLY when a lead whose script was copied/applied converts to deposit/delivered (0% PII).
         const prevStage = known.profile.stage;
         const nextStage = result.profile.stage;
-        if (prevStage !== nextStage && (nextStage === 'deposit' || nextStage === 'delivered' || nextStage === 'lost')) {
-          const coachedChannel = coachedLeadsRef.current.get(leadId);
-          if (coachedChannel) {
+        if (prevStage !== nextStage && (nextStage === 'deposit' || nextStage === 'delivered')) {
+          const appliedChannel = coachedLeadsRef.current.get(leadId);
+          if (appliedChannel) {
             coachedLeadsRef.current.delete(leadId);
             void window.electronAPI?.salesCoach?.recordFeedback?.({
-              channel: coachedChannel,
-              outcome: nextStage === 'lost' ? 'needs_edit' : 'effective',
+              channel: appliedChannel,
+              outcome: 'effective',
               stage: nextStage,
-              objectionCodes: known.identity?.objectionCodes?.value ?? [],
+              objectionCodes: shownObjectionCodes(known),
+              dedupKey: `${leadId}:${appliedChannel}:won`,
             }).catch(() => undefined);
           }
         }
@@ -1113,15 +1115,11 @@ export function CustomerCrmPanel() {
       if (!coachBridge?.generateScript) {
         return { ok: false, error: 'unavailable', message: 'Tính năng AI Kịch bản Sale chưa sẵn sàng.' };
       }
-      const res = await coachBridge.generateScript({
+      return coachBridge.generateScript({
         row: input.row,
         products: [...input.products],
         identityEnabled: input.identityEnabled,
       });
-      if (res.ok && input.row?.leadId) {
-        coachedLeadsRef.current.set(input.row.leadId, 'zalo');
-      }
-      return res;
     },
     saveLesson: async (input) => {
       const coachBridge = typeof window !== 'undefined' ? window.electronAPI?.salesCoach : undefined;
@@ -1145,6 +1143,10 @@ export function CustomerCrmPanel() {
       const coachBridge = typeof window !== 'undefined' ? window.electronAPI?.salesCoach : undefined;
       if (!coachBridge?.recordFeedback) {
         return { ok: false, error: 'Tính năng phản hồi kịch bản chưa sẵn sàng.' };
+      }
+      if (input.outcome === 'applied' && typeof input.dedupKey === 'string') {
+        const leadPart = input.dedupKey.split(':')[0];
+        if (leadPart) coachedLeadsRef.current.set(leadPart, input.channel);
       }
       return coachBridge.recordFeedback(input);
     },

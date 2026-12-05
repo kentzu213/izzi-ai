@@ -24,6 +24,7 @@ import {
   type CrmEnterpriseProduct,
 } from './customer-crm-enterprise';
 import { CRM_STALE_UNCALLED_MS, resolveEffectiveCareStep } from './customer-crm-saler-routing';
+import { shownObjectionCodes } from './sales-script-guard';
 import { containsSensitiveMaterial } from './secret-pii-gate';
 
 export interface DistilledSalesLessonCandidate {
@@ -148,13 +149,8 @@ export function distillAnonymizedSalesLessons(
       else if (lostReason === 'bought_elsewhere') lostBoughtElsewhere += 1;
     }
 
-    const rowObjections = row.identity?.objectionCodes?.value;
-    if (Array.isArray(rowObjections)) {
-      for (const code of rowObjections) {
-        if (Object.prototype.hasOwnProperty.call(OBJECTION_VN, code)) {
-          objectionCounts.set(code, (objectionCounts.get(code) ?? 0) + 1);
-        }
-      }
+    for (const code of shownObjectionCodes(row)) {
+      objectionCounts.set(code, (objectionCounts.get(code) ?? 0) + 1);
     }
 
     if (stage === 'deposit' || stage === 'delivered') {

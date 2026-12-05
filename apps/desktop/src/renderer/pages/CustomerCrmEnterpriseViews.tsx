@@ -28,11 +28,12 @@ import {
   resolveEffectiveCareStep,
 } from '../../shared/customer-crm-saler-routing';
 import { buildDailySalesTriage } from '../../shared/care-daily-triage';
-import type {
-  SalesCoachFeedbackInput,
-  SalesCoachOutput,
-  SalesCoachResult,
-  SalesScriptChannel,
+import {
+  shownObjectionCodes,
+  type SalesCoachFeedbackInput,
+  type SalesCoachOutput,
+  type SalesCoachResult,
+  type SalesScriptChannel,
 } from '../../shared/sales-script-guard';
 import { formatLeadPhone, leadDisplayName } from './customer-care-leads-flow';
 import {
@@ -451,9 +452,9 @@ export function CrmSalerWorkspace({
         channel,
         outcome,
         stage: row.profile.stage,
-        objectionCodes: row.identity?.objectionCodes?.value ?? [],
+        objectionCodes: shownObjectionCodes(row),
         usedKnowledgeIds: coach.usedKnowledgeIds,
-        dedupKey: `${row.leadId}:${channel}`,
+        dedupKey: `${row.leadId}:${channel}:${outcome}`,
       });
       if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
         setFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));
