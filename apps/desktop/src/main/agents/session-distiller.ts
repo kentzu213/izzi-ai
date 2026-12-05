@@ -23,6 +23,7 @@
  */
 
 import {
+  NO_ACTIVE_WORKSPACE_SCOPE,
   extractWorkBlockFromTurn,
   isValidProcedureId,
   recallFoldedTokens,
@@ -138,6 +139,7 @@ export class DistilledSessionCapturer {
       }
 
       // Persist local L1–L2 episodic observations (100% offline, redacted inside EpisodicStore).
+      const turnTainted = Boolean(input.tainted);
       if (this.episodicStore) {
         try {
           this.episodicStore.recordTurn({
@@ -148,6 +150,7 @@ export class DistilledSessionCapturer {
             request: input.request,
             reply: input.reply,
             outcome: workBlock.outcome,
+            ...(turnTainted ? { tainted: true } : {}),
             steps: input.steps,
           });
         } catch {
@@ -156,12 +159,19 @@ export class DistilledSessionCapturer {
       }
 
       // Notify local selective knowledge inbox (Slice 2) — always best-effort.
+      // When `turnTainted` is true, local hooks tag derived candidates `tainted: true`.
       for (const hook of this.candidateHooks) {
         try {
           hook.onWorkBlockDistilled(workBlock, input);
         } catch {
           // Never allow candidate hook errors to fail capture.
         }
+      }
+
+      // Security (taint-across-memory boundary): turns that recalled tainted local knowledge
+      // MUST NEVER sync distilled work blocks, procedure feedback, or graph fallback notes to cloud!
+      if (turnTainted) {
+        return { ok: true, via: 'skipped', reason: 'tainted-local-only' };
       }
 
       // Closed-loop L5 procedural feedback: report real turn outcome ONLY when:
@@ -252,6 +262,7 @@ interface RecallCacheEntry {
   scopeKey: string;
   briefing: string;
   hadExternalContext: boolean;
+  hadTaintedLocal: boolean;
   injectedProcedureIds: string[];
   injectedProcedures: InjectedProcedureRef[];
   expiresAt: number;
@@ -323,11 +334,18 @@ export class AgentRecallContextProvider {
   }): Promise<{
     briefing: string;
     hadExternalContext: boolean;
+    hadTaintedLocal: boolean;
     injectedProcedureIds: string[];
     injectedProcedures: InjectedProcedureRef[];
   }> {
     if (!this.isRecallEnabled()) {
-      return { briefing: '', hadExternalContext: false, injectedProcedureIds: [], injectedProcedures: [] };
+      return {
+        briefing: '',
+        hadExternalContext: false,
+        hadTaintedLocal: false,
+        injectedProcedureIds: [],
+        injectedProcedures: [],
+      };
     }
 
     const scopeKey = opts.scopeKey || 'default';
@@ -364,6 +382,7 @@ export class AgentRecallContextProvider {
       return {
         briefing: cached.briefing,
         hadExternalContext: cached.hadExternalContext,
+        hadTaintedLocal: cached.hadTaintedLocal,
         injectedProcedureIds: cached.injectedProcedureIds.slice(),
         injectedProcedures: cached.injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
       };
@@ -378,6 +397,8 @@ export class AgentRecallContextProvider {
       neuralModelKey && effectiveQuery && this.localKnowledge
         ? neuralEmbedder!.embedQuery(effectiveQuery).catch(() => null)
         : Promise.resolve(null);
+    // Accepted personal-MyGraph design: Cloud L4-L5 recall is account-scoped (cross-project user knowledge)
+    // and ALWAYS flags `hadExternalContext = true` whenever any insight, procedure, or session is returned.
     const cloudRecallPromise = this.transport
       .recallMemory({
         queryText: safeQueryText,
@@ -427,9 +448,10 @@ export class AgentRecallContextProvider {
           })()
         : [];
 
-    // 1b. Offline Local MyGraph FTS5 hints (dedicated graph-only query so knowledge items never starve graph hits).
+    // 1b. Offline Local MyGraph FTS5 hints (skipped when no workspace is active to prevent cross-workspace leaks).
+    const isUnscopedWorkspace = opts.workspaceId === NO_ACTIVE_WORKSPACE_SCOPE;
     const graphHints: Array<{ id: string; title: string; snippet: string }> = (() => {
-      if (!effectiveQuery) return [];
+      if (!effectiveQuery || isUnscopedWorkspace) return [];
       try {
         const searcher = this.extraSources?.graphSearcher?.();
         if (!searcher) return [];
@@ -460,8 +482,9 @@ export class AgentRecallContextProvider {
       }
     })();
 
-    // 1c. Pinned + query-relevant `agent_memories` (unified local pool).
+    // 1c. Pinned + query-relevant `agent_memories` (skipped for unscoped no-workspace turns without a sessionId).
     const pinnedMemories: Array<{ id: string; kind: string; content: string }> = (() => {
+      if (isUnscopedWorkspace && !opts.sessionId) return [];
       try {
         const reader = this.extraSources?.agentMemoryReader?.();
         if (!reader) return [];
@@ -510,7 +533,9 @@ export class AgentRecallContextProvider {
       cloudRecall.status === 'error' ||
       cloudRecall.status === 'unauthorized';
     const degradedNeural = Boolean(neuralModelKey && effectiveQuery && this.localKnowledge && !queryVector);
+    const hadTaintedLocal = localRecords.some((r) => r.tainted);
     const hadExternalContext =
+      hadTaintedLocal ||
       graphHints.length > 0 ||
       provisionalRecords.length > 0 ||
       pinnedMemories.length > 0 ||
@@ -523,6 +548,7 @@ export class AgentRecallContextProvider {
       scopeKey,
       briefing,
       hadExternalContext,
+      hadTaintedLocal,
       injectedProcedureIds,
       injectedProcedures,
       expiresAt: now + (briefing && !degradedCloud && !degradedNeural ? this.ttlMs : EMPTY_BRIEFING_TTL_MS),
@@ -530,6 +556,7 @@ export class AgentRecallContextProvider {
     return {
       briefing,
       hadExternalContext,
+      hadTaintedLocal,
       injectedProcedureIds: injectedProcedureIds.slice(),
       injectedProcedures: injectedProcedures.map((p) => ({ ...p, tools: p.tools.slice() })),
     };

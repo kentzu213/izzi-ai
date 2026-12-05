@@ -472,7 +472,7 @@ export function WorkflowStudioPage() {
   }, [jsonModalText]);
 
   return (
-    <main className="wf-studio" aria-label="Workflow Studio">
+    <section className="wf-studio" aria-label="Workflow Studio">
       <header className="wf-studio__header">
         <div className="wf-studio__title-group">
           <span className="wf-studio__eyebrow">Phase 3a/3b · Executable Multi-Model Harness</span>
@@ -794,6 +794,6 @@ export function WorkflowStudioPage() {
           </div>
         </aside>
       </div>
-    </main>
+    </section>
   );
 }

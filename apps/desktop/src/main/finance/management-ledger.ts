@@ -65,7 +65,7 @@ const VALID_SOURCE_TYPES = new Set<PostJournalEntryInput['sourceType']>([
 ]);
 const GENESIS_DIGEST = '0'.repeat(64);
 const SAFE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
-const MAX_LINES_PER_ENTRY = 20;
+export const MAX_LINES_PER_ENTRY = 20;
 const MAX_SAFE_POS_VND = 1_000_000_000_000_000; // 1e15 VND ceiling for external POS snapshots
 
 export interface FinanceOwnerConfirmationRequest {

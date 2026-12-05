@@ -19,7 +19,7 @@
  */
 
 import * as crypto from 'node:crypto';
-import type { WorkDb } from '../work/work-sqlite';
+import { tableColumns, type WorkDb } from '../work/work-sqlite';
 import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import {
   isTrivialTurn,
@@ -49,6 +49,8 @@ export interface EpisodicObservation {
   title: string;
   detail: string;
   outcome: SessionOutcome;
+  /** True when captured from a turn that recalled tainted local knowledge. */
+  tainted?: boolean;
   createdAt: string;
 }
 
@@ -60,6 +62,8 @@ export interface RecordTurnInput {
   request: string;
   reply: string;
   outcome?: SessionOutcome;
+  /** True when the turn recalled tainted local knowledge (prevents 2nd-hop episodic laundering). */
+  tainted?: boolean;
   steps?: ReadonlyArray<{ label: string; status: string; detail?: string }>;
 }
 
@@ -100,6 +104,7 @@ interface ObservationRow {
   title: string;
   detail: string;
   outcome: SessionOutcome;
+  tainted?: number;
   created_at: string;
 }
 
@@ -117,6 +122,7 @@ export function ensureEpisodicSchema(db: WorkDb): void {
       title TEXT NOT NULL,
       detail TEXT NOT NULL,
       outcome TEXT NOT NULL,
+      tainted INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -142,6 +148,12 @@ export function ensureEpisodicSchema(db: WorkDb): void {
       vector_blob BLOB NOT NULL
     );
   `);
+
+  // Additive migration for pre-existing openclaw.db profiles.
+  const obsCols = tableColumns(db, 'agent_observations');
+  if (!obsCols.has('tainted')) {
+    db.exec(`ALTER TABLE agent_observations ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0`);
+  }
 }
 
 /**
@@ -207,6 +219,7 @@ function toObservation(row: ObservationRow): EpisodicObservation {
     title: row.title,
     detail: row.detail,
     outcome: row.outcome,
+    tainted: (row.tainted ?? 0) !== 0,
     createdAt: row.created_at,
   };
 }
@@ -348,12 +361,29 @@ export class EpisodicStore {
       workspaceId,
       workspaceId,
     );
+    const tainted = input.tainted === true;
     const dupRow = recentSameScope.find((existing) => {
       const ms = Date.parse(existing.created_at);
       if (!Number.isFinite(ms) || ms < dedupCutoffMs) return false;
       return existing.title === turnDraft.title && existing.detail === turnDraft.detail;
     });
     if (dupRow && (drafts.length === 1 || (turnId !== null && dupRow.turn_id === turnId))) {
+      if (tainted) {
+        if (dupRow.turn_id !== null) {
+          // Escalate the entire turn (turn row + sibling tool/error rows) atomically so
+          // sibling tool observations from the same turn never stay untainted on replay.
+          this.db.run(
+            `UPDATE agent_observations
+               SET tainted = 1
+             WHERE turn_id = ? AND agent_id = ? AND COALESCE(tainted, 0) = 0`,
+            dupRow.turn_id,
+            agentId,
+          );
+        } else if ((dupRow.tainted ?? 0) === 0) {
+          this.db.run(`UPDATE agent_observations SET tainted = 1 WHERE id = ?`, dupRow.id);
+        }
+        return [{ ...toObservation(dupRow), tainted: true }];
+      }
       return [toObservation(dupRow)];
     }
 
@@ -369,8 +399,8 @@ export class EpisodicStore {
         const cleanDetailForIndex = stripTurnTemplateLabels(draft.detail);
         this.db.run(
           `INSERT INTO agent_observations(
-             id, seq, turn_id, session_id, workspace_id, agent_id, kind, title, detail, outcome, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             id, seq, turn_id, session_id, workspace_id, agent_id, kind, title, detail, outcome, tainted, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           id,
           seq,
           turnId,
@@ -381,6 +411,7 @@ export class EpisodicStore {
           draft.title,
           draft.detail,
           draft.outcome,
+          tainted ? 1 : 0,
           createdAt,
         );
         this.db.run(
@@ -411,6 +442,7 @@ export class EpisodicStore {
           title: draft.title,
           detail: draft.detail,
           outcome: draft.outcome,
+          tainted,
           createdAt,
         });
       }

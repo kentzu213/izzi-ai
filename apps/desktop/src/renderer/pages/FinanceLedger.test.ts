@@ -12,6 +12,11 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     const html = renderToStaticMarkup(React.createElement(FinanceLedgerPage));
 
     expect(html).toContain('aria-label="Sổ Quản Trị Dòng Tiền"');
+    // WCAG 2.1: Page mounts inside AppShell's <main>; must NOT render a nested <main> landmark!
+    expect(html).not.toContain('<main');
+    expect(html).toContain('aria-label="Mã đơn hàng kỳ vọng"');
+    expect(html).toContain('aria-label="Số tiền đơn kỳ vọng (VND)"');
+    expect(html).toContain('aria-label="Mã SKU đơn kỳ vọng"');
     expect(html).toContain('Sổ Quản Trị Dòng Tiền');
     expect(html).toContain(MANAGEMENT_LEDGER_COMPLIANCE_NOTICE.replace(/&/g, '&amp;'));
     expect(html).toContain('Ghi Bút Toán Kép (Append-Only)');
@@ -58,8 +63,19 @@ describe('Phase 4 — FinanceLedgerPage & Founder Command Center UI hygiene & co
     expect(fccCss).toContain('var(--');
 
     const flTsx = readFileSync(fileURLToPath(new URL('./FinanceLedger.tsx', import.meta.url)), 'utf8');
+    const wfTsx = readFileSync(fileURLToPath(new URL('./WorkflowStudio.tsx', import.meta.url)), 'utf8');
     const dashTsx = readFileSync(fileURLToPath(new URL('./Dashboard.tsx', import.meta.url)), 'utf8');
     expect(flTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
     expect(dashTsx).not.toMatch(/style=\{\{[^}]*(#[0-9a-fA-F]{3,8}|rgba?\()/);
+    // WCAG 2.1 landmark & accessible-name invariants across FinanceLedger & WorkflowStudio:
+    expect(wfTsx).not.toContain('<main');
+    expect(flTsx).toContain('role="group"');
+    expect(flTsx).toContain('aria-labelledby="fl-expected-order-group"');
+    expect(flTsx).toContain('id="fl-expected-order-group"');
+    expect(flTsx).toContain('htmlFor="fl-reversal-reason-input"');
+    expect(flTsx).toContain('id="fl-reversal-reason-input"');
+    expect(flTsx).toContain('id="fl-reversal-reason-label"');
+    expect(flTsx).toContain('Lý do đảo bút toán {reversingEntryId}:');
+    expect(flTsx).not.toMatch(/id="fl-reversal-reason-input"[^>]*aria-label/s);
   });
 });

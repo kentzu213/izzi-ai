@@ -9,7 +9,7 @@ import { app, autoUpdater as nativeAutoUpdater, BrowserWindow, ipcMain, shell, d
 import * as path from 'path';
 import * as fs from 'fs';
 import * as net from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'child_process';
 
 /**
@@ -32,7 +32,7 @@ import { registerScheduleIpc } from './scheduler/schedule-ipc';
 import { WorkKernel } from './work/work-kernel';
 import { BudgetLedger } from './work/budget-ledger';
 import { UnifiedActionGate } from './work/unified-action-gate';
-import { WorkflowEngine } from './work/workflow-engine';
+import { WorkflowEngine, createWorkflowRecallProvider } from './work/workflow-engine';
 import {
   createElectronNativeConfirmationPresenter,
   createElectronReconcileConfirmer,
@@ -115,6 +115,7 @@ import { registerKnowledgeIpc } from './knowledge/knowledge-ipc';
 import { VaultSyncEngine } from './vault/vault-sync-engine';
 import { registerVaultIpc } from './vault/vault-ipc';
 import { redactSensitiveText } from '../shared/secret-pii-gate';
+import { NO_ACTIVE_WORKSPACE_SCOPE } from '../shared/memory-loop-types';
 import { canAgentReadPersonaProfile } from '../shared/agent-role-contracts';
 import { QuickCaptureMiniController } from './quick-capture-window';
 import { registerMarketingIpc } from './marketing/marketing-ipc';
@@ -791,7 +792,17 @@ function setupIPC() {
     captureToGraph: () => dbManager.getSetting(AGENT_SESSION_GRAPH_CAPTURE_SETTING) === 'on',
     distilledSink: distilledCapturer,
   });
-  agentService?.setMemoryLoop({ recallProvider, sessionRecorder });
+  // Unified workspace resolver: returns trimmed active workspace id or null when no workspace is selected.
+  // Chat/memory recall & writes use the shared `NO_ACTIVE_WORKSPACE_SCOPE` sentinel when null so
+  // unscoped calls NEVER read or write across workspaces; WorkflowEngine fails closed if null!
+  const resolveActiveWorkspaceId = (): string | null =>
+    customerMarketingService?.getActiveWorkspaceId()?.trim() || null;
+
+  agentService?.setMemoryLoop({
+    recallProvider,
+    sessionRecorder,
+    getActiveWorkspaceId: resolveActiveWorkspaceId,
+  });
 
   vaultSyncEngine = new VaultSyncEngine(dbManager.getWorkDb(), graphClient, knowledgeStore, {
     vaultDir: dbManager.getSetting('vault.dir') || undefined,
@@ -920,41 +931,22 @@ function setupIPC() {
     if (!profile) return fallbackMicroUsd;
     return estimateStepMicroUsd(profile, promptTokens, completionTokens);
   };
+  // ── Phase 4 Zero-PII Cross-Department Event Bus (instantiated early so all departments publish to one WorkDb bus) ──
+  const departmentEventBus = new DepartmentEventBus(workDb);
+
   const workflowEngine = new WorkflowEngine({
     db: workDb,
     kernel: workKernel,
     ledger: budgetLedger,
     actionGate: unifiedActionGate,
+    eventBus: departmentEventBus,
+    resolveWorkspaceId: resolveActiveWorkspaceId,
     ownerRoutingPolicy: () => ({
       customEnabled: workflowProviderSettings.isCustomEnabled(),
       allowSensitiveCustomEndpoint: false,
     }),
     ssrfOptions: customProviderBlocklist,
-    recallProvider: {
-      recall: async ({ query, limit }) => {
-        const hits = knowledgeStore.search(query, Math.min(Math.max(1, limit), 10));
-        return {
-          items: hits.map((h) => ({ id: h.id, title: h.title, snippet: h.summary })),
-          tainted: false,
-        };
-      },
-      capture: async ({ workflowId, runId, nodeId, summary }) => {
-        const rec = knowledgeStore.capture({
-          scope: 'project',
-          workspaceId: 'default',
-          kind: 'procedure',
-          title: `Workflow ${workflowId} (${nodeId})`.slice(0, 160),
-          summary: redactSensitiveText(summary).text.slice(0, 1200),
-          topicKey: `workflow:${workflowId}`.slice(0, 120),
-          author: 'orchestrator',
-          source: { type: 'artifact', uri: `workflow://${workflowId}/${runId}/${nodeId}` },
-          evidence: 'derived',
-          confidence: 0.85,
-          sensitivity: 'local',
-        });
-        return { capturedId: rec.id };
-      },
-    },
+    recallProvider: createWorkflowRecallProvider(knowledgeStore),
     executeAgentNode: async (input) => {
       const prompt = [
         `Workflow node "${input.node.label}" (role=${input.config.roleId}, tier=${input.config.tier})`,
@@ -968,6 +960,7 @@ function setupIPC() {
         maxTokens: input.maxOutputTokens,
         enableTools: input.config.hostToolsEnabled === true,
         agentId: input.config.roleId,
+        workspaceId: input.workspaceId ?? NO_ACTIVE_WORKSPACE_SCOPE,
       });
       if (chatRes.error) {
         throw new Error(`agent_model_error:${chatRes.error}`);
@@ -980,7 +973,14 @@ function setupIPC() {
           summary: chatRes.reply,
           model: chatRes.execution?.servedModel ?? input.route.model,
         },
-        taintedOutput: input.tainted,
+        // Fail closed: OR in taint acquired inside izziAgent.chat (briefing/memory/extension tools)
+        // AND treat any tool-enabled workflow agent node as tainted output!
+        taintedOutput: Boolean(
+          input.tainted
+          || input.config.hostToolsEnabled === true
+          || chatRes.tainted
+          || chatRes.externalTaint,
+        ),
         outputSensitivity: input.sensitivity,
         actualInputTokens: inTok,
         actualOutputTokens: outTok,
@@ -1000,6 +1000,7 @@ function setupIPC() {
         maxTokens: params.maxOutputTokens,
         enableTools: false,
         agentId: 'socrates',
+        workspaceId: params.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
       }, undefined, { signal: params.signal });
       if (chatRes.error) {
         throw new Error(`socrates_model_error:${chatRes.error}`);
@@ -1311,6 +1312,7 @@ function setupIPC() {
     leads: careFacebookClient,
     autoReply: careFacebookClient,
     crm: careCrmClient,
+    eventBus: departmentEventBus,
     onFacebookInboxChanged: () => careLeadNotifier?.refresh(),
     onCareChanged: () => careGraphPublisher?.requestPublish(),
     selectFacts: async ({ system, user, signal }) => {
@@ -1438,6 +1440,7 @@ function setupIPC() {
       resourcesPath: process.resourcesPath,
     }),
     knowledgeStore,
+    eventBus: departmentEventBus,
     chat: (payload, signal) => izziAgent.chat(payload, undefined, { signal }),
     onKnowledgeMutated: () => {
       recallProvider.invalidate();
@@ -1471,6 +1474,7 @@ function setupIPC() {
         note.show();
       }
     },
+    eventBus: departmentEventBus,
     log: (message, error) => console.warn('[MarketingAdsWatchdog]', message, error),
   });
   registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService, marketingAdsWatchdog);
@@ -1479,8 +1483,7 @@ function setupIPC() {
   powerMonitor.on('unlock-screen', () => void marketingAdsWatchdog.tick());
   app.on('before-quit', () => marketingAdsWatchdog.stop());
 
-  // ── Phase 4: Append-Only Management Ledger + Zero-PII Cross-Department Event Bus + Founder Command Center ──
-  const departmentEventBus = new DepartmentEventBus(workDb);
+  // ── Phase 4: Append-Only Management Ledger + Founder Command Center ──
   const managementLedger = new ManagementLedger(workDb, {
     confirmOwnerAction: createElectronFinanceConfirmationPresenter(
       () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
@@ -1892,6 +1895,35 @@ function setupIPC() {
     return dockerAgentService.status(payload);
   });
 
+  const taintedDockerScopes = new Set<string>();
+  const knownCleanHostHistoryDigests = new Set<string>();
+  const markBoundedTaintScope = (set: Set<string>, key: string): void => {
+    set.delete(key);
+    if (set.size >= 256) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(key);
+  };
+  const hashHostHistoryKey = (
+    scopeKey: string,
+    messages: ReadonlyArray<{ role: string; content: string }>,
+  ): string => {
+    const h = createHash('sha256');
+    const feed = (s: string): void => {
+      const buf = Buffer.from(s, 'utf8');
+      h.update(`${buf.byteLength}:`, 'utf8');
+      h.update(buf);
+      h.update('\n', 'utf8');
+    };
+    feed(scopeKey);
+    for (const m of messages) {
+      feed(m.role);
+      feed(m.content.trim());
+    }
+    return h.digest('hex');
+  };
+
   ipcMain.handle(
     'dockerAgent:chat',
     async (
@@ -1902,18 +1934,32 @@ function setupIPC() {
       const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
       const startedAt = new Date().toISOString();
       const dockerAgentId = (payload?.id ?? '').trim().toLowerCase();
+      const activeWorkspaceId = resolveActiveWorkspaceId() ?? undefined;
+      const recallWorkspaceId = activeWorkspaceId ?? NO_ACTIVE_WORKSPACE_SCOPE;
+      const dockerScopeKey = `${dockerAgentId || 'docker-agent'}:${recallWorkspaceId}`;
       // Strict opt-in isolation (AgentRoleRegistry): external Docker containers (e.g. Hermes)
       // and unregistered agents MUST NOT receive local knowledge, graph hints, or pinned memories.
       const allowDockerRecall = dockerAgentId.length > 0 && canAgentReadPersonaProfile(dockerAgentId);
       let memoryBriefing = '';
+      // External containers (e.g. Hermes with internet access) are always externally tainted!
+      let dockerBriefingExternal = !allowDockerRecall;
+      let dockerBriefingTaintedLocal = !allowDockerRecall || taintedDockerScopes.has(dockerScopeKey);
       if (allowDockerRecall) {
         try {
-          memoryBriefing = await recallProvider.getBriefing({
-            scopeKey: payload?.id || 'docker-agent',
+          const meta = await recallProvider.getBriefingWithMeta({
+            scopeKey: dockerScopeKey,
             queryText: message,
             agentId: payload?.id,
+            workspaceId: recallWorkspaceId,
           });
+          memoryBriefing = meta.briefing;
+          dockerBriefingExternal = dockerBriefingExternal || meta.hadExternalContext;
+          if (meta.hadTaintedLocal) {
+            dockerBriefingTaintedLocal = true;
+            markBoundedTaintScope(taintedDockerScopes, dockerScopeKey);
+          }
         } catch {
+          dockerBriefingExternal = true;
           // Best-effort recall; never block Docker agent chat.
         }
       }
@@ -1930,6 +1976,12 @@ function setupIPC() {
       );
 
       const steps = collector.steps();
+      // Any Docker container tool execution pulls untrusted external/container output -> mark external + tainted.
+      if (steps.length > 0) {
+        dockerBriefingExternal = true;
+        dockerBriefingTaintedLocal = true;
+        markBoundedTaintScope(taintedDockerScopes, dockerScopeKey);
+      }
       const hasReply = result.ok && typeof result.reply === 'string' && result.reply.length > 0;
       const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
       if (payload?.id && (hasReply || failedToolRun)) {
@@ -1938,11 +1990,14 @@ function setupIPC() {
           agentName: payload.agentName || payload.id,
           model: 'hermes',
           reasoningEffort: payload.reasoningEffort,
+          workspaceId: recallWorkspaceId,
           request: message,
           reply: hasReply
             ? result.reply!
             : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
           steps,
+          briefingHadExternalContext: dockerBriefingExternal,
+          ...(dockerBriefingTaintedLocal ? { tainted: true } : {}),
           ...(failedToolRun ? { outcome: 'failed' as const } : {}),
           startedAt,
           finishedAt: new Date().toISOString(),
@@ -2454,15 +2509,35 @@ function setupIPC() {
       const hostCanUseTools =
         (permMode === 'agent' || permMode === 'agent-full') &&
         (!isOfficialIzziApiUrl(resolveChatCompletionsUrl(cfg.baseUrl)) || modelSupportsTools(cfg.selectedModel));
+      const activeWorkspaceId = resolveActiveWorkspaceId() ?? undefined;
+      const recallWorkspaceId = activeWorkspaceId ?? NO_ACTIVE_WORKSPACE_SCOPE;
+      const hostScopeKey = `host-agent:${recallWorkspaceId}`;
+      const incomingHostHistoryKey = history.length > 0 ? hashHostHistoryKey(hostScopeKey, history) : null;
       let memoryBriefing = '';
+      let hostBriefingExternal = history.length > 0;
+      // Fail-closed restart-safe sticky taint: any non-empty renderer history inherits local taint
+      // unless its exact SHA-256 history digest was recorded clean in this process!
+      let hostBriefingTaintedLocal = Boolean(
+        history.length > 0 && (!incomingHostHistoryKey || !knownCleanHostHistoryDigests.has(incomingHostHistoryKey)),
+      );
+      if (!hostBriefingTaintedLocal && incomingHostHistoryKey) {
+        markBoundedTaintScope(knownCleanHostHistoryDigests, incomingHostHistoryKey);
+      }
       try {
-        memoryBriefing = await recallProvider.getBriefing({
-          scopeKey: 'host-agent',
+        const meta = await recallProvider.getBriefingWithMeta({
+          scopeKey: hostScopeKey,
           queryText: message,
           agentId: 'host-agent',
+          workspaceId: recallWorkspaceId,
           hasMemoryTools: hostCanUseTools,
         });
+        memoryBriefing = meta.briefing;
+        hostBriefingExternal = hostBriefingExternal || meta.hadExternalContext;
+        if (meta.hadTaintedLocal) {
+          hostBriefingTaintedLocal = true;
+        }
       } catch {
+        hostBriefingExternal = true;
         // Best-effort recall; never block customProvider chat.
       }
       if (permMode === 'agent' || permMode === 'agent-full') {
@@ -2493,10 +2568,26 @@ function setupIPC() {
           pollInjection: () => control.queue.shift(),
           redact: (t) => secrets.redact(t),
           memoryBriefing: memoryBriefing || undefined,
+          initiallyTainted: hostBriefingTaintedLocal || hostBriefingExternal,
+          onTaintChanged: (isTainted) => {
+            if (isTainted) {
+              hostBriefingExternal = true;
+              hostBriefingTaintedLocal = true;
+            }
+          },
           extraTools,
           executeExtra: async (name, args) => {
             if (isMemoryTool(name)) {
-              return executeMemoryTool(memoryToolDeps, name, args, { agentId: 'host-agent' });
+              return executeMemoryTool(memoryToolDeps, name, args, {
+                workspaceId: recallWorkspaceId,
+                agentId: 'host-agent',
+                onTaintedRead: () => {
+                  hostBriefingTaintedLocal = true;
+                },
+                onExternalRead: () => {
+                  hostBriefingExternal = true;
+                },
+              });
             }
             if (autopostClient && isAutopostTool(name)) {
               return executeAutopostTool(autopostClient, name, args);
@@ -2565,16 +2656,27 @@ function setupIPC() {
         const steps = collector.steps();
         const hasReply = !result.error && typeof result.reply === 'string' && result.reply.trim().length > 0;
         const failedToolRun = !hasReply && steps.length > 0 && typeof result.error === 'string' && result.error.length > 0;
+        if (hasReply && !hostBriefingTaintedLocal) {
+          const nextHostHist = [
+            ...history,
+            ...(message ? [{ role: 'user', content: message }] : []),
+            { role: 'assistant', content: result.reply },
+          ].slice(-8);
+          markBoundedTaintScope(knownCleanHostHistoryDigests, hashHostHistoryKey(hostScopeKey, nextHostHist));
+        }
         if (hasReply || failedToolRun) {
           sessionRecorder.record({
             agentId: 'host-agent',
             agentName: 'Host Agent',
             model: cfg.selectedModel,
+            workspaceId: recallWorkspaceId,
             request: message,
             reply: hasReply
               ? result.reply
               : `Lượt chạy công cụ thất bại: ${redactSensitiveText(result.error ?? '').text.slice(0, 200)}`,
             steps,
+            briefingHadExternalContext: hostBriefingExternal,
+            ...(hostBriefingTaintedLocal ? { tainted: true } : {}),
             ...(failedToolRun ? { outcome: 'failed' as const } : {}),
             startedAt,
             finishedAt: new Date().toISOString(),
@@ -2600,12 +2702,23 @@ function setupIPC() {
         return { error: secrets.redact(err instanceof Error ? err.message : String(err)) };
       }
       if (reply.trim().length > 0) {
+        if (!hostBriefingTaintedLocal) {
+          const nextHostHist = [
+            ...history,
+            ...(message ? [{ role: 'user', content: message }] : []),
+            { role: 'assistant', content: reply },
+          ].slice(-8);
+          markBoundedTaintScope(knownCleanHostHistoryDigests, hashHostHistoryKey(hostScopeKey, nextHostHist));
+        }
         sessionRecorder.record({
           agentId: 'host-agent',
           agentName: 'Host Agent',
           model: cfg.selectedModel,
+          workspaceId: recallWorkspaceId,
           request: message,
           reply,
+          briefingHadExternalContext: hostBriefingExternal,
+          ...(hostBriefingTaintedLocal ? { tainted: true } : {}),
           startedAt,
           finishedAt: new Date().toISOString(),
           turnId,
