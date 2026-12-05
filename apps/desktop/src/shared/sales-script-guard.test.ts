@@ -218,21 +218,46 @@ describe('sales-script-guard (Slice B)', () => {
     )).toBe(false);
   });
 
-  it('catches Vietnamese discount, shorthand price, percentage, BH/vinh vien warranty, and gift claims (R2-B P1-1) plus guards buyerDiagnosis/nextBestAction (P2-1)', () => {
-    const cases: Array<[string, string]> = [
-      ['Dạ shop giảm giá 10% cho anh hôm nay ạ.', 'ungrounded_discount'],
-      ['Dạ bên em giảm 10 phần trăm cho khách đặt sớm.', 'ungrounded_discount'],
-      ['Chiết khấu thêm 15 phần trăm khi đặt 2 bộ.', 'ungrounded_discount'],
-      ['Hỗ trợ trả góp 0% qua thẻ tín dụng ạ.', 'ungrounded_discount'],
-      ['Bộ này bên em báo giá 15tr5 anh nhé.', 'ungrounded_price'],
-      ['Cam kết BH 5 năm cho anh yên tâm.', 'ungrounded_warranty'],
-      ['Sản phẩm được bảo hành vĩnh viễn toàn quốc.', 'ungrounded_warranty'],
-      ['Đặt hôm nay shop tặng kèm lư đốt trầm ạ.', 'ungrounded_discount'],
+  it('catches Vietnamese discount, shorthand/dong price, percentage, BH/len toi/reversed/vinh vien warranty, shipping, and gift claims (R2-B+R3 P1-1) plus audits fallback & buyerDiagnosis/nextBestAction', () => {
+    const cases: Array<[string, string, string]> = [
+      ['Dạ shop giảm giá 10% cho anh hôm nay ạ.', 'ungrounded_discount', '10%'],
+      ['Dạ bên em giảm 10 phần trăm cho khách đặt sớm.', 'ungrounded_discount', '10 phần trăm'],
+      ['Chiết khấu thêm 15 phần trăm khi đặt 2 bộ.', 'ungrounded_discount', '15 phần trăm'],
+      ['Hỗ trợ trả góp 0% qua thẻ tín dụng ạ.', 'ungrounded_discount', '0%'],
+      ['Bộ này bên em báo giá 15tr5 anh nhé.', 'ungrounded_price', '15tr5'],
+      ['Bộ này giá 15.000.000 đồng anh ạ.', 'ungrounded_price', '15.000.000 đồng'],
+      ['Gia 15.000.000 dong cho bo nay.', 'ungrounded_price', '15.000.000 dong'],
+      ['Shop giảm thêm 500.000 đồng hôm nay.', 'ungrounded_discount', '500.000 đồng'],
+      ['Cam kết BH 5 năm cho anh yên tâm.', 'ungrounded_warranty', 'BH 5 năm'],
+      ['Sản phẩm bảo hành lên tới 5 năm ạ.', 'ungrounded_warranty', 'lên tới 5 năm'],
+      ['Bao hanh len toi 5 nam toan quoc.', 'ungrounded_warranty', 'len toi 5 nam'],
+      ['Sản phẩm có 5 năm bảo hành chính hãng.', 'ungrounded_warranty', '5 năm bảo hành'],
+      ['Sản phẩm được bảo hành vĩnh viễn toàn quốc.', 'ungrounded_warranty', 'vĩnh viễn'],
+      ['Shop hỗ trợ giao hàng miễn phí tận nhà.', 'ungrounded_shipping', 'giao hàng miễn phí'],
+      ['Ben em giao hang mien phi va bao ship toan quoc.', 'ungrounded_shipping', 'bao ship'],
+      ['Đặt hôm nay shop tặng kèm lư đốt trầm ạ.', 'ungrounded_discount', 'tặng kèm'],
+      ['Có quà tặng cho khách đặt trong tuần.', 'ungrounded_discount', 'quà tặng'],
+      ['Shop tặng anh bộ chén đồng khi chốt.', 'ungrounded_discount', 'tặng anh'],
     ];
-    for (const [phrase, expectedKind] of cases) {
+    for (const [phrase, expectedKind, mustStrip] of cases) {
       const res = auditSalesScriptAgainstFacts(phrase, FACTS);
       expect(res.findings.map((f) => f.kind), phrase).toContain(expectedKind);
+      expect(res.sanitized, phrase).not.toContain(mustStrip);
     }
+
+    // Fallback output must ALSO run the fact guard instead of hardcoding factGuardPassed=true
+    const row = makeRow();
+    const portrait = buildCustomerPortrait(row, [], Date.parse('2026-12-05T00:00:00Z'), { identityEnabled: true });
+    const fbWithPromoLesson = buildFallbackSalesCoachOutput(
+      row,
+      portrait,
+      [],
+      [{ id: 'k-1', kind: 'lesson', topicKey: 'sales:promo', title: 'Giảm giá 20% để chốt nhanh', summary: 'Giảm giá 20%' }],
+      Date.parse('2026-12-05T00:00:00Z'),
+      FACTS,
+    );
+    expect(fbWithPromoLesson.factGuardPassed).toBe(false);
+    expect(fbWithPromoLesson.objectionStrategy).not.toContain('20%');
 
     // Ungrounded promises in buyerDiagnosis or nextBestAction must fail factGuardPassed (P2-1)
     const parsed = parseSalesCoachModelOutput({

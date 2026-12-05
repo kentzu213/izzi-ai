@@ -863,6 +863,7 @@ declare global {
         rows: unknown[];
         products?: unknown[];
         identityEnabled?: boolean;
+        expectedWorkspaceId?: string;
       }): Promise<{ ok: true; queuedCount: number; candidates: DistilledSalesLessonCandidate[] } | { ok: false; error: string }>;
       recordFeedback?(input: SalesCoachFeedbackInput): Promise<{ ok: true } | { ok: false; error: string }>;
     };

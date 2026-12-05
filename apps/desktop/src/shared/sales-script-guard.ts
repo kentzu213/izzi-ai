@@ -125,17 +125,17 @@ export interface SalesCoachPromptPayload {
 }
 
 const PRICE_CLAIM_RE =
-  /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|đồng|dong|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
 const DISCOUNT_CLAIM_RE =
-  /(?<![\p{L}\d])(?:giảm|giam|chiết\s*khấu|chiet\s*khau|sale|ưu\s*đãi|uu\s*dai|khuyến\s*mãi|khuyen\s*mai|bớt|bot|trả\s*góp|tra\s*gop)(?:\s+[\p{L}]+){0,2}\s*\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram|triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:giảm|giam|chiết\s*khấu|chiet\s*khau|sale|ưu\s*đãi|uu\s*dai|khuyến\s*mãi|khuyen\s*mai|bớt|bot|trả\s*góp|tra\s*gop)(?:\s+[\p{L}]+){0,2}\s*\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram|triệu|trieu|tr(?:\d+)?|k|nghìn|nghin|ngàn|ngan|đồng|dong|vnđ|vnd|đ|₫)(?![\p{L}\d])/giu;
 const STANDALONE_PERCENT_RE =
   /(?<![\p{L}\d])\d+(?:[.,]\d+)*\s*(?:%|phần\s*trăm|phan\s*tram)(?![\p{L}\d])/giu;
 const GIFT_CLAIM_RE =
-  /(?<![\p{L}\d])(?:tặng\s*kèm|tang\s*kem|tặng\s*ngay|tang\s*ngay|tặng\s*thêm|tang\s*them|quà\s*tặng\s*(?:kèm|miễn\s*phí|trị\s*giá)|qua\s*tang\s*(?:kem|mien\s*phi|tri\s*gia))(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:tặng\s+(?:kèm|ngay|thêm|anh|chị|em|cô|chú|bác|khách|bạn|quý\s*khách)|tang\s+(?:kem|ngay|them|anh|chi|em|co|chu|bac|khach|ban|quy\s*khach)|quà\s*tặng|qua\s*tang)(?![\p{L}\d])/giu;
 const FREESHIP_CLAIM_RE =
-  /(?<![\p{L}\d])(?:freeship|free\s*ship|miễn\s*phí\s*(?:vận\s*chuyển|giao\s*hàng|ship)|mien\s*phi\s*(?:van\s*chuyen|giao\s*hang|ship))(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:freeship|free\s*ship|bao\s*ship|miễn\s*ship|mien\s*ship|miễn\s*phí\s*(?:vận\s*chuyển|giao\s*hàng|ship)|mien\s*phi\s*(?:van\s*chuyen|giao\s*hang|ship)|(?:giao\s*(?:hàng\s*)?|vận\s*chuyển\s*)miễn\s*phí|(?:giao\s*(?:hang\s*)?|van\s*chuyen\s*)mien\s*phi)(?![\p{L}\d])/giu;
 const WARRANTY_CLAIM_RE =
-  /(?<![\p{L}\d])(?:bảo\s*hành|bao\s*hanh|bh)\s*(?:lên\s*đến\s*|tới\s*)?(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi|vĩnh\s*viễn|vinh\s*vien)(?![\p{L}\d])/giu;
+  /(?<![\p{L}\d])(?:(?:bảo\s*hành|bao\s*hanh|bh)(?:\s+(?:lên\s*(?:đến|tới)|len\s*(?:den|toi)|đến|den|tới|toi|trong|tận|tan|suốt|suot|là|la))?\s*:?\s*(?:\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)|trọn\s*đời|tron\s*doi|vĩnh\s*viễn|vinh\s*vien)|\d+\s*(?:năm|nam|tháng|thang|ngày|ngay)\s*(?:bảo\s*hành|bao\s*hanh|bh))(?![\p{L}\d])/giu;
 const NON_CURRENCY_PHONE_RE =
   /(?<!\d)(?:\+?84|0)\d(?:[\s._-]{0,2}\d){7,9}(?!\s*(?:đ|₫|vnđ|vnd|triệu|trieu|tr|k|nghìn|nghin|ngàn|ngan))(?![\p{L}\d])/giu;
 
@@ -154,7 +154,7 @@ function normalizePriceToken(raw: string): string {
   return foldVi(raw)
     .replace(/trieu/g, 'tr')
     .replace(/nghin|ngan/g, 'k')
-    .replace(/vnd|₫/g, 'd')
+    .replace(/dong|vnd|₫/g, 'd')
     .replace(/\s+/g, '');
 }
 
@@ -182,7 +182,7 @@ export function auditSalesScriptAgainstFacts(
   const foldedFacts = foldVi(factsCorpus);
 
   const allowedPrices = extractNormalizedSet(factsCorpus, PRICE_CLAIM_RE, normalizePriceToken);
-  const allowedDiscounts = extractNormalizedSet(factsCorpus, DISCOUNT_CLAIM_RE, (s) => foldVi(s).replace(/\s+/g, ''));
+  const allowedDiscounts = extractNormalizedSet(factsCorpus, DISCOUNT_CLAIM_RE, (s) => foldVi(s).replace(/phan\s*tram/g, '%').replace(/\s+/g, ''));
   const allowedPercents = extractNormalizedSet(factsCorpus, STANDALONE_PERCENT_RE, (s) => foldVi(s).replace(/phan\s*tram/g, '%').replace(/\s+/g, ''));
   const hasGiftFact = GIFT_CLAIM_RE.test(factsCorpus);
   GIFT_CLAIM_RE.lastIndex = 0;
@@ -282,6 +282,7 @@ export function buildFallbackSalesCoachOutput(
   products: readonly CrmEnterpriseProduct[],
   vaultPlaybooks: readonly SalesKnowledgeHint[],
   nowMs = Date.now(),
+  approvedFacts: readonly Pick<CustomerCareFact, 'topic' | 'text'>[] = [],
 ): SalesCoachOutput {
   const pb = buildSalerPlaybook(row, portrait, products, nowMs);
   const sal = portrait.layer_2_demographic.salutation;
@@ -310,20 +311,36 @@ export function buildFallbackSalesCoachOutput(
     .slice(-2)
     .map((t) => (t.length > 80 ? `${t.slice(0, 79)}…` : t));
 
-  return {
-    buyerDiagnosis: diagnosisParts.length > 0
+  const fallbackFindings: SalesScriptGuardFinding[] = [];
+  const guardFallback = (val: string): string => {
+    const res = auditSalesScriptAgainstFacts(val, approvedFacts);
+    fallbackFindings.push(...res.findings);
+    return res.sanitized;
+  };
+
+  const buyerDiagnosis = guardFallback(
+    diagnosisParts.length > 0
       ? diagnosisParts.join(' · ')
       : `Khách ở giai đoạn ${row.profile.stage}, mức ưu tiên ${pb.priorityScore}đ.`,
+  );
+  const objectionStrategy = guardFallback(
+    `${objectionLabels.length > 0 ? `[Rào cản: ${objectionLabels.join(', ')}] ` : ''}${pb.objectionHint}${lessonNote}`,
+  );
+  const zalo = guardFallback(`${pb.opener}\n${pb.discoveryQuestions[0] ?? ''}`.trim());
+  const call = guardFallback(
+    `${pb.opener} — Sau đó hỏi: "${pb.discoveryQuestions[0] ?? `Dạ ${salLower} cần giao tầm nào để em tư vấn đúng mẫu ạ?`}"`,
+  );
+  const messenger = guardFallback(pb.opener);
+  const nextBestAction = guardFallback(pb.suggestedNextStep);
+
+  return {
+    buyerDiagnosis,
     evidenceQuotes,
-    objectionStrategy: `${objectionLabels.length > 0 ? `[Rào cản: ${objectionLabels.join(', ')}] ` : ''}${pb.objectionHint}${lessonNote}`,
-    scripts: {
-      zalo: `${pb.opener}\n${pb.discoveryQuestions[0] ?? ''}`.trim(),
-      call: `${pb.opener} — Sau đó hỏi: "${pb.discoveryQuestions[0] ?? `Dạ ${salLower} cần giao tầm nào để em tư vấn đúng mẫu ạ?`}"`,
-      messenger: pb.opener,
-    },
-    nextBestAction: pb.suggestedNextStep,
-    factGuardPassed: true,
-    guardFindings: [],
+    objectionStrategy,
+    scripts: { zalo, call, messenger },
+    nextBestAction,
+    factGuardPassed: fallbackFindings.length === 0,
+    guardFindings: fallbackFindings,
     usedKnowledgeTitles: vaultPlaybooks.map((k) => k.title),
     usedKnowledgeIds: vaultPlaybooks.map((k) => k.id),
     source: 'fallback',
@@ -506,7 +523,7 @@ export function prepareSalesCoachContext(
   nowMs = Date.now(),
 ): { portrait: CrmCustomerPortrait; fallback: SalesCoachOutput; prompt: SalesCoachPromptPayload } {
   const portrait = buildCustomerPortrait(row, products, nowMs, { identityEnabled });
-  const fallback = buildFallbackSalesCoachOutput(row, portrait, products, vaultPlaybooks, nowMs);
+  const fallback = buildFallbackSalesCoachOutput(row, portrait, products, vaultPlaybooks, nowMs, approvedFacts);
   const prompt = buildSalesCoachPrompt({ row, portrait, approvedFacts, vaultPlaybooks });
   return { portrait, fallback, prompt };
 }

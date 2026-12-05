@@ -1133,10 +1133,12 @@ export function CustomerCrmPanel() {
       if (!coachBridge?.distillFromCrm) {
         return { ok: false, error: 'Tính năng chưng cất kinh nghiệm chưa sẵn sàng.' };
       }
+      const pinnedWorkspaceId = scopeRef.current ?? undefined;
       return coachBridge.distillFromCrm({
         rows: [...input.rows],
         products: [...input.products],
         identityEnabled: input.identityEnabled,
+        ...(pinnedWorkspaceId ? { expectedWorkspaceId: pinnedWorkspaceId } : {}),
       });
     },
     recordFeedback: async (input) => {
@@ -1151,10 +1153,14 @@ export function CustomerCrmPanel() {
       return coachBridge.recordFeedback(input);
     },
     ensureAllLoaded: async () => {
+      const startScope = scopeRef.current;
       if (fullLoadPromiseRef.current) {
         await fullLoadPromiseRef.current;
       } else if (metaPartialRef.current) {
         await loadRef.current('full');
+      }
+      if (startScope !== null && scopeRef.current !== startScope) {
+        return [];
       }
       return rowsRef.current;
     },

@@ -389,7 +389,15 @@ export function CrmSalerWorkspace({
       if (targets.length >= 10) break;
       if (coachByLead[id]) continue;
       const candidate = byLead.get(id);
-      if (candidate && !crmRowReadOnly(candidate)) targets.push(candidate);
+      if (
+        candidate
+        && !crmRowReadOnly(candidate)
+        && candidate.profile.stage !== 'do_not_contact'
+        && !candidate.identity?.consent?.noMarketing
+        && !candidate.identity?.consent?.eraseRequestedAt
+      ) {
+        targets.push(candidate);
+      }
     }
     if (targets.length === 0) {
       setBatchPrep({
@@ -818,7 +826,7 @@ export function CrmSalerWorkspace({
                   <p className="v2-crm__error" role="alert">{coachErrorByLead[row.leadId]}</p>
                 )}
 
-                {(() => {
+                {playbook.canContact && (() => {
                   const coach = coachByLead[row.leadId];
                   if (!coach) return null;
                   const ch: SalesScriptChannel = coachChannelByLead[row.leadId] ?? 'zalo';
