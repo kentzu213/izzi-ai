@@ -13,7 +13,7 @@
  * @module renderer/components/knowledge/ReviewInboxPanel
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import '../../styles/review-inbox-panel.css';
 import type {
   KnowledgeKind,
@@ -39,6 +39,46 @@ function slugifyTopicInput(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
   return folded || 'general';
+}
+
+const CUSTOM_TAG_RE = /(?:^|[\s,(])#([a-zA-Z0-9\p{L}_-]{2,32})/gu;
+
+function normalizeCustomTag(raw: string): string | null {
+  const clean = foldRecallText(raw.replace(/^#+/, ''))
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return clean.length >= 2 ? `#${clean}` : null;
+}
+
+function parseCustomTagsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const token of raw.split(/[\s,;]+/)) {
+    if (!token.trim()) continue;
+    const tag = normalizeCustomTag(token);
+    if (tag) seen.add(tag);
+    if (seen.size >= 8) break;
+  }
+  return [...seen];
+}
+
+function extractRecordTags(rec: KnowledgeRecord): string[] {
+  const tags = new Set<string>();
+  const text = `${rec.title} ${rec.summary}`;
+  let match: RegExpExecArray | null;
+  CUSTOM_TAG_RE.lastIndex = 0;
+  while ((match = CUSTOM_TAG_RE.exec(text)) !== null) {
+    const normalized = normalizeCustomTag(match[1] ?? '');
+    if (normalized) tags.add(normalized);
+    if (tags.size >= 8) break;
+  }
+  const topicPrefix = rec.topicKey.split(':')[0]?.trim();
+  if (topicPrefix && topicPrefix !== 'general') {
+    const topicTag = normalizeCustomTag(topicPrefix);
+    if (topicTag) tags.add(topicTag);
+  }
+  return [...tags];
 }
 
 export interface ReviewInboxPanelProps {
@@ -99,7 +139,24 @@ export function ReviewInboxPanel({
   const [capSummary, setCapSummary] = useState('');
   const [capKind, setCapKind] = useState<KnowledgeKind>('decision');
   const [capTopic, setCapTopic] = useState('');
+  const [capTags, setCapTags] = useState('');
   const [capShare, setCapShare] = useState(false);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+
+  const activeTagCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rec of activeRecords) {
+      for (const tag of extractRecordTags(rec)) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 16);
+  }, [activeRecords]);
+
+  const visibleActiveRecords = useMemo(() => {
+    if (!selectedTag) return activeRecords;
+    return activeRecords.filter((rec) => extractRecordTags(rec).includes(selectedTag));
+  }, [activeRecords, selectedTag]);
 
   const refresh = useCallback(async () => {
     if (!knowledgeApi && !vaultApi) return;
@@ -350,13 +407,21 @@ export function ReviewInboxPanel({
     setBusy(true);
     setNotice(null);
     try {
+      const parsedTags = parseCustomTagsInput(capTags);
+      const existingTags = new Set(parseCustomTagsInput(capSummary));
+      const appendTags = parsedTags.filter((t) => !existingTags.has(t));
+      const finalSummary = appendTags.length > 0
+        ? `${capSummary.trim()}\nTags: ${appendTags.join(' ')}`
+        : capSummary.trim();
+      const derivedTopic = capTopic.trim()
+        || (parsedTags[0] ? `${parsedTags[0].slice(1)}:${slugifyTopicInput(capTitle.trim()).slice(0, 36)}` : capTitle.trim());
       const created = await knowledgeApi.capture({
         scope: 'project',
         workspaceId: 'default',
         kind: capKind,
         title: capTitle.trim(),
-        summary: capSummary.trim(),
-        topicKey: slugifyTopicInput(capTopic.trim() || capTitle.trim()),
+        summary: finalSummary,
+        topicKey: slugifyTopicInput(derivedTopic),
         source: { type: 'user', uri: `user://quick-capture/${new Date().toISOString()}` },
         author: 'user',
         evidence: 'direct',
@@ -382,6 +447,7 @@ export function ReviewInboxPanel({
       setCapTitle('');
       setCapSummary('');
       setCapTopic('');
+      setCapTags('');
       setNotice({
         text: capShare
           ? 'Đã lưu vào Local Vault & đồng bộ lên Cloud MyGraph.'
@@ -755,12 +821,37 @@ export function ReviewInboxPanel({
 
       {tab === 'active' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {activeRecords.length === 0 ? (
+          {activeTagCounts.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }} role="group" aria-label="Lọc theo thẻ #tag">
+              <button
+                type="button"
+                className={`ri-btn ${selectedTag === null ? 'ri-btn--accent' : ''}`}
+                onClick={() => setSelectedTag(null)}
+              >
+                Tất cả ({activeRecords.length})
+              </button>
+              {activeTagCounts.map(([tag, count]) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`ri-btn ${selectedTag === tag ? 'ri-btn--accent' : ''}`}
+                  onClick={() => setSelectedTag((cur) => (cur === tag ? null : tag))}
+                >
+                  {`${tag} (${count})`}
+                </button>
+              ))}
+            </div>
+          )}
+          {visibleActiveRecords.length === 0 ? (
             <div className="ri-empty">
-              Chưa có tri thức nào được duyệt. Hãy duyệt các mục trong Hộp duyệt hoặc dùng tab Ghi nhanh.
+              {selectedTag
+                ? `Chưa có tri thức nào gắn thẻ ${selectedTag}.`
+                : 'Chưa có tri thức nào được duyệt. Hãy duyệt các mục trong Hộp duyệt hoặc dùng tab Ghi nhanh.'}
             </div>
           ) : (
-            activeRecords.map((rec) => (
+            visibleActiveRecords.map((rec) => {
+              const recTags = extractRecordTags(rec);
+              return (
               <article key={rec.id} className="ri-card">
                 <div className="ri-card__meta">
                   <span>{rec.kind}</span>
@@ -771,6 +862,21 @@ export function ReviewInboxPanel({
                     <span style={{ color: '#f87171' }}>Xung đột ({rec.conflicts.length})</span>
                   )}
                 </div>
+                {recTags.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 4 }}>
+                    {recTags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        className="ri-btn"
+                        style={{ padding: '1px 6px', fontSize: 11 }}
+                        onClick={() => setSelectedTag((cur) => (cur === tag ? null : tag))}
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <h3 className="ri-card__title">{rec.title}</h3>
                 <p className="ri-card__body">{rec.summary}</p>
                 <div className="ri-card__actions">
@@ -804,7 +910,8 @@ export function ReviewInboxPanel({
                   </button>
                 </div>
               </article>
-            ))
+              );
+            })
           )}
         </div>
       )}
@@ -1000,6 +1107,13 @@ export function ReviewInboxPanel({
             value={capTitle}
             onChange={(e) => setCapTitle(e.target.value)}
             required
+          />
+          <input
+            type="text"
+            className="ri-input"
+            placeholder="Thẻ #tag tùy chỉnh (vd: #sales #khach-moi #quy-trinh)"
+            value={capTags}
+            onChange={(e) => setCapTags(e.target.value)}
           />
           <textarea
             className="ri-textarea"

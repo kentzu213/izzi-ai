@@ -32,6 +32,7 @@ export interface PlaybookInfo {
   id: string;
   name: string;
   summary: string;
+  internal?: boolean;
   gates?: string[];
   steps: PlaybookStepInfo[];
 }

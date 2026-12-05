@@ -9,7 +9,8 @@ import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
 import type { CareSalesCoachService } from './care-sales-coach-service';
 
 export function registerSalesCoachIpc(
-  service: Pick<CareSalesCoachService, 'generateScript' | 'saveSalesLesson' | 'distillLessonsFromCrm'>,
+  service: Pick<CareSalesCoachService, 'generateScript' | 'saveSalesLesson' | 'distillLessonsFromCrm'>
+    & Partial<Pick<CareSalesCoachService, 'recordFeedback'>>,
 ): void {
   ipcMain.handle('salesCoach:generateScript', async (event, input: unknown) => {
     if (!isTrustedMarketingSender(event)) {
@@ -30,5 +31,12 @@ export function registerSalesCoachIpc(
       return { ok: false, error: 'forbidden' };
     }
     return service.distillLessonsFromCrm(input);
+  });
+
+  ipcMain.handle('salesCoach:recordFeedback', async (event, input: unknown) => {
+    if (!isTrustedMarketingSender(event)) {
+      return { ok: false, error: 'forbidden' };
+    }
+    return service.recordFeedback ? service.recordFeedback(input) : { ok: false, error: 'unsupported' };
   });
 }

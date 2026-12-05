@@ -9,6 +9,7 @@ import {
   CUSTOMER_CARE_CRM_ID_KINDS,
   CUSTOMER_CARE_CRM_ID_SOURCES,
   CUSTOMER_CARE_CRM_ID_STATUSES,
+  CUSTOMER_CARE_CRM_OBJECTION_CODES,
   CUSTOMER_CARE_CRM_PERSONAS,
   CUSTOMER_CARE_CRM_RECIPIENTS,
   CUSTOMER_CARE_CRM_TIMELINES,
@@ -20,6 +21,7 @@ import {
   type CustomerCareCrmConsentState,
   type CustomerCareCrmIdField,
   type CustomerCareCrmIdentity,
+  type CustomerCareCrmObjectionCode,
   type CustomerCareCrmRecipient,
   type CustomerCareCrmRow,
   type CustomerCareCrmStage,
@@ -424,6 +426,16 @@ export const BUDGET_LABELS: Readonly<Record<CustomerCareCrmBudgetBand, string>> 
   '30m_plus': 'Trên 30 triệu',
 };
 
+export const OBJECTION_CODE_LABELS: Readonly<Record<CustomerCareCrmObjectionCode, string>> = {
+  price_hesitation: 'Ngại giá / xin bớt',
+  quality_trust: 'Lo chất lượng / bảo hành',
+  size_fit: 'Lo kích thước / vừa không gian',
+  delivery_time: 'Lo tiến độ giao hàng',
+  need_family_approval: 'Cần hỏi ý kiến gia đình',
+  compare_competitor: 'Đang so sánh bên khác',
+  just_browsing: 'Mới xem tham khảo',
+};
+
 const QUOTE_SOURCES: Readonly<Record<Exclude<CustomerCareCrmIdField<unknown>['evidence'][number]['source'], 'customer'>, string>> = {
   page: 'Shop',
   izzi: 'izzi',
@@ -529,6 +541,13 @@ function orderLines(identity: CustomerCareCrmIdentity, products: readonly CrmPro
     const others = new Set(ids).size - known.length;
     const parts = others > 0 ? [...known, `${others} sản phẩm khác`] : known;
     if (parts.length > 0) lines.push(line('productFactIds', 'Sản phẩm quan tâm', productField, parts.join(', ')));
+  }
+  const objectionField = identity.objectionCodes;
+  if (shownField(objectionField) && Array.isArray(objectionField.value)) {
+    const labels = (objectionField.value as unknown[])
+      .filter((code): code is CustomerCareCrmObjectionCode => oneOf(CUSTOMER_CARE_CRM_OBJECTION_CODES, code))
+      .map((code) => OBJECTION_CODE_LABELS[code]);
+    if (labels.length > 0) lines.push(line('objectionCodes', 'Rào cản mua', objectionField, labels.join(', ')));
   }
   return lines;
 }

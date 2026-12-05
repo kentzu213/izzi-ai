@@ -21,6 +21,7 @@ import {
   CUSTOMER_CARE_CRM_ID_STATUSES,
   CUSTOMER_CARE_CRM_IDENTITY_ACTIONS,
   CUSTOMER_CARE_CRM_IDENTITY_FIELDS,
+  CUSTOMER_CARE_CRM_OBJECTION_CODES,
   CUSTOMER_CARE_CRM_OCCASIONS,
   CUSTOMER_CARE_CRM_PERSONAS,
   CUSTOMER_CARE_CRM_RECIPIENTS,
@@ -34,6 +35,7 @@ import {
   type CustomerCareCrmIdentityActionInput,
   type CustomerCareCrmIdentityField,
   type CustomerCareCrmIdentityRefreshInput,
+  type CustomerCareCrmObjectionCode,
   type CustomerCareCrmSharedLink,
 } from '../../shared/customer-care-types';
 import { careFacebookFailure, isCareFacebookChoiceId, type CareFacebookFailure } from './care-facebook-client';
@@ -43,6 +45,7 @@ export const CARE_CRM_IDENTITY_REFRESH_TIMEOUT_MS = 45_000;
 const MAX_EVIDENCE = 2;
 const MAX_QUOTE = 80;
 const MAX_PRODUCT_FACT_IDS = 6;
+const MAX_OBJECTION_CODES = 4;
 const MAX_SHARED_LINKS = 3;
 const MAX_LINK_TITLE = 120;
 const MAX_AD_TITLE = 300;
@@ -61,6 +64,10 @@ const FIELD_KEYS = ['value', 'confidence', 'kind', 'source', 'status', 'updatedA
 const IDENTITY_KEYS = [
   'version', 'lastRunAt', 'consent', 'occasion', 'timeline', 'productFactIds', 'addressForm', 'ageBand', 'family',
   'interests', 'persona',
+] as const;
+const IDENTITY_KEYS_WITH_OBJECTIONS = [
+  'version', 'lastRunAt', 'consent', 'occasion', 'timeline', 'productFactIds', 'objectionCodes', 'addressForm',
+  'ageBand', 'family', 'interests', 'persona',
 ] as const;
 const CONSENT_ACTIONS = ['ask_consent', 'withdraw_consent', 'clear_erase_request'] as const;
 /** 422 reasons of the identity routes that the screen explains; any other 422 is a plain rejection. */
@@ -161,11 +168,18 @@ function sharedLinkValue(value: unknown): CustomerCareCrmSharedLink | null {
 
 const adTitleValue: ValueCopy<string> = (value) => (isSafeText(value, MAX_AD_TITLE) ? value : null);
 
+function objectionCodeList(value: unknown): CustomerCareCrmObjectionCode[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_OBJECTION_CODES) return null;
+  if (!value.every((code) => oneOf(CUSTOMER_CARE_CRM_OBJECTION_CODES, code)) || new Set(value).size !== value.length) return null;
+  return [...value] as CustomerCareCrmObjectionCode[];
+}
+
 /** The value check of each field a staff action names (the same rules as the server's `correct`). */
 const ACTION_VALUES: { readonly [F in CustomerCareCrmIdentityField]: ValueCopy<unknown> } = {
   occasion: enumValue(CUSTOMER_CARE_CRM_OCCASIONS),
   timeline: enumValue(CUSTOMER_CARE_CRM_TIMELINES),
   productFactIds: productIds,
+  objectionCodes: objectionCodeList,
   addressForm: enumValue(CUSTOMER_CARE_CRM_ADDRESS_FORMS),
   ageBand: ageBands,
   family: familyValue,
@@ -275,7 +289,8 @@ function parseInterests(value: unknown): CustomerCareCrmIdentity['interests'] | 
 
 /** The identity of one row, rebuilt from the exact contract fields, or null when any part is outside it. */
 export function parseCareCrmIdentity(value: unknown): CustomerCareCrmIdentity | null {
-  const identity = exactRecord(value, IDENTITY_KEYS);
+  const hasObjections = plainRecord(value) !== null && Object.prototype.hasOwnProperty.call(value, 'objectionCodes');
+  const identity = exactRecord(value, hasObjections ? IDENTITY_KEYS_WITH_OBJECTIONS : IDENTITY_KEYS);
   if (!identity) return null;
   if ((identity.version !== null && !isIso(identity.version)) || (identity.lastRunAt !== null && !isIso(identity.lastRunAt))) return null;
   const consent = parseConsent(identity.consent);
@@ -284,11 +299,12 @@ export function parseCareCrmIdentity(value: unknown): CustomerCareCrmIdentity | 
   const occasion = nullableField(identity.occasion, enumValue(CUSTOMER_CARE_CRM_OCCASIONS));
   const timeline = nullableField(identity.timeline, enumValue(CUSTOMER_CARE_CRM_TIMELINES));
   const productFactIds = nullableField(identity.productFactIds, productIds);
+  const objectionCodes = hasObjections ? nullableField(identity.objectionCodes, objectionCodeList) : null;
   const addressForm = nullableField(identity.addressForm, enumValue(CUSTOMER_CARE_CRM_ADDRESS_FORMS));
   const ageBand = nullableField(identity.ageBand, ageBands);
   const family = nullableField(identity.family, familyValue);
   if (!consent || !interests || persona === INVALID || occasion === INVALID || timeline === INVALID) return null;
-  if (productFactIds === INVALID || addressForm === INVALID || ageBand === INVALID || family === INVALID) return null;
+  if (productFactIds === INVALID || objectionCodes === INVALID || addressForm === INVALID || ageBand === INVALID || family === INVALID) return null;
   return {
     version: identity.version,
     lastRunAt: identity.lastRunAt,
@@ -296,6 +312,7 @@ export function parseCareCrmIdentity(value: unknown): CustomerCareCrmIdentity | 
     occasion,
     timeline,
     productFactIds,
+    ...(hasObjections ? { objectionCodes } : {}),
     addressForm,
     ageBand,
     family,
@@ -322,6 +339,9 @@ export function copyCareCrmIdentity(identity: CustomerCareCrmIdentity): Customer
     occasion: copyNullable(identity.occasion),
     timeline: copyNullable(identity.timeline),
     productFactIds: copyNullable(identity.productFactIds, (ids) => [...ids]),
+    ...(identity.objectionCodes !== undefined
+      ? { objectionCodes: copyNullable(identity.objectionCodes, (codes) => [...codes]) }
+      : {}),
     addressForm: copyNullable(identity.addressForm),
     ageBand: copyNullable(identity.ageBand, (bands) => [...bands]),
     family: copyNullable(identity.family, (family) => ({ ...family })),

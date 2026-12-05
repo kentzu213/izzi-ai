@@ -374,15 +374,22 @@ function CreateForm({
         </ul>
       ) : null}
 
-      <label className="schedules__field">
-        <span>Thư mục pipeline</span>
-        <input
-          value={workingDir}
-          onChange={(e) => setWorkingDir(e.target.value)}
-          placeholder="C:\\...\\fb-auto-post"
-          required
-        />
-      </label>
+      {!selected?.internal && (
+        <label className="schedules__field">
+          <span>Thư mục pipeline</span>
+          <input
+            value={workingDir}
+            onChange={(e) => setWorkingDir(e.target.value)}
+            placeholder="C:\\...\\fb-auto-post"
+            required
+          />
+        </label>
+      )}
+      {selected?.internal && (
+        <p className="schedules__muted">
+          Playbook nội bộ chạy trực tiếp trong Izzi AI App — không cần chọn thư mục kịch bản bên ngoài.
+        </p>
+      )}
 
       <div className="schedules__row">
         <label className="schedules__field">

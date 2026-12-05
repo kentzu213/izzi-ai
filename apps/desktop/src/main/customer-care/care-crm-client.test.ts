@@ -89,7 +89,7 @@ describe('CareCrmClient GET /crm', () => {
         identityUnavailable: false, consentAsk: null },
     });
     const [url, init] = call(fetchImpl);
-    expect(url).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200`);
+    expect(url).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200`);
     expect(init.method).toBeUndefined();
     expect(init.body).toBeUndefined();
     expect(init.redirect).toBe('error');
@@ -100,7 +100,7 @@ describe('CareCrmClient GET /crm', () => {
   it('passes the opaque cursor encoded', async () => {
     const { instance, fetchImpl } = client(json(LIST_BODY));
     await instance.listCrm(WORKSPACE, 'crm_2026-11-20T10:00:00Z|abc');
-    expect(call(fetchImpl)[0]).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm_2026-11-20T10%3A00%3A00Z%7Cabc`);
+    expect(call(fetchImpl)[0]).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm_2026-11-20T10%3A00%3A00Z%7Cabc`);
   });
 
   it('rejects an answer for another workspace or with an invalid row', async () => {
@@ -310,7 +310,7 @@ const actionOk = (identity: unknown = IDENTITY) => json({ success: true, workspa
 const refreshOk = (outcome = 'updated') => json({ success: true, workspaceId: WORKSPACE, leadId: LEAD_ID, identity: IDENTITY, outcome });
 
 describe('CareCrmClient GET /crm?include=identity', () => {
-  it('asks for include=identity,pages,salers&limit=200 and takes identity, pages and salers when returned', async () => {
+  it('asks for include=identity,objections,pages,salers&limit=200 and takes identity, pages and salers when returned', async () => {
     const pages = [{ pageId: '105252511858057', pageName: 'Đồng Thờ Hồng Hưng' }];
     const salers = [{
       id: '10000000-0000-4000-8000-000000000001',
@@ -324,7 +324,7 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     const body = { ...LIST_BODY, identityEnabled: true, pages, salers, salerRouting, salerTeamRevision: 2, rows: [{ ...ROW, identity: IDENTITY }] };
     const { instance, fetchImpl } = client(json(body));
     const result = await instance.listCrm(WORKSPACE, null);
-    expect(call(fetchImpl)[0]).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200`);
+    expect(call(fetchImpl)[0]).toBe(`${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200`);
     expect(result.ok && result.value.identityEnabled).toBe(true);
     expect(result.ok && result.value.pages).toEqual(pages);
     expect(result.ok && result.value.salers).toEqual(salers);
@@ -340,10 +340,30 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     return { instance, fetchImpl, urls: () => fetchImpl.mock.calls.map((args) => (args as unknown as [string])[0]) };
   }
 
-  it.each([400, 422])('drops salers FIRST on %i invalid_request to preserve limit=200 against beta.125 and caches salersBackoff', async (status) => {
+  it.each([400, 422])('drops objections FIRST on %i invalid_request against older servers and caches objectionsBackoff', async (status) => {
+    const pages = [{ pageId: '105252511858057', pageName: 'Đồng Thờ Hồng Hưng' }];
+    const v3Body = { ...LIST_BODY, identityEnabled: true, pages, salers: [], rows: [{ ...ROW, identity: IDENTITY }] };
+    const { instance, urls } = sequence(
+      json({ success: false, error: 'x', reason: 'invalid_request' }, status),
+      json(v3Body),
+      json(v3Body),
+    );
+    const first = await instance.listCrm(WORKSPACE, 'crm-next-1');
+    expect(first.ok && first.value.identityEnabled).toBe(true);
+    const second = await instance.listCrm(WORKSPACE, 'crm-next-2');
+    expect(second.ok && second.value.identityEnabled).toBe(true);
+    expect(urls()).toEqual([
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-2`,
+    ]);
+  });
+
+  it.each([400, 422])('drops objections then salers on %i invalid_request to preserve limit=200 against beta.125 and caches backoffs', async (status) => {
     const pages = [{ pageId: '105252511858057', pageName: 'Đồng Thờ Hồng Hưng' }];
     const v2Body = { ...LIST_BODY, identityEnabled: true, pages, rows: [{ ...ROW, identity: IDENTITY }] };
     const { instance, urls } = sequence(
+      json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json(v2Body),
       json(v2Body),
@@ -356,20 +376,22 @@ describe('CareCrmClient GET /crm?include=identity', () => {
       salerRouting: { mode: 'by_page', protectZaloAndWon: true },
       salerTeamRevision: 0,
     });
-    // Next page within 5 minutes skips `salers` directly while keeping `limit=200` (5,000 leads).
+    // Next page within 5 minutes skips `objections` and `salers` directly while keeping `limit=200` (5,000 leads).
     const second = await instance.listCrm(WORKSPACE, 'crm-next-2');
     expect(second.ok && second.value.salers).toEqual([]);
     expect(urls()).toEqual([
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&limit=200&cursor=crm-next-2`,
     ]);
   });
 
-  it.each([400, 422])('drops limit=200 second after salers on %i invalid_request and caches limitBackoff', async (status) => {
+  it.each([400, 422])('drops limit=200 after objections and salers on %i invalid_request and caches limitBackoff', async (status) => {
     const pages = [{ pageId: '105252511858057', pageName: 'Đồng Thờ Hồng Hưng' }];
     const v2Body = { ...LIST_BODY, identityEnabled: true, pages, rows: [{ ...ROW, identity: IDENTITY }] };
     const { instance, urls } = sequence(
+      json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json(v2Body),
@@ -381,6 +403,7 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     const second = await instance.listCrm(WORKSPACE, 'crm-next-2');
     expect(second.ok && second.value.pages).toEqual(pages);
     expect(urls()).toEqual([
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&cursor=crm-next-1`,
@@ -388,9 +411,10 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     ]);
   });
 
-  it.each([400, 422])('falls back from include=identity,pages,salers to include=identity on %i invalid_request, preserving identity', async (status) => {
+  it.each([400, 422])('falls back from include=identity,objections,pages,salers to include=identity on %i invalid_request, preserving identity', async (status) => {
     const identityBody = { ...LIST_BODY, identityEnabled: true, rows: [{ ...ROW, identity: IDENTITY }] };
     const { instance, urls } = sequence(
+      json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
       json({ success: false, error: 'x', reason: 'invalid_request' }, status),
@@ -401,10 +425,11 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     expect(first.ok && first.value.identityEnabled).toBe(true);
     expect(first.ok && first.value.identityUnavailable).toBe(false);
     expect(first.ok && first.value.rows[0].identity).toEqual(IDENTITY);
-    // Next page within 5 minutes skips `salers`, `limit=200` and `pages` directly to `include=identity`.
+    // Next page within 5 minutes skips `objections`, `salers`, `limit=200` and `pages` directly to `include=identity`.
     const second = await instance.listCrm(WORKSPACE, 'crm-next-2');
     expect(second.ok && second.value.identityEnabled).toBe(true);
     expect(urls()).toEqual([
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&cursor=crm-next-1`,
@@ -416,8 +441,9 @@ describe('CareCrmClient GET /crm?include=identity', () => {
   it.each([
     [400, 'invalid_request'],
     [422, 'invalid_request'],
-  ])('falls back all the way to plain /crm when salers, limit=200, pages and identity return %i %s', async (status, reason) => {
+  ])('falls back all the way to plain /crm when objections, salers, limit=200, pages and identity return %i %s', async (status, reason) => {
     const { instance, urls } = sequence(
+      json({ success: false, error: 'x', reason }, status),
       json({ success: false, error: 'x', reason }, status),
       json({ success: false, error: 'x', reason }, status),
       json({ success: false, error: 'x', reason }, status),
@@ -434,6 +460,7 @@ describe('CareCrmClient GET /crm?include=identity', () => {
       },
     });
     expect(urls()).toEqual([
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages&cursor=crm-next-1`,
@@ -446,7 +473,7 @@ describe('CareCrmClient GET /crm?include=identity', () => {
     [500, undefined],
     [502, undefined],
     [503, 'not_configured'],
-  ])('reads the list again without identity after a %i on include=identity,pages,salers, once', async (status, reason) => {
+  ])('reads the list again without identity after a %i on include=identity,objections,pages,salers, once', async (status, reason) => {
     const { instance, urls } = sequence(json({ success: false, error: 'x', ...(reason ? { reason } : {}) }, status), json(LIST_BODY));
     const result = await instance.listCrm(WORKSPACE, 'crm-next-1');
     expect(result).toEqual({
@@ -457,7 +484,7 @@ describe('CareCrmClient GET /crm?include=identity', () => {
       },
     });
     expect(urls()).toEqual([
-      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,pages,salers&limit=200&cursor=crm-next-1`,
+      `${ROOT}/crm?workspaceId=${WORKSPACE}&include=identity,objections,pages,salers&limit=200&cursor=crm-next-1`,
       `${ROOT}/crm?workspaceId=${WORKSPACE}&cursor=crm-next-1`,
     ]);
   });
@@ -563,7 +590,7 @@ describe('CareCrmClient POST /crm/identity', () => {
     const { instance, fetchImpl } = client(actionOk());
     expect(await instance.identityAction(WORKSPACE, CONFIRM)).toEqual({ ok: true, value: { kind: 'applied', leadId: LEAD_ID, identity: IDENTITY } });
     const [url, init] = call(fetchImpl);
-    expect(url).toBe(`${ROOT}/crm/identity`);
+    expect(url).toBe(`${ROOT}/crm/identity?include=objections`);
     expect(init.method).toBe('POST');
     expect(JSON.parse(init.body as string)).toEqual({ workspaceId: WORKSPACE, ...CONFIRM });
     expect((init.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
@@ -625,7 +652,7 @@ describe('CareCrmClient POST /crm/identity/refresh', () => {
       ok: true, value: { kind: 'refreshed', leadId: LEAD_ID, identity: IDENTITY, outcome: 'no_change' },
     });
     const [url, init] = call(fetchImpl);
-    expect(url).toBe(`${ROOT}/crm/identity/refresh`);
+    expect(url).toBe(`${ROOT}/crm/identity/refresh?include=objections`);
     expect(JSON.parse(init.body as string)).toEqual({ workspaceId: WORKSPACE, leadId: LEAD_ID });
   });
 

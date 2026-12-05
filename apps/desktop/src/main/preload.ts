@@ -92,7 +92,7 @@ import type {
   ExtractDocumentResult,
   SynthesizeTopicResult,
 } from '../shared/graph-types';
-import type { SalesCoachResult } from '../shared/sales-script-guard';
+import type { SalesCoachFeedbackInput, SalesCoachResult } from '../shared/sales-script-guard';
 import type { DistilledSalesLessonCandidate } from '../shared/sales-outcome-distiller';
 import type {
   LiveProfileReadResult,
@@ -839,6 +839,8 @@ const electronAPI = {
       identityEnabled?: boolean;
     }): Promise<{ ok: true; queuedCount: number; candidates: DistilledSalesLessonCandidate[] } | { ok: false; error: string }> =>
       ipcRenderer.invoke('salesCoach:distillFromCrm', input),
+    recordFeedback: (input: SalesCoachFeedbackInput): Promise<{ ok: true } | { ok: false; error: string }> =>
+      ipcRenderer.invoke('salesCoach:recordFeedback', input),
   },
   // Unified Multi-Platform Ads Hub (reporting + guarded human-approved campaign edits).
   marketingAds: {

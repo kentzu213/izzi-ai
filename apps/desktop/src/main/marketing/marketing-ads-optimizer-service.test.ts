@@ -1602,4 +1602,67 @@ describe('MarketingAdsOptimizerService', () => {
     expect(eventPublish).toHaveBeenCalledTimes(1);
     expect(eventPublish).toHaveBeenCalledWith('crm.deal_won', expect.objectContaining({ grossAmountVnd: 15_000_000 }));
   });
+
+  it('recalls active zero-PII Sales/Ads lessons from KnowledgeStore into analyzeWithPrompt and bumps usage', async () => {
+    const store = new Map<string, string>();
+    const recordAccess = vi.fn();
+    const recall = vi.fn(() => [
+      {
+        id: 'k-sales-1',
+        state: 'active',
+        tainted: false,
+        kind: 'lesson',
+        topicKey: 'sales-objection:price_hesitation',
+        title: 'Khách ngại giá chốt tốt khi có video cận cảnh xưởng',
+        summary: 'Gửi video quay thật giúp tăng tỷ lệ chuyển đổi 35%.',
+      },
+      {
+        id: 'k-tainted',
+        state: 'active',
+        tainted: true,
+        kind: 'lesson',
+        topicKey: 'ads-lesson:external',
+        title: 'Nguồn chưa kiểm chứng',
+        summary: 'Không được bơm vào prompt.',
+      },
+      {
+        id: 'k-pii',
+        state: 'active',
+        tainted: false,
+        kind: 'lesson',
+        topicKey: 'sales-lesson:pii',
+        title: 'Bài học chứa SĐT',
+        summary: 'Gọi cho khách 0912345678 ngay hôm nay.',
+      },
+    ]);
+    const chat = vi.fn(async () => ({
+      reply: 'Tổng hợp tối ưu Ads dựa trên dữ liệu và bài học Vault: ưu tiên video quay thật tại xưởng để hạ CPA.',
+    }));
+    const service = new MarketingAdsOptimizerService({
+      resolveAuthority: async () => ({ workspaceId: WORKSPACE, identityId: 'user-owner-1', role: 'owner' }),
+      currentIdentityId: () => 'user-owner-1',
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      skillsRoot: BUNDLED_SKILLS_ROOT,
+      knowledgeStore: { capture: vi.fn(() => ({ id: 'rec-new' })), recall, recordAccess } as never,
+      chat,
+      now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    });
+
+    const res = await service.analyzeWithPrompt({
+      prompt: 'Tối ưu CPA và xử lý khách ngại giá cho chiến dịch Meta hôm nay',
+      overview: makeOverview(),
+      selectedCampaignIds: ['1202000001'],
+    });
+    expect(res.ok).toBe(true);
+    expect(recall).toHaveBeenCalledTimes(1);
+    expect(recordAccess).toHaveBeenCalledWith(['k-sales-1']);
+    const sentSystem = String((chat.mock.calls[0]?.[0] as { systemPrompt?: string } | undefined)?.systemPrompt ?? '');
+    expect(sentSystem).toContain('Khách ngại giá chốt tốt khi có video cận cảnh xưởng');
+    expect(sentSystem).not.toContain('Nguồn chưa kiểm chứng');
+    expect(sentSystem).not.toContain('0912345678');
+  });
 });

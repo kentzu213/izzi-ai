@@ -137,7 +137,7 @@ import type {
   CustomerWorkspaceInvitationResult,
   CustomerVoiceStudioRepairResult,
 } from '../../shared/customer-marketing-types';
-import type { SalesCoachResult } from '../../shared/sales-script-guard';
+import type { SalesCoachFeedbackInput, SalesCoachResult } from '../../shared/sales-script-guard';
 import type { DistilledSalesLessonCandidate } from '../../shared/sales-outcome-distiller';
 import type { CampaignAddChannelInput, CampaignCellDoneInput, CampaignCellUnmarkInput } from '../../shared/customer-marketing-campaign-map';
 import type {
@@ -864,6 +864,7 @@ declare global {
         products?: unknown[];
         identityEnabled?: boolean;
       }): Promise<{ ok: true; queuedCount: number; candidates: DistilledSalesLessonCandidate[] } | { ok: false; error: string }>;
+      recordFeedback?(input: SalesCoachFeedbackInput): Promise<{ ok: true } | { ok: false; error: string }>;
     };
     marketingAds?: {
       getStatus(): Promise<MarketingAdsStatusResult>;

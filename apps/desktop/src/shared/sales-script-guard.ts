@@ -14,7 +14,13 @@
  * @module shared/sales-script-guard
  */
 
-import type { CustomerCareCrmRow, CustomerCareFact } from './customer-care-types';
+import type {
+  CustomerCareCrmObjectionCode,
+  CustomerCareCrmOccasion,
+  CustomerCareCrmRow,
+  CustomerCareCrmStage,
+  CustomerCareFact,
+} from './customer-care-types';
 import {
   buildCustomerPortrait,
   buildSalerPlaybook,
@@ -54,6 +60,25 @@ export interface SalesCoachScriptSet {
   messenger: string;
 }
 
+export const OBJECTION_LABELS: Readonly<Record<CustomerCareCrmObjectionCode, string>> = {
+  price_hesitation: 'Ngại giá / xin bớt',
+  quality_trust: 'Lo chất lượng / bảo hành',
+  size_fit: 'Lo kích thước / vừa không gian',
+  delivery_time: 'Lo tiến độ giao hàng',
+  need_family_approval: 'Cần hỏi ý kiến gia đình',
+  compare_competitor: 'Đang so sánh bên khác',
+  just_browsing: 'Mới xem tham khảo',
+};
+
+export interface SalesCoachFeedbackInput {
+  outcome: 'applied' | 'effective' | 'needs_edit';
+  channel: SalesScriptChannel;
+  stage: CustomerCareCrmStage;
+  occasion?: CustomerCareCrmOccasion | null;
+  objectionCodes?: readonly CustomerCareCrmObjectionCode[];
+  usedKnowledgeIds?: readonly string[];
+}
+
 export interface SalesCoachOutput {
   buyerDiagnosis: string;
   evidenceQuotes: string[];
@@ -63,6 +88,7 @@ export interface SalesCoachOutput {
   factGuardPassed: boolean;
   guardFindings: SalesScriptGuardFinding[];
   usedKnowledgeTitles: string[];
+  usedKnowledgeIds?: string[];
   source: 'ai' | 'fallback';
 }
 
@@ -216,6 +242,11 @@ export function buildFallbackSalesCoachOutput(
   const diagnosisParts: string[] = [];
   if (portrait.layer_4_interests.occasionLabel) diagnosisParts.push(`Dịp: ${portrait.layer_4_interests.occasionLabel}`);
   if (portrait.layer_4_interests.timelineLabel) diagnosisParts.push(`Tiến độ: ${portrait.layer_4_interests.timelineLabel}`);
+  const objectionLabels = (row.identity?.objectionCodes?.value ?? [])
+    .map((code) => OBJECTION_LABELS[code] ?? code);
+  if (objectionLabels.length > 0) {
+    diagnosisParts.push(`Rào cản: ${objectionLabels.join(', ')}`);
+  }
   if (portrait.layer_5_persona.persona && crmProfileLayerAllowed(row)) {
     diagnosisParts.push(`Chân dung: ${portrait.layer_5_persona.label}`);
   }
@@ -234,7 +265,7 @@ export function buildFallbackSalesCoachOutput(
       ? diagnosisParts.join(' · ')
       : `Khách ở giai đoạn ${row.profile.stage}, mức ưu tiên ${pb.priorityScore}đ.`,
     evidenceQuotes,
-    objectionStrategy: `${pb.objectionHint}${lessonNote}`,
+    objectionStrategy: `${objectionLabels.length > 0 ? `[Rào cản: ${objectionLabels.join(', ')}] ` : ''}${pb.objectionHint}${lessonNote}`,
     scripts: {
       zalo: `${pb.opener}\n${pb.discoveryQuestions[0] ?? ''}`.trim(),
       call: `${pb.opener} — Sau đó hỏi: "${pb.discoveryQuestions[0] ?? `Dạ ${salLower} cần giao tầm nào để em tư vấn đúng mẫu ạ?`}"`,
@@ -244,6 +275,7 @@ export function buildFallbackSalesCoachOutput(
     factGuardPassed: true,
     guardFindings: [],
     usedKnowledgeTitles: vaultPlaybooks.map((k) => k.title),
+    usedKnowledgeIds: vaultPlaybooks.map((k) => k.id),
     source: 'fallback',
   };
 }
@@ -279,6 +311,9 @@ export function buildSalesCoachPrompt(input: {
     `Bước chăm sóc: ${row.profile.careStep ?? 'step1_uncalled'}`,
     ...(portrait.layer_4_interests.occasionLabel ? [`Dịp mua (Order Layer): ${portrait.layer_4_interests.occasionLabel}`] : []),
     ...(portrait.layer_4_interests.timelineLabel ? [`Tiến độ cần (Order Layer): ${portrait.layer_4_interests.timelineLabel}`] : []),
+    ...((row.identity?.objectionCodes?.value?.length ?? 0) > 0
+      ? [`Rào cản mua khách đã nêu (Order Layer): ${(row.identity!.objectionCodes!.value).map((c) => OBJECTION_LABELS[c] ?? c).join(', ')}`]
+      : []),
     ...(row.profile.neededBy ? [`Mốc ngày cần: ${row.profile.neededBy}`] : []),
     ...(row.profile.lostReason ? [`Lý do từng chưa chốt: ${row.profile.lostReason}`] : []),
     ...(portrait.layer_4_interests.matchedProducts.length > 0
@@ -410,6 +445,7 @@ export function parseSalesCoachModelOutput(input: {
     factGuardPassed: allFindings.length === 0,
     guardFindings: allFindings,
     usedKnowledgeTitles: input.vaultPlaybooks.map((k) => k.title),
+    usedKnowledgeIds: input.vaultPlaybooks.map((k) => k.id),
     source: 'ai',
   };
 }

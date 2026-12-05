@@ -27,6 +27,7 @@ import {
   playbookProfiles,
   type MachinePolicy,
   type Playbook,
+  type PlaybookStep,
   type RunStatus,
   type RunStepResult,
   type ScheduleRecurrence,
@@ -78,6 +79,11 @@ interface RunHandle {
   runId: string;
   child: ReturnType<typeof spawn> | null;
 }
+
+export type InternalPlaybookStepHandler = (
+  step: PlaybookStep,
+  context: { sessionId: string; runId: string },
+) => Promise<{ exitCode: number; output: string }>;
 
 export interface ScheduleSlotClaimer {
   claimScheduleSlot(
@@ -154,9 +160,25 @@ export function computeLatestScheduledSlot(
 export class ScheduleService {
   private active = new Map<string, RunHandle>();
   private readonly slotClaimer?: ScheduleSlotClaimer;
+  private readonly internalHandlers = new Map<string, InternalPlaybookStepHandler>();
 
   constructor(private readonly db: DatabaseManager, slotClaimer?: ScheduleSlotClaimer) {
     this.slotClaimer = slotClaimer;
+  }
+
+  /** Register an in-process handler for declarative `internal: true` playbooks (`command === 'izzi:internal'`). */
+  registerInternalHandler(actionId: string, handler: InternalPlaybookStepHandler): void {
+    const key = actionId.trim();
+    if (!key) return;
+    this.internalHandlers.set(key, handler);
+  }
+
+  private isInternalPlaybook(playbook: Playbook): boolean {
+    return (
+      playbook.internal === true
+      && playbook.steps.length > 0
+      && playbook.steps.every((step) => step.command === 'izzi:internal')
+    );
   }
 
   listPlaybooks(): Playbook[] {
@@ -171,12 +193,17 @@ export class ScheduleService {
     const playbook = findPlaybook(input.playbookId);
     if (!playbook) return { ok: false, error: `Không tìm thấy playbook "${input.playbookId}"` };
     if (!normalizeTimeOfDay(input.timeOfDay)) return { ok: false, error: `Giờ không hợp lệ: ${input.timeOfDay}` };
-    if (!input.workingDir.trim() || !existsSync(input.workingDir)) {
-      return { ok: false, error: 'Thư mục pipeline không tồn tại' };
-    }
-    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(input.workingDir);
-    if (!verifiedWorkingDir.ok) {
-      return { ok: false, error: verifiedWorkingDir.error };
+    const isInternal = this.isInternalPlaybook(playbook);
+    let realWorkingDir = '';
+    if (!isInternal) {
+      if (!input.workingDir.trim() || !existsSync(input.workingDir)) {
+        return { ok: false, error: 'Thư mục pipeline không tồn tại' };
+      }
+      const verifiedWorkingDir = this.verifyRuntimeWorkingDir(input.workingDir);
+      if (!verifiedWorkingDir.ok) {
+        return { ok: false, error: verifiedWorkingDir.error };
+      }
+      realWorkingDir = verifiedWorkingDir.realDir;
     }
     if (!input.name.trim()) return { ok: false, error: 'Chưa đặt tên phiên' };
 
@@ -188,7 +215,7 @@ export class ScheduleService {
       id,
       name: input.name.trim(),
       playbook_id: playbook.id,
-      working_dir: verifiedWorkingDir.realDir,
+      working_dir: realWorkingDir,
       time_of_day: normalizeTimeOfDay(input.timeOfDay)!,
       recurrence: JSON.stringify(input.recurrence),
       machine_policy: JSON.stringify(policy),
@@ -260,11 +287,15 @@ export class ScheduleService {
     const playbook = findPlaybook(row.playbook_id);
     if (!playbook) return { ok: false, error: `Playbook "${row.playbook_id}" không còn tồn tại` };
 
-    const verifiedWorkingDir = this.verifyRuntimeWorkingDir(row.working_dir);
-    if (!verifiedWorkingDir.ok) {
-      return { ok: false, error: verifiedWorkingDir.error };
+    const isInternal = this.isInternalPlaybook(playbook);
+    let canonicalBaseDir = '';
+    if (!isInternal) {
+      const verifiedWorkingDir = this.verifyRuntimeWorkingDir(row.working_dir);
+      if (!verifiedWorkingDir.ok) {
+        return { ok: false, error: verifiedWorkingDir.error };
+      }
+      canonicalBaseDir = verifiedWorkingDir.realDir;
     }
-    const canonicalBaseDir = verifiedWorkingDir.realDir;
 
     const runId = randomUUID();
 
@@ -320,6 +351,41 @@ export class ScheduleService {
 
     try {
       for (const step of playbook.steps) {
+        if (isInternal) {
+          const stepStarted = new Date().toISOString();
+          const actionId = typeof step.args[0] === 'string' ? step.args[0].trim() : '';
+          const handler = step.command === 'izzi:internal' && actionId
+            ? this.internalHandlers.get(actionId)
+            : undefined;
+          if (!handler) {
+            steps.push({
+              stepId: step.id,
+              label: step.label,
+              exitCode: 1,
+              startedAt: stepStarted,
+              endedAt: new Date().toISOString(),
+              output: clampOutput(`[chưa đăng ký tác vụ nội bộ "${actionId || step.id}"]`),
+            });
+            failedStepId = step.id;
+            break;
+          }
+          const timeoutMs = step.timeoutMs ?? playbook.defaultTimeoutMs;
+          const exec = await this.runInternalStep(handler, step, { sessionId, runId }, timeoutMs);
+          steps.push({
+            stepId: step.id,
+            label: step.label,
+            exitCode: exec.exitCode,
+            startedAt: stepStarted,
+            endedAt: new Date().toISOString(),
+            output: clampOutput(exec.output),
+          });
+          if (exec.exitCode !== 0 && !step.continueOnError) {
+            failedStepId = step.id;
+            break;
+          }
+          continue;
+        }
+
         const verifiedCwd = this.verifyRuntimeStepCwd(canonicalBaseDir, step.cwd);
         if (!verifiedCwd.ok) {
           steps.push({
@@ -406,7 +472,7 @@ export class ScheduleService {
     const now = Date.now();
     for (const row of this.db.listScheduledSessions()) {
       const playbook = findPlaybook(row.playbook_id);
-      if (!playbook) continue;
+      if (!playbook || this.isInternalPlaybook(playbook)) continue;
       for (const relative of playbookProfiles(playbook)) {
         const dir = path.resolve(row.working_dir, relative);
         if (seen.has(dir)) continue;
@@ -623,6 +689,30 @@ export class ScheduleService {
           ? `${error.message}`.split('\n').slice(0, 2).join(' ')
           : String(error);
       return { ok: false, error: message };
+    }
+  }
+
+  private async runInternalStep(
+    handler: InternalPlaybookStepHandler,
+    step: PlaybookStep,
+    context: { sessionId: string; runId: string },
+    timeoutMs: number,
+  ): Promise<{ exitCode: number; output: string }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        handler(step, context),
+        new Promise<{ exitCode: number; output: string }>((resolve) => {
+          timer = setTimeout(() => {
+            resolve({ exitCode: 124, output: `[hết thời gian chờ tác vụ nội bộ sau ${Math.round(timeoutMs / 1000)}s]` });
+          }, timeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { exitCode: 1, output: `[lỗi tác vụ nội bộ: ${msg}]` };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

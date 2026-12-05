@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type {
   CustomerCareCrmAssignee,
   CustomerCareCrmProfileInput,
@@ -28,7 +28,12 @@ import {
   resolveEffectiveCareStep,
 } from '../../shared/customer-crm-saler-routing';
 import { buildDailySalesTriage } from '../../shared/care-daily-triage';
-import type { SalesCoachOutput, SalesCoachResult, SalesScriptChannel } from '../../shared/sales-script-guard';
+import type {
+  SalesCoachFeedbackInput,
+  SalesCoachOutput,
+  SalesCoachResult,
+  SalesScriptChannel,
+} from '../../shared/sales-script-guard';
 import { formatLeadPhone, leadDisplayName } from './customer-care-leads-flow';
 import {
   CRM_CONFLICT_MESSAGE,
@@ -276,6 +281,9 @@ export interface CrmSalesCoachHandlers {
     products: readonly CrmEnterpriseProduct[];
     identityEnabled: boolean;
   }) => Promise<{ ok: true; queuedCount: number } | { ok: false; error: string }>;
+  recordFeedback?: (input: SalesCoachFeedbackInput) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Wait for background full-CRM pagination (or retry partial load) before triage/distillation (R2 fix). */
+  ensureAllLoaded?: () => Promise<readonly CustomerCareCrmRow[]>;
 }
 
 export interface CrmSalerWorkspaceProps {
@@ -288,6 +296,8 @@ export interface CrmSalerWorkspaceProps {
   nowMs: number;
   /** The list answer's identityEnabled: unless true, the order layer (products, occasion, timeline) is guessed from the chat. */
   identityEnabled: boolean | null;
+  streamingMore?: boolean;
+  partialLoad?: boolean;
   resolvePageLabel?: (pageId: string) => string;
   filterResetKey?: string;
   onChangeProfile: (row: CustomerCareCrmRow, nextProfile: CustomerCareCrmProfileInput) => void;
@@ -307,6 +317,8 @@ export function CrmSalerWorkspace({
   edits,
   nowMs,
   identityEnabled,
+  streamingMore = false,
+  partialLoad = false,
   resolvePageLabel,
   filterResetKey = '',
   onChangeProfile,
@@ -316,6 +328,7 @@ export function CrmSalerWorkspace({
 }: CrmSalerWorkspaceProps) {
   const [bandFilter, setBandFilter] = useState<SalerBandFilter>('all');
   const [showTriage, setShowTriage] = useState(false);
+  const [ensuringPages, setEnsuringPages] = useState(false);
   const [distillNotice, setDistillNotice] = useState<string | null>(null);
   const [distilling, setDistilling] = useState(false);
   const [coachByLead, setCoachByLead] = useState<Record<string, SalesCoachOutput>>({});
@@ -323,6 +336,14 @@ export function CrmSalerWorkspace({
   const [coachErrorByLead, setCoachErrorByLead] = useState<Record<string, string>>({});
   const [coachChannelByLead, setCoachChannelByLead] = useState<Record<string, SalesScriptChannel>>({});
   const [lessonNoticeByLead, setLessonNoticeByLead] = useState<Record<string, string>>({});
+  const [feedbackByLead, setFeedbackByLead] = useState<Record<string, 'effective' | 'needs_edit'>>({});
+  const [batchPrep, setBatchPrep] = useState<{ running: boolean; done: number; total: number; summary: string | null }>({
+    running: false,
+    done: 0,
+    total: 0,
+    summary: null,
+  });
+  const batchCancelRef = useRef(false);
 
   const dailyTriage = useMemo(
     () => (showTriage
@@ -330,6 +351,118 @@ export function CrmSalerWorkspace({
       : null),
     [showTriage, rows, products, salers, identityEnabled, nowMs],
   );
+
+  async function handleToggleTriage() {
+    if (showTriage) {
+      setShowTriage(false);
+      return;
+    }
+    if ((streamingMore || partialLoad) && salesCoachHandlers?.ensureAllLoaded) {
+      setEnsuringPages(true);
+      try {
+        await salesCoachHandlers.ensureAllLoaded();
+      } finally {
+        setEnsuringPages(false);
+      }
+    }
+    setShowTriage(true);
+  }
+
+  async function handleBatchPrepTop10() {
+    if (!dailyTriage || !salesCoachHandlers?.generateScript) return;
+    if (batchPrep.running) {
+      batchCancelRef.current = true;
+      return;
+    }
+    const byLead = new Map(rows.map((r) => [r.leadId, r]));
+    const orderedIds = [
+      ...dailyTriage.urgent.map((e) => e.leadId),
+      ...dailyTriage.followup.map((e) => e.leadId),
+    ];
+    const targets: CustomerCareCrmRow[] = [];
+    for (const id of orderedIds) {
+      if (targets.length >= 10) break;
+      if (coachByLead[id]) continue;
+      const candidate = byLead.get(id);
+      if (candidate && !crmRowReadOnly(candidate)) targets.push(candidate);
+    }
+    if (targets.length === 0) {
+      setBatchPrep({
+        running: false,
+        done: 0,
+        total: 0,
+        summary: 'Top khách nóng đã có sẵn kịch bản AI trong phiên này (chờ Saler duyệt & sao chép).',
+      });
+      return;
+    }
+
+    batchCancelRef.current = false;
+    setBatchPrep({ running: true, done: 0, total: targets.length, summary: null });
+    let succeeded = 0;
+    let failed = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      if (batchCancelRef.current) break;
+      const target = targets[i]!;
+      setCoachBusyLead(target.leadId);
+      try {
+        const res = await salesCoachHandlers.generateScript({
+          row: target,
+          products,
+          identityEnabled: identityEnabled === true,
+        });
+        if (res.ok) {
+          succeeded += 1;
+          setCoachByLead((prev) => ({ ...prev, [target.leadId]: res.data }));
+        } else {
+          failed += 1;
+          setCoachErrorByLead((prev) => ({ ...prev, [target.leadId]: res.message }));
+        }
+      } catch {
+        failed += 1;
+      } finally {
+        setCoachBusyLead((cur) => (cur === target.leadId ? null : cur));
+      }
+      setBatchPrep({ running: true, done: i + 1, total: targets.length, summary: null });
+    }
+    const stopped = batchCancelRef.current;
+    setBatchPrep({
+      running: false,
+      done: succeeded + failed,
+      total: targets.length,
+      summary: stopped
+        ? `Đã dừng soạn sẵn (${succeeded}/${targets.length} kịch bản hoàn tất — chỉ lưu nháp để Saler tự duyệt, không tự gửi).`
+        : `Đã soạn sẵn ${succeeded}/${targets.length} kịch bản khách nóng${failed > 0 ? ` (${failed} lỗi)` : ''} — chờ Saler duyệt & sao chép (không tự gửi).`,
+    });
+  }
+
+  async function handleRecordCoachFeedback(
+    row: CustomerCareCrmRow,
+    coach: SalesCoachOutput,
+    channel: SalesScriptChannel,
+    outcome: 'applied' | 'effective' | 'needs_edit',
+  ) {
+    if (!salesCoachHandlers?.recordFeedback) return;
+    try {
+      const res = await salesCoachHandlers.recordFeedback({
+        channel,
+        outcome,
+        stage: row.profile.stage,
+        objectionCodes: row.identity?.objectionCodes?.value ?? [],
+        usedKnowledgeIds: coach.usedKnowledgeIds,
+      });
+      if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
+        setFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));
+        setLessonNoticeByLead((prev) => ({
+          ...prev,
+          [row.leadId]: outcome === 'effective'
+            ? 'Đã ghi nhận phản hồi ẩn danh: Kịch bản hiệu quả (0% PII).'
+            : 'Đã ghi nhận phản hồi ẩn danh: Cần tinh chỉnh kịch bản (0% PII).',
+        }));
+      }
+    } catch {
+      // Best-effort anonymized telemetry; never disrupt Saler workflow.
+    }
+  }
 
   async function handleGenerateAiScript(row: CustomerCareCrmRow) {
     if (!salesCoachHandlers?.generateScript) {
@@ -393,17 +526,23 @@ export function CrmSalerWorkspace({
     setDistilling(true);
     setDistillNotice(null);
     try {
+      let targetRows: readonly CustomerCareCrmRow[] = rows;
+      if ((streamingMore || partialLoad) && salesCoachHandlers.ensureAllLoaded) {
+        setDistillNotice('Đang nạp đủ toàn bộ trang khách CRM trước khi chưng cất…');
+        const full = await salesCoachHandlers.ensureAllLoaded();
+        if (full.length >= rows.length) targetRows = full;
+      }
       const res = await salesCoachHandlers.distillFromCrm({
-        rows,
+        rows: targetRows,
         products,
         identityEnabled: identityEnabled === true,
       });
       if (!res.ok) {
         setDistillNotice(res.error);
       } else if (res.queuedCount === 0) {
-        setDistillNotice('Chưa có cụm mẫu nào đạt ngưỡng >= 3 hồ sơ mới để chưng cất vào Hộp duyệt.');
+        setDistillNotice(`Đã quét ${targetRows.length} khách — chưa có cụm mẫu nào đạt ngưỡng >= 3 hồ sơ mới để chưng cất vào Hộp duyệt.`);
       } else {
-        setDistillNotice(`Đã chưng cất ${res.queuedCount} kinh nghiệm bán hàng (0% PII) vào Hộp duyệt (Vault & Lọc).`);
+        setDistillNotice(`Đã quét ${targetRows.length} khách & chưng cất ${res.queuedCount} kinh nghiệm bán hàng (0% PII) vào Hộp duyệt (Vault & Lọc).`);
       }
     } catch {
       setDistillNotice('Không chưng cất được kinh nghiệm lúc này.');
@@ -491,14 +630,19 @@ export function CrmSalerWorkspace({
           <button
             type="button"
             className={`v2-button ${showTriage ? 'v2-button--primary' : 'v2-button--ghost'}`}
-            onClick={() => setShowTriage((v) => !v)}
+            disabled={ensuringPages}
+            onClick={() => void handleToggleTriage()}
           >
-            {showTriage ? 'Ẩn lịch việc hôm nay' : '📋 Lập việc Sale hôm nay'}
+            {ensuringPages
+              ? 'Đang nạp đủ trang…'
+              : showTriage
+                ? 'Ẩn lịch việc hôm nay'
+                : '📋 Lập việc Sale hôm nay'}
           </button>
           <button
             type="button"
             className="v2-button v2-button--ghost"
-            disabled={distilling || rows.length === 0}
+            disabled={distilling || ensuringPages || rows.length === 0}
             onClick={() => void handleDistillCohortLessons()}
           >
             {distilling ? 'Đang chưng cất…' : '🧠 Chưng cất kinh nghiệm vào Vault'}
@@ -521,18 +665,44 @@ export function CrmSalerWorkspace({
           <header className="v2-crm-saler-card__header">
             <div className="v2-crm-saler-card__who">
               <strong>{`Kế hoạch Sale hôm nay · ${dailyTriage.totalActiveLeads} khách hoạt động`}</strong>
+              <span className="v2-crm-chip">
+                {streamingMore
+                  ? `Đang nạp thêm (${rows.length}+)…`
+                  : partialLoad
+                    ? `Quét tạm ${rows.length} khách (mạng gián đoạn)`
+                    : `Đã quét đủ ${rows.length} khách`}
+              </span>
               <span className="v2-crm-priority is-hot">{`Gọi ngay: ${dailyTriage.urgentCount}`}</span>
               <span className="v2-crm-priority is-warm">{`Bám đuổi: ${dailyTriage.followupCount}`}</span>
               <span className="v2-crm-priority is-normal">{`Hậu mãi/Remarketing: ${dailyTriage.lifecycleCount}`}</span>
             </div>
-            <button
-              type="button"
-              className="v2-button v2-button--ghost"
-              onClick={() => onCopyText(dailyTriage.markdownSummary, 'Đã sao chép kế hoạch Sale hôm nay (0% PII).')}
-            >
-              Sao chép tóm tắt
-            </button>
+            <div className="v2-crm__buttons">
+              {salesCoachHandlers?.generateScript && (
+                <button
+                  type="button"
+                  className={`v2-button ${batchPrep.running ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                  disabled={dailyTriage.urgentCount + dailyTriage.followupCount === 0}
+                  onClick={() => void handleBatchPrepTop10()}
+                >
+                  {batchPrep.running
+                    ? `⏹ Dừng soạn (${batchPrep.done}/${batchPrep.total})`
+                    : '⚡ Soạn sẵn Top 10 khách nóng'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="v2-button v2-button--ghost"
+                onClick={() => onCopyText(dailyTriage.markdownSummary, 'Đã sao chép kế hoạch Sale hôm nay (0% PII).')}
+              >
+                Sao chép tóm tắt
+              </button>
+            </div>
           </header>
+          {batchPrep.summary && (
+            <p className="v2-crm__meta" role="status" style={{ margin: '4px 0 6px' }}>
+              {batchPrep.summary}
+            </p>
+          )}
           {dailyTriage.bySaler.length > 0 && (
             <div className="v2-crm-saler-card__block">
               <span className="v2-field__label">Phân bổ theo Saler</span>
@@ -691,10 +861,33 @@ export function CrmSalerWorkspace({
                         <button
                           type="button"
                           className="v2-button v2-button--ghost"
-                          onClick={() => onCopyText(activeScript, `Đã sao chép kịch bản ${ch.toUpperCase()} cho ${name}.`)}
+                          onClick={() => {
+                            onCopyText(activeScript, `Đã sao chép kịch bản ${ch.toUpperCase()} cho ${name}.`);
+                            void handleRecordCoachFeedback(row, coach, ch, 'applied');
+                          }}
                         >
                           Sao chép kịch bản AI
                         </button>
+                        {salesCoachHandlers?.recordFeedback && (
+                          <>
+                            <button
+                              type="button"
+                              className={`v2-button ${feedbackByLead[row.leadId] === 'effective' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                              disabled={feedbackByLead[row.leadId] === 'effective'}
+                              onClick={() => void handleRecordCoachFeedback(row, coach, ch, 'effective')}
+                            >
+                              {feedbackByLead[row.leadId] === 'effective' ? '✓ Đã ghi hiệu quả' : '✓ Hiệu quả'}
+                            </button>
+                            <button
+                              type="button"
+                              className={`v2-button ${feedbackByLead[row.leadId] === 'needs_edit' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                              disabled={feedbackByLead[row.leadId] === 'needs_edit'}
+                              onClick={() => void handleRecordCoachFeedback(row, coach, ch, 'needs_edit')}
+                            >
+                              {feedbackByLead[row.leadId] === 'needs_edit' ? '✎ Đã ghi cần sửa' : '✎ Cần sửa'}
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           className="v2-button v2-button--ghost"

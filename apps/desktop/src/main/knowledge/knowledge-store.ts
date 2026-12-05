@@ -518,12 +518,14 @@ export class KnowledgeStore implements SessionCandidateHook {
     return out;
   }
 
-  private recordAccess(ids: readonly string[]): void {
-    if (ids.length === 0) return;
+  /** Best-effort reinforcement counter bump for active records that were actually applied/recalled. */
+  recordAccess(ids: readonly string[]): void {
+    const cleanIds = ids.filter((id) => typeof id === 'string' && id.trim().length > 0).slice(0, 50);
+    if (cleanIds.length === 0) return;
     const now = this.nowIso();
     try {
       this.db.transaction(() => {
-        for (const id of ids) {
+        for (const id of cleanIds) {
           this.db.run(
             `INSERT INTO knowledge_usage(record_id, access_count, last_accessed_at)
              VALUES (?, 1, ?)

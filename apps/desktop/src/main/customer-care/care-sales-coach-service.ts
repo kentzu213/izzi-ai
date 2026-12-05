@@ -16,11 +16,14 @@
  * @module main/customer-care/care-sales-coach-service
  */
 
-import type {
-  CustomerCareAuthorityLookup,
-  CustomerCareCrmRow,
-  CustomerCareFact,
-  CustomerCareRole,
+import {
+  CUSTOMER_CARE_CRM_OBJECTION_CODES,
+  CUSTOMER_CARE_CRM_STAGES,
+  type CustomerCareAuthorityLookup,
+  type CustomerCareCrmObjectionCode,
+  type CustomerCareCrmRow,
+  type CustomerCareRole,
+  type CustomerCareFact,
 } from '../../shared/customer-care-types';
 import {
   buildCustomerPortrait,
@@ -38,6 +41,7 @@ import { containsSensitiveMaterial, redactSensitiveText } from '../../shared/sec
 import {
   distillAnonymizedSalesLessons,
   type DistilledSalesLessonCandidate,
+  type SalesFeedbackAggregate,
 } from '../../shared/sales-outcome-distiller';
 import {
   retrieveSalesPlaybookKnowledge,
@@ -54,11 +58,17 @@ const ALLOWED_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager'
 const CALL_TIMEOUT_MS = 45_000;
 const QUOTA_RE = /\b402\b|insufficient|quota/i;
 
+export interface SalesCoachFeedbackStore {
+  getSetting(key: string): string | null;
+  setSetting(key: string, value: string): void;
+}
+
 export interface CareSalesCoachServiceOptions {
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
   readApprovedFacts: () => Promise<CustomerCareFact[]>;
-  knowledgeStore: Pick<KnowledgeStore, 'capture' | 'recall'> & LocalKnowledgeRecallReader;
+  knowledgeStore: Pick<KnowledgeStore, 'capture' | 'recall'> & Partial<Pick<KnowledgeStore, 'recordAccess'>> & LocalKnowledgeRecallReader;
   chat: AgentProfileChat;
+  settingsStore?: SalesCoachFeedbackStore;
   onKnowledgeMutated?: () => void;
   now?: () => number;
 }
@@ -268,11 +278,13 @@ export class CareSalesCoachService {
     const products = Array.isArray(payload.products) ? payload.products : [];
     const identityEnabled = Boolean(payload.identityEnabled);
 
+    const feedbackStats = this.readFeedbackStats(authority.workspaceId);
     const candidates = distillAnonymizedSalesLessons(rows, {
       products,
       identityEnabled,
       nowMs: this.now(),
       minSampleCount: 3,
+      feedbackStats,
     });
 
     let queuedCount = 0;
@@ -302,5 +314,92 @@ export class CareSalesCoachService {
       this.options.onKnowledgeMutated?.();
     }
     return { ok: true, queuedCount, candidates };
+  }
+
+  private feedbackStorageKey(workspaceId: string): string {
+    return `sales_coach_feedback_agg:v1:${workspaceId}`;
+  }
+
+  private readFeedbackStats(workspaceId: string): SalesFeedbackAggregate[] {
+    const raw = this.options.settingsStore?.getSetting(this.feedbackStorageKey(workspaceId));
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (item): item is SalesFeedbackAggregate =>
+          Boolean(item)
+          && typeof item === 'object'
+          && (item.channel === 'zalo' || item.channel === 'call' || item.channel === 'messenger')
+          && (item.outcome === 'applied' || item.outcome === 'effective' || item.outcome === 'needs_edit')
+          && typeof item.count === 'number'
+          && Number.isInteger(item.count)
+          && item.count > 0,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Record strictly anonymized (0%-PII) Saler script feedback (`applied` | `effective` | `needs_edit`)
+   * and closed-loop outcome signals; updates local `knowledge_usage` for referenced Vault playbooks.
+   */
+  async recordFeedback(input: unknown): Promise<{ ok: true; totalRecorded: number } | { ok: false; error: string }> {
+    const authority = await this.options.resolveAuthority();
+    if (authority === null || authority === 'unavailable') {
+      return { ok: false, error: 'Vui lòng đăng nhập để ghi nhận phản hồi kịch bản.' };
+    }
+    if (!ALLOWED_ROLES.has(authority.role)) {
+      return { ok: false, error: 'Bạn không có quyền ghi nhận phản hồi kịch bản.' };
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, error: 'Dữ liệu phản hồi không hợp lệ.' };
+    }
+    const raw = input as Record<string, unknown>;
+    const outcome = raw.outcome === 'applied' || raw.outcome === 'effective' || raw.outcome === 'needs_edit'
+      ? raw.outcome
+      : null;
+    const channel = raw.channel === 'zalo' || raw.channel === 'call' || raw.channel === 'messenger'
+      ? raw.channel
+      : null;
+    const stage = typeof raw.stage === 'string' && (CUSTOMER_CARE_CRM_STAGES as readonly string[]).includes(raw.stage)
+      ? raw.stage
+      : null;
+    if (!outcome || !channel || !stage) {
+      return { ok: false, error: 'Thiếu kênh, giai đoạn hoặc loại phản hồi hợp lệ.' };
+    }
+
+    const objectionCodes: CustomerCareCrmObjectionCode[] = Array.isArray(raw.objectionCodes)
+      ? raw.objectionCodes
+          .filter((c): c is CustomerCareCrmObjectionCode =>
+            typeof c === 'string' && (CUSTOMER_CARE_CRM_OBJECTION_CODES as readonly string[]).includes(c))
+          .slice(0, 4)
+      : [];
+
+    const usedKnowledgeIds = Array.isArray(raw.usedKnowledgeIds)
+      ? raw.usedKnowledgeIds.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 80).slice(0, 8)
+      : [];
+    if (usedKnowledgeIds.length > 0 && typeof this.options.knowledgeStore.recordAccess === 'function') {
+      try {
+        this.options.knowledgeStore.recordAccess(usedKnowledgeIds);
+      } catch {
+        // Best-effort usage telemetry only.
+      }
+    }
+
+    const stats = this.readFeedbackStats(authority.workspaceId);
+    const primaryObj = objectionCodes[0] ?? null;
+    const idx = stats.findIndex(
+      (s) => s.channel === channel && s.outcome === outcome && (s.objectionCode ?? null) === primaryObj,
+    );
+    if (idx >= 0) {
+      stats[idx] = { ...stats[idx], count: stats[idx].count + 1 };
+    } else if (stats.length < 60) {
+      stats.push({ channel, outcome, objectionCode: primaryObj, count: 1 });
+    }
+    this.options.settingsStore?.setSetting(this.feedbackStorageKey(authority.workspaceId), JSON.stringify(stats));
+    const totalRecorded = stats.reduce((acc, s) => acc + s.count, 0);
+    return { ok: true, totalRecorded };
   }
 }

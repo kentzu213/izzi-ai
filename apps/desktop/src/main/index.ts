@@ -145,6 +145,8 @@ import { CareGraphPublisher } from './customer-care/care-graph-publisher';
 import { careDirectorContextFromCache } from './customer-care/care-graph-reader';
 import { CareSalesCoachService } from './customer-care/care-sales-coach-service';
 import { registerSalesCoachIpc } from './customer-care/care-sales-coach-ipc';
+import { buildDailySalesTriage } from '../shared/care-daily-triage';
+import type { CustomerCareCrmRow, CustomerCareCrmSalerMember } from '../shared/customer-care-types';
 import { AgentProfileS3Coordinator } from './agents/memory/agent-profile-s3';
 import { MarketingAdsClient } from './marketing/marketing-ads-client';
 import { MarketingAdsService } from './marketing/marketing-ads-service';
@@ -1359,6 +1361,7 @@ function setupIPC() {
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
     readApprovedFacts: () => customerCareService.getLocalApprovedFacts(),
     knowledgeStore,
+    settingsStore: dbManager,
     chat: (payload, signal) => izziAgent.chat(payload, undefined, { signal }),
     onKnowledgeMutated: () => {
       recallProvider.invalidate();
@@ -1367,6 +1370,65 @@ function setupIPC() {
     },
   });
   registerSalesCoachIpc(careSalesCoachService);
+  scheduleService?.registerInternalHandler('daily-saler-work-queue', async () => {
+    const MAX_PAGES = 40;
+    const MAX_ROWS = 2_000;
+    const seenIds = new Set<string>();
+    const allRows: CustomerCareCrmRow[] = [];
+    let salers: CustomerCareCrmSalerMember[] = [];
+    let identityEnabled = false;
+    let cursor: string | null = null;
+    let pagesFetched = 0;
+
+    for (let i = 0; i < MAX_PAGES && allRows.length < MAX_ROWS; i += 1) {
+      const page = await customerCareService.listCrm(cursor ? { cursor } : {});
+      if (!page.ok) {
+        if (i === 0) {
+          return {
+            exitCode: 1,
+            output: `Không tải được danh sách CRM (${page.error}). Vui lòng kiểm tra đăng nhập và quyền workspace.`,
+          };
+        }
+        break;
+      }
+      pagesFetched += 1;
+      if (i === 0) {
+        salers = page.salers ?? [];
+        identityEnabled = page.identityEnabled === true;
+      }
+      for (const row of page.rows) {
+        if (seenIds.has(row.leadId)) continue;
+        seenIds.add(row.leadId);
+        allRows.push(row);
+        if (allRows.length >= MAX_ROWS) break;
+      }
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+
+    const plan = buildDailySalesTriage(allRows, {
+      salers,
+      identityEnabled,
+      nowMs: Date.now(),
+    });
+    const distilled = await careSalesCoachService.distillLessonsFromCrm({
+      rows: allRows,
+      identityEnabled,
+    });
+    const distillNote = distilled.ok
+      ? `Chưng cất kinh nghiệm ẩn danh vào Hộp duyệt: +${distilled.queuedCount} mẫu mới (${distilled.candidates.length} quy luật đạt ngưỡng).`
+      : `Chưng cất kinh nghiệm: bỏ qua (${distilled.error}).`;
+    const report = [
+      `Đã quét đủ ${allRows.length} hồ sơ CRM (${pagesFetched} trang, 0% PII — không tự gửi tin cho khách).`,
+      distillNote,
+      '',
+      plan.markdownSummary,
+    ].join('\n');
+    return {
+      exitCode: 0,
+      output: redactSensitiveText(report).text,
+    };
+  });
   const marketingAdsClient = new MarketingAdsClient(authManager, {
     baseUrl: DESKTOP_RUNTIME_PROFILE.marketingApiBaseUrl
       ?? process.env.IZZI_NATIVE_MARKETING_API_URL,

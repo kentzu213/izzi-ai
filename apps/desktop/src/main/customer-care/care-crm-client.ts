@@ -163,6 +163,11 @@ export class CareCrmClient implements CareCrmGateway {
    * for 5 minutes (or until `retryIdentity` / scope change) and default empty salers/config.
    */
   private salersBackoff: { scope: string; until: number } | null = null;
+  /**
+   * When an older backend rejects `include=...,objections` with `invalid_request`, skip asking for `objections`
+   * for 5 minutes (or until `retryIdentity` / scope change) so older servers work with zero regressions.
+   */
+  private objectionsBackoff: { scope: string; until: number } | null = null;
 
   constructor(
     private readonly auth: NativeMarketingTokenProvider,
@@ -228,21 +233,26 @@ export class CareCrmClient implements CareCrmGateway {
     if (this.pagesBackoff !== null && this.pagesBackoff.scope !== scope) this.pagesBackoff = null;
     if (this.limitBackoff !== null && this.limitBackoff.scope !== scope) this.limitBackoff = null;
     if (this.salersBackoff !== null && this.salersBackoff.scope !== scope) this.salersBackoff = null;
+    if (this.objectionsBackoff !== null && this.objectionsBackoff.scope !== scope) this.objectionsBackoff = null;
     const now = Date.now();
     const paused = this.identityBackoff !== null && now < this.identityBackoff.until && options.retryIdentity !== true;
     const skipPages = this.pagesBackoff !== null && now < this.pagesBackoff.until && options.retryIdentity !== true;
     const skipLimit = this.limitBackoff !== null && now < this.limitBackoff.until && options.retryIdentity !== true;
     const skipSalers = this.salersBackoff !== null && now < this.salersBackoff.until && options.retryIdentity !== true;
+    const skipObjections = this.objectionsBackoff !== null && now < this.objectionsBackoff.until && options.retryIdentity !== true;
     let identityFailed = false;
     let limitRejected = false;
     let salersRejected = false;
+    let objectionsRejected = false;
     if (!paused) {
       let usePages = !skipPages;
       let useSalers = !skipSalers;
       let useLimit = !skipLimit;
+      let useObjections = !skipObjections;
       let pagesRejected = false;
-      const buildIncludePath = (withPages: boolean, withSalers: boolean, withLimit: boolean) => {
+      const buildIncludePath = (withPages: boolean, withSalers: boolean, withLimit: boolean, withObj = useObjections) => {
         const parts = ['identity'];
+        if (withObj) parts.push('objections');
         if (withPages) parts.push('pages');
         if (withSalers) parts.push('salers');
         return `${path}&include=${parts.join(',')}${withLimit ? `&limit=${CARE_CRM_REQUEST_PAGE_SIZE}` : ''}${query}`;
@@ -252,27 +262,33 @@ export class CareCrmClient implements CareCrmGateway {
 
       let result = await this.request(
         'crm',
-        buildIncludePath(usePages, useSalers, useLimit),
+        buildIncludePath(usePages, useSalers, useLimit, useObjections),
         {},
         { raw: true },
       );
       if (!result.ok) return result;
+      if (useObjections && isInvalidRequest(result)) {
+        useObjections = false;
+        objectionsRejected = true;
+        result = await this.request('crm', buildIncludePath(usePages, useSalers, useLimit, false), {}, { raw: true });
+        if (!result.ok) return result;
+      }
       if (useSalers && isInvalidRequest(result)) {
         useSalers = false;
         salersRejected = true;
-        result = await this.request('crm', buildIncludePath(usePages, false, useLimit), {}, { raw: true });
+        result = await this.request('crm', buildIncludePath(usePages, false, useLimit, useObjections), {}, { raw: true });
         if (!result.ok) return result;
       }
       if (useLimit && isInvalidRequest(result)) {
         useLimit = false;
         limitRejected = true;
-        result = await this.request('crm', buildIncludePath(usePages, useSalers, false), {}, { raw: true });
+        result = await this.request('crm', buildIncludePath(usePages, useSalers, false, useObjections), {}, { raw: true });
         if (!result.ok) return result;
       }
       if (usePages && isInvalidRequest(result)) {
         usePages = false;
         pagesRejected = true;
-        result = await this.request('crm', buildIncludePath(false, useSalers, useLimit), {}, { raw: true });
+        result = await this.request('crm', buildIncludePath(false, useSalers, useLimit, useObjections), {}, { raw: true });
         if (!result.ok) return result;
       }
       if (result.status >= 200 && result.status < 300) {
@@ -280,6 +296,9 @@ export class CareCrmClient implements CareCrmGateway {
         if (!parsed) return INVALID_RESPONSE;
         const backoffUntil = Date.now() + IDENTITY_BACKOFF_MS;
         this.identityBackoff = null;
+        this.objectionsBackoff = objectionsRejected
+          ? { scope, until: backoffUntil }
+          : (!skipObjections ? null : this.objectionsBackoff);
         this.limitBackoff = limitRejected
           ? { scope, until: backoffUntil }
           : (!skipLimit ? null : this.limitBackoff);
@@ -346,10 +365,6 @@ export class CareCrmClient implements CareCrmGateway {
     };
   }
 
-  /**
-   * POST /crm/profile — a full replace of the editable fields (14 keys, auto-falling back to 11 keys on
-   * an older server returning `400 invalid_request`), guarded by `expectedUpdatedAt`.
-   */
   /** Bounded server-side encrypted search (`GET /crm/search`); never logs the query string. */
   async searchCrm(
     workspaceId: string,
@@ -371,6 +386,10 @@ export class CareCrmClient implements CareCrmGateway {
     return page ? { ok: true, value: page } : INVALID_RESPONSE;
   }
 
+  /**
+   * POST /crm/profile — a full replace of the editable fields (14 keys, auto-falling back to 11 keys on
+   * an older server returning `400 invalid_request`), guarded by `expectedUpdatedAt`.
+   */
   async saveCrmProfile(
     workspaceId: string,
     input: CustomerCareCrmSaveInput,
@@ -470,7 +489,7 @@ export class CareCrmClient implements CareCrmGateway {
   ): Promise<CareFacebookResult<CareCrmIdentityOutcome>> {
     if (!isCareFacebookChoiceId(workspaceId) || !isCareFacebookChoiceId(input.leadId)) return INVALID_REQUEST;
     const { leadId } = input;
-    const result = await this.request('crm-identity', '/crm/identity', {
+    const result = await this.request('crm-identity', '/crm/identity?include=objections', {
       method: 'POST',
       body: JSON.stringify(careCrmIdentityRequestBody(workspaceId, input)),
     }, { raw: true });
@@ -493,7 +512,7 @@ export class CareCrmClient implements CareCrmGateway {
    */
   async refreshIdentity(workspaceId: string, leadId: string): Promise<CareFacebookResult<CareCrmRefreshOutcome>> {
     if (!isCareFacebookChoiceId(workspaceId) || !isCareFacebookChoiceId(leadId)) return INVALID_REQUEST;
-    const result = await this.request('crm-identity-refresh', '/crm/identity/refresh', {
+    const result = await this.request('crm-identity-refresh', '/crm/identity/refresh?include=objections', {
       method: 'POST',
       body: JSON.stringify({ workspaceId, leadId }),
     }, { raw: true, timeoutMs: Math.max(this.timeoutMs, CARE_CRM_IDENTITY_REFRESH_TIMEOUT_MS) });

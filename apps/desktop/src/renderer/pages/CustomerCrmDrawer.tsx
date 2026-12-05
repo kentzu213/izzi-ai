@@ -45,7 +45,9 @@ import {
 } from './customer-crm-flow';
 import { crmIdentityView } from './customer-crm-graph';
 import { CustomerCrmIdentity, type CrmIdentityHandlers } from './CustomerCrmIdentity';
+import type { CrmSalesCoachHandlers } from './CustomerCrmEnterpriseViews';
 import { updateCrmRowFreeNote } from './CustomerCrmRow';
+import type { SalesCoachOutput, SalesScriptChannel } from '../../shared/sales-script-guard';
 
 export type CrmDrawerTab = 'profile' | 'identity' | 'messages';
 
@@ -62,6 +64,9 @@ export interface CustomerCrmDrawerProps {
   canDelete: boolean;
   purging: boolean;
   identityHandlers?: CrmIdentityHandlers | null;
+  identityEnabled?: boolean | null;
+  salesCoachHandlers?: CrmSalesCoachHandlers | null;
+  onCopyText?: (text: string, successMessage: string) => void;
   tab?: CrmDrawerTab;
   onTabChange?: (tab: CrmDrawerTab) => void;
   positionLabel?: string;
@@ -108,6 +113,9 @@ export function CustomerCrmDrawer({
   canDelete,
   purging,
   identityHandlers = null,
+  identityEnabled = null,
+  salesCoachHandlers = null,
+  onCopyText,
   tab,
   onTabChange,
   positionLabel,
@@ -124,7 +132,84 @@ export function CustomerCrmDrawer({
   onDiscard,
 }: CustomerCrmDrawerProps) {
   const [internalTab, setInternalTab] = useState<CrmDrawerTab>(() => (edit?.rejected ? 'profile' : (tab ?? 'profile')));
+  const [coachByLead, setCoachByLead] = useState<Record<string, SalesCoachOutput>>({});
+  const [coachBusy, setCoachBusy] = useState(false);
+  const [coachError, setCoachError] = useState<string | null>(null);
+  const [coachChannel, setCoachChannel] = useState<SalesScriptChannel>('zalo');
+  const [coachNotice, setCoachNotice] = useState<string | null>(null);
+  const [coachFeedbackByLead, setCoachFeedbackByLead] = useState<Record<string, 'effective' | 'needs_edit'>>({});
   const requestedTab = tab ?? internalTab;
+
+  useEffect(() => {
+    setCoachError(null);
+    setCoachNotice(null);
+  }, [row.leadId]);
+
+  const activeCoach = coachByLead[row.leadId] ?? null;
+
+  async function handleGenerateDrawerCoach() {
+    if (!salesCoachHandlers?.generateScript) return;
+    setCoachBusy(true);
+    setCoachError(null);
+    setCoachNotice(null);
+    try {
+      const res = await salesCoachHandlers.generateScript({
+        row,
+        products,
+        identityEnabled: identityEnabled === true,
+      });
+      if (res.ok) {
+        setCoachByLead((prev) => ({ ...prev, [row.leadId]: res.data }));
+      } else {
+        setCoachError(res.message);
+      }
+    } catch {
+      setCoachError('Không tạo được kịch bản AI lúc này. Thử lại sau.');
+    } finally {
+      setCoachBusy(false);
+    }
+  }
+
+  async function handleDrawerCoachFeedback(outcome: 'applied' | 'effective' | 'needs_edit') {
+    if (!activeCoach || !salesCoachHandlers?.recordFeedback) return;
+    try {
+      const res = await salesCoachHandlers.recordFeedback({
+        channel: coachChannel,
+        outcome,
+        stage: row.profile.stage,
+        objectionCodes: row.identity?.objectionCodes?.value ?? [],
+        usedKnowledgeIds: activeCoach.usedKnowledgeIds,
+      });
+      if (res.ok && (outcome === 'effective' || outcome === 'needs_edit')) {
+        setCoachFeedbackByLead((prev) => ({ ...prev, [row.leadId]: outcome }));
+        setCoachNotice(
+          outcome === 'effective'
+            ? 'Đã ghi nhận kịch bản hiệu quả (0% PII).'
+            : 'Đã ghi nhận cần tinh chỉnh kịch bản (0% PII).',
+        );
+      }
+    } catch {
+      // Best-effort anonymized telemetry.
+    }
+  }
+
+  async function handleDrawerSaveLesson() {
+    if (!activeCoach || !salesCoachHandlers?.saveLesson) return;
+    try {
+      const res = await salesCoachHandlers.saveLesson({
+        title: `Kinh nghiệm xử lý: ${activeCoach.buyerDiagnosis.slice(0, 90)}`,
+        summary: `${activeCoach.objectionStrategy} · Bước tiếp: ${activeCoach.nextBestAction}`,
+        kind: 'lesson',
+      });
+      setCoachNotice(
+        res.ok
+          ? 'Đã đưa kinh nghiệm sạch (0% PII) vào Hộp duyệt (Vault & Lọc).'
+          : res.error,
+      );
+    } catch {
+      setCoachNotice('Không lưu được kinh nghiệm lúc này.');
+    }
+  }
   const hasConflict = Boolean(edit?.rejected);
   // Always surface Tab 1 immediately when a 409 profile_conflict needs user action.
   const activeTab: CrmDrawerTab = hasConflict ? 'profile' : requestedTab;
@@ -539,6 +624,101 @@ export function CustomerCrmDrawer({
                   onChange={(event) => onChange(updateCrmRowFreeNote(profile, event.currentTarget.value))}
                 />
               </label>
+            )}
+
+            {!readOnly && salesCoachHandlers?.generateScript && (
+              <div className="v2-crm-saler-card__block" style={{ marginTop: 10 }} role="region" aria-label={`AI Kịch bản Sale cho ${name}`}>
+                <div className="v2-crm-saler-card__script-head">
+                  <span className="v2-field__label">✨ AI Kịch bản Sale (Vault + Shop Facts)</span>
+                  <button
+                    type="button"
+                    className="v2-button v2-button--ghost"
+                    disabled={coachBusy}
+                    onClick={() => void handleGenerateDrawerCoach()}
+                  >
+                    {coachBusy ? 'Đang soạn AI…' : activeCoach ? 'Soạn lại kịch bản' : '✨ Soạn kịch bản'}
+                  </button>
+                </div>
+                {coachError && <p className="v2-crm__error" role="alert">{coachError}</p>}
+                {activeCoach && (
+                  <>
+                    <div className="v2-crm-saler-card__script-head" style={{ marginTop: 4 }}>
+                      <span className="v2-crm__meta">
+                        {activeCoach.source === 'ai' ? 'AI + Vault + Facts' : 'Bản dự phòng offline'}
+                      </span>
+                      <span className="v2-badge">
+                        {activeCoach.factGuardPassed
+                          ? '✓ Khớp Shop Facts'
+                          : `⚠ Đã chặn ${activeCoach.guardFindings.length} cam kết ngoài Facts`}
+                      </span>
+                    </div>
+                    <p className="v2-crm-saler-card__hint">
+                      <strong>Đọc vị:</strong> {activeCoach.buyerDiagnosis}
+                    </p>
+                    <div className="v2-project-tabs" role="group" aria-label="Chọn kênh kịch bản AI" style={{ margin: '6px 0' }}>
+                      {(['zalo', 'call', 'messenger'] as const).map((channelKey) => (
+                        <button
+                          key={channelKey}
+                          type="button"
+                          className={`v2-tab${coachChannel === channelKey ? ' is-active' : ''}`}
+                          aria-pressed={coachChannel === channelKey}
+                          onClick={() => setCoachChannel(channelKey)}
+                        >
+                          {channelKey === 'zalo' ? 'Zalo' : channelKey === 'call' ? 'Gọi điện' : 'Messenger'}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="v2-crm-saler-card__opener">{activeCoach.scripts[coachChannel]}</p>
+                    <p className="v2-crm__meta">{`Xử lý rào cản: ${activeCoach.objectionStrategy}`}</p>
+                    <div className="v2-crm__buttons" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="v2-button v2-button--ghost"
+                        onClick={() => {
+                          const txt = activeCoach.scripts[coachChannel];
+                          if (onCopyText) {
+                            onCopyText(txt, `Đã sao chép kịch bản ${coachChannel.toUpperCase()} cho ${name}.`);
+                          } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                            void navigator.clipboard.writeText(txt);
+                            setCoachNotice(`Đã sao chép kịch bản ${coachChannel.toUpperCase()}.`);
+                          }
+                          void handleDrawerCoachFeedback('applied');
+                        }}
+                      >
+                        Sao chép kịch bản
+                      </button>
+                      {salesCoachHandlers.recordFeedback && (
+                        <>
+                          <button
+                            type="button"
+                            className={`v2-button ${coachFeedbackByLead[row.leadId] === 'effective' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                            disabled={coachFeedbackByLead[row.leadId] === 'effective'}
+                            onClick={() => void handleDrawerCoachFeedback('effective')}
+                          >
+                            {coachFeedbackByLead[row.leadId] === 'effective' ? '✓ Đã ghi hiệu quả' : '✓ Hiệu quả'}
+                          </button>
+                          <button
+                            type="button"
+                            className={`v2-button ${coachFeedbackByLead[row.leadId] === 'needs_edit' ? 'v2-button--primary' : 'v2-button--ghost'}`}
+                            disabled={coachFeedbackByLead[row.leadId] === 'needs_edit'}
+                            onClick={() => void handleDrawerCoachFeedback('needs_edit')}
+                          >
+                            {coachFeedbackByLead[row.leadId] === 'needs_edit' ? '✎ Đã ghi cần sửa' : '✎ Cần sửa'}
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="v2-button v2-button--ghost"
+                        onClick={() => void handleDrawerSaveLesson()}
+                      >
+                        + Lưu kinh nghiệm
+                      </button>
+                    </div>
+                    {coachNotice && <p className="v2-crm__meta" role="status">{coachNotice}</p>}
+                  </>
+                )}
+              </div>
             )}
 
             <div className="v2-crm__footer">

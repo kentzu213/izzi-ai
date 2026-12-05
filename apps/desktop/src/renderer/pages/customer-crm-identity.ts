@@ -151,7 +151,7 @@ function selectCurrent(field: CustomerCareCrmIdentityField, identity: CustomerCa
   const value = field === 'budgetBand' ? identity.interests?.budgetBand?.value
     : field === 'family' ? identity.family?.value.recipient
       : field === 'ageBand' ? identity.ageBand?.value.join('|')
-        : field === 'sharedLink' || field === 'productFactIds' ? undefined
+        : field === 'sharedLink' || field === 'productFactIds' || field === 'objectionCodes' ? undefined
           : identity[field]?.value;
   return typeof value === 'string' ? value : '';
 }

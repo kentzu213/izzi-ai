@@ -79,6 +79,29 @@ export const BUILTIN_PLAYBOOKS: Playbook[] = [
       },
     ],
   },
+  {
+    id: 'daily-saler-work-queue',
+    name: 'Lập lịch & kịch bản chăm sóc Sale đầu ngày',
+    summary:
+      'Quét toàn bộ khách CRM đang mở → xếp hàng ưu tiên đầu ngày (Quá hạn / Nóng / Mới) → chưng cất kinh nghiệm ẩn danh vào Hộp duyệt Vault. Không tự gửi tin cho khách.',
+    workingDir: WORKING_DIR_PLACEHOLDER,
+    internal: true,
+    defaultTimeoutMs: 5 * 60_000,
+    gates: [
+      'Chỉ đọc dữ liệu CRM nội bộ — tuyệt đối không tự gửi tin nhắn ra ngoài cho khách hàng',
+      'Bản tóm tắt & bài học 0% PII (không lưu tên, SĐT hay đường dẫn khách hàng vào log/Vault)',
+      'Mọi bài học chưng cất đều đi qua Hộp duyệt (candidate) để nhân sự kiểm tra trước khi áp dụng',
+    ],
+    steps: [
+      {
+        id: 'saler-triage-and-distill',
+        label: 'Quét khách CRM đang mở, lập hàng đợi ưu tiên đầu ngày & chưng cất kinh nghiệm ẩn danh',
+        command: 'izzi:internal',
+        args: ['daily-saler-work-queue'],
+        timeoutMs: 5 * 60_000,
+      },
+    ],
+  },
 ];
 
 export function findPlaybook(id: string): Playbook | null {

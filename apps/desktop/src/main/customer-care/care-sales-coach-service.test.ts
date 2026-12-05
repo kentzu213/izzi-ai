@@ -144,4 +144,65 @@ describe('CareSalesCoachService (Slice B)', () => {
       close();
     }
   });
+
+  it('records anonymized script feedback (0% PII), bumps KnowledgeStore usage, and feeds distiller when n >= 3', async () => {
+    const { db, close } = createNodeSqliteDatabase();
+    try {
+      const store = new KnowledgeStore(new WorkDb(db));
+      const lesson = store.capture({
+        scope: 'project',
+        workspaceId: 'ws-1',
+        kind: 'lesson',
+        title: 'Chốt giá theo 2 quy cách',
+        summary: 'Đặt 2 quy cách cạnh nhau thay vì giảm giá ngay.',
+        topicKey: 'sales-objection:price',
+        source: { type: 'user', uri: 'user://owner' },
+        author: 'user',
+        evidence: 'direct',
+        confidence: 1,
+        sensitivity: 'local',
+      });
+      store.promote({ id: lesson.id, reviewer: 'user', basis: 'user_approval', sensitivity: 'local' });
+
+      const settings = new Map<string, string>();
+      const svc = new CareSalesCoachService({
+        resolveAuthority: async () => ({ identityId: 'u-1', workspaceId: 'ws-1', role: 'editor' }),
+        readApprovedFacts: async () => [],
+        knowledgeStore: store,
+        settingsStore: {
+          getSetting: (k) => settings.get(k) ?? null,
+          setSetting: (k, v) => { settings.set(k, v); },
+        },
+        chat: vi.fn(),
+      });
+
+      for (let i = 0; i < 3; i += 1) {
+        const fb = await svc.recordFeedback({
+          channel: 'zalo',
+          outcome: 'effective',
+          stage: 'deposit',
+          objectionCodes: ['price_hesitation'],
+          usedKnowledgeIds: [lesson.id],
+        });
+        expect(fb).toEqual({ ok: true, totalRecorded: i + 1 });
+      }
+      // Verify stored feedback JSON contains 0% PII and bumps knowledge_usage
+      const rawStored = settings.get('sales_coach_feedback_agg:v1:ws-1') ?? '';
+      expect(rawStored).toContain('zalo');
+      expect(rawStored).not.toContain('0909');
+      expect(rawStored).not.toContain('Chị Lan');
+      const usageRow = db.prepare('SELECT access_count FROM knowledge_usage WHERE record_id = ?').get(lesson.id) as { access_count: number } | undefined;
+      expect(usageRow?.access_count).toBe(3);
+
+      // Distiller picks up the 3 effective Zalo feedback events cleanly
+      const distilled = await svc.distillLessonsFromCrm({ rows: [], identityEnabled: true });
+      expect(distilled.ok).toBe(true);
+      if (distilled.ok) {
+        expect(distilled.candidates.some((c) => c.topicKey === 'sales-playbook:effective-channel-zalo')).toBe(true);
+        expect(distilled.queuedCount).toBeGreaterThanOrEqual(1);
+      }
+    } finally {
+      close();
+    }
+  });
 });

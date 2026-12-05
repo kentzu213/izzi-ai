@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { CustomerCareCrmRow, CustomerCareFact } from './customer-care-types';
 import {
   auditSalesScriptAgainstFacts,
+  buildFallbackSalesCoachOutput,
   buildSalesCoachPrompt,
   parseSalesCoachModelOutput,
   prepareSalesCoachContext,
 } from './sales-script-guard';
+import { buildCustomerPortrait } from './customer-crm-enterprise';
+import { distillAnonymizedSalesLessons } from './sales-outcome-distiller';
 
 const FACTS: CustomerCareFact[] = [
   {
@@ -152,5 +155,49 @@ describe('sales-script-guard (Slice B)', () => {
     );
     expect(approvedVnd.findings).toEqual([]);
     expect(approvedVnd.sanitized).toContain('15.000.000đ');
+  });
+
+  it('injects Order-Layer objectionCodes into prompt/fallback and distills recurring objections with 0% PII', () => {
+    const withObjections = makeRow({
+      identity: {
+        version: '2026-12-05T00:00:00Z',
+        lastRunAt: '2026-12-05T00:00:00Z',
+        consent: { state: 'unknown', at: null, noMarketing: false, canAsk: false },
+        occasion: null,
+        timeline: null,
+        productFactIds: null,
+        objectionCodes: {
+          value: ['price_hesitation', 'need_family_approval'],
+          confidence: 'high',
+          kind: 'stated',
+          source: 'ai',
+          status: 'suggested',
+          updatedAt: '2026-12-05T00:00:00Z',
+          evidence: [{ source: 'customer', at: '2026-12-05T00:00:00Z', quote: 'giá hơi cao để em hỏi vợ' }],
+        },
+        addressForm: null,
+        ageBand: null,
+        family: null,
+        interests: null,
+        persona: null,
+      },
+    });
+    const portrait = buildCustomerPortrait(withObjections, [], Date.parse('2026-12-05T00:00:00Z'), { identityEnabled: true });
+    const prompt = buildSalesCoachPrompt({ row: withObjections, portrait, approvedFacts: FACTS, vaultPlaybooks: [] });
+    expect(prompt.userPrompt).toContain('Ngại giá / xin bớt');
+    expect(prompt.userPrompt).toContain('Cần hỏi ý kiến gia đình');
+    expect(prompt.userPrompt).not.toContain('0912345678');
+
+    const fb = buildFallbackSalesCoachOutput(withObjections, portrait, [], []);
+    expect(fb.objectionStrategy).toContain('Ngại giá / xin bớt');
+
+    const cohort = [1, 2, 3].map((i) => ({ ...withObjections, leadId: `lead-obj-${i}` }));
+    const lessons = distillAnonymizedSalesLessons(cohort, { minSampleCount: 3, identityEnabled: true });
+    expect(lessons.some((l) => l.topicKey === 'sales-objection:price_hesitation')).toBe(true);
+    expect(lessons.some((l) => l.topicKey === 'sales-objection:need_family_approval')).toBe(true);
+    for (const l of lessons) {
+      expect(l.summary).not.toContain('0912345678');
+      expect(l.summary).not.toContain('Anh Minh');
+    }
   });
 });

@@ -397,6 +397,11 @@ export function CustomerCrmPanel() {
     async () => 'done',
   );
 
+  const fullLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const coachedLeadsRef = useRef<Map<string, 'zalo' | 'call' | 'messenger'>>(new Map());
+  const metaPartialRef = useRef(false);
+  metaPartialRef.current = Boolean(meta?.partial);
+
   const selectDisplay = useCallback((next: CrmDisplay) => {
     setDisplay(next);
   }, []);
@@ -436,6 +441,7 @@ export function CustomerCrmPanel() {
     scopeRef.current = null;
     removedRef.current = new Set();
     searchSeqRef.current += 1;
+    coachedLeadsRef.current.clear();
     updateRows(() => []);
     updateServerSearchRows(() => []);
     setServerSearchState({ status: 'idle', scannedCount: 0, truncated: false });
@@ -492,7 +498,13 @@ export function CustomerCrmPanel() {
     // Nothing is loaded yet, so there is nothing for page 1 to merge into.
     const mode = scopeRef.current === null ? 'full' : requested;
     const seq = sequenceRef.current.start(mode);
+    let finishFullWait: (() => void) | undefined;
+    let myFullPromise: Promise<void> | null = null;
     if (mode === 'full') {
+      myFullPromise = new Promise<void>((resolve) => {
+        finishFullWait = resolve;
+      });
+      fullLoadPromiseRef.current = myFullPromise;
       lastFullLoadAtRef.current = Date.now();
       setRefreshing(true);
       setStreamingMore(false);
@@ -608,6 +620,12 @@ export function CustomerCrmPanel() {
         setRefreshing(false);
         setStreamingMore(false);
       }
+      if (finishFullWait) {
+        finishFullWait();
+        if (fullLoadPromiseRef.current === myFullPromise) {
+          fullLoadPromiseRef.current = null;
+        }
+      }
     }
   }, [dropAll, loadProducts, updateEdits, updateRows, updateServerSearchRows]);
 
@@ -657,6 +675,21 @@ export function CustomerCrmPanel() {
         const next = crmEditAfterSaved(editsRef.current[leadId], merged);
         updateEdits((current) => (next ? { ...current, [leadId]: next } : withoutKey(current, leadId)));
         if (mode === 'explicit') setNotice(`Đã lưu hồ sơ của ${leadDisplayName(merged)}.`);
+        // Auto-record anonymized outcome telemetry when a coached lead transitions to won/lost (0% PII).
+        const prevStage = known.profile.stage;
+        const nextStage = result.profile.stage;
+        if (prevStage !== nextStage && (nextStage === 'deposit' || nextStage === 'delivered' || nextStage === 'lost')) {
+          const coachedChannel = coachedLeadsRef.current.get(leadId);
+          if (coachedChannel) {
+            coachedLeadsRef.current.delete(leadId);
+            void window.electronAPI?.salesCoach?.recordFeedback?.({
+              channel: coachedChannel,
+              outcome: nextStage === 'lost' ? 'needs_edit' : 'effective',
+              stage: nextStage,
+              objectionCodes: known.identity?.objectionCodes?.value ?? [],
+            }).catch(() => undefined);
+          }
+        }
         const pending = next !== null && !crmProfilesEqual(normalizeCrmProfile(next.draft), profileFromRow(merged));
         return pending ? 'again' : 'done';
       }
@@ -1080,11 +1113,15 @@ export function CustomerCrmPanel() {
       if (!coachBridge?.generateScript) {
         return { ok: false, error: 'unavailable', message: 'Tính năng AI Kịch bản Sale chưa sẵn sàng.' };
       }
-      return coachBridge.generateScript({
+      const res = await coachBridge.generateScript({
         row: input.row,
         products: [...input.products],
         identityEnabled: input.identityEnabled,
       });
+      if (res.ok && input.row?.leadId) {
+        coachedLeadsRef.current.set(input.row.leadId, 'zalo');
+      }
+      return res;
     },
     saveLesson: async (input) => {
       const coachBridge = typeof window !== 'undefined' ? window.electronAPI?.salesCoach : undefined;
@@ -1103,6 +1140,21 @@ export function CustomerCrmPanel() {
         products: [...input.products],
         identityEnabled: input.identityEnabled,
       });
+    },
+    recordFeedback: async (input) => {
+      const coachBridge = typeof window !== 'undefined' ? window.electronAPI?.salesCoach : undefined;
+      if (!coachBridge?.recordFeedback) {
+        return { ok: false, error: 'Tính năng phản hồi kịch bản chưa sẵn sàng.' };
+      }
+      return coachBridge.recordFeedback(input);
+    },
+    ensureAllLoaded: async () => {
+      if (fullLoadPromiseRef.current) {
+        await fullLoadPromiseRef.current;
+      } else if (metaPartialRef.current) {
+        await loadRef.current('full');
+      }
+      return rowsRef.current;
     },
   }), []);
 
@@ -1586,6 +1638,8 @@ export function CustomerCrmPanel() {
                 edits={edits}
                 nowMs={now}
                 identityEnabled={identityEnabled}
+                streamingMore={streamingMore}
+                partialLoad={Boolean(meta?.partial)}
                 resolvePageLabel={pageLabelOf}
                 filterResetKey={filterResetKey}
                 onChangeProfile={change}
@@ -1670,6 +1724,9 @@ export function CustomerCrmPanel() {
                   canDelete={canPurge}
                   purging={purgingId === drawerRow.leadId}
                   identityHandlers={identityHandlers}
+                  identityEnabled={identityEnabled}
+                  salesCoachHandlers={salesCoachHandlers}
+                  onCopyText={(text, msg) => { void copyText(text, msg); }}
                   tab={drawerTab}
                   onTabChange={setDrawerTab}
                   positionLabel={drawerIndex >= 0 ? `${drawerIndex + 1}/${shown.length}` : undefined}

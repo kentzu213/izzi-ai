@@ -245,8 +245,22 @@ describe('playbook model (R2.1, R4.3)', () => {
 
   it('accepts all built-in playbook templates once given a valid workingDir', () => {
     for (const template of BUILTIN_PLAYBOOKS) {
-      expect(validatePlaybook({ ...template, workingDir: 'C:/work/pipeline' }), template.id).toEqual([]);
+      const target = template.internal ? template : { ...template, workingDir: 'C:/work/pipeline' };
+      expect(validatePlaybook(target), template.id).toEqual([]);
     }
+  });
+
+  it('validates internal built-in daily-saler-work-queue playbook without workingDir and blocks non-internal commands', () => {
+    const salerPlaybook = BUILTIN_PLAYBOOKS.find((p) => p.id === 'daily-saler-work-queue');
+    expect(salerPlaybook).toBeDefined();
+    expect(salerPlaybook?.internal).toBe(true);
+    expect(validatePlaybook(salerPlaybook!)).toEqual([]);
+
+    const forgedInternal: Playbook = {
+      ...salerPlaybook!,
+      steps: [{ id: 'evil', label: 'Evil', command: 'powershell', args: ['-c', 'whoami'] }],
+    };
+    expect(validatePlaybook(forgedInternal).join(' ')).toMatch(/izzi:internal/);
   });
 });
 

@@ -189,6 +189,42 @@ describe('parseCareCrmIdentity', () => {
     expect(copy.family?.evidence[0]).not.toBe(parsed.family?.evidence[0]);
     expect(copy.interests?.sharedLinks[0].value).not.toBe(parsed.interests?.sharedLinks[0].value);
   });
+
+  it('accepts optional 12th Order-Layer field objectionCodes and rejects unknown/duplicate/5+ objection codes', () => {
+    const withObj = {
+      ...identity(),
+      objectionCodes: field(['price_hesitation', 'need_family_approval']),
+    };
+    const parsed = parseCareCrmIdentity(withObj);
+    expect(parsed?.objectionCodes?.value).toEqual(['price_hesitation', 'need_family_approval']);
+    const copied = copyCareCrmIdentity(parsed!);
+    expect(copied.objectionCodes?.value).toEqual(['price_hesitation', 'need_family_approval']);
+    expect(copied.objectionCodes?.value).not.toBe(parsed?.objectionCodes?.value);
+
+    // Reject unknown code, duplicates, empty list, or > 4 items
+    expect(parseCareCrmIdentity({ ...identity(), objectionCodes: field(['unknown_code']) })).toBeNull();
+    expect(parseCareCrmIdentity({ ...identity(), objectionCodes: field(['price_hesitation', 'price_hesitation']) })).toBeNull();
+    expect(parseCareCrmIdentity({ ...identity(), objectionCodes: field([]) })).toBeNull();
+    expect(parseCareCrmIdentity({
+      ...identity(),
+      objectionCodes: field(['price_hesitation', 'quality_trust', 'size_fit', 'delivery_time', 'just_browsing']),
+    })).toBeNull();
+
+    // Staff action guard accepts objectionCodes corrections cleanly
+    expect(parseCareCrmIdentityActionInput({
+      leadId: LEAD_ID,
+      action: 'correct',
+      field: 'objectionCodes',
+      value: ['price_hesitation'],
+      expectedVersion: VERSION,
+    })).toEqual({
+      leadId: LEAD_ID,
+      action: 'correct',
+      field: 'objectionCodes',
+      value: ['price_hesitation'],
+      expectedVersion: VERSION,
+    });
+  });
 });
 
 describe('GET /crm with and without the identity block', () => {

@@ -45,8 +45,13 @@ export interface Playbook {
   name: string;
   /** One-line description shown when picking a playbook. */
   summary: string;
-  /** Base working directory for steps that don't set their own. */
+  /** Base working directory for steps that don't set their own. Empty for `internal: true` playbooks. */
   workingDir: string;
+  /**
+   * When true, steps run exclusively via registered in-process app handlers (`command === 'izzi:internal'`),
+   * requiring no external pipeline folder and spawning zero child processes.
+   */
+  internal?: boolean;
   steps: PlaybookStep[];
   /** Default per-step timeout when a step does not set one. */
   defaultTimeoutMs: number;
@@ -276,11 +281,14 @@ export function validatePlaybook(playbook: Playbook): string[] {
   const workingDir = typeof playbook?.workingDir === 'string' ? playbook.workingDir.trim() : '';
   const steps = Array.isArray(playbook?.steps) ? playbook.steps : [];
 
+  const isInternal = playbook?.internal === true;
   if (!id) problems.push('playbook id is empty');
   if (!name) problems.push('playbook name is empty');
-  if (!workingDir) problems.push('playbook workingDir is empty');
-  else if (!isSafePlaybookWorkingDir(workingDir)) {
-    problems.push('playbook workingDir is invalid or points at a root/system/home directory');
+  if (!isInternal) {
+    if (!workingDir) problems.push('playbook workingDir is empty');
+    else if (!isSafePlaybookWorkingDir(workingDir)) {
+      problems.push('playbook workingDir is invalid or points at a root/system/home directory');
+    }
   }
   if (!steps.length) problems.push('playbook has no steps');
   if (!isValidTimeoutMs(playbook?.defaultTimeoutMs)) {
@@ -303,12 +311,15 @@ export function validatePlaybook(playbook: Playbook): string[] {
     else if (seen.has(stepId)) problems.push(`${where}: duplicate id "${stepId}"`);
     else seen.add(stepId);
     if (!stepCmd) problems.push(`${where}: command is empty`);
+    else if (isInternal && stepCmd !== 'izzi:internal') {
+      problems.push(`${where}: internal playbook step must use command "izzi:internal"`);
+    }
     if (!Array.isArray(step?.args)) problems.push(`${where}: args must be an array`);
     if (step?.timeoutMs !== undefined && !isValidTimeoutMs(step.timeoutMs)) {
       problems.push(`${where}: timeoutMs must be finite, positive, and <= ${MAX_PLAYBOOK_TIMEOUT_MS}ms`);
     }
     if (typeof step?.cwd === 'string' && step.cwd.trim()) {
-      if (!workingDir || !isStepCwdContainedInWorkingDir(workingDir, step.cwd)) {
+      if (isInternal || !workingDir || !isStepCwdContainedInWorkingDir(workingDir, step.cwd)) {
         problems.push(`${where}: cwd escapes playbook workingDir`);
       }
     }

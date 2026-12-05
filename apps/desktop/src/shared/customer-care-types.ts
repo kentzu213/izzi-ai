@@ -746,6 +746,17 @@ export type CustomerCareCrmBudgetBand = (typeof CUSTOMER_CARE_CRM_BUDGET_BANDS)[
 export const CUSTOMER_CARE_CRM_PERSONAS = ['P1', 'P2', 'P3', 'P4'] as const;
 export type CustomerCareCrmPersona = (typeof CUSTOMER_CARE_CRM_PERSONAS)[number];
 
+export const CUSTOMER_CARE_CRM_OBJECTION_CODES = [
+  'price_hesitation',
+  'quality_trust',
+  'size_fit',
+  'delivery_time',
+  'need_family_approval',
+  'compare_competitor',
+  'just_browsing',
+] as const;
+export type CustomerCareCrmObjectionCode = (typeof CUSTOMER_CARE_CRM_OBJECTION_CODES)[number];
+
 /** A link the customer shared: the title and the domain only, never the address. */
 export interface CustomerCareCrmSharedLink {
   title: string | null;
@@ -760,6 +771,7 @@ export interface CustomerCareCrmIdentity {
   occasion: CustomerCareCrmIdField<CustomerCareCrmOccasion> | null;
   timeline: CustomerCareCrmIdField<CustomerCareCrmTimeline> | null;
   productFactIds: CustomerCareCrmIdField<string[]> | null;
+  objectionCodes?: CustomerCareCrmIdField<CustomerCareCrmObjectionCode[]> | null;
   addressForm: CustomerCareCrmIdField<CustomerCareCrmAddressForm> | null;
   ageBand: CustomerCareCrmIdField<CustomerCareCrmAgeBand[]> | null;
   family: CustomerCareCrmIdField<{ recipient: CustomerCareCrmRecipient }> | null;
@@ -790,12 +802,14 @@ export interface CustomerCareCrmSaveInput {
 
 /** The identity fields a staff action names. `adTitle` is never one: it comes from the ad. */
 export const CUSTOMER_CARE_CRM_IDENTITY_FIELDS = [
-  'occasion', 'timeline', 'productFactIds', 'addressForm', 'ageBand', 'family', 'persona', 'budgetBand', 'sharedLink',
+  'occasion', 'timeline', 'productFactIds', 'objectionCodes', 'addressForm', 'ageBand', 'family', 'persona', 'budgetBand', 'sharedLink',
 ] as const;
 export type CustomerCareCrmIdentityField = (typeof CUSTOMER_CARE_CRM_IDENTITY_FIELDS)[number];
 
 /** Allowed before the customer agreed; every other field is the profile layer. */
-export const CUSTOMER_CARE_CRM_ORDER_FIELDS: readonly CustomerCareCrmIdentityField[] = ['occasion', 'timeline', 'productFactIds'];
+export const CUSTOMER_CARE_CRM_ORDER_FIELDS: readonly CustomerCareCrmIdentityField[] = [
+  'occasion', 'timeline', 'productFactIds', 'objectionCodes',
+];
 
 // clear_erase_request (owner/manager): the customer changed their mind about a pending "XOÁ" (backend 79e14f9).
 export const CUSTOMER_CARE_CRM_IDENTITY_ACTIONS = [

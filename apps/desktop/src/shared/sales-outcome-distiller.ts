@@ -12,7 +12,11 @@
  * @module shared/sales-outcome-distiller
  */
 
-import type { CustomerCareCrmOccasion, CustomerCareCrmRow } from './customer-care-types';
+import type {
+  CustomerCareCrmObjectionCode,
+  CustomerCareCrmOccasion,
+  CustomerCareCrmRow,
+} from './customer-care-types';
 import {
   buildCustomerPortrait,
   crmProfileLayerAllowed,
@@ -31,12 +35,52 @@ export interface DistilledSalesLessonCandidate {
   sampleCount: number;
 }
 
+export interface SalesFeedbackAggregate {
+  channel: 'zalo' | 'call' | 'messenger';
+  outcome: 'applied' | 'effective' | 'needs_edit';
+  objectionCode?: CustomerCareCrmObjectionCode | null;
+  count: number;
+}
+
 export interface DistillSalesOptions {
   products?: readonly CrmEnterpriseProduct[];
   identityEnabled?: boolean;
   nowMs?: number;
   minSampleCount?: number;
+  /** Optional anonymized script feedback counts from closed-loop Saler telemetry (0% PII). */
+  feedbackStats?: readonly SalesFeedbackAggregate[];
 }
+
+const OBJECTION_VN: Readonly<Record<CustomerCareCrmObjectionCode, { label: string; play: string }>> = {
+  price_hesitation: {
+    label: 'Ngại giá / xin bớt',
+    play: 'Đặt 2 quy cách cạnh nhau theo Shop Facts (chất liệu, độ dày, bảo hành) và gửi video cận cảnh thay vì tự ý giảm giá.',
+  },
+  quality_trust: {
+    label: 'Lo chất lượng / độ bền',
+    play: 'Gửi ngay ảnh/video quay thực tế tại xưởng, chính sách kiểm hàng và bảo hành chuẩn trong Shop Facts.',
+  },
+  size_fit: {
+    label: 'Lo kích thước / vừa không gian',
+    play: 'Xin kích thước vị trí đặt (cm/mét) trước rồi gợi ý đúng 1–2 cỡ vừa chuẩn, kèm ảnh thực tế nhà khách đã lắp.',
+  },
+  delivery_time: {
+    label: 'Lo tiến độ giao hàng',
+    play: 'Chốt mốc ngày đẹp/ngày cần nhận trước và báo rõ thời gian đóng gói - vận chuyển thực tế theo Shop Facts.',
+  },
+  need_family_approval: {
+    label: 'Cần hỏi ý kiến gia đình',
+    play: 'Gửi 1 tin nhắn tóm gọn gồm ảnh thật + 3 ý chốt ngắn để khách dễ chuyển tiếp cho vợ/chồng hoặc bố mẹ xem nhanh.',
+  },
+  compare_competitor: {
+    label: 'Đang so sánh bên khác',
+    play: 'Không chê đối thủ; tập trung nêu 2–3 điểm khác biệt kiểm chứng được (chất liệu, hoàn thiện thủ công, bảo hành theo Facts).',
+  },
+  just_browsing: {
+    label: 'Mới xem tham khảo',
+    play: 'Giữ nhịp nhẹ nhàng, gửi 2 mẫu tiêu biểu theo dịp mua và hẹn bám đuổi sau 2–3 ngày không gây áp lực.',
+  },
+};
 
 const OCCASION_VN: Readonly<Record<CustomerCareCrmOccasion, string>> = {
   new_home: 'Nhà mới / Nhập trạch',
@@ -70,6 +114,7 @@ export function distillAnonymizedSalesLessons(
   let lostBoughtElsewhere = 0;
   const wonByOccasion = new Map<CustomerCareCrmOccasion, number>();
   const wonByPersona = new Map<string, number>();
+  const objectionCounts = new Map<CustomerCareCrmObjectionCode, number>();
 
   for (const row of rows) {
     if (row.profile.detailsUnreadable === true) continue;
@@ -101,6 +146,15 @@ export function distillAnonymizedSalesLessons(
       if (lostReason === 'price') lostPrice += 1;
       else if (lostReason === 'no_reply') lostNoReply += 1;
       else if (lostReason === 'bought_elsewhere') lostBoughtElsewhere += 1;
+    }
+
+    const rowObjections = row.identity?.objectionCodes?.value;
+    if (Array.isArray(rowObjections)) {
+      for (const code of rowObjections) {
+        if (Object.prototype.hasOwnProperty.call(OBJECTION_VN, code)) {
+          objectionCounts.set(code, (objectionCounts.get(code) ?? 0) + 1);
+        }
+      }
     }
 
     if (stage === 'deposit' || stage === 'delivered') {
@@ -183,6 +237,54 @@ export function distillAnonymizedSalesLessons(
       confidence: 0.9,
       sampleCount: count,
     });
+  }
+
+  for (const [code, count] of objectionCounts.entries()) {
+    if (count < minSample) continue;
+    const meta = OBJECTION_VN[code];
+    rawCandidates.push({
+      title: `Rào cản khách hay gặp: ${meta.label} (${count} khách)`,
+      summary: `Phát hiện ${count} khách nêu rào cản "${meta.label}" ở tầng đơn hàng. Hướng xử lý chuẩn: ${meta.play}`,
+      topicKey: `sales-objection:${code}`,
+      kind: 'procedure',
+      confidence: 0.89,
+      sampleCount: count,
+    });
+  }
+
+  // Distill anonymized script-feedback telemetry (effective vs needs_edit patterns, n >= minSample).
+  if (Array.isArray(options.feedbackStats) && options.feedbackStats.length > 0) {
+    const channelEffective = new Map<string, number>();
+    const channelNeedsEdit = new Map<string, number>();
+    for (const item of options.feedbackStats) {
+      if (item.outcome === 'effective') {
+        channelEffective.set(item.channel, (channelEffective.get(item.channel) ?? 0) + item.count);
+      } else if (item.outcome === 'needs_edit') {
+        channelNeedsEdit.set(item.channel, (channelNeedsEdit.get(item.channel) ?? 0) + item.count);
+      }
+    }
+    for (const [ch, count] of channelEffective.entries()) {
+      if (count < minSample) continue;
+      rawCandidates.push({
+        title: `Kịch bản kênh ${ch.toUpperCase()} đạt phản hồi hiệu quả (${count} lượt)`,
+        summary: `Saler đánh giá kịch bản AI trên kênh ${ch.toUpperCase()} hiệu quả ${count} lần. Duy trì cấu trúc mở lời đúng xưng hô, trích bằng chứng tin nhắn và chốt 1 bước rõ ràng.`,
+        topicKey: `sales-playbook:effective-channel-${ch}`,
+        kind: 'lesson',
+        confidence: 0.88,
+        sampleCount: count,
+      });
+    }
+    for (const [ch, count] of channelNeedsEdit.entries()) {
+      if (count < minSample) continue;
+      rawCandidates.push({
+        title: `Cần tinh chỉnh kịch bản kênh ${ch.toUpperCase()} (${count} lượt cần sửa)`,
+        summary: `Saler đánh dấu cần sửa kịch bản kênh ${ch.toUpperCase()} ${count} lần. Kiểm tra lại Shop Facts đã duyệt và bổ sung mẫu câu tự nhiên của Best Saler vào Vault.`,
+        topicKey: `sales-pitfall:needs-edit-channel-${ch}`,
+        kind: 'pitfall',
+        confidence: 0.85,
+        sampleCount: count,
+      });
+    }
   }
 
   // Final fail-closed PII check (defense-in-depth).
