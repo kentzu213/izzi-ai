@@ -8,11 +8,12 @@
  * Out of scope (later phases): real background execution, schedulers, and writing loop
  * runs into the izzi knowledge graph / agent memory.
  */
-import type {
-  AgentCategory,
-  AgentChatSession,
-  AIProvider,
-  ExternalAgent,
+import {
+  CHAT_AGENTS,
+  type AgentCategory,
+  type AgentChatSession,
+  type AIProvider,
+  type ExternalAgent,
 } from './agent-registry';
 
 // ── Loop model ──
@@ -299,4 +300,12 @@ export function planLoopApplication(
  */
 export function loopStarterDraft(loop: AgentLoop): string {
   return loop.starterPrompt;
+}
+
+/**
+ * The agent a loop names in its tooltip, or null when that agent is not a chat agent
+ * (e.g. Socrates while coming soon): applying the loop then opens no agent for it.
+ */
+export function loopSuggestedAgentLabel(loop: AgentLoop): string | null {
+  return CHAT_AGENTS.some((agent) => agent.id === loop.suggestedAgentId) ? loop.suggestedAgentId : null;
 }

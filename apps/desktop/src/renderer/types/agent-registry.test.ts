@@ -2,7 +2,13 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
-import { MODEL_PROVIDERS, TOP_AGENTS } from './agent-registry';
+import {
+  CHAT_AGENTS,
+  COMING_SOON_AGENTS,
+  isAgentChatAvailable,
+  MODEL_PROVIDERS,
+  TOP_AGENTS,
+} from './agent-registry';
 
 // The renderer bundles src/renderer and src/shared.
 const BUNDLED_ROOTS = [
@@ -81,5 +87,38 @@ describe('izzi-native agents (Socrates, Orchestrator)', () => {
     const openclaw = TOP_AGENTS.find((a) => a.id === 'openclaw');
     expect(openclaw?.runtime ?? 'local').not.toBe('izzi');
     expect(openclaw!.defaultPort).toBeGreaterThan(0);
+  });
+});
+
+describe('Socrates is coming soon in Agent Hub (its persona runs only on izzi servers)', () => {
+  const socrates = () => TOP_AGENTS.find((x) => x.id === 'socrates')!;
+
+  it('is listed as coming soon, without chat, pointing to Deep Review', () => {
+    expect(socrates().availability).toBe('coming_soon');
+    expect(isAgentChatAvailable(socrates())).toBe(false);
+    expect(socrates().comingSoonNote).toContain('Deep Review');
+  });
+
+  it('does not advertise a working Socrates: no fail-closed promise in what the card shows', () => {
+    expect(socrates().comingSoonNote).not.toMatch(/fail-closed/i);
+  });
+
+  it('is kept out of the chat agents and is the only coming-soon agent', () => {
+    expect(CHAT_AGENTS.map((a) => a.id)).not.toContain('socrates');
+    expect(COMING_SOON_AGENTS.map((a) => a.id)).toEqual(['socrates']);
+    expect(CHAT_AGENTS.find((a) => a.runtime === 'izzi')?.id).toBe('orchestrator');
+  });
+
+  it('keeps every other agent available for chat', () => {
+    expect(CHAT_AGENTS).toHaveLength(TOP_AGENTS.length - 1);
+    expect(CHAT_AGENTS.every(isAgentChatAvailable)).toBe(true);
+  });
+});
+
+describe('Socrates coming-soon note', () => {
+  it('names the page that holds Deep Review (Agent Marketing), not Phòng Marketing', () => {
+    const note = TOP_AGENTS.find((x) => x.id === 'socrates')!.comingSoonNote ?? '';
+    expect(note).toContain('Agent Marketing');
+    expect(note).not.toMatch(/phòng Marketing/i);
   });
 });

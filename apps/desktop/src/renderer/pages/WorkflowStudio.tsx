@@ -53,6 +53,12 @@ import {
   type WorkflowSensitivity,
   type WorkflowTaskTier,
 } from '../../shared/workflow-types';
+import {
+  workflowNodeIdLabel,
+  workflowRoleLabel,
+  workflowTraceErrorLabel,
+  workflowValidationErrorLabel,
+} from '../lib/workflow-display-labels';
 
 const CANONICAL_ROLE_OPTIONS = [
   'orchestrator',
@@ -109,7 +115,7 @@ function StudioFlowNode({ data }: NodeProps<StudioRfNode>) {
       </div>
       <div className="wf-node__label">{wfNode.label}</div>
       <div className="wf-node__footer">
-        <span>{trace?.model ?? (wfNode.kind === 'agent_step' ? (wfNode.config as AgentStepNodeConfig).roleId : wfNode.id)}</span>
+        <span>{trace?.model ?? (wfNode.kind === 'agent_step' ? workflowRoleLabel((wfNode.config as AgentStepNodeConfig).roleId) : workflowNodeIdLabel(wfNode.id))}</span>
         <span>{formatMicroUsd(trace?.microUsd ?? 0)}</span>
       </div>
       <Handle type="source" position={Position.Right} id="default" />
@@ -278,7 +284,7 @@ export function WorkflowStudioPage() {
       const dst = workflow.nodes.find((n) => n.id === connection.target);
       if (!src || !dst || !isPortConnectionCompatible(src.kind, dst.kind)) {
         setErrorMessage(
-          `Không thể nối cổng ${src?.kind ?? '?'} → ${dst?.kind ?? '?'} (sai kiểu cổng).`,
+          `Không thể nối cổng ${src ? NODE_KIND_LABELS[src.kind] : '?'} → ${dst ? NODE_KIND_LABELS[dst.kind] : '?'} (sai kiểu cổng).`,
         );
         return;
       }
@@ -342,7 +348,7 @@ export function WorkflowStudioPage() {
 
   const handleSaveWorkflow = useCallback(async () => {
     if (!validation.ok) {
-      setErrorMessage(validation.errors.join(' | '));
+      setErrorMessage(validation.errors.map(workflowValidationErrorLabel).join(' | '));
       return false;
     }
     setErrorMessage(null);
@@ -356,7 +362,7 @@ export function WorkflowStudioPage() {
     try {
       const res = await api.save(workflow);
       if (!res.ok) {
-        setErrorMessage((res.errors ?? ['Lưu workflow thất bại']).join(' | '));
+        setErrorMessage((res.errors ?? ['Lưu workflow thất bại']).map(workflowValidationErrorLabel).join(' | '));
         return false;
       }
       if (res.saved?.definition) setWorkflow(res.saved.definition);
@@ -372,7 +378,7 @@ export function WorkflowStudioPage() {
 
   const handleRunWorkflow = useCallback(async () => {
     if (!validation.ok) {
-      setErrorMessage(validation.errors.join(' | '));
+      setErrorMessage(validation.errors.map(workflowValidationErrorLabel).join(' | '));
       return;
     }
     const api = window.electronAPI?.workflows;
@@ -460,7 +466,7 @@ export function WorkflowStudioPage() {
     if (jsonModalText === null) return;
     const parsed = parseAndValidateWorkflowJson(jsonModalText);
     if (!parsed.ok) {
-      setErrorMessage(parsed.errors.join(' | '));
+      setErrorMessage(parsed.errors.map(workflowValidationErrorLabel).join(' | '));
       return;
     }
     setWorkflow(parsed.workflow);
@@ -522,7 +528,7 @@ export function WorkflowStudioPage() {
 
       {!validation.ok && (
         <div className="wf-studio__banner wf-studio__banner--error" role="alert">
-          <span>Lỗi kiểm tra đồ thị: {validation.errors.join(' · ')}</span>
+          <span>Lỗi kiểm tra đồ thị: {validation.errors.map(workflowValidationErrorLabel).join(' · ')}</span>
         </div>
       )}
 
@@ -670,7 +676,7 @@ export function WorkflowStudioPage() {
                       }
                     >
                       {CANONICAL_ROLE_OPTIONS.map((r) => (
-                        <option key={r} value={r}>{r}</option>
+                        <option key={r} value={r}>{workflowRoleLabel(r)}</option>
                       ))}
                     </select>
                   </div>
@@ -787,7 +793,7 @@ export function WorkflowStudioPage() {
                   {tr.receiptDigest && (
                     <span className="wf-studio__mono">Receipt: {tr.receiptDigest.slice(0, 14)}…</span>
                   )}
-                  {tr.error && <span>Lỗi: {tr.error}</span>}
+                  {tr.error && <span>Lỗi: {workflowTraceErrorLabel(tr.error)}</span>}
                 </div>
               ))
             )}

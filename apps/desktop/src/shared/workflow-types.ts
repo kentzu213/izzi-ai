@@ -1015,8 +1015,8 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
   {
     schemaVersion: WORKFLOW_SCHEMA_VERSION,
     id: 'tpl-ads-watchdog-grower',
-    name: 'Ads Watchdog → Grower → Socrates → Duyệt',
-    description: 'Phát hiện bất thường chi phí Ads, Grower phân tích 5 tầng nguyên nhân, kiểm tra ngưỡng CPA/ROAS và Socrates phản biện trước khi trình chủ duyệt.',
+    name: 'Ads Watchdog → Grower → Cổng kiểm định → Duyệt',
+    description: 'Phát hiện bất thường chi phí Ads, Grower phân tích 5 tầng nguyên nhân, kiểm tra ngưỡng CPA/ROAS và cổng kiểm định phản biện trước khi trình chủ duyệt.',
     department: 'growth',
     version: 1,
     nodes: [
@@ -1057,7 +1057,7 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
       {
         id: 'soc-ads',
         kind: 'socrates_gate',
-        label: 'Socrates phản biện đề xuất',
+        label: 'Cổng kiểm định phản biện đề xuất',
         position: { x: 920, y: 120 },
         config: {
           tier: 'T2',
@@ -1105,8 +1105,8 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
   {
     schemaVersion: WORKFLOW_SCHEMA_VERSION,
     id: 'tpl-content-writer-socrates',
-    name: 'Content Brief → Grower → Socrates → Social Sandbox Draft',
-    description: 'Từ brief nội dung, nạp giọng văn thương hiệu từ MyGraph, soạn bài, Socrates kiểm chứng bằng chứng, chờ chủ duyệt rồi xuất bản nháp Sandbox + ghi nhận MyGraph.',
+    name: 'Content Brief → Grower → Cổng kiểm định → Social Sandbox Draft',
+    description: 'Từ brief nội dung, nạp giọng văn thương hiệu từ MyGraph, soạn bài, cổng kiểm định kiểm chứng bằng chứng, chờ chủ duyệt rồi xuất bản nháp Sandbox + ghi nhận MyGraph.',
     department: 'marketing',
     version: 1,
     nodes: [
@@ -1140,7 +1140,7 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
       {
         id: 'soc-content',
         kind: 'socrates_gate',
-        label: 'Socrates kiểm chứng nội dung',
+        label: 'Cổng kiểm định kiểm chứng nội dung',
         position: { x: 740, y: 120 },
         config: {
           tier: 'T2',
@@ -1186,8 +1186,8 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
   {
     schemaVersion: WORKFLOW_SCHEMA_VERSION,
     id: 'tpl-crm-deal-accountant',
-    name: 'Deal CRM Won → Accountant Nháp → Socrates → Duyệt Sổ',
-    description: 'Khi chốt đơn CRM, Accountant lập bút toán ghi nhận doanh thu quản trị (số nguyên VND, không chuyển tiền), Socrates đối chiếu rồi chờ chủ duyệt ghi sổ.',
+    name: 'Deal CRM Won → Accountant Nháp → Cổng kiểm định → Duyệt Sổ',
+    description: 'Khi chốt đơn CRM, Accountant lập bút toán ghi nhận doanh thu quản trị (số nguyên VND, không chuyển tiền), cổng kiểm định đối chiếu rồi chờ chủ duyệt ghi sổ.',
     department: 'finance',
     version: 1,
     nodes: [
@@ -1221,7 +1221,7 @@ export const BUILT_IN_WORKFLOW_TEMPLATES: readonly WorkflowDefinition[] = Object
       {
         id: 'soc-fin',
         kind: 'socrates_gate',
-        label: 'Socrates đối chiếu Nợ/Có',
+        label: 'Cổng kiểm định đối chiếu Nợ/Có',
         position: { x: 740, y: 120 },
         config: {
           tier: 'T2',

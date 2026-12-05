@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { AgentLoop, LoopTask } from '../types/agent-loops';
+import { loopSuggestedAgentLabel, type AgentLoop, type LoopTask } from '../types/agent-loops';
 import { LoopTaskIcon } from './AppIcons';
 
 interface LoopDockProps {
@@ -39,9 +39,11 @@ export function LoopDock({ loops, activeTask, onSelectLoop }: LoopDockProps) {
             {hoveredLoopId === loop.id && (
               <div className="aw-loop__detail" role="tooltip">
                 <p className="aw-loop__detail-desc">{loop.description}</p>
-                <span className="aw-loop__detail-agent">
-                  Agent: {loop.suggestedAgentId}
-                </span>
+                {loopSuggestedAgentLabel(loop) && (
+                  <span className="aw-loop__detail-agent">
+                    Agent: {loopSuggestedAgentLabel(loop)}
+                  </span>
+                )}
                 <span className="aw-loop__detail-model">
                   Model: {loop.suggestedModel}
                 </span>

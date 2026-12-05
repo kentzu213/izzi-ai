@@ -54,6 +54,7 @@ export function ChatPage({ user, onBuyApi, onNavigateToDashboard, onNavigateToAg
   const isBootstrapping = useAgentWorkspaceStore((state) => state.isBootstrapping);
   const isSendingLegacy = useAgentWorkspaceStore((state) => state.isSending);
   const errorMessage = useAgentWorkspaceStore((state) => state.errorMessage);
+  const gwErrorMessage = useAgentGatewayStore((state) => state.errorMessage);
   const onboardingState = useAgentWorkspaceStore((state) => state.onboardingState);
   const sendMessageLegacy = useAgentWorkspaceStore((state) => state.sendMessage);
   const newSessionLegacy = useAgentWorkspaceStore((state) => state.newSession);
@@ -99,6 +100,8 @@ export function ChatPage({ user, onBuyApi, onNavigateToDashboard, onNavigateToAg
 
   const activeGwSession = gwActiveSession();
   const isGatewayMode = gwSessions.length > 0;
+  // Gateway chats report their errors (e.g. the Socrates coming-soon note) on the gateway store.
+  const shownError = isGatewayMode ? (gwErrorMessage ?? errorMessage) : errorMessage;
   const gwMessages = activeGwSession?.messages ?? [];
   const deferredMessages = useDeferredValue(isGatewayMode ? gwMessages : messages);
   const isSending = isGatewayMode ? gwIsSending : isSendingLegacy;
@@ -258,7 +261,11 @@ export function ChatPage({ user, onBuyApi, onNavigateToDashboard, onNavigateToAg
             disabled={isSending}
             onClick={() => {
               if (isGatewayMode && activeGwSession) {
-                useAgentGatewayStore.getState().newGatewaySession(activeGwSession.agentId);
+                // A saved chat's agent may no longer be a chat agent (e.g. Socrates, coming soon).
+                const agentId = gwAgents.some((agent) => agent.id === activeGwSession.agentId)
+                  ? activeGwSession.agentId
+                  : gwAgents[0]?.id;
+                if (agentId) useAgentGatewayStore.getState().newGatewaySession(agentId);
               } else {
                 void newSessionLegacy();
               }
@@ -355,7 +362,7 @@ export function ChatPage({ user, onBuyApi, onNavigateToDashboard, onNavigateToAg
 
       {/* Footer */}
       <footer className="chat-page__footer">
-        {errorMessage && <div className="chat-error-banner">{errorMessage}</div>}
+        {shownError && <div className="chat-error-banner">{shownError}</div>}
         {!isGatewayMode && runtimeState.state === 'error' && !errorMessage && (
           <div className="chat-error-banner">
             Kết nối agent đang gặp lỗi. Bạn có thể làm mới status hoặc gửi lại khi backend sẵn sàng.
