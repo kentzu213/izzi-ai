@@ -815,6 +815,10 @@ export class AdsWatchdogService {
           // OS notification errors must never crash scheduler.
         }
       }
+      // L1 policy: Telegram delivery is intentionally best-effort on alert-state transitions
+      // (after persisting `lastAlertSignature`) so a broken/unconfigured Telegram token never
+      // causes repeated OS desktop popup spam on every 3h slot; delivery failures surface in
+      // `AdsWatchTelegramStatus.lastError` inside the Watchdog UI card.
       if (this.options.notifyTelegram) {
         try {
           await this.options.notifyTelegram(authority, run);

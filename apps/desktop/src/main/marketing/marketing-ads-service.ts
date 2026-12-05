@@ -603,6 +603,16 @@ export class MarketingAdsService {
     return this.options.now ? this.options.now() : Date.now();
   }
 
+  private recordCampaignMetaMutationSeq(metaKey: string): void {
+    this.campaignMetaSeq += 1;
+    this.campaignMetaMutationSeq.delete(metaKey);
+    this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
+    if (this.campaignMetaMutationSeq.size > 1_000) {
+      const oldestSeqKey = this.campaignMetaMutationSeq.keys().next().value as string | undefined;
+      if (oldestSeqKey) this.campaignMetaMutationSeq.delete(oldestSeqKey);
+    }
+  }
+
   private removeSetting(key: string): void {
     const store = this.options.settingsStore;
     if (!store) return;
@@ -1298,28 +1308,31 @@ export class MarketingAdsService {
     // Do NOT wrap in runCall: once a real-money campaign mutation succeeds on the backend,
     // a transient post-call resolveAuthority() outage must never convert the real audit
     // result into an error and invite a duplicate retry.
-    const res = await exec(g.authority.workspaceId, parsed);
-    if (!res.ok) return res;
-    this.clearOverviewCacheForScope(postConfirmGate.authority.identityId, postConfirmGate.authority.workspaceId);
-    // R1 M1 + R2 LOW #1/#2/#3: Synchronize campaignMetaCache after Meta/TikTok budget/status mutations.
-    if (
+    const isMetaOrTikTokStateMutation =
       parsed.action === 'update_daily_budget'
       || parsed.action === 'pause_campaign'
-      || parsed.action === 'enable_campaign'
-    ) {
+      || parsed.action === 'enable_campaign';
+    const res = await exec(g.authority.workspaceId, parsed);
+    if (!res.ok) {
+      // L5: On ambiguous network failure (e.g. timeout after dispatch), outcome is unknown —
+      // evict local caches so subsequent reads/retries re-sync live state rather than trusting stale cache.
+      this.clearOverviewCacheForScope(postConfirmGate.authority.identityId, postConfirmGate.authority.workspaceId);
+      if (isMetaOrTikTokStateMutation) {
+        this.recordCampaignMetaMutationSeq(metaKey);
+        this.campaignMetaCache.delete(metaKey);
+      }
+      return res;
+    }
+    this.clearOverviewCacheForScope(postConfirmGate.authority.identityId, postConfirmGate.authority.workspaceId);
+    // R1 M1 + R2 LOW #1/#2/#3: Synchronize campaignMetaCache after Meta/TikTok budget/status mutations.
+    if (isMetaOrTikTokStateMutation) {
       const audit = res.value.audit;
       if (res.value.replayed) {
         // R2 LOW #1: Replayed idempotency key returns an older audit whose newValue may no longer match live state.
-        this.campaignMetaSeq += 1;
-        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
+        this.recordCampaignMetaMutationSeq(metaKey);
         this.campaignMetaCache.delete(metaKey);
       } else if (audit.status === 'succeeded') {
-        this.campaignMetaSeq += 1;
-        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
-        if (this.campaignMetaMutationSeq.size > 1_000) {
-          const oldestSeqKey = this.campaignMetaMutationSeq.keys().next().value as string | undefined;
-          if (oldestSeqKey) this.campaignMetaMutationSeq.delete(oldestSeqKey);
-        }
+        this.recordCampaignMetaMutationSeq(metaKey);
         const nextDailyBudget =
           parsed.action === 'update_daily_budget'
             ? (
@@ -1359,8 +1372,7 @@ export class MarketingAdsService {
       } else if (audit.status === 'pending' || audit.status === 'unknown') {
         // R2 LOW #2: Only drop cached entry on uncertain statuses ('pending' | 'unknown');
         // keep cached state intact when audit.status === 'failed' because provider state did not change.
-        this.campaignMetaSeq += 1;
-        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
+        this.recordCampaignMetaMutationSeq(metaKey);
         this.campaignMetaCache.delete(metaKey);
       }
     }

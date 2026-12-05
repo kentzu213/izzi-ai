@@ -2583,36 +2583,43 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       status: 'failed',
       newBudget: 600_000,
     };
+    let failNextExec = false;
     let releaseSlowOverview: (() => void) | null = null;
     let slowNextOverview = false;
     let overviewBudget = 500_000;
     const confirmSpy = vi.fn(async () => true);
-    const execSpy = vi.fn(async (_ws: string, req: Record<string, unknown>) => ({
-      ok: true as const,
-      value: {
-        replayed: nextExecResponse.replayed,
-        audit: {
-          id: '77777777-7777-4777-8777-777777777701',
-          workspaceId: WORKSPACE,
-          actorUserId: 'u1',
-          idempotencyKey: String(req.idempotencyKey),
-          provider: 'facebook_ads' as const,
-          accountId: ACCOUNT_ID,
-          campaignId: '12345678',
-          campaignName: 'Meta Camp',
-          action: 'update_daily_budget' as const,
-          status: nextExecResponse.status,
-          previousValue: { dailyBudget: 500_000 },
-          newValue: { dailyBudget: nextExecResponse.newBudget },
-          currency: 'VND',
-          reason: String(req.reason),
-          failureReason: nextExecResponse.status === 'failed' ? 'provider_rejected' : null,
-          revertsAuditId: null,
-          createdAt: new Date(nowMs).toISOString(),
-          completedAt: new Date(nowMs).toISOString(),
+    const execSpy = vi.fn(async (_ws: string, req: Record<string, unknown>) => {
+      if (failNextExec) {
+        failNextExec = false;
+        return { ok: false as const, error: 'unavailable' as const };
+      }
+      return {
+        ok: true as const,
+        value: {
+          replayed: nextExecResponse.replayed,
+          audit: {
+            id: '77777777-7777-4777-8777-777777777701',
+            workspaceId: WORKSPACE,
+            actorUserId: 'u1',
+            idempotencyKey: String(req.idempotencyKey),
+            provider: 'facebook_ads' as const,
+            accountId: ACCOUNT_ID,
+            campaignId: '12345678',
+            campaignName: 'Meta Camp',
+            action: 'update_daily_budget' as const,
+            status: nextExecResponse.status,
+            previousValue: { dailyBudget: 500_000 },
+            newValue: { dailyBudget: nextExecResponse.newBudget },
+            currency: 'VND',
+            reason: String(req.reason),
+            failureReason: nextExecResponse.status === 'failed' ? 'provider_rejected' : null,
+            revertsAuditId: null,
+            createdAt: new Date(nowMs).toISOString(),
+            completedAt: new Date(nowMs).toISOString(),
+          },
         },
-      },
-    }));
+      };
+    });
 
     const stubClient = {
       getStatus: vi.fn(),
@@ -2733,8 +2740,9 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       nextDailyBudget: 650_000,
       reason: 'Replayed audit drops cache',
     })).ok).toBe(true);
-    // Because cache was dropped (not overwritten with 400_000), a legitimate follow-up at 600_000 passes!
-    nextExecResponse = { replayed: false, status: 'pending', newBudget: 650_000 };
+    // Re-seed cache with 500_000 via live overview so the next pending test proves pending itself evicts (not replayed above)
+    expect((await svc.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads' })).ok).toBe(true);
+    nextExecResponse = { replayed: false, status: 'pending', newBudget: 600_000 };
     expect((await svc.executeCampaignAction({
       provider: 'facebook_ads',
       accountId: ACCOUNT_ID,
@@ -2742,9 +2750,50 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       action: 'update_daily_budget',
       confirm: true,
       idempotencyKey: 'ads-r2-pending-key-00001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 600_000,
+      reason: 'Pending audit drops cache',
+    })).ok).toBe(true);
+    // Because pending evicted the 500_000 cache entry, a follow-up claiming 600_000 is NOT blocked as stale_state!
+    nextExecResponse = { replayed: false, status: 'succeeded', newBudget: 650_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-after-pending-001',
       expectedCurrentDailyBudget: 600_000,
       nextDailyBudget: 650_000,
-      reason: 'Pending audit also drops cache',
+      reason: 'Follow-up after pending eviction',
+    })).ok).toBe(true);
+
+    // L5: Network failure (!res.ok) after mutation dispatch evicts campaignMetaCache so stale 500_000 is not trusted
+    expect((await svc.getOverview({ datePreset: 'last_7d', platform: 'facebook_ads' })).ok).toBe(true);
+    failNextExec = true;
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-l5-netfail-key-00001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 600_000,
+      reason: 'Timeout after dispatch',
+    })).toEqual({ ok: false, error: 'unavailable' });
+    // Cache was evicted on !res.ok, so a follow-up claiming 600_000 is NOT blocked by stale 500_000 cache!
+    nextExecResponse = { replayed: false, status: 'succeeded', newBudget: 650_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-l5-after-fail-000001',
+      expectedCurrentDailyBudget: 600_000,
+      nextDailyBudget: 650_000,
+      reason: 'Post-timeout retry with live budget',
     })).ok).toBe(true);
 
     // ADS-04 Meta AdSets & Ads client parsing + strict thumbnail allowlist + service input validation
@@ -2822,7 +2871,7 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
                   effectiveStatus: 'ACTIVE',
                   creativeId: '4202000001',
                   creativeTitle: 'Tiêu đề an toàn',
-                  creativeBody: 'Nội dung an toàn',
+                  creativeBody: 'Gọi ngay hotline 0912345678 để nhận mẫu thử',
                   callToActionType: 'SEND_MESSAGE',
                   objectType: 'VIDEO',
                   thumbnailUrl: 'https://scontent.fsgn5-1.fna.fbcdn.net/v/thumb.jpg',
@@ -2903,6 +2952,31 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       expect(adsRes.payload.rows).toHaveLength(2);
       expect(adsRes.payload.rows[0]?.thumbnailUrl).toBe('https://scontent.fsgn5-1.fna.fbcdn.net/v/thumb.jpg');
       expect(adsRes.payload.rows[1]?.thumbnailUrl).toBeNull();
+      // L3: Phone PII in creativeBody is redacted before renderer/AI prompt exposure
+      expect(adsRes.payload.rows[0]?.creativeBody).not.toContain('0912345678');
     }
+
+    // L4: Invalid filter field in response envelope is rejected as invalid_response (never coerced silently to null)
+    const badFilterClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async () => json({
+          success: true,
+          workspaceId: WORKSPACE,
+          datePreset: 'last_7d',
+          accountId: ACCOUNT_ID,
+          campaignId: 'not-a-numeric-id',
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-05T07:00:00.000Z',
+          cached: false,
+          summary: { totalCount: 0, activeCount: 0, spendingCount: 0, highFrequencyCount: 0, highCostCount: 0, totalSpendVnd: 0, totalMessagingConversations: 0 },
+          rows: [],
+        })) as unknown as typeof fetch,
+      },
+    );
+    expect(await badFilterClient.getMetaAdSets(WORKSPACE, { datePreset: 'last_7d', accountId: ACCOUNT_ID })).toEqual({
+      ok: false,
+      error: 'invalid-response',
+    });
   });
 });

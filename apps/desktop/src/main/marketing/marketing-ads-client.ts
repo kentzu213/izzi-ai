@@ -1256,7 +1256,11 @@ function parseMetaDrilldownHealth(raw: unknown): AdsHealthStatus {
     : 'good';
 }
 
-function parseMetaAdSetsPayload(body: unknown, workspaceId: string): MetaAdSetsPayload | null {
+function parseMetaAdSetsPayload(
+  body: unknown,
+  workspaceId: string,
+  expectedFilters: { accountId?: string | null; campaignId?: string | null } = {},
+): MetaAdSetsPayload | null {
   const envelope = asRecord(body);
   if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId) return null;
   const datePreset = parseDatePreset(envelope.datePreset);
@@ -1264,18 +1268,18 @@ function parseMetaAdSetsPayload(body: unknown, workspaceId: string): MetaAdSetsP
   if (!datePreset || !isIso(envelope.syncedAt) || typeof envelope.cached !== 'boolean' || !summary || !Array.isArray(envelope.rows)) {
     return null;
   }
-  const accountId =
-    envelope.accountId === null || envelope.accountId === undefined
-      ? null
-      : typeof envelope.accountId === 'string' && META_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)
-        ? envelope.accountId
-        : null;
-  const campaignId =
-    envelope.campaignId === null || envelope.campaignId === undefined
-      ? null
-      : typeof envelope.campaignId === 'string' && META_NUMERIC_ID_PATTERN.test(envelope.campaignId)
-        ? envelope.campaignId
-        : null;
+  let accountId: string | null = null;
+  if (envelope.accountId !== null && envelope.accountId !== undefined) {
+    if (typeof envelope.accountId !== 'string' || !META_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)) return null;
+    accountId = envelope.accountId;
+  }
+  if (expectedFilters.accountId && accountId !== expectedFilters.accountId) return null;
+  let campaignId: string | null = null;
+  if (envelope.campaignId !== null && envelope.campaignId !== undefined) {
+    if (typeof envelope.campaignId !== 'string' || !META_NUMERIC_ID_PATTERN.test(envelope.campaignId)) return null;
+    campaignId = envelope.campaignId;
+  }
+  if (expectedFilters.campaignId && campaignId !== expectedFilters.campaignId) return null;
   const rows: MetaAdSetRow[] = [];
   for (const item of envelope.rows.slice(0, 200)) {
     const rec = asRecord(item);
@@ -1284,6 +1288,8 @@ function parseMetaAdSetsPayload(body: unknown, workspaceId: string): MetaAdSetsP
     const rowCampaignId = typeof rec.campaignId === 'string' && META_NUMERIC_ID_PATTERN.test(rec.campaignId) ? rec.campaignId : '';
     const adAccountId = typeof rec.adAccountId === 'string' && META_AD_ACCOUNT_ID_PATTERN.test(rec.adAccountId) ? rec.adAccountId : '';
     if (!id || !rowCampaignId || !adAccountId) continue;
+    if (accountId && adAccountId !== accountId) continue;
+    if (campaignId && rowCampaignId !== campaignId) continue;
     const currency = typeof rec.currency === 'string' && CURRENCY_CODE_PATTERN.test(rec.currency.trim().toUpperCase())
       ? rec.currency.trim().toUpperCase()
       : 'VND';
@@ -1303,16 +1309,16 @@ function parseMetaAdSetsPayload(body: unknown, workspaceId: string): MetaAdSetsP
     rows.push({
       id,
       campaignId: rowCampaignId,
-      campaignName: sanitizeText(rec.campaignName, 200),
+      campaignName: sanitizeRedactedTelemetryText(rec.campaignName, 200),
       adAccountId,
-      adAccountName: sanitizeText(rec.adAccountName, 160) ?? adAccountId,
-      name: sanitizeText(rec.name, 200) ?? id,
+      adAccountName: sanitizeRedactedTelemetryText(rec.adAccountName, 160) ?? adAccountId,
+      name: sanitizeRedactedTelemetryText(rec.name, 200) ?? id,
       status: sanitizeText(rec.status, 64) ?? 'UNKNOWN',
       effectiveStatus: sanitizeText(rec.effectiveStatus, 64) ?? 'UNKNOWN',
       optimizationGoal: optGoal,
       destinationType: destType,
       billingEvent,
-      targetingSummary: sanitizeText(rec.targetingSummary, 120),
+      targetingSummary: sanitizeRedactedTelemetryText(rec.targetingSummary, 120),
       pageId: rawPageId,
       dailyBudget: isFiniteNumber(rec.dailyBudget) && rec.dailyBudget >= 0 ? rec.dailyBudget : null,
       lifetimeBudget: isFiniteNumber(rec.lifetimeBudget) && rec.lifetimeBudget >= 0 ? rec.lifetimeBudget : null,
@@ -1359,7 +1365,11 @@ function parseMetaAdSetsPayload(body: unknown, workspaceId: string): MetaAdSetsP
   };
 }
 
-function parseMetaAdsPayload(body: unknown, workspaceId: string): MetaAdsPayload | null {
+function parseMetaAdsPayload(
+  body: unknown,
+  workspaceId: string,
+  expectedFilters: { accountId?: string | null; campaignId?: string | null; adSetId?: string | null } = {},
+): MetaAdsPayload | null {
   const envelope = asRecord(body);
   if (!envelope || envelope.success !== true || envelope.workspaceId !== workspaceId) return null;
   const datePreset = parseDatePreset(envelope.datePreset);
@@ -1367,24 +1377,24 @@ function parseMetaAdsPayload(body: unknown, workspaceId: string): MetaAdsPayload
   if (!datePreset || !isIso(envelope.syncedAt) || typeof envelope.cached !== 'boolean' || !summary || !Array.isArray(envelope.rows)) {
     return null;
   }
-  const accountId =
-    envelope.accountId === null || envelope.accountId === undefined
-      ? null
-      : typeof envelope.accountId === 'string' && META_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)
-        ? envelope.accountId
-        : null;
-  const campaignId =
-    envelope.campaignId === null || envelope.campaignId === undefined
-      ? null
-      : typeof envelope.campaignId === 'string' && META_NUMERIC_ID_PATTERN.test(envelope.campaignId)
-        ? envelope.campaignId
-        : null;
-  const adSetId =
-    envelope.adSetId === null || envelope.adSetId === undefined
-      ? null
-      : typeof envelope.adSetId === 'string' && META_NUMERIC_ID_PATTERN.test(envelope.adSetId)
-        ? envelope.adSetId
-        : null;
+  let accountId: string | null = null;
+  if (envelope.accountId !== null && envelope.accountId !== undefined) {
+    if (typeof envelope.accountId !== 'string' || !META_AD_ACCOUNT_ID_PATTERN.test(envelope.accountId)) return null;
+    accountId = envelope.accountId;
+  }
+  if (expectedFilters.accountId && accountId !== expectedFilters.accountId) return null;
+  let campaignId: string | null = null;
+  if (envelope.campaignId !== null && envelope.campaignId !== undefined) {
+    if (typeof envelope.campaignId !== 'string' || !META_NUMERIC_ID_PATTERN.test(envelope.campaignId)) return null;
+    campaignId = envelope.campaignId;
+  }
+  if (expectedFilters.campaignId && campaignId !== expectedFilters.campaignId) return null;
+  let adSetId: string | null = null;
+  if (envelope.adSetId !== null && envelope.adSetId !== undefined) {
+    if (typeof envelope.adSetId !== 'string' || !META_NUMERIC_ID_PATTERN.test(envelope.adSetId)) return null;
+    adSetId = envelope.adSetId;
+  }
+  if (expectedFilters.adSetId && adSetId !== expectedFilters.adSetId) return null;
   const rows: MetaAdRow[] = [];
   for (const item of envelope.rows.slice(0, 200)) {
     const rec = asRecord(item);
@@ -1394,6 +1404,9 @@ function parseMetaAdsPayload(body: unknown, workspaceId: string): MetaAdsPayload
     const rowCampaignId = typeof rec.campaignId === 'string' && META_NUMERIC_ID_PATTERN.test(rec.campaignId) ? rec.campaignId : '';
     const adAccountId = typeof rec.adAccountId === 'string' && META_AD_ACCOUNT_ID_PATTERN.test(rec.adAccountId) ? rec.adAccountId : '';
     if (!id || !rowAdSetId || !rowCampaignId || !adAccountId) continue;
+    if (accountId && adAccountId !== accountId) continue;
+    if (campaignId && rowCampaignId !== campaignId) continue;
+    if (adSetId && rowAdSetId !== adSetId) continue;
     const currency = typeof rec.currency === 'string' && CURRENCY_CODE_PATTERN.test(rec.currency.trim().toUpperCase())
       ? rec.currency.trim().toUpperCase()
       : 'VND';
@@ -1410,17 +1423,17 @@ function parseMetaAdsPayload(body: unknown, workspaceId: string): MetaAdsPayload
     rows.push({
       id,
       adSetId: rowAdSetId,
-      adSetName: sanitizeText(rec.adSetName, 200),
+      adSetName: sanitizeRedactedTelemetryText(rec.adSetName, 200),
       campaignId: rowCampaignId,
-      campaignName: sanitizeText(rec.campaignName, 200),
+      campaignName: sanitizeRedactedTelemetryText(rec.campaignName, 200),
       adAccountId,
-      adAccountName: sanitizeText(rec.adAccountName, 160) ?? adAccountId,
-      name: sanitizeText(rec.name, 200) ?? id,
+      adAccountName: sanitizeRedactedTelemetryText(rec.adAccountName, 160) ?? adAccountId,
+      name: sanitizeRedactedTelemetryText(rec.name, 200) ?? id,
       status: sanitizeText(rec.status, 64) ?? 'UNKNOWN',
       effectiveStatus: sanitizeText(rec.effectiveStatus, 64) ?? 'UNKNOWN',
       creativeId,
-      creativeTitle: sanitizeText(rec.creativeTitle, 160),
-      creativeBody: sanitizeText(rec.creativeBody, 220),
+      creativeTitle: sanitizeRedactedTelemetryText(rec.creativeTitle, 160),
+      creativeBody: sanitizeRedactedTelemetryText(rec.creativeBody, 220),
       callToActionType: cta,
       objectType: objType,
       thumbnailUrl: sanitizeMetaThumbnailUrl(rec.thumbnailUrl),
@@ -1968,7 +1981,10 @@ export class MarketingAdsClient {
     const timeout = input.refresh ? Math.max(this.timeoutMs, MARKETING_ADS_SYNC_TIMEOUT_MS) : this.timeoutMs;
     const res = await this.request('meta-adsets', `/meta/adsets?${params.toString()}`, {}, timeout);
     if (!res.ok) return res;
-    const parsed = parseMetaAdSetsPayload(res.body, workspaceId);
+    const parsed = parseMetaAdSetsPayload(res.body, workspaceId, {
+      accountId: input.accountId,
+      campaignId: input.campaignId,
+    });
     return parsed ? { ok: true, value: parsed } : INVALID_RESPONSE;
   }
 
@@ -1986,7 +2002,11 @@ export class MarketingAdsClient {
     const timeout = input.refresh ? Math.max(this.timeoutMs, MARKETING_ADS_SYNC_TIMEOUT_MS) : this.timeoutMs;
     const res = await this.request('meta-ads', `/meta/ads?${params.toString()}`, {}, timeout);
     if (!res.ok) return res;
-    const parsed = parseMetaAdsPayload(res.body, workspaceId);
+    const parsed = parseMetaAdsPayload(res.body, workspaceId, {
+      accountId: input.accountId,
+      campaignId: input.campaignId,
+      adSetId: input.adSetId,
+    });
     return parsed ? { ok: true, value: parsed } : INVALID_RESPONSE;
   }
 

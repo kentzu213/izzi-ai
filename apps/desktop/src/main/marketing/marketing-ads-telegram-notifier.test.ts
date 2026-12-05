@@ -156,8 +156,97 @@ describe('AdsWatchTelegramNotifier (ADS-04)', () => {
     nowMs += ADS_TELEGRAM_COOLDOWN_MS + 1_000;
     expect(await notifier.sendScheduledAlert(currentAuth, makeRun())).toBe(true);
 
+    // 7b. L2: Demoted user (editor/viewer) stops receiving scheduled alerts immediately with zero network calls
+    const callsBeforeDemote = fetchCalls.length;
+    nowMs += ADS_TELEGRAM_COOLDOWN_MS + 1_000;
+    expect(await notifier.sendScheduledAlert({ identityId: 'u1', workspaceId: WS_A, role: 'editor' }, makeRun())).toBe(false);
+    expect(fetchCalls).toHaveLength(callsBeforeDemote);
+
     // 8. Disconnect wipes stored config cleanly
     expect(await notifier.disconnect()).toMatchObject({ ok: true, status: { configured: false, enabled: false } });
     expect(await notifier.sendScheduledAlert(currentAuth, makeRun())).toBe(false);
+  });
+
+  it('closes R1 M1 & Linux basic_text: concurrent disconnect/disable during in-flight send never resurrects config, and basic_text backend fails closed', async () => {
+    const store = new Map<string, string>();
+    const currentAuth: CustomerCareAuthority = { identityId: 'u1', workspaceId: WS_A, role: 'owner' };
+    let storageBackend = 'kwallet6';
+    let holdSend = false;
+    let releaseSend: (() => void) | null = null;
+    let sendStarted: (() => void) | null = null;
+    let nowMs = Date.parse('2026-12-05T10:00:00.000Z');
+
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.endsWith('/getMe')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () => JSON.stringify({ ok: true, result: { id: 123, is_bot: true, username: 'IzziRaceBot' } }),
+        };
+      }
+      if (holdSend) {
+        sendStarted?.();
+        await new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ ok: true, result: { message_id: 99 } }),
+      };
+    });
+
+    const notifier = new AdsWatchTelegramNotifier({
+      resolveAuthority: async () => currentAuth,
+      currentIdentityId: () => currentAuth.identityId,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+        deleteSetting: (k) => { store.delete(k); },
+      },
+      crypto: {
+        isEncryptionAvailable: () => true,
+        getSelectedStorageBackend: () => storageBackend,
+        encryptString: (plain) => Buffer.from(`enc:${plain}`, 'utf8'),
+        decryptString: (buf) => buf.toString('utf8').replace(/^enc:/, ''),
+      },
+      fetcher: fetcher as never,
+      killSwitchOptions: { env: {} },
+      now: () => nowMs,
+    });
+
+    // Linux basic_text backend fails closed even when isEncryptionAvailable() returns true
+    storageBackend = 'basic_text';
+    expect(await notifier.saveConfig({ botToken: VALID_TOKEN, chatId: VALID_DM_CHAT })).toMatchObject({ ok: false, error: 'unavailable' });
+    storageBackend = 'kwallet6';
+
+    // Save valid config
+    expect((await notifier.saveConfig({ botToken: VALID_TOKEN, chatId: VALID_DM_CHAT, enabled: true })).ok).toBe(true);
+
+    // M1 Case A: User disables channel while a scheduled alert is in flight -> stays disabled!
+    holdSend = true;
+    const startedA = new Promise<void>((resolve) => { sendStarted = resolve; });
+    const inflightScheduled = notifier.sendScheduledAlert(currentAuth, makeRun());
+    await startedA;
+    nowMs += 1_000;
+    expect((await notifier.saveConfig({ chatId: VALID_DM_CHAT, enabled: false })).ok).toBe(true);
+    releaseSend!();
+    expect(await inflightScheduled).toBe(true);
+    expect(await notifier.getStatus()).toMatchObject({ ok: true, status: { configured: true, enabled: false } });
+
+    // M1 Case B: User clicks Disconnect while sendTestAlert() is in flight -> deleted token NEVER resurrects!
+    const startedB = new Promise<void>((resolve) => { sendStarted = resolve; });
+    const inflightTest = notifier.sendTestAlert();
+    await startedB;
+    expect((await notifier.disconnect()).ok).toBe(true);
+    releaseSend!();
+    const testResult = await inflightTest;
+    expect(testResult.ok).toBe(true);
+    if (testResult.ok) {
+      expect(testResult.status.configured).toBe(false);
+    }
+    expect(await notifier.getStatus()).toMatchObject({ ok: true, status: { configured: false, enabled: false } });
+    expect(store.size).toBe(0);
   });
 });

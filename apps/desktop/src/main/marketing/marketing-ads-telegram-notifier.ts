@@ -41,7 +41,7 @@ const TELEGRAM_TIMEOUT_MS = 10_000;
 const TELEGRAM_MAX_RESPONSE_BYTES = 64 * 1024;
 const TELEGRAM_MAX_TEXT_LENGTH = 1_500;
 const MAX_COOLDOWN_KEYS = 256;
-const UNSAFE_TEXT_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/g;
+const UNSAFE_TEXT_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\u061c]/g;
 const BOT_USERNAME_PATTERN = /^[A-Za-z0-9_]{3,64}$/;
 
 const READ_ROLES: ReadonlySet<CustomerCareRole> = new Set(['owner', 'manager', 'editor']);
@@ -57,6 +57,7 @@ export interface AdsTelegramCrypto {
   isEncryptionAvailable(): boolean;
   encryptString(plaintext: string): Buffer;
   decryptString(encrypted: Buffer): string;
+  getSelectedStorageBackend?: () => string;
 }
 
 export interface AdsTelegramFetchResponse {
@@ -121,13 +122,13 @@ export function maskTelegramChatId(chatId: string): string {
 
 function sanitizeTelegramAlertText(raw: string): string {
   const redacted = redactSensitiveText(raw).text;
-  return redacted
+  const cleaned = redacted
     .replace(UNSAFE_TEXT_CHARS, ' ')
     .replace(/\u2014/g, '-')
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
-    .trim()
-    .slice(0, TELEGRAM_MAX_TEXT_LENGTH);
+    .trim();
+  return [...cleaned].slice(0, TELEGRAM_MAX_TEXT_LENGTH).join('');
 }
 
 export function buildWatchdogTelegramAlertText(run: AdsWatchRunRecord): string {
@@ -280,8 +281,50 @@ export class AdsWatchTelegramNotifier {
     }
   }
 
+  private hasSecureEncryption(): boolean {
+    if (!this.options.crypto.isEncryptionAvailable()) return false;
+    if (typeof this.options.crypto.getSelectedStorageBackend === 'function') {
+      try {
+        if (this.options.crypto.getSelectedStorageBackend() === 'basic_text') return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * M1 race guard: only persist post-send telemetry (`lastSentAt`/`lastError`) if the stored config
+   * was NOT disconnected, disabled, rotated, or modified while the network call was in flight.
+   */
+  private patchConfigIfUnchanged(
+    identityId: string,
+    workspaceId: string,
+    expected: StoredTelegramConfig,
+    patch: { lastSentAt?: string | null; lastError: string | null; updatedAt: string },
+  ): StoredTelegramConfig | null {
+    const fresh = this.readConfig(identityId, workspaceId);
+    if (
+      !fresh
+      || fresh.encryptedTokenBase64 !== expected.encryptedTokenBase64
+      || fresh.chatId !== expected.chatId
+      || fresh.enabled !== expected.enabled
+      || fresh.updatedAt !== expected.updatedAt
+    ) {
+      return null;
+    }
+    const updated: StoredTelegramConfig = {
+      ...fresh,
+      lastSentAt: patch.lastSentAt !== undefined ? patch.lastSentAt : fresh.lastSentAt,
+      lastError: patch.lastError,
+      updatedAt: patch.updatedAt,
+    };
+    this.writeConfig(identityId, workspaceId, updated);
+    return updated;
+  }
+
   private decryptToken(stored: StoredTelegramConfig): string | null {
-    if (!this.options.crypto.isEncryptionAvailable()) return null;
+    if (!this.hasSecureEncryption()) return null;
     try {
       const token = this.options.crypto.decryptString(Buffer.from(stored.encryptedTokenBase64, 'base64')).trim();
       return ADS_TELEGRAM_BOT_TOKEN_PATTERN.test(token) ? token : null;
@@ -366,7 +409,7 @@ export class AdsWatchTelegramNotifier {
           message: 'Bot Token Telegram không đúng định dạng từ @BotFather.',
         };
       }
-      if (!this.options.crypto.isEncryptionAvailable()) {
+      if (!this.hasSecureEncryption()) {
         return {
           ok: false,
           error: 'unavailable',
@@ -455,22 +498,20 @@ export class AdsWatchTelegramNotifier {
     }
     const nowIso = new Date(this.nowMs()).toISOString();
     if (!sent || !isPlainRecord(sent.result) || typeof sent.result.message_id !== 'number') {
-      const updated: StoredTelegramConfig = {
-        ...stored,
-        lastError: 'Không gửi được tin thử nghiệm tới Chat ID. Hãy đảm bảo bạn đã bấm /start với Bot hoặc thêm Bot vào nhóm.',
+      const errMsg = 'Không gửi được tin thử nghiệm tới Chat ID. Hãy đảm bảo bạn đã bấm /start với Bot hoặc thêm Bot vào nhóm.';
+      this.patchConfigIfUnchanged(g.authority.identityId, g.authority.workspaceId, stored, {
+        lastError: errMsg,
         updatedAt: nowIso,
-      };
-      this.writeConfig(g.authority.identityId, g.authority.workspaceId, updated);
-      return { ok: false, error: 'unavailable', message: updated.lastError! };
+      });
+      return { ok: false, error: 'unavailable', message: errMsg };
     }
-    const updated: StoredTelegramConfig = {
-      ...stored,
+    const patched = this.patchConfigIfUnchanged(g.authority.identityId, g.authority.workspaceId, stored, {
       lastSentAt: nowIso,
       lastError: null,
       updatedAt: nowIso,
-    };
-    this.writeConfig(g.authority.identityId, g.authority.workspaceId, updated);
-    return { ok: true, status: toPublicStatus(updated) };
+    });
+    const latest = patched ?? this.readConfig(g.authority.identityId, g.authority.workspaceId);
+    return { ok: true, status: toPublicStatus(latest) };
   }
 
   async disconnect(): Promise<AdsWatchTelegramResult> {
@@ -484,10 +525,13 @@ export class AdsWatchTelegramNotifier {
 
   /**
    * Called strictly by `AdsWatchdogService` on scheduled runs when alert state changed.
-   * Never throws; respects Kill Switch, enabled flag, per-schedule 10-min anti-spam cooldown,
-   * and post-await authority verification.
+   * Never throws; respects Kill Switch, RBAC (`MANAGE_ROLES`), enabled flag, per-schedule 10-min
+   * anti-spam cooldown, post-await authority check, and M1 concurrent-disconnect race guard.
    */
   async sendScheduledAlert(authority: CustomerCareAuthority, run: AdsWatchRunRecord): Promise<boolean> {
+    if (!MANAGE_ROLES.has(authority.role)) {
+      return false;
+    }
     if (readCustomerMarketingKillSwitch(this.options.killSwitchOptions).engaged) {
       return false;
     }
@@ -517,21 +561,20 @@ export class AdsWatchTelegramNotifier {
     }
     const nowIso = new Date(this.nowMs()).toISOString();
     if (!sent || !isPlainRecord(sent.result) || typeof sent.result.message_id !== 'number') {
-      this.writeConfig(authority.identityId, authority.workspaceId, {
-        ...stored,
+      this.patchConfigIfUnchanged(authority.identityId, authority.workspaceId, stored, {
         lastError: 'Gửi cảnh báo Telegram tự động thất bại tạm thời.',
         updatedAt: nowIso,
       });
       return false;
     }
 
+    this.cooldownByKey.delete(cooldownKey);
     this.cooldownByKey.set(cooldownKey, this.nowMs());
     if (this.cooldownByKey.size > MAX_COOLDOWN_KEYS) {
       const oldest = this.cooldownByKey.keys().next().value as string | undefined;
       if (oldest) this.cooldownByKey.delete(oldest);
     }
-    this.writeConfig(authority.identityId, authority.workspaceId, {
-      ...stored,
+    this.patchConfigIfUnchanged(authority.identityId, authority.workspaceId, stored, {
       lastSentAt: nowIso,
       lastError: null,
       updatedAt: nowIso,
