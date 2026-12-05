@@ -3,6 +3,8 @@ import type { AgentProfileActionInput, AgentProfilesResult } from '../shared/age
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmSearchInput, CustomerCareCrmSearchResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../shared/customer-care-types';
 import type {
   AdsDatePreset,
+  AdsWatchTelegramResult,
+  AdsWatchTelegramSaveInput,
   MarketingAdsAuditListResult,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
@@ -13,6 +15,9 @@ import type {
   MarketingAdsGooglePaidOrganicResult,
   MarketingAdsGooglePlacementsResult,
   MarketingAdsGoogleSearchTermsResult,
+  MarketingAdsMetaAdSetsResult,
+  MarketingAdsMetaAdsResult,
+  MarketingAdsMetaDrilldownInput,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -879,6 +884,10 @@ const electronAPI = {
       ipcRenderer.invoke('marketingAds:getGooglePlacements', input),
     getGooglePaidOrganic: (input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePaidOrganicResult> =>
       ipcRenderer.invoke('marketingAds:getGooglePaidOrganic', input),
+    getMetaAdSets: (input?: MarketingAdsMetaDrilldownInput): Promise<MarketingAdsMetaAdSetsResult> =>
+      ipcRenderer.invoke('marketingAds:getMetaAdSets', input),
+    getMetaAds: (input?: MarketingAdsMetaDrilldownInput): Promise<MarketingAdsMetaAdsResult> =>
+      ipcRenderer.invoke('marketingAds:getMetaAds', input),
     takeOAuthEvent: (): Promise<MarketingAdsOAuthEvent | null> =>
       ipcRenderer.invoke('marketingAds:takeOAuthEvent'),
     onOAuthEvent: (listener: (event: MarketingAdsOAuthEvent) => void) => {
@@ -927,6 +936,14 @@ const electronAPI = {
       ipcRenderer.on('marketingAds:watchEvent', handler);
       return () => { ipcRenderer.removeListener('marketingAds:watchEvent', handler); };
     },
+    getWatchTelegramStatus: (): Promise<AdsWatchTelegramResult> =>
+      ipcRenderer.invoke('marketingAds:getWatchTelegramStatus'),
+    saveWatchTelegramConfig: (input: AdsWatchTelegramSaveInput): Promise<AdsWatchTelegramResult> =>
+      ipcRenderer.invoke('marketingAds:saveWatchTelegramConfig', input),
+    testWatchTelegramAlert: (): Promise<AdsWatchTelegramResult> =>
+      ipcRenderer.invoke('marketingAds:testWatchTelegramAlert'),
+    disconnectWatchTelegram: (): Promise<AdsWatchTelegramResult> =>
+      ipcRenderer.invoke('marketingAds:disconnectWatchTelegram'),
   },
   marketingSeoGeo: {
     getStatus: (): Promise<MarketingSeoGeoStatusResult> =>

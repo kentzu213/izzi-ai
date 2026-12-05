@@ -75,6 +75,8 @@ export interface AdsWatchdogServiceOptions {
   }) => Promise<{ ok: true; aiSynthesis: string | null } | AdsOptimizerFailure>;
   notifyRenderer?: (event: AdsWatchEvent) => void;
   notifyDesktop?: (title: string, body: string) => void;
+  /** Optional opt-in Zero-PII Telegram alert delivery on scheduled alert-state changes (ADS-04). */
+  notifyTelegram?: (authority: CustomerCareAuthority, run: AdsWatchRunRecord) => Promise<void>;
   /** Optional Zero-PII Cross-Department Event Bus (Phase 4) for `ads.spend_synced` & `ads.anomaly_detected`. */
   eventBus?: DepartmentEventPublisher;
   now?: () => number;
@@ -551,7 +553,9 @@ export class AdsWatchdogService {
                   config,
                 });
                 if (aiRes.ok && aiRes.aiSynthesis) {
-                  aiSnippet = safeCleanText(aiRes.aiSynthesis, 180);
+                  // R2 INFO #2: Strip leading fallback model banner before compact 180-char watchdog snippet.
+                  const bodyOnly = aiRes.aiSynthesis.replace(/^>\s*Lưu ý:[^\n]*\n+/u, '').trim() || aiRes.aiSynthesis;
+                  aiSnippet = safeCleanText(bodyOnly, 180);
                 }
               } catch {
                 // Deterministic report already stands on its own.
@@ -565,7 +569,9 @@ export class AdsWatchdogService {
 
           const spendLabel = spendVnd !== null
             ? `Chi ${formatVndShort(spendVnd)}`
-            : `Chi tiêu (${fx.currency} chưa quy đổi VND)`;
+            : fx.currency === 'UNKNOWN'
+              ? 'Chi tiêu (chưa rõ đơn vị tiền tệ)'
+              : `Chi tiêu (${fx.currency} chưa quy đổi VND)`;
           const headline = hasAlert
             ? safeCleanText(
               `Phát hiện ${redCount} camp Đỏ & ${diag.draftActions.length} đề xuất nháp (${spendLabel}, ${summary.attributedLeads} SĐT).`,
@@ -689,7 +695,7 @@ export class AdsWatchdogService {
         status: 'error',
         redCampaignsCount: 0,
         draftActionsCount: 0,
-        spendVnd: 0,
+        spendVnd: null,
         phoneLeads: 0,
         costPerPhoneVnd: null,
         headline: 'Kiểm tra tự động gặp lỗi tạm thời.',
@@ -797,15 +803,24 @@ export class AdsWatchdogService {
       }
     }
 
-    // F6: Emit OS desktop notification only on scheduled alerts whose actionable alert state changed.
-    if (trigger === 'scheduled' && run.status === 'alert' && alertStateChanged && this.options.notifyDesktop) {
-      try {
-        this.options.notifyDesktop(
-          `Izzi Ads Watchdog: ${run.redCampaignsCount > 0 ? `${run.redCampaignsCount} camp vượt ngưỡng` : 'Có đề xuất mới'}`,
-          run.headline,
-        );
-      } catch {
-        // OS notification errors must never crash scheduler.
+    // F6 + ADS-04: Emit OS desktop notification & optional Telegram alert ONLY on scheduled alerts whose actionable alert state changed.
+    if (trigger === 'scheduled' && run.status === 'alert' && alertStateChanged) {
+      if (this.options.notifyDesktop) {
+        try {
+          this.options.notifyDesktop(
+            `Izzi Ads Watchdog: ${run.redCampaignsCount > 0 ? `${run.redCampaignsCount} camp vượt ngưỡng` : 'Có đề xuất mới'}`,
+            run.headline,
+          );
+        } catch {
+          // OS notification errors must never crash scheduler.
+        }
+      }
+      if (this.options.notifyTelegram) {
+        try {
+          await this.options.notifyTelegram(authority, run);
+        } catch {
+          // Telegram outage must never crash scheduler or affect persisted snapshot.
+        }
       }
     }
 

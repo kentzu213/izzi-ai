@@ -4,6 +4,7 @@ import type { MarketingAdsService } from './marketing-ads-service';
 import type { MarketingAdsOAuthCoordinator } from './marketing-ads-oauth';
 import type { MarketingAdsOptimizerService } from './marketing-ads-optimizer-service';
 import type { AdsWatchdogService } from './marketing-ads-watchdog';
+import type { AdsWatchTelegramNotifier } from './marketing-ads-telegram-notifier';
 
 const PUBLIC_ERROR = 'Không thể truy cập Quản lý Quảng cáo. Vui lòng kiểm tra đăng nhập và quyền workspace.';
 
@@ -25,6 +26,8 @@ const METHODS = [
   'getGoogleKeywords',
   'getGooglePlacements',
   'getGooglePaidOrganic',
+  'getMetaAdSets',
+  'getMetaAds',
   'takeOAuthEvent',
 ] as const;
 
@@ -44,6 +47,13 @@ const WATCHDOG_METHODS = [
   'getWatchSchedules',
   'saveWatchSchedule',
   'runWatchScheduleNow',
+] as const;
+
+const TELEGRAM_WATCHDOG_METHODS = [
+  'getWatchTelegramStatus',
+  'saveWatchTelegramConfig',
+  'testWatchTelegramAlert',
+  'disconnectWatchTelegram',
 ] as const;
 
 export function registerMarketingAdsIpc(
@@ -66,6 +76,8 @@ export function registerMarketingAdsIpc(
       | 'getGoogleKeywords'
       | 'getGooglePlacements'
       | 'getGooglePaidOrganic'
+      | 'getMetaAdSets'
+      | 'getMetaAds'
     >
   >,
   oauth: Pick<MarketingAdsOAuthCoordinator, 'connect' | 'takeOAuthEvent'>,
@@ -84,6 +96,10 @@ export function registerMarketingAdsIpc(
   watchdog?: Pick<
     AdsWatchdogService,
     'getSnapshot' | 'saveSchedule' | 'runNow'
+  >,
+  telegramNotifier?: Pick<
+    AdsWatchTelegramNotifier,
+    'getStatus' | 'saveConfig' | 'sendTestAlert' | 'disconnect'
   >,
 ): void {
   for (const method of METHODS) {
@@ -124,6 +140,14 @@ export function registerMarketingAdsIpc(
         if (method === 'getGooglePaidOrganic') {
           if (!service.getGooglePaidOrganic) return { ok: false, error: 'unsupported' };
           return await service.getGooglePaidOrganic(input);
+        }
+        if (method === 'getMetaAdSets') {
+          if (!service.getMetaAdSets) return { ok: false, error: 'unsupported' };
+          return await service.getMetaAdSets(input);
+        }
+        if (method === 'getMetaAds') {
+          if (!service.getMetaAds) return { ok: false, error: 'unsupported' };
+          return await service.getMetaAds(input);
         }
         return oauth.takeOAuthEvent();
       } catch {
@@ -168,6 +192,25 @@ export function registerMarketingAdsIpc(
         if (method === 'getWatchSchedules') return await watchdog.getSnapshot();
         if (method === 'saveWatchSchedule') return await watchdog.saveSchedule(input);
         return await watchdog.runNow(input);
+      } catch {
+        return { ok: false, error: 'unavailable', message: PUBLIC_ERROR };
+      }
+    });
+  }
+
+  for (const method of TELEGRAM_WATCHDOG_METHODS) {
+    ipcMain.handle(`marketingAds:${method}`, async (event, input: unknown) => {
+      if (!isTrustedMarketingSender(event)) {
+        return { ok: false, error: 'forbidden', message: 'Nguồn gọi không được tin cậy.' };
+      }
+      if (!telegramNotifier) {
+        return { ok: false, error: 'unavailable', message: 'Kênh cảnh báo Telegram chưa sẵn sàng.' };
+      }
+      try {
+        if (method === 'getWatchTelegramStatus') return await telegramNotifier.getStatus();
+        if (method === 'saveWatchTelegramConfig') return await telegramNotifier.saveConfig(input);
+        if (method === 'testWatchTelegramAlert') return await telegramNotifier.sendTestAlert();
+        return await telegramNotifier.disconnect();
       } catch {
         return { ok: false, error: 'unavailable', message: PUBLIC_ERROR };
       }

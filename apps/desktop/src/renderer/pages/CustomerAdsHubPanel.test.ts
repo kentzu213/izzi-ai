@@ -31,6 +31,7 @@ import {
 import { AdsCampaignExecuteModal } from './AdsCampaignExecuteModal';
 import { AdsDailyTrendChart, resolveChartFocusDate } from './AdsDailyTrendChart';
 import { AdsGoalsScheduleView, mergeDirtyGoalsConfig } from './AdsGoalsScheduleView';
+import { AdsMetaDrilldownPanel } from './AdsMetaDrilldownPanel';
 import { AdsGoogleTelemetryPanel, buildDrilldownAiPrompt, isSafeExternalHttpUrl } from './AdsGoogleTelemetryPanel';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import type { AdsCampaignActionAuditEntry, AdsOverviewPayload } from '../../shared/marketing-ads-types';
@@ -2741,5 +2742,193 @@ describe('CustomerAdsHubPanel', () => {
       }
     }
     expect(checked).toBe(84);
+  });
+
+  it('renders ADS-04 AdsMetaDrilldownPanel (Ad Sets & Ads/Creative) and Telegram Watchdog settings card without em-dashes', () => {
+    const adSetsHtml = renderToStaticMarkup(
+      createElement(AdsMetaDrilldownPanel, {
+        view: 'adsets',
+        datePreset: 'last_7d',
+        reportingCurrency: 'VND',
+        loading: false,
+        error: null,
+        adSets: {
+          workspaceId: '11111111-1111-4111-8111-111111111111',
+          datePreset: 'last_7d',
+          accountId: 'act_1234567890',
+          campaignId: '1202000001',
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-05T07:00:00.000Z',
+          cached: false,
+          summary: {
+            totalCount: 1,
+            activeCount: 1,
+            spendingCount: 1,
+            highFrequencyCount: 1,
+            highCostCount: 0,
+            totalSpendVnd: 850_000,
+            totalMessagingConversations: 14,
+          },
+          rows: [{
+            id: '2202000001',
+            campaignId: '1202000001',
+            campaignName: 'Camp Đồ Đồng Mess',
+            adAccountId: 'act_1234567890',
+            adAccountName: 'TKQC Xưởng',
+            name: 'Nhóm Nữ 25-54 Hà Nội',
+            status: 'ACTIVE',
+            effectiveStatus: 'ACTIVE',
+            optimizationGoal: 'CONVERSATIONS',
+            destinationType: 'MESSENGER',
+            billingEvent: 'IMPRESSIONS',
+            targetingSummary: 'VN · 25-54 · Nữ',
+            pageId: '605108389343942',
+            dailyBudget: 500_000,
+            lifetimeBudget: null,
+            currency: 'VND',
+            originalSpend: 850_000,
+            spend: 850_000,
+            impressions: 24_000,
+            clicks: 520,
+            reach: 6_200,
+            ctr: 2.17,
+            cpc: 1_635,
+            cpm: 35_417,
+            frequency: 3.87,
+            messagingConversations: 14,
+            costPerMessagingConversation: 60_714,
+            health: 'high_frequency',
+            healthReasons: ['frequency_above_3_5'],
+          }],
+        },
+        ads: null,
+        campaignFilterId: '1202000001',
+        campaignFilterLabel: 'Camp Đồ Đồng Mess',
+        adSetFilterId: null,
+        adSetFilterLabel: null,
+        canAnalyze: true,
+        analyzingAi: false,
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onRefresh: () => undefined,
+        onClearDrilldownFilter: () => undefined,
+        onSelectAdSetForAds: () => undefined,
+        onAskAi: () => undefined,
+      }),
+    );
+    expect(adSetsHtml).toContain('Nhóm quảng cáo Meta (Ad Sets)');
+    expect(adSetsHtml).toContain('Nhóm Nữ 25-54 Hà Nội');
+    expect(adSetsHtml).toContain('VN · 25-54 · Nữ');
+    expect(adSetsHtml).toContain('Xem mẫu QC');
+    expect(adSetsHtml).not.toContain('—');
+
+    const adsHtml = renderToStaticMarkup(
+      createElement(AdsMetaDrilldownPanel, {
+        view: 'ads',
+        datePreset: 'last_7d',
+        reportingCurrency: 'VND',
+        loading: false,
+        error: null,
+        adSets: null,
+        ads: {
+          workspaceId: '11111111-1111-4111-8111-111111111111',
+          datePreset: 'last_7d',
+          accountId: 'act_1234567890',
+          campaignId: '1202000001',
+          adSetId: '2202000001',
+          reportingCurrency: 'VND',
+          syncedAt: '2026-12-05T07:00:00.000Z',
+          cached: true,
+          summary: {
+            totalCount: 1,
+            activeCount: 1,
+            spendingCount: 1,
+            highFrequencyCount: 0,
+            highCostCount: 0,
+            totalSpendVnd: 850_000,
+            totalMessagingConversations: 14,
+          },
+          rows: [{
+            id: '3202000001',
+            adSetId: '2202000001',
+            adSetName: 'Nhóm Nữ 25-54 Hà Nội',
+            campaignId: '1202000001',
+            campaignName: 'Camp Đồ Đồng Mess',
+            adAccountId: 'act_1234567890',
+            adAccountName: 'TKQC Xưởng',
+            name: 'Video quay thật xưởng 1',
+            status: 'ACTIVE',
+            effectiveStatus: 'ACTIVE',
+            creativeId: '4202000001',
+            creativeTitle: 'Đỉnh đồng thủ công cao cấp',
+            creativeBody: 'Đúc nguyên khối trực tiếp tại xưởng',
+            callToActionType: 'SEND_MESSAGE',
+            objectType: 'VIDEO',
+            thumbnailUrl: 'https://scontent.fsgn5-1.fna.fbcdn.net/v/thumb.jpg',
+            currency: 'VND',
+            originalSpend: 850_000,
+            spend: 850_000,
+            impressions: 24_000,
+            clicks: 520,
+            reach: 12_000,
+            ctr: 2.17,
+            cpc: 1_635,
+            cpm: 35_417,
+            frequency: 2.0,
+            messagingConversations: 14,
+            costPerMessagingConversation: 60_714,
+            health: 'good',
+            healthReasons: [],
+          }],
+        },
+        campaignFilterId: '1202000001',
+        campaignFilterLabel: 'Camp Đồ Đồng Mess',
+        adSetFilterId: '2202000001',
+        adSetFilterLabel: 'Nhóm Nữ 25-54 Hà Nội',
+        canAnalyze: true,
+        analyzingAi: false,
+        formatCurrency: formatAdsCurrency,
+        formatMetricCost: formatAdsMetricCost,
+        onRefresh: () => undefined,
+        onClearDrilldownFilter: () => undefined,
+        onSelectAdSetForAds: () => undefined,
+        onAskAi: () => undefined,
+      }),
+    );
+    expect(adsHtml).toContain('Mẫu quảng cáo &amp; Creative Meta');
+    expect(adsHtml).toContain('Video quay thật xưởng 1');
+    expect(adsHtml).toContain('referrerPolicy="no-referrer"');
+    expect(adsHtml).not.toContain('—');
+
+    const tgHtml = renderToStaticMarkup(
+      createElement(AdsGoalsScheduleView, {
+        config: getDefaultAdsOptimizerConfig('messenger_lead_vn'),
+        activeDatePreset: 'last_7d',
+        canManage: true,
+        saving: false,
+        onSaveConfig: async () => true,
+        onOpenAdvancedModal: () => undefined,
+        telegramStatus: {
+          configured: true,
+          enabled: true,
+          chatIdMasked: '-100****7890',
+          botUsername: '@IzziAdsAlertBot',
+          lastSentAt: '2026-12-05T07:00:00.000Z',
+          lastError: null,
+          updatedAt: '2026-12-05T07:00:00.000Z',
+        },
+        onSaveTelegramConfig: async () => true,
+        onTestTelegramAlert: async () => undefined,
+        onDisconnectTelegram: async () => undefined,
+      }),
+    );
+    expect(tgHtml).toContain('Nhận cảnh báo đỏ qua Telegram (Chỉ đọc)');
+    expect(tgHtml).toContain('@IzziAdsAlertBot');
+    expect(tgHtml).toContain('-100****7890');
+    expect(tgHtml).toContain('Gửi thử cảnh báo');
+    expect(tgHtml).not.toContain('—');
+
+    const metaDrilldownSource = readFileSync(fileURLToPath(new URL('./AdsMetaDrilldownPanel.tsx', import.meta.url)), 'utf8');
+    expect(metaDrilldownSource).not.toContain('—');
   });
 });

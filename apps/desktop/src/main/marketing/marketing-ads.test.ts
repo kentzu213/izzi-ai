@@ -6,6 +6,7 @@ import { diagnoseAdsSnapshot, getDefaultAdsOptimizerConfig } from '../../shared/
 import { MarketingAdsOAuthCoordinator } from './marketing-ads-oauth';
 import { routeMarketingOAuthCallback } from '../customer-care/care-facebook-oauth';
 import type { NativeMarketingTokenProvider } from './native-marketing-client';
+import type { AdsCampaignActionAuditEntry } from '../../shared/marketing-ads-types';
 
 const WORKSPACE = '11111111-1111-4111-8111-111111111111';
 const ACCOUNT_ID = 'act_1234567890';
@@ -2573,5 +2574,335 @@ describe('MarketingAdsClient & MarketingAdsService & OAuth', () => {
       reason: 'Fail closed when audit client missing',
     })).toEqual({ ok: false, error: 'rejected', reason: 'invalid_request' });
     expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
+  it('closes Claude R2 LOW #1-#3 & #6 and ADS-04 Meta drilldown: evicts cache on replayed/pending, keeps cache on failed, blocks stale in-flight overview race, and parses Meta AdSets/Ads with thumbnail allowlist', async () => {
+    const nowMs = Date.parse('2026-12-05T12:00:00.000Z');
+    let nextExecResponse: { replayed: boolean; status: AdsCampaignActionAuditEntry['status']; newBudget: number } = {
+      replayed: false,
+      status: 'failed',
+      newBudget: 600_000,
+    };
+    let releaseSlowOverview: (() => void) | null = null;
+    let slowNextOverview = false;
+    let overviewBudget = 500_000;
+    const confirmSpy = vi.fn(async () => true);
+    const execSpy = vi.fn(async (_ws: string, req: Record<string, unknown>) => ({
+      ok: true as const,
+      value: {
+        replayed: nextExecResponse.replayed,
+        audit: {
+          id: '77777777-7777-4777-8777-777777777701',
+          workspaceId: WORKSPACE,
+          actorUserId: 'u1',
+          idempotencyKey: String(req.idempotencyKey),
+          provider: 'facebook_ads' as const,
+          accountId: ACCOUNT_ID,
+          campaignId: '12345678',
+          campaignName: 'Meta Camp',
+          action: 'update_daily_budget' as const,
+          status: nextExecResponse.status,
+          previousValue: { dailyBudget: 500_000 },
+          newValue: { dailyBudget: nextExecResponse.newBudget },
+          currency: 'VND',
+          reason: String(req.reason),
+          failureReason: nextExecResponse.status === 'failed' ? 'provider_rejected' : null,
+          revertsAuditId: null,
+          createdAt: new Date(nowMs).toISOString(),
+          completedAt: new Date(nowMs).toISOString(),
+        },
+      },
+    }));
+
+    const stubClient = {
+      getStatus: vi.fn(),
+      startMetaConnect: vi.fn(),
+      completeMetaCallback: vi.fn(),
+      saveMetaAccounts: vi.fn(),
+      disconnectMetaAds: vi.fn(),
+      getOverview: vi.fn(async () => {
+        if (slowNextOverview) {
+          await new Promise<void>((resolve) => { releaseSlowOverview = resolve; });
+        }
+        return {
+          ok: true as const,
+          value: {
+            workspaceId: WORKSPACE,
+            datePreset: 'last_7d' as const,
+            platform: 'all' as const,
+            accountId: null,
+            pageId: null,
+            reportingCurrency: 'VND',
+            syncedAt: new Date(nowMs).toISOString(),
+            cached: false,
+            connectedProviders: ['facebook_ads' as const],
+            blended: { spend: 500_000, impressions: 5_000, clicks: 100, reach: 4_000, ctr: 2, cpc: 5_000, cpm: 100_000, messagingConversations: 10, costPerMessagingConversation: 50_000, crmPhoneLeads: 0, costPerPhoneLead: null, phoneCaptureRate: null, crmDeposits: 0, costPerDeposit: null },
+            channels: [],
+            accounts: [{ id: ACCOUNT_ID, accountId: '123', provider: 'facebook_ads' as const, name: 'Meta', accountStatus: 1, currency: 'VND', amountSpent: 500_000, timezoneName: 'Asia/Ho_Chi_Minh', businessName: null, enabled: true, defaultPageId: null }],
+            pages: [],
+            campaigns: [{ id: '12345678', adAccountId: ACCOUNT_ID, adAccountName: 'Meta', provider: 'facebook_ads' as const, name: 'Meta Camp', status: 'ACTIVE', effectiveStatus: 'ACTIVE', objective: 'MESSAGES', dailyBudget: overviewBudget, lifetimeBudget: null, pageId: null, pageName: null, currency: 'VND', spend: 500_000, impressions: 5_000, clicks: 100, reach: 4_000, ctr: 2, cpc: 5_000, cpm: 100_000, frequency: 1.2, messagingConversations: 10, costPerMessagingConversation: 50_000, health: 'good' as const, healthReasons: [] }],
+            daily: [],
+          },
+        };
+      }),
+      executeCampaignAction: execSpy,
+      listCampaignActionAudits: vi.fn(async () => ({ ok: true as const, value: [] })),
+    };
+
+    const svc = new MarketingAdsService({
+      client: stubClient as never,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'owner' }),
+      currentIdentityId: () => 'u1',
+      killSwitchOptions: { env: {}, probeFile: () => 'absent' },
+      confirmMutation: confirmSpy,
+      now: () => nowMs,
+    });
+
+    // Seed cache with 500_000
+    expect((await svc.getOverview({ datePreset: 'last_7d' })).ok).toBe(true);
+
+    // R2 LOW #2: failed audit preserves cached 500_000 (forged 900_000 is STILL rejected with stale_state!)
+    nextExecResponse = { replayed: false, status: 'failed', newBudget: 600_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-failed-audit-0001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 600_000,
+      reason: 'Failed mutation keeps cache',
+    })).ok).toBe(true);
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-after-failed-0001',
+      expectedCurrentDailyBudget: 900_000,
+      nextDailyBudget: 950_000,
+      reason: 'Forged budget after failed mutation',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'stale_state' });
+
+    // R2 LOW #3: in-flight getOverview started BEFORE a succeeded mutation must NOT overwrite post-mutation 600_000!
+    slowNextOverview = true;
+    overviewBudget = 500_000;
+    const inflightOverviewPromise = svc.getOverview({ datePreset: 'last_7d', refresh: true });
+    // While overview is in-flight, mutation succeeds 500_000 -> 600_000
+    nextExecResponse = { replayed: false, status: 'succeeded', newBudget: 600_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-inflight-mut-0001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 600_000,
+      reason: 'Mutation during in-flight overview',
+    })).ok).toBe(true);
+    // Now release the stale in-flight overview returning 500_000
+    releaseSlowOverview!();
+    expect((await inflightOverviewPromise).ok).toBe(true);
+    slowNextOverview = false;
+    // Cache MUST still hold 600_000 (so claiming stale 500_000 is rejected!)
+    expect(await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-verify-seq-000001',
+      expectedCurrentDailyBudget: 500_000,
+      nextDailyBudget: 550_000,
+      reason: 'Stale expectation after in-flight race',
+    })).toEqual({ ok: false, error: 'rejected', reason: 'stale_state' });
+
+    // R2 LOW #1: replayed=true drops cache entry instead of overwriting with old audit value
+    nextExecResponse = { replayed: true, status: 'succeeded', newBudget: 400_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-replayed-key-0001',
+      expectedCurrentDailyBudget: 600_000,
+      nextDailyBudget: 650_000,
+      reason: 'Replayed audit drops cache',
+    })).ok).toBe(true);
+    // Because cache was dropped (not overwritten with 400_000), a legitimate follow-up at 600_000 passes!
+    nextExecResponse = { replayed: false, status: 'pending', newBudget: 650_000 };
+    expect((await svc.executeCampaignAction({
+      provider: 'facebook_ads',
+      accountId: ACCOUNT_ID,
+      campaignId: '12345678',
+      action: 'update_daily_budget',
+      confirm: true,
+      idempotencyKey: 'ads-r2-pending-key-00001',
+      expectedCurrentDailyBudget: 600_000,
+      nextDailyBudget: 650_000,
+      reason: 'Pending audit also drops cache',
+    })).ok).toBe(true);
+
+    // ADS-04 Meta AdSets & Ads client parsing + strict thumbnail allowlist + service input validation
+    const metaClient = new MarketingAdsClient(
+      { getAccessToken: async () => TOKEN },
+      {
+        fetchImpl: vi.fn(async (url: string) => {
+          if (url.includes('/meta/adsets?')) {
+            return json({
+              success: true,
+              workspaceId: WORKSPACE,
+              datePreset: 'last_7d',
+              accountId: ACCOUNT_ID,
+              campaignId: '12345678',
+              reportingCurrency: 'VND',
+              syncedAt: '2026-12-05T07:00:00.000Z',
+              cached: false,
+              summary: { totalCount: 1, activeCount: 1, spendingCount: 1, highFrequencyCount: 0, highCostCount: 0, totalSpendVnd: 500_000, totalMessagingConversations: 10 },
+              rows: [{
+                id: '2202000001',
+                campaignId: '12345678',
+                campaignName: 'Meta Camp',
+                adAccountId: ACCOUNT_ID,
+                adAccountName: 'Meta',
+                name: 'Nhóm nữ 25-54',
+                status: 'ACTIVE',
+                effectiveStatus: 'ACTIVE',
+                optimizationGoal: 'CONVERSATIONS',
+                destinationType: 'MESSENGER',
+                billingEvent: 'IMPRESSIONS',
+                targetingSummary: 'VN · 25-54 · Nữ',
+                pageId: PAGE_ID,
+                dailyBudget: 500_000,
+                lifetimeBudget: null,
+                currency: 'VND',
+                originalSpend: 500_000,
+                spend: 500_000,
+                impressions: 10_000,
+                clicks: 250,
+                reach: 6_000,
+                ctr: 2.5,
+                cpc: 2_000,
+                cpm: 50_000,
+                frequency: 1.67,
+                messagingConversations: 10,
+                costPerMessagingConversation: 50_000,
+                health: 'good',
+                healthReasons: [],
+              }],
+            });
+          }
+          if (url.includes('/meta/ads?')) {
+            return json({
+              success: true,
+              workspaceId: WORKSPACE,
+              datePreset: 'last_7d',
+              accountId: ACCOUNT_ID,
+              campaignId: '12345678',
+              adSetId: '2202000001',
+              reportingCurrency: 'VND',
+              syncedAt: '2026-12-05T07:00:00.000Z',
+              cached: false,
+              summary: { totalCount: 2, activeCount: 1, spendingCount: 1, highFrequencyCount: 1, highCostCount: 0, totalSpendVnd: 500_000, totalMessagingConversations: 10 },
+              rows: [
+                {
+                  id: '3202000001',
+                  adSetId: '2202000001',
+                  adSetName: 'Nhóm nữ 25-54',
+                  campaignId: '12345678',
+                  campaignName: 'Meta Camp',
+                  adAccountId: ACCOUNT_ID,
+                  adAccountName: 'Meta',
+                  name: 'Video xưởng thật',
+                  status: 'ACTIVE',
+                  effectiveStatus: 'ACTIVE',
+                  creativeId: '4202000001',
+                  creativeTitle: 'Tiêu đề an toàn',
+                  creativeBody: 'Nội dung an toàn',
+                  callToActionType: 'SEND_MESSAGE',
+                  objectType: 'VIDEO',
+                  thumbnailUrl: 'https://scontent.fsgn5-1.fna.fbcdn.net/v/thumb.jpg',
+                  currency: 'VND',
+                  originalSpend: 500_000,
+                  spend: 500_000,
+                  impressions: 10_000,
+                  clicks: 250,
+                  reach: 2_500,
+                  ctr: 2.5,
+                  cpc: 2_000,
+                  cpm: 50_000,
+                  frequency: 4.0,
+                  messagingConversations: 10,
+                  costPerMessagingConversation: 50_000,
+                  health: 'high_frequency',
+                  healthReasons: ['frequency_above_3_5'],
+                },
+                {
+                  id: '3202000002',
+                  adSetId: '2202000001',
+                  adSetName: 'Nhóm nữ 25-54',
+                  campaignId: '12345678',
+                  campaignName: 'Meta Camp',
+                  adAccountId: ACCOUNT_ID,
+                  adAccountName: 'Meta',
+                  name: 'Mẫu có URL lạ',
+                  status: 'PAUSED',
+                  effectiveStatus: 'PAUSED',
+                  creativeId: null,
+                  creativeTitle: null,
+                  creativeBody: null,
+                  callToActionType: null,
+                  objectType: null,
+                  thumbnailUrl: 'https://l.facebook.com/l.php?u=https://evil.com',
+                  currency: 'VND',
+                  originalSpend: 0,
+                  spend: 0,
+                  impressions: 0,
+                  clicks: 0,
+                  reach: 0,
+                  ctr: 0,
+                  cpc: 0,
+                  cpm: 0,
+                  frequency: 0,
+                  messagingConversations: 0,
+                  costPerMessagingConversation: null,
+                  health: 'paused',
+                  healthReasons: ['campaign_paused'],
+                },
+              ],
+            });
+          }
+          return json({ success: false }, 404);
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    const metaSvc = new MarketingAdsService({
+      client: metaClient,
+      resolveAuthority: async () => ({ identityId: 'u1', workspaceId: WORKSPACE, role: 'editor' }),
+      currentIdentityId: () => 'u1',
+    });
+
+    expect(await metaSvc.getMetaAdSets({ campaignId: 'bad_id' })).toEqual({ ok: false, error: 'invalid_input' });
+    expect(await metaSvc.getMetaAds({ adSetId: '../evil' })).toEqual({ ok: false, error: 'invalid_input' });
+
+    const adSetsRes = await metaSvc.getMetaAdSets({ datePreset: 'last_7d', accountId: ACCOUNT_ID, campaignId: '12345678' });
+    expect(adSetsRes.ok).toBe(true);
+    if (adSetsRes.ok) {
+      expect(adSetsRes.payload.rows).toHaveLength(1);
+      expect(adSetsRes.payload.rows[0]?.targetingSummary).toBe('VN · 25-54 · Nữ');
+    }
+
+    const adsRes = await metaSvc.getMetaAds({ datePreset: 'last_7d', accountId: ACCOUNT_ID, campaignId: '12345678', adSetId: '2202000001' });
+    expect(adsRes.ok).toBe(true);
+    if (adsRes.ok) {
+      expect(adsRes.payload.rows).toHaveLength(2);
+      expect(adsRes.payload.rows[0]?.thumbnailUrl).toBe('https://scontent.fsgn5-1.fna.fbcdn.net/v/thumb.jpg');
+      expect(adsRes.payload.rows[1]?.thumbnailUrl).toBeNull();
+    }
   });
 });

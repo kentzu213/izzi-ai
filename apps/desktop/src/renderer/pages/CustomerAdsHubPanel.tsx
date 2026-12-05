@@ -17,6 +17,8 @@ import {
   type AdsPageBreakdown,
   type AdsProvider,
   type AdsStatusPayload,
+  type AdsWatchTelegramSaveInput,
+  type AdsWatchTelegramStatus,
   type GoogleAdsSubView,
   type GoogleKeywordsPayload,
   type GooglePaidOrganicPayload,
@@ -25,6 +27,9 @@ import {
   type GoogleSearchTermRow,
   type GoogleSearchTermsPayload,
   type MarketingAdsExecuteActionInput,
+  type MetaAdSetRow,
+  type MetaAdSetsPayload,
+  type MetaAdsPayload,
   type UnifiedAdAccount,
   type UnifiedAdCampaign,
 } from '../../shared/marketing-ads-types';
@@ -61,12 +66,15 @@ import { AdsDailyTrendChart, type AdsDailyTrendChartMode } from './AdsDailyTrend
 import { AdsGoalsScheduleView } from './AdsGoalsScheduleView';
 import { AdsGoogleTelemetryPanel, type AdsGoogleTelemetryTab } from './AdsGoogleTelemetryPanel';
 import { AdsKpiConfigModal } from './AdsKpiConfigModal';
+import { AdsMetaDrilldownPanel, type AdsMetaDrilldownTab } from './AdsMetaDrilldownPanel';
 import { AdsOptimizerDrawer } from './AdsOptimizerDrawer';
 import '../styles/v2/customer-ads.css';
 
 type AdsSubView =
   | 'ai_home'
   | 'campaigns'
+  | 'meta_adsets'
+  | 'meta_ads'
   | 'google_search_terms'
   | 'google_keywords'
   | 'youtube_placements'
@@ -78,6 +86,12 @@ function resolveGoogleTelemetryTab(subView: AdsSubView): AdsGoogleTelemetryTab |
   if (subView === 'google_keywords') return 'keywords';
   if (subView === 'youtube_placements') return 'placements';
   if (subView === 'google_paid_organic') return 'paid_organic';
+  return null;
+}
+
+function resolveMetaDrilldownTab(subView: AdsSubView): AdsMetaDrilldownTab | null {
+  if (subView === 'meta_adsets') return 'adsets';
+  if (subView === 'meta_ads') return 'ads';
   return null;
 }
 
@@ -692,6 +706,18 @@ export function CustomerAdsHubPanel({
   const [watchSnapshot, setWatchSnapshot] = useState<AdsWatchSchedulerSnapshot | null>(null);
   const [watchBusyId, setWatchBusyId] = useState<AdsScheduleTemplateId | null>(null);
   const [watchError, setWatchError] = useState<string | null>(null);
+  const [telegramStatus, setTelegramStatus] = useState<AdsWatchTelegramStatus | null>(null);
+  const [telegramBusy, setTelegramBusy] = useState<boolean>(false);
+  const [telegramError, setTelegramError] = useState<string | null>(null);
+  // Phase 4 (ADS-04) Meta AdSet & Ad/Creative read-only drilldown state.
+  const [metaAdSets, setMetaAdSets] = useState<MetaAdSetsPayload | null>(null);
+  const [metaAds, setMetaAds] = useState<MetaAdsPayload | null>(null);
+  const [metaDrilldownLoading, setMetaDrilldownLoading] = useState<boolean>(false);
+  const [metaDrilldownError, setMetaDrilldownError] = useState<string | null>(null);
+  const [metaCampaignFilterId, setMetaCampaignFilterId] = useState<string | null>(null);
+  const [metaCampaignFilterLabel, setMetaCampaignFilterLabel] = useState<string | null>(null);
+  const [metaAdSetFilterId, setMetaAdSetFilterId] = useState<string | null>(null);
+  const [metaAdSetFilterLabel, setMetaAdSetFilterLabel] = useState<string | null>(null);
   // Phase 1+2 Google Ads API v26 drilldown telemetry state (Search Terms, Quality Score, YouTube Placements, Paid x Organic).
   const [googleSubView, setGoogleSubView] = useState<GoogleAdsSubView>('all');
   const [googleSearchTerms, setGoogleSearchTerms] = useState<GoogleSearchTermsPayload | null>(null);
@@ -708,6 +734,7 @@ export function CustomerAdsHubPanel({
   const seqRef = useRef(0);
   const analysisSeqRef = useRef(0);
   const drilldownSeqRef = useRef(0);
+  const metaDrilldownSeqRef = useRef(0);
   const hasOverviewRef = useRef(false);
   const modalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const canManage = role === 'owner' || role === 'manager';
@@ -721,6 +748,7 @@ export function CustomerAdsHubPanel({
   useEffect(() => {
     analysisSeqRef.current += 1;
     drilldownSeqRef.current += 1;
+    metaDrilldownSeqRef.current += 1;
     setStatus(null);
     setOverview(null);
     setPageOptions([]);
@@ -734,6 +762,17 @@ export function CustomerAdsHubPanel({
     setGooglePaidOrganic(null);
     setDrilldownLoading(false);
     setDrilldownError(null);
+    setMetaAdSets(null);
+    setMetaAds(null);
+    setMetaDrilldownLoading(false);
+    setMetaDrilldownError(null);
+    setMetaCampaignFilterId(null);
+    setMetaCampaignFilterLabel(null);
+    setMetaAdSetFilterId(null);
+    setMetaAdSetFilterLabel(null);
+    setTelegramStatus(null);
+    setTelegramBusy(false);
+    setTelegramError(null);
     setError(null);
     setNotice(null);
     setConnectingProvider(null);
@@ -815,7 +854,7 @@ export function CustomerAdsHubPanel({
     }
 
     try {
-      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes, auditsRes] = await Promise.all([
+      const [statusRes, overviewRes, snapshotRes, configRes, skillsRes, pancakeRes, watchRes, auditsRes, telegramRes] = await Promise.all([
         adsApi.getStatus(),
         adsApi.getOverview({
           datePreset,
@@ -830,6 +869,7 @@ export function CustomerAdsHubPanel({
         adsApi.getPancakePosStatus?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.getWatchSchedules?.().catch(() => null) ?? Promise.resolve(null),
         adsApi.listCampaignActionAudits?.({ limit: 25 }).catch(() => null) ?? Promise.resolve(null),
+        adsApi.getWatchTelegramStatus?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       liveSettled = true;
       if (seq !== seqRef.current) return;
@@ -853,6 +893,9 @@ export function CustomerAdsHubPanel({
       }
       if (auditsRes && auditsRes.ok) {
         setActionAudits(auditsRes.audits);
+      }
+      if (telegramRes && telegramRes.ok) {
+        setTelegramStatus(telegramRes.status);
       }
       if (overviewRes.ok) {
         setOverview(overviewRes.overview);
@@ -1145,6 +1188,7 @@ export function CustomerAdsHubPanel({
   const resetAllFilters = useCallback(() => {
     invalidateInlineAnalysis();
     drilldownSeqRef.current += 1;
+    metaDrilldownSeqRef.current += 1;
     setPlatform('all');
     setGoogleSubView('all');
     setGoogleSearchTerms(null);
@@ -1153,7 +1197,15 @@ export function CustomerAdsHubPanel({
     setGooglePaidOrganic(null);
     setDrilldownLoading(false);
     setDrilldownError(null);
-    setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) ? 'ai_home' : prev));
+    setMetaAdSets(null);
+    setMetaAds(null);
+    setMetaDrilldownLoading(false);
+    setMetaDrilldownError(null);
+    setMetaCampaignFilterId(null);
+    setMetaCampaignFilterLabel(null);
+    setMetaAdSetFilterId(null);
+    setMetaAdSetFilterLabel(null);
+    setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) || resolveMetaDrilldownTab(prev) ? 'ai_home' : prev));
     setDatePreset('last_7d');
     setAccountId('all');
     setPageId('all');
@@ -1366,6 +1418,70 @@ export function CustomerAdsHubPanel({
     }
   }, [canAnalyze, datePreset]);
 
+  const saveWatchTelegramConfig = useCallback(async (input: AdsWatchTelegramSaveInput): Promise<boolean> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.saveWatchTelegramConfig || !canManage) return false;
+    setTelegramBusy(true);
+    setTelegramError(null);
+    try {
+      const res = await adsApi.saveWatchTelegramConfig(input);
+      if (!res.ok) {
+        setTelegramError(res.message);
+        return false;
+      }
+      setTelegramStatus(res.status);
+      setNotice('Đã lưu và kích hoạt cảnh báo Watchdog qua Telegram.');
+      return true;
+    } catch {
+      setTelegramError('Không lưu được cấu hình cảnh báo Telegram.');
+      return false;
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [canManage]);
+
+  const testWatchTelegramAlert = useCallback(async (): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.testWatchTelegramAlert || !canManage) return;
+    setTelegramBusy(true);
+    setTelegramError(null);
+    try {
+      const res = await adsApi.testWatchTelegramAlert();
+      if (!res.ok) {
+        setTelegramError(res.message);
+        return;
+      }
+      setTelegramStatus(res.status);
+      setNotice('Đã gửi thành công tin nhắn thử nghiệm tới Telegram.');
+    } catch {
+      setTelegramError('Không gửi được tin nhắn thử nghiệm tới Telegram.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [canManage]);
+
+  const disconnectWatchTelegram = useCallback(async (): Promise<void> => {
+    const adsApi = getAdsApi();
+    if (!adsApi?.disconnectWatchTelegram || !canManage) return;
+    const confirmed = window.confirm('Ngắt kết nối cảnh báo Telegram và xóa Bot Token đã mã hóa khỏi máy này?');
+    if (!confirmed) return;
+    setTelegramBusy(true);
+    setTelegramError(null);
+    try {
+      const res = await adsApi.disconnectWatchTelegram();
+      if (!res.ok) {
+        setTelegramError(res.message);
+        return;
+      }
+      setTelegramStatus(res.status);
+      setNotice('Đã ngắt cảnh báo Telegram Watchdog.');
+    } catch {
+      setTelegramError('Không ngắt được cấu hình Telegram Watchdog.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [canManage]);
+
   const openOptimizerFor = useCallback((campaignIds: string[]) => {
     analysisSeqRef.current += 1;
     setAnalyzingAi(false);
@@ -1491,6 +1607,100 @@ export function CustomerAdsHubPanel({
     if (!activeGoogleTelemetryTab) return;
     void loadGoogleDrilldown(activeGoogleTelemetryTab, false);
   }, [activeGoogleTelemetryTab, loadGoogleDrilldown, workspaceId]);
+
+  const activeMetaDrilldownTab = useMemo(
+    () => (platform === 'facebook_ads' && isMetaConnected ? resolveMetaDrilldownTab(activeSubView) : null),
+    [activeSubView, isMetaConnected, platform],
+  );
+
+  const loadMetaDrilldown = useCallback(async (
+    tab: AdsMetaDrilldownTab,
+    forceRefresh = false,
+  ) => {
+    const adsApi = getAdsApi();
+    if (!adsApi || platform !== 'facebook_ads' || !isMetaConnected) return;
+    const reqSeq = ++metaDrilldownSeqRef.current;
+    setMetaDrilldownLoading(true);
+    setMetaDrilldownError(null);
+    const metaAccountId = accountId !== 'all' && accountId.startsWith('act_') ? accountId : undefined;
+    try {
+      if (tab === 'adsets') {
+        if (!adsApi.getMetaAdSets) {
+          setMetaDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Nhóm quảng cáo Meta.');
+          return;
+        }
+        const res = await adsApi.getMetaAdSets({
+          datePreset,
+          accountId: metaAccountId,
+          campaignId: metaCampaignFilterId ?? undefined,
+          refresh: forceRefresh,
+        });
+        if (reqSeq !== metaDrilldownSeqRef.current) return;
+        if (!res.ok) {
+          setMetaDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'facebook_ads'));
+          return;
+        }
+        setMetaAdSets(res.payload);
+      } else {
+        if (!adsApi.getMetaAds) {
+          setMetaDrilldownError('Bản Desktop hiện tại chưa hỗ trợ tải báo cáo Mẫu quảng cáo Meta.');
+          return;
+        }
+        const res = await adsApi.getMetaAds({
+          datePreset,
+          accountId: metaAccountId,
+          campaignId: metaCampaignFilterId ?? undefined,
+          adSetId: metaAdSetFilterId ?? undefined,
+          refresh: forceRefresh,
+        });
+        if (reqSeq !== metaDrilldownSeqRef.current) return;
+        if (!res.ok) {
+          setMetaDrilldownError(formatAdsErrorMessage(res.error, res.reason, 'facebook_ads'));
+          return;
+        }
+        setMetaAds(res.payload);
+      }
+    } catch {
+      if (reqSeq === metaDrilldownSeqRef.current) {
+        setMetaDrilldownError(formatAdsErrorMessage('unavailable', undefined, 'facebook_ads'));
+      }
+    } finally {
+      if (reqSeq === metaDrilldownSeqRef.current) {
+        setMetaDrilldownLoading(false);
+      }
+    }
+  }, [accountId, datePreset, isMetaConnected, metaAdSetFilterId, metaCampaignFilterId, platform]);
+
+  useEffect(() => {
+    metaDrilldownSeqRef.current += 1;
+    setMetaAdSets(null);
+    setMetaAds(null);
+    setMetaDrilldownLoading(false);
+    setMetaDrilldownError(null);
+  }, [accountId, datePreset, isMetaConnected, metaAdSetFilterId, metaCampaignFilterId, workspaceId]);
+
+  useEffect(() => {
+    if (!activeMetaDrilldownTab) return;
+    void loadMetaDrilldown(activeMetaDrilldownTab, false);
+  }, [activeMetaDrilldownTab, loadMetaDrilldown, workspaceId]);
+
+  const openMetaCampaignDrilldown = useCallback((camp: UnifiedAdCampaign) => {
+    setPlatform('facebook_ads');
+    setMetaCampaignFilterId(camp.id);
+    setMetaCampaignFilterLabel(camp.name);
+    setMetaAdSetFilterId(null);
+    setMetaAdSetFilterLabel(null);
+    setActiveSubView('meta_adsets');
+  }, []);
+
+  const openMetaAdSetAdsDrilldown = useCallback((adSet: MetaAdSetRow) => {
+    setPlatform('facebook_ads');
+    setMetaCampaignFilterId(adSet.campaignId);
+    setMetaCampaignFilterLabel(adSet.campaignName ?? adSet.campaignId);
+    setMetaAdSetFilterId(adSet.id);
+    setMetaAdSetFilterLabel(adSet.name);
+    setActiveSubView('meta_ads');
+  }, []);
 
   const hasExactGoogleDailySplit = useMemo(() => {
     if (platform !== 'youtube_ads' || googleSubView === 'all') return false;
@@ -2164,6 +2374,16 @@ export function CustomerAdsHubPanel({
         setDrilldownError(null);
         setActiveSubView((prev) => (resolveGoogleTelemetryTab(prev) ? 'ai_home' : prev));
       }
+      if (next !== 'facebook_ads') {
+        metaDrilldownSeqRef.current += 1;
+        setMetaDrilldownLoading(false);
+        setMetaDrilldownError(null);
+        setMetaCampaignFilterId(null);
+        setMetaCampaignFilterLabel(null);
+        setMetaAdSetFilterId(null);
+        setMetaAdSetFilterLabel(null);
+        setActiveSubView((prev) => (resolveMetaDrilldownTab(prev) ? 'ai_home' : prev));
+      }
       if (next !== 'facebook_ads' && next !== 'all' && healthFilter === 'unmapped') {
         setHealthFilter('all');
       }
@@ -2364,7 +2584,9 @@ export function CustomerAdsHubPanel({
             const order: AdsSubView[] =
               platform === 'youtube_ads' && isGoogleConnected
                 ? ['ai_home', 'campaigns', 'google_search_terms', 'google_keywords', 'youtube_placements', 'google_paid_organic', 'goals']
-                : ['ai_home', 'campaigns', 'goals'];
+                : platform === 'facebook_ads' && isMetaConnected
+                  ? ['ai_home', 'campaigns', 'meta_adsets', 'meta_ads', 'goals']
+                  : ['ai_home', 'campaigns', 'goals'];
             const idx = order.indexOf(activeSubView);
             if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
               e.preventDefault();
@@ -2409,6 +2631,42 @@ export function CustomerAdsHubPanel({
                 : `Chiến dịch & Chi tiết${spendingCampaignsCount > 0 ? ` (${spendingCampaignsCount})` : ''}`}
             </span>
           </button>
+          {platform === 'facebook_ads' && isMetaConnected && (
+            <>
+              <button
+                id="v2-ads-subtab-meta_adsets"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'meta_adsets' ? 0 : -1}
+                aria-selected={activeSubView === 'meta_adsets'}
+                aria-controls={activeSubView === 'meta_adsets' ? 'v2-ads-subpanel-meta_adsets' : undefined}
+                className={`v2-tab${activeSubView === 'meta_adsets' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('meta_adsets')}
+              >
+                <StatusIcon className="v2-ads__btn-icon" />
+                <span>Nhóm quảng cáo</span>
+                {(metaAdSets?.summary.totalCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{metaAdSets!.summary.totalCount}</span>
+                )}
+              </button>
+              <button
+                id="v2-ads-subtab-meta_ads"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'meta_ads' ? 0 : -1}
+                aria-selected={activeSubView === 'meta_ads'}
+                aria-controls={activeSubView === 'meta_ads' ? 'v2-ads-subpanel-meta_ads' : undefined}
+                className={`v2-tab${activeSubView === 'meta_ads' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('meta_ads')}
+              >
+                <ResearchIcon className="v2-ads__btn-icon" />
+                <span>Mẫu &amp; Creative</span>
+                {(metaAds?.summary.totalCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{metaAds!.summary.totalCount}</span>
+                )}
+              </button>
+            </>
+          )}
           {platform === 'youtube_ads' && isGoogleConnected && (
             <>
               <button
@@ -2533,6 +2791,42 @@ export function CustomerAdsHubPanel({
             </select>
           </label>
 
+          {platform === 'facebook_ads' && isMetaConnected && (
+            <>
+              <button
+                id="v2-ads-subtab-meta_adsets"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'meta_adsets' ? 0 : -1}
+                aria-selected={activeSubView === 'meta_adsets'}
+                aria-controls={activeSubView === 'meta_adsets' ? 'v2-ads-subpanel-meta_adsets' : undefined}
+                className={`v2-tab${activeSubView === 'meta_adsets' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('meta_adsets')}
+              >
+                <StatusIcon className="v2-ads__btn-icon" />
+                <span>Nhóm quảng cáo</span>
+                {(metaAdSets?.summary.totalCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{metaAdSets!.summary.totalCount}</span>
+                )}
+              </button>
+              <button
+                id="v2-ads-subtab-meta_ads"
+                type="button"
+                role="tab"
+                tabIndex={activeSubView === 'meta_ads' ? 0 : -1}
+                aria-selected={activeSubView === 'meta_ads'}
+                aria-controls={activeSubView === 'meta_ads' ? 'v2-ads-subpanel-meta_ads' : undefined}
+                className={`v2-tab${activeSubView === 'meta_ads' ? ' is-active' : ''}`}
+                onClick={() => setActiveSubView('meta_ads')}
+              >
+                <ResearchIcon className="v2-ads__btn-icon" />
+                <span>Mẫu &amp; Creative</span>
+                {(metaAds?.summary.totalCount ?? 0) > 0 && (
+                  <span className="v2-ads__badge-count">{metaAds!.summary.totalCount}</span>
+                )}
+              </button>
+            </>
+          )}
           {platform === 'youtube_ads' && isGoogleConnected && (
             <label htmlFor="v2-ads-google-subview">
               <span>Loại Google</span>
@@ -2754,6 +3048,42 @@ export function CustomerAdsHubPanel({
           }}
         />
         </div>
+      ) : activeMetaDrilldownTab !== null ? (
+        <div
+          id={`v2-ads-subpanel-${activeSubView}`}
+          role="tabpanel"
+          aria-labelledby={`v2-ads-subtab-${activeSubView}`}
+        >
+          <AdsMetaDrilldownPanel
+            view={activeMetaDrilldownTab}
+            datePreset={datePreset}
+            reportingCurrency={reportingCurrency}
+            loading={metaDrilldownLoading}
+            error={metaDrilldownError}
+            adSets={metaAdSets}
+            ads={metaAds}
+            campaignFilterId={metaCampaignFilterId}
+            campaignFilterLabel={metaCampaignFilterLabel}
+            adSetFilterId={metaAdSetFilterId}
+            adSetFilterLabel={metaAdSetFilterLabel}
+            canAnalyze={canAnalyze}
+            analyzingAi={analyzingAi}
+            formatCurrency={formatAdsCurrency}
+            formatMetricCost={formatAdsMetricCost}
+            onRefresh={() => { void loadMetaDrilldown(activeMetaDrilldownTab, true); }}
+            onClearDrilldownFilter={() => {
+              setMetaCampaignFilterId(null);
+              setMetaCampaignFilterLabel(null);
+              setMetaAdSetFilterId(null);
+              setMetaAdSetFilterLabel(null);
+            }}
+            onSelectAdSetForAds={openMetaAdSetAdsDrilldown}
+            onAskAi={(prompt, campaignIds) => {
+              openOptimizerFor(campaignIds ?? []);
+              void runOptimizerPrompt(prompt, campaignIds ?? []);
+            }}
+          />
+        </div>
       ) : activeGoogleTelemetryTab !== null ? (
         <div
           id={`v2-ads-subpanel-${activeSubView}`}
@@ -2808,6 +3138,12 @@ export function CustomerAdsHubPanel({
           watchError={watchError}
           onToggleWatchSchedule={toggleWatchSchedule}
           onRunWatchNow={runWatchScheduleNow}
+          telegramStatus={telegramStatus}
+          telegramBusy={telegramBusy}
+          telegramError={telegramError}
+          onSaveTelegramConfig={saveWatchTelegramConfig}
+          onTestTelegramAlert={testWatchTelegramAlert}
+          onDisconnectTelegram={disconnectWatchTelegram}
         />
         </div>
       ) : (
@@ -3057,6 +3393,19 @@ export function CustomerAdsHubPanel({
                                     ? `${GOOGLE_ADS_CHANNEL_TYPE_LABELS[resolveGoogleChannelType(camp)]} · `
                                     : ''}
                                   {camp.adAccountName} ({campOriginCurrency})
+                                  {camp.provider === 'facebook_ads' && (
+                                    <>
+                                      {' · '}
+                                      <button
+                                        type="button"
+                                        className="v2-ads__inline-link"
+                                        style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline', color: 'inherit', fontSize: 'inherit' }}
+                                        onClick={() => openMetaCampaignDrilldown(camp)}
+                                      >
+                                        Nhóm/Mẫu
+                                      </button>
+                                    </>
+                                  )}
                                 </small>
                               </div>
                             </td>

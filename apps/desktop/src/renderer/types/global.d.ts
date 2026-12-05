@@ -39,6 +39,8 @@ import type { AgentProfileActionInput, AgentProfilesResult } from '../../shared/
 import type { CustomerCareAssistInput, CustomerCareAssistResult, CustomerCareAutoReplyInput, CustomerCareAutoReplyResult, CustomerCareBackfillStatusResult, CustomerCareCrmBulkAssignInput, CustomerCareCrmBulkAssignResult, CustomerCareCrmIdentityActionInput, CustomerCareCrmIdentityActionResult, CustomerCareCrmIdentityRefreshInput, CustomerCareCrmIdentityRefreshResult, CustomerCareCrmListInput, CustomerCareCrmListResult, CustomerCareCrmSaveInput, CustomerCareCrmSaveResult, CustomerCareCrmSearchInput, CustomerCareCrmSearchResult, CustomerCareCrmTeamSaveInput, CustomerCareCrmTeamSaveResult, CustomerCareFacebookActionResult, CustomerCareFacebookChoicesEvent, CustomerCareFacebookConnectResult, CustomerCareFacebookSelectInput, CustomerCareInboxInput, CustomerCareInboxResult, CustomerCareLeadListInput, CustomerCareLeadListResult, CustomerCareLeadPurgeInput, CustomerCareLeadPurgeResult, CustomerCareLeadStatusInput, CustomerCareLeadStatusResult, CustomerCareMutationResult, CustomerCareSetup, CustomerCareSnapshot, CustomerCareSyncRecentResult } from '../../shared/customer-care-types';
 import type {
   AdsDatePreset,
+  AdsWatchTelegramResult,
+  AdsWatchTelegramSaveInput,
   MarketingAdsAuditListResult,
   MarketingAdsConnectResult,
   MarketingAdsDisconnectResult,
@@ -49,6 +51,9 @@ import type {
   MarketingAdsGooglePaidOrganicResult,
   MarketingAdsGooglePlacementsResult,
   MarketingAdsGoogleSearchTermsResult,
+  MarketingAdsMetaAdSetsResult,
+  MarketingAdsMetaAdsResult,
+  MarketingAdsMetaDrilldownInput,
   MarketingAdsOAuthEvent,
   MarketingAdsOverviewInput,
   MarketingAdsOverviewResult,
@@ -889,6 +894,8 @@ declare global {
       getGoogleKeywords?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGoogleKeywordsResult>;
       getGooglePlacements?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePlacementsResult>;
       getGooglePaidOrganic?(input?: MarketingAdsGoogleDrilldownInput): Promise<MarketingAdsGooglePaidOrganicResult>;
+      getMetaAdSets?(input?: MarketingAdsMetaDrilldownInput): Promise<MarketingAdsMetaAdSetsResult>;
+      getMetaAds?(input?: MarketingAdsMetaDrilldownInput): Promise<MarketingAdsMetaAdsResult>;
       takeOAuthEvent(): Promise<MarketingAdsOAuthEvent | null>;
       onOAuthEvent(listener: (event: MarketingAdsOAuthEvent) => void): () => void;
       getOptimizerConfig(): Promise<AdsOptimizerConfigResult | AdsOptimizerFailure>;
@@ -916,6 +923,10 @@ declare global {
         datePreset?: AdsDatePreset;
       }): Promise<{ ok: true; snapshot: AdsWatchSchedulerSnapshot; run: AdsWatchRunRecord } | AdsOptimizerFailure>;
       onWatchEvent?(listener: (event: AdsWatchEvent) => void): () => void;
+      getWatchTelegramStatus?(): Promise<AdsWatchTelegramResult>;
+      saveWatchTelegramConfig?(input: AdsWatchTelegramSaveInput): Promise<AdsWatchTelegramResult>;
+      testWatchTelegramAlert?(): Promise<AdsWatchTelegramResult>;
+      disconnectWatchTelegram?(): Promise<AdsWatchTelegramResult>;
     };
     marketingSeoGeo?: {
       getStatus(): Promise<MarketingSeoGeoStatusResult>;

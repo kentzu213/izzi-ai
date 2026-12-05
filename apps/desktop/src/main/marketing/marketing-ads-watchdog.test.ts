@@ -486,4 +486,83 @@ describe('AdsWatchdogService (Phase 2 Background Read-Only Scheduler)', () => {
       expect(snap.snapshot.recentRuns[0]?.spendVnd).toBeNull();
     }
   });
+
+  it('closes R2 LOW #4, INFO #2/#3 and ADS-04 Telegram delivery: sets catch spendVnd=null, strips fallback banner in snippet, uses clean UNKNOWN currency label, and notifies Telegram only on scheduled alert changes', async () => {
+    const store = new Map<string, string>();
+    let overviewMode: 'throw' | 'unknown_currency' | 'alert_vnd' = 'throw';
+    let nowMs = new Date(2026, 11, 5, 10, 5, 0).getTime();
+    const notifyTelegram = vi.fn(async () => {
+      throw new Error('transient telegram timeout');
+    });
+
+    const service = new AdsWatchdogService({
+      resolveAuthority: async () => ({ workspaceId: WS_ID, identityId: USER_ID, role: 'owner' }),
+      currentIdentityId: () => USER_ID,
+      settingsStore: {
+        getSetting: (k) => store.get(k) ?? null,
+        setSetting: (k, v) => { store.set(k, v); },
+      },
+      getOverview: async () => {
+        if (overviewMode === 'throw') throw new Error('unexpected runtime failure');
+        if (overviewMode === 'unknown_currency') {
+          return {
+            ok: true as const,
+            overview: {
+              ...buildAlertingOverview(),
+              reportingCurrency: 'UNKNOWN',
+              fxRates: undefined,
+            },
+          };
+        }
+        return { ok: true as const, overview: buildAlertingOverview() };
+      },
+      getOptimizerConfig: async () => ({ ok: true, config: getDefaultAdsOptimizerConfig('messenger_lead_vn') }),
+      analyzeWithPrompt: async () => ({
+        ok: true,
+        aiSynthesis: '> Lưu ý: Đang dùng mô hình dự phòng (gemini) do mô hình chính tạm gián đoạn.\n\nƯu tiên hạ ngân sách camp đỏ và xoay 3 hook mới ngay.',
+      }),
+      notifyTelegram,
+      now: () => nowMs,
+    });
+
+    // 1. R2 LOW #4: catch-block error run records spendVnd=null (not 0)
+    const errRes = await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(errRes.ok).toBe(true);
+    if (errRes.ok) {
+      expect(errRes.run.status).toBe('error');
+      expect(errRes.run.spendVnd).toBeNull();
+    }
+    expect(notifyTelegram).not.toHaveBeenCalled();
+
+    // 2. R2 INFO #3: UNKNOWN reportingCurrency renders clean Vietnamese wording (never "UNKNOWN chưa quy đổi")
+    overviewMode = 'unknown_currency';
+    const unknownRes = await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(unknownRes.ok).toBe(true);
+    if (unknownRes.ok) {
+      expect(unknownRes.run.spendVnd).toBeNull();
+      expect(unknownRes.run.headline).toContain('chưa rõ đơn vị tiền tệ');
+      expect(unknownRes.run.headline).not.toContain('UNKNOWN chưa quy đổi');
+    }
+
+    // 3. R2 INFO #2: Manual runNow on alerting VND overview strips fallback model banner from snippet & does NOT push Telegram
+    overviewMode = 'alert_vnd';
+    await service.saveSchedule({ id: 'ads-pacing-stoploss-3h', enabled: true, includeAiSummary: true });
+    const manualRes = await service.runNow({ id: 'ads-pacing-stoploss-3h', datePreset: 'today' });
+    expect(manualRes.ok).toBe(true);
+    if (manualRes.ok) {
+      expect(manualRes.run.status).toBe('alert');
+      expect(manualRes.run.topAlerts[0]).toContain('Ưu tiên hạ ngân sách camp đỏ');
+      expect(manualRes.run.topAlerts[0]).not.toContain('mô hình dự phòng');
+    }
+    expect(notifyTelegram).not.toHaveBeenCalled();
+
+    // 4. Scheduled tick fires notifyTelegram once (even when notifyTelegram throws, tick still succeeds cleanly!)
+    expect(await service.tick()).toBe(1);
+    expect(notifyTelegram).toHaveBeenCalledTimes(1);
+
+    // 5. Next scheduled slot with identical alert signature deduplicates Telegram push too
+    nowMs = new Date(2026, 11, 5, 15, 5, 0).getTime();
+    expect(await service.tick()).toBe(1);
+    expect(notifyTelegram).toHaveBeenCalledTimes(1);
+  });
 });

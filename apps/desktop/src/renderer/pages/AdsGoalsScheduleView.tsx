@@ -13,7 +13,12 @@ import {
   type AdsWatchSchedulerSnapshot,
   type AdsWorkspaceOptimizerConfig,
 } from '../../shared/marketing-ads-optimizer';
-import { ADS_DATE_PRESET_LABELS, type AdsDatePreset } from '../../shared/marketing-ads-types';
+import {
+  ADS_DATE_PRESET_LABELS,
+  type AdsDatePreset,
+  type AdsWatchTelegramSaveInput,
+  type AdsWatchTelegramStatus,
+} from '../../shared/marketing-ads-types';
 import { CostIcon, RefreshIcon, SettingsIcon, SparkIcon, StatusIcon } from '../components/AppIcons';
 
 export interface AdsGoalsScheduleViewProps {
@@ -40,6 +45,12 @@ export interface AdsGoalsScheduleViewProps {
     includeAiSummary?: boolean,
   ) => Promise<void>;
   onRunWatchNow?: (id: AdsScheduleTemplateId) => Promise<void>;
+  telegramStatus?: AdsWatchTelegramStatus | null;
+  telegramBusy?: boolean;
+  telegramError?: string | null;
+  onSaveTelegramConfig?: (input: AdsWatchTelegramSaveInput) => Promise<boolean>;
+  onTestTelegramAlert?: () => Promise<void>;
+  onDisconnectTelegram?: () => Promise<void>;
 }
 
 function numOrZero(raw: string): number {
@@ -141,6 +152,12 @@ export function AdsGoalsScheduleView({
   watchError = null,
   onToggleWatchSchedule,
   onRunWatchNow,
+  telegramStatus = null,
+  telegramBusy = false,
+  telegramError = null,
+  onSaveTelegramConfig,
+  onTestTelegramAlert,
+  onDisconnectTelegram,
 }: AdsGoalsScheduleViewProps) {
   const [draft, setDraft] = useState<AdsWorkspaceOptimizerConfig>(config);
   const [closeRateText, setCloseRateText] = useState<string>(
@@ -152,6 +169,9 @@ export function AdsGoalsScheduleView({
   const [pancakeApiKey, setPancakeApiKey] = useState<string>('');
   const [pancakeShopId, setPancakeShopId] = useState<string>('');
   const [pancakeFormError, setPancakeFormError] = useState<string | null>(null);
+  const [tgBotToken, setTgBotToken] = useState<string>('');
+  const [tgChatId, setTgChatId] = useState<string>('');
+  const [tgFormError, setTgFormError] = useState<string | null>(null);
   const configSigRef = useRef<string>(JSON.stringify(config));
   const lastSyncedConfigRef = useRef<AdsWorkspaceOptimizerConfig>(config);
   const closeRateTextRef = useRef<string>(closeRateText);
@@ -846,6 +866,128 @@ export function AdsGoalsScheduleView({
             </ul>
           </div>
         )}
+
+        <div className="v2-ads__pancake-form" style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle, rgba(128,128,128,0.18))' }} aria-label="Nhận cảnh báo Watchdog qua Telegram">
+          <div className="v2-ads__panel-head" style={{ marginBottom: 8 }}>
+            <div>
+              <h4 className="v2-ads__panel-title" style={{ fontSize: 14 }}>Nhận cảnh báo đỏ qua Telegram (Chỉ đọc)</h4>
+              <p className="v2-ads__panel-hint">
+                Chỉ gửi tin khi lịch nền phát hiện cảnh báo mới (chống lặp SHA-256 + nghỉ tối thiểu 10 phút). Bot Token mã hóa cục bộ bằng OS safeStorage.
+              </p>
+            </div>
+            <span className={`v2-ads__meta-chip${telegramStatus?.configured && telegramStatus.enabled ? ' is-active' : ''}`}>
+              <StatusIcon className="v2-ads__chip-icon" />
+              {telegramStatus?.configured
+                ? (telegramStatus.enabled ? `Đang bật (${telegramStatus.botUsername ?? 'Bot'})` : 'Đã kết nối (đang tắt)')
+                : 'Chưa cấu hình'}
+            </span>
+          </div>
+
+          {(tgFormError || telegramError || telegramStatus?.lastError) && (
+            <div className="cmr-alert cmr-alert--error v2-ads__banner" role="alert">
+              <span>{tgFormError ?? telegramError ?? telegramStatus?.lastError}</span>
+            </div>
+          )}
+
+          {telegramStatus?.configured && (
+            <div className="v2-ads__sync-meta" style={{ marginBottom: 8 }}>
+              Chat ID: <strong>{telegramStatus.chatIdMasked ?? '****'}</strong>
+              {telegramStatus.lastSentAt
+                ? ` · Gửi gần nhất: ${new Date(telegramStatus.lastSentAt).toLocaleString('vi-VN')}`
+                : ' · Chưa gửi cảnh báo nào'}
+            </div>
+          )}
+
+          <div className="v2-ads__goals-fields">
+            <label className="v2-ads__field">
+              <span>{telegramStatus?.configured ? 'Đổi Bot Token (để trống nếu giữ nguyên)' : 'Telegram Bot Token (@BotFather)'}</span>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder="123456789:AAH..."
+                disabled={!canManage || telegramBusy}
+                value={tgBotToken}
+                onChange={(e) => {
+                  setTgBotToken(e.currentTarget.value);
+                  setTgFormError(null);
+                }}
+              />
+            </label>
+            <label className="v2-ads__field">
+              <span>Chat ID người nhận hoặc nhóm</span>
+              <input
+                type="text"
+                autoComplete="off"
+                placeholder="VD: 123456789 hoặc -1001234567890"
+                disabled={!canManage || telegramBusy}
+                value={tgChatId}
+                onChange={(e) => {
+                  setTgChatId(e.currentTarget.value);
+                  setTgFormError(null);
+                }}
+              />
+            </label>
+          </div>
+
+          <div className="v2-ads__pancake-actions">
+            {canManage ? (
+              <>
+                <button
+                  type="button"
+                  className="v2-button v2-button--primary v2-ads__btn v2-ads__btn--xs"
+                  disabled={telegramBusy || !onSaveTelegramConfig}
+                  onClick={() => {
+                    const cleanChat = tgChatId.trim();
+                    const cleanToken = tgBotToken.trim();
+                    if (!cleanChat) {
+                      setTgFormError('Vui lòng nhập Chat ID Telegram (số nguyên dương hoặc nhóm -100...).');
+                      return;
+                    }
+                    if (!telegramStatus?.configured && !cleanToken) {
+                      setTgFormError('Vui lòng dán Bot Token từ @BotFather để kết nối lần đầu.');
+                      return;
+                    }
+                    setTgFormError(null);
+                    void onSaveTelegramConfig?.({
+                      ...(cleanToken ? { botToken: cleanToken } : {}),
+                      chatId: cleanChat,
+                      enabled: true,
+                    }).then((ok) => {
+                      if (ok) {
+                        setTgBotToken('');
+                        setTgChatId('');
+                      }
+                    });
+                  }}
+                >
+                  {telegramBusy ? 'Đang lưu...' : 'Lưu & Bật Telegram'}
+                </button>
+                {telegramStatus?.configured && onTestTelegramAlert && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                    disabled={telegramBusy}
+                    onClick={() => { void onTestTelegramAlert(); }}
+                  >
+                    Gửi thử cảnh báo
+                  </button>
+                )}
+                {telegramStatus?.configured && onDisconnectTelegram && (
+                  <button
+                    type="button"
+                    className="v2-button v2-button--ghost v2-ads__btn v2-ads__btn--xs"
+                    disabled={telegramBusy}
+                    onClick={() => { void onDisconnectTelegram(); }}
+                  >
+                    Ngắt Telegram
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="v2-ads__sync-meta">Chỉ Quản trị viên (owner/manager) mới được cấu hình cảnh báo Telegram.</span>
+            )}
+          </div>
+        </div>
       </section>
     </div>
   );

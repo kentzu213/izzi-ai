@@ -20,6 +20,7 @@ import {
   isValidAdsCampaignIdForProvider,
   META_AD_ACCOUNT_ID_PATTERN,
   META_CAMPAIGN_ID_PATTERN,
+  META_NUMERIC_ID_PATTERN,
   TIKTOK_AD_ACCOUNT_ID_PATTERN,
   isGoogleAdsMutationLocked,
   isGoogleExclusionMutationAction,
@@ -45,6 +46,9 @@ import {
   type MarketingAdsGooglePaidOrganicResult,
   type MarketingAdsGooglePlacementsResult,
   type MarketingAdsGoogleSearchTermsResult,
+  type MarketingAdsMetaAdSetsResult,
+  type MarketingAdsMetaAdsResult,
+  type MarketingAdsMetaDrilldownInput,
   type MarketingAdsOAuthEvent,
   type MarketingAdsOverviewInput,
   type MarketingAdsOverviewResult,
@@ -120,6 +124,8 @@ export interface MarketingAdsServiceOptions {
         | 'getGoogleKeywords'
         | 'getGooglePlacements'
         | 'getGooglePaidOrganic'
+        | 'getMetaAdSets'
+        | 'getMetaAds'
       >
     >;
   resolveAuthority: () => Promise<CustomerCareAuthorityLookup>;
@@ -450,6 +456,45 @@ function parseGoogleDrilldownInput(raw: unknown): MarketingAdsGoogleDrilldownInp
   return out;
 }
 
+function parseMetaDrilldownInput(raw: unknown): MarketingAdsMetaDrilldownInput | null {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainRecord(raw)) return null;
+  const allowed = new Set(['datePreset', 'accountId', 'campaignId', 'adSetId', 'refresh']);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return null;
+  }
+  const out: MarketingAdsMetaDrilldownInput = {};
+  if (raw.datePreset !== undefined) {
+    if (typeof raw.datePreset !== 'string' || !(ADS_DATE_PRESETS as readonly string[]).includes(raw.datePreset)) {
+      return null;
+    }
+    out.datePreset = raw.datePreset as AdsDatePreset;
+  }
+  if (raw.accountId !== undefined && raw.accountId !== null) {
+    if (typeof raw.accountId !== 'string' || !META_AD_ACCOUNT_ID_PATTERN.test(raw.accountId)) return null;
+    out.accountId = raw.accountId;
+  } else if (raw.accountId === null) {
+    out.accountId = null;
+  }
+  if (raw.campaignId !== undefined && raw.campaignId !== null) {
+    if (typeof raw.campaignId !== 'string' || !META_NUMERIC_ID_PATTERN.test(raw.campaignId)) return null;
+    out.campaignId = raw.campaignId;
+  } else if (raw.campaignId === null) {
+    out.campaignId = null;
+  }
+  if (raw.adSetId !== undefined && raw.adSetId !== null) {
+    if (typeof raw.adSetId !== 'string' || !META_NUMERIC_ID_PATTERN.test(raw.adSetId)) return null;
+    out.adSetId = raw.adSetId;
+  } else if (raw.adSetId === null) {
+    out.adSetId = null;
+  }
+  if (raw.refresh !== undefined) {
+    if (typeof raw.refresh !== 'boolean') return null;
+    out.refresh = raw.refresh;
+  }
+  return out;
+}
+
 function parseAuditListLimit(raw: unknown): number | null {
   if (raw === undefined || raw === null) return 25;
   if (isPlainRecord(raw)) {
@@ -549,6 +594,9 @@ export class MarketingAdsService {
       channelType: GoogleAdsChannelType | null;
     }
   >();
+  /** Monotonic per-key mutation generation counter so in-flight overviews never clobber fresher post-mutation state (R2 LOW #3). */
+  private campaignMetaSeq = 0;
+  private readonly campaignMetaMutationSeq = new Map<string, number>();
   private confirmInFlight = false;
 
   private nowMs(): number {
@@ -929,6 +977,7 @@ export class MarketingAdsService {
       };
     }
 
+    const seqBeforeFetch = this.campaignMetaSeq;
     const res = await this.runCall(
       g.authority,
       () => this.options.client.getOverview(g.authority.workspaceId, clientInput),
@@ -954,7 +1003,7 @@ export class MarketingAdsService {
     this.writeCachedOverview(g.authority.identityId, g.authority.workspaceId, clientInput, res.value);
     // Cache server-verified campaign name, currency, dailyBudget, effectiveStatus & channelType
     // in main process for native confirmation & defense-in-depth guards (M5/G3/G5).
-    // Never overwrite fresher post-mutation dailyBudget/effectiveStatus from a backend-cached overview (R1 M1).
+    // Never overwrite fresher post-mutation dailyBudget/effectiveStatus from a backend-cached or in-flight overview (R1 M1 / R2 LOW #3).
     const accList = Array.isArray(res.value.accounts) ? res.value.accounts : [];
     const campList = Array.isArray(res.value.campaigns) ? res.value.campaigns : [];
     const accCurrency = new Map(accList.map((a) => [a.id, a.currency]));
@@ -962,6 +1011,9 @@ export class MarketingAdsService {
     for (const c of campList) {
       const normalizedProvider = normalizeLegacyAdsProvider(c.provider) ?? c.provider;
       const key = `${g.authority.workspaceId}:${normalizedProvider}:${c.adAccountId}:${c.id}`;
+      if ((this.campaignMetaMutationSeq.get(key) ?? 0) > seqBeforeFetch) {
+        continue;
+      }
       if (isCachedOverview && this.campaignMetaCache.has(key)) {
         continue;
       }
@@ -1046,8 +1098,9 @@ export class MarketingAdsService {
         if (!auditsRes.ok) return auditsRes;
         const nowMs = this.nowMs();
         const recentExclCount = auditsRes.value.filter((a) => {
+          const auditProvider = normalizeLegacyAdsProvider(a.provider) ?? a.provider;
           if (
-            a.provider !== parsed.provider
+            auditProvider !== parsed.provider
             || a.accountId !== parsed.accountId
             || a.campaignId !== parsed.campaignId
             || (a.action !== 'add_campaign_negative_keyword' && a.action !== 'exclude_youtube_placement')
@@ -1248,15 +1301,25 @@ export class MarketingAdsService {
     const res = await exec(g.authority.workspaceId, parsed);
     if (!res.ok) return res;
     this.clearOverviewCacheForScope(postConfirmGate.authority.identityId, postConfirmGate.authority.workspaceId);
-    // R1 M1: Synchronize campaignMetaCache after Meta/TikTok budget/status mutations so immediate 1-click Undo
-    // sees the committed post-mutation state instead of hitting false stale_state.
+    // R1 M1 + R2 LOW #1/#2/#3: Synchronize campaignMetaCache after Meta/TikTok budget/status mutations.
     if (
       parsed.action === 'update_daily_budget'
       || parsed.action === 'pause_campaign'
       || parsed.action === 'enable_campaign'
     ) {
       const audit = res.value.audit;
-      if (audit.status === 'succeeded') {
+      if (res.value.replayed) {
+        // R2 LOW #1: Replayed idempotency key returns an older audit whose newValue may no longer match live state.
+        this.campaignMetaSeq += 1;
+        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
+        this.campaignMetaCache.delete(metaKey);
+      } else if (audit.status === 'succeeded') {
+        this.campaignMetaSeq += 1;
+        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
+        if (this.campaignMetaMutationSeq.size > 1_000) {
+          const oldestSeqKey = this.campaignMetaMutationSeq.keys().next().value as string | undefined;
+          if (oldestSeqKey) this.campaignMetaMutationSeq.delete(oldestSeqKey);
+        }
         const nextDailyBudget =
           parsed.action === 'update_daily_budget'
             ? (
@@ -1293,8 +1356,11 @@ export class MarketingAdsService {
           const oldest = this.campaignMetaCache.keys().next().value as string | undefined;
           if (oldest) this.campaignMetaCache.delete(oldest);
         }
-      } else {
-        // Non-terminal or failed mutation ('pending' | 'unknown' | 'failed'): drop cached entry so retries are not falsely blocked.
+      } else if (audit.status === 'pending' || audit.status === 'unknown') {
+        // R2 LOW #2: Only drop cached entry on uncertain statuses ('pending' | 'unknown');
+        // keep cached state intact when audit.status === 'failed' because provider state did not change.
+        this.campaignMetaSeq += 1;
+        this.campaignMetaMutationSeq.set(metaKey, this.campaignMetaSeq);
         this.campaignMetaCache.delete(metaKey);
       }
     }
@@ -1357,6 +1423,30 @@ export class MarketingAdsService {
     if (!this.options.client.getGooglePaidOrganic) return { ok: false, error: 'unsupported' };
     const fetchPaidOrganic = this.options.client.getGooglePaidOrganic.bind(this.options.client);
     const res = await this.runCall(g.authority, () => fetchPaidOrganic(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
+  }
+
+  async getMetaAdSets(input?: unknown): Promise<MarketingAdsMetaAdSetsResult> {
+    const parsed = parseMetaDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getMetaAdSets) return { ok: false, error: 'unsupported' };
+    const fetchAdSets = this.options.client.getMetaAdSets.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchAdSets(g.authority.workspaceId, parsed));
+    if (!res.ok) return res;
+    return { ok: true, payload: res.value };
+  }
+
+  async getMetaAds(input?: unknown): Promise<MarketingAdsMetaAdsResult> {
+    const parsed = parseMetaDrilldownInput(input);
+    if (!parsed) return { ok: false, error: 'invalid_input' };
+    const g = await this.gate(ADS_READ_ROLES);
+    if (!g.ok) return g;
+    if (!this.options.client.getMetaAds) return { ok: false, error: 'unsupported' };
+    const fetchAds = this.options.client.getMetaAds.bind(this.options.client);
+    const res = await this.runCall(g.authority, () => fetchAds(g.authority.workspaceId, parsed));
     if (!res.ok) return res;
     return { ok: true, payload: res.value };
   }

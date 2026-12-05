@@ -6,9 +6,9 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 - Repository: `kentzu213/izzi-ai`
 - Branch: `main`
-- Latest `main` prerelease: `v1.14.0-beta.171` (`b2b76a4`, including `v1.14.0-beta.169` `2fe70e3` PR #103 Slice 5B legacy budget migration, `v1.14.0-beta.170` `92f9a63` Phase 3 GEO Prompt Portfolio, and `v1.14.0-beta.171` `b2b76a4` Sales/CRM Vietnamese fact-guard & vault hardening); workstation verified installed baseline prior to this slice: `v1.14.0-beta.168` (`e370691efe8c93b6d59014f480ca924f60d7aa49`).
-- Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `e0b3d6bcd4673e1f8adbd7a1fe99b11d9aa75871` (descending from `54c7e7c` and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
-- Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.168`, `app.asar=1.14.0-beta.168`, `openclaw.db` `PRAGMA integrity_check=ok`).
+- Latest `main` prerelease: `v1.14.0-beta.174` (`32557b6`, including `v1.14.0-beta.172` `837580a` `G2`–`G9` Ads hardening, `v1.14.0-beta.173` `274eceb` Founder Command Center, and `v1.14.0-beta.174` `32557b6` CRM P3 scale search); workstation verified installed baseline prior to `ADS-04 Slice 1B`: `v1.14.0-beta.172` (`837580a`).
+- Production backend (`https://api.izziapi.com`): live `izzi-api` `2.3.0` SHA `6eff5c267f978398223b189311a1fcafe3b32582` (`ADS-04 Slice 1A` read-only Meta AdSet & Ad/Creative drill-down endpoints, descending from `e0b3d6b`, `54c7e7c`, and `e497373`) with `/healthz/ready` `ok=true`, `supabase=ok`, `fixed_price_billing=ok`, `codex_lb=ok` (`ready`).
+- Installed Windows app: `F:\IzziAI\Izzi\Izzi AI.exe` (`FileVersion=1.14.0-beta.172`, `app.asar=1.14.0-beta.172`, `openclaw.db` `PRAGMA integrity_check=ok`).
 - Stable profile: `%APPDATA%\@openclaw\desktop`
 - Windows installer remains unsigned because an EV/OV signing certificate is not yet configured (`[pending_user_approval]`).
 
@@ -17,9 +17,9 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 - `MKT-00` through `MKT-04`: complete (`[done]`).
 - `MKT-05` through `MKT-07`: pending external staging inputs and explicit user approval (`CUSTOMER_MARKETING_ACTION_GATE_EXECUTOR_ENABLED = false`).
 - `MKT-08` (GitNexus): `gitnexus@1.6.9` CLI analysis works on isolated worktrees; host Antigravity MCP binary upgrade/restart pending (`42` vs `40` storage format).
-- `ADS-00` through `ADS-03`: complete (`[done]`) and verified live through `v1.14.0-beta.168`.
-- Izzi OS Phases 1–5B (`v1.14.0-beta.158`–`v1.14.0-beta.165` & `v1.14.0-beta.169`), Google/YouTube Ads v26 Phase 1–2 + read-only SEO/GEO Hub Phases 2–3 (`v1.14.0-beta.166`, `v1.14.0-beta.170`), and Sales/CRM Vietnamese fact-guard (`v1.14.0-beta.171`): complete (`[done]`).
-- `ADS-04` (Meta AdSet/Ad drill-down, Telegram Watchdog, Tier 1–2 / Meta CAPI, Level 2 autopilot): `[planned]`.
+- `ADS-00` through `ADS-03` + `G2`–`G9` hardening: complete (`[done]`) and verified live through `v1.14.0-beta.172`.
+- Izzi OS Phases 1–5B (`v1.14.0-beta.158`–`v1.14.0-beta.165` & `v1.14.0-beta.169`), Google/YouTube Ads v26 Phase 1–2 + read-only SEO/GEO Hub Phases 2–3 (`v1.14.0-beta.166`, `v1.14.0-beta.170`), Sales/CRM Vietnamese fact-guard & scale search (`v1.14.0-beta.171`, `v1.14.0-beta.174`), and Founder Command Center (`v1.14.0-beta.173`): complete (`[done]`).
+- `ADS-04` (`[in_progress]`): Slice 1A backend read-only Meta AdSet/Ad drill-down live (`6eff5c2`); Slice 1B Desktop Meta AdSet/Ad drill-down + opt-in Watchdog Telegram alert delivery in verification; Tier 1–2 attribution / Meta CAPI & Level 2 autopilot `[planned]`.
 - Video/F5-TTS commercial production remains deferred.
 
 ## Operating mode
@@ -29,8 +29,8 @@ Timestamp: 2026-12-05 (Asia/Ho_Chi_Minh)
 
 ## Current Next Action
 
-1. Release and live-verify the `G2`–`G9` Ads defense-in-depth hardening + docs reconciliation slice on top of `v1.14.0-beta.171` (`b2b76a4`).
-2. Start `ADS-04` (read-only Meta AdSet/Ad drill-down -> Telegram Watchdog delivery).
+1. Release and live-verify `ADS-04 Slice 1B` (Desktop read-only Meta AdSet/Ad drill-down + opt-in Watchdog Telegram alerts + `v1.14.0-beta.172` R2 LOW follow-ups) on top of `v1.14.0-beta.174` (`32557b6`).
+2. Next `ADS-04` slice: Tier 1–2 attribution (Pancake Inbox `ad_id` / `ctwa_clid`) + Meta CAPI / offline conversions sync.
 3. Keep `MKT-05`–`MKT-07` external publishing disabled until explicit staging inputs and reviewer approval are provided.
 
 ---

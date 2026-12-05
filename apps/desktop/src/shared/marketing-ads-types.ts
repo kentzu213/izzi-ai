@@ -808,3 +808,169 @@ export type MarketingAdsExecuteActionResult =
 export type MarketingAdsAuditListResult =
   | { ok: true; audits: AdsCampaignActionAuditEntry[] }
   | MarketingAdsFailure;
+
+/** Phase 4 (ADS-04): Meta AdSet & Ad/Creative Read-Only Drill-Down contracts. */
+export const META_NUMERIC_ID_PATTERN = /^[0-9]{5,30}$/;
+const META_THUMBNAIL_HOST_PATTERN = /^(?:[a-z0-9-]+\.)*(?:fbcdn\.net|cdninstagram\.com|fbsbx\.com)$/;
+
+export function sanitizeMetaThumbnailUrl(raw: unknown, maxLen = 600): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\u3164\ufeff]/g, '')
+    .trim();
+  if (!trimmed || trimmed.length > maxLen) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.port !== '' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return null;
+    if (!META_THUMBNAIL_HOST_PATTERN.test(parsed.hostname.toLowerCase())) return null;
+    const normalized = parsed.toString();
+    return normalized.length <= maxLen ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface MetaAdSetRow {
+  id: string;
+  campaignId: string;
+  campaignName: string | null;
+  adAccountId: string;
+  adAccountName: string;
+  name: string;
+  status: string;
+  effectiveStatus: string;
+  optimizationGoal: string | null;
+  destinationType: string | null;
+  billingEvent: string | null;
+  targetingSummary: string | null;
+  pageId: string | null;
+  dailyBudget: number | null;
+  lifetimeBudget: number | null;
+  currency: string;
+  originalSpend: number;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  reach: number;
+  ctr: number;
+  cpc: number;
+  cpm: number;
+  frequency: number;
+  messagingConversations: number;
+  costPerMessagingConversation: number | null;
+  health: AdsHealthStatus;
+  healthReasons: string[];
+}
+
+export interface MetaAdSetsPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  summary: {
+    totalCount: number;
+    activeCount: number;
+    spendingCount: number;
+    highFrequencyCount: number;
+    highCostCount: number;
+    totalSpendVnd: number;
+    totalMessagingConversations: number;
+  };
+  rows: MetaAdSetRow[];
+}
+
+export interface MetaAdRow {
+  id: string;
+  adSetId: string;
+  adSetName: string | null;
+  campaignId: string;
+  campaignName: string | null;
+  adAccountId: string;
+  adAccountName: string;
+  name: string;
+  status: string;
+  effectiveStatus: string;
+  creativeId: string | null;
+  creativeTitle: string | null;
+  creativeBody: string | null;
+  callToActionType: string | null;
+  objectType: string | null;
+  thumbnailUrl: string | null;
+  currency: string;
+  originalSpend: number;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  reach: number;
+  ctr: number;
+  cpc: number;
+  cpm: number;
+  frequency: number;
+  messagingConversations: number;
+  costPerMessagingConversation: number | null;
+  health: AdsHealthStatus;
+  healthReasons: string[];
+}
+
+export interface MetaAdsPayload {
+  workspaceId: string;
+  datePreset: AdsDatePreset;
+  accountId: string | null;
+  campaignId: string | null;
+  adSetId: string | null;
+  reportingCurrency: string;
+  syncedAt: string;
+  cached: boolean;
+  summary: {
+    totalCount: number;
+    activeCount: number;
+    spendingCount: number;
+    highFrequencyCount: number;
+    highCostCount: number;
+    totalSpendVnd: number;
+    totalMessagingConversations: number;
+  };
+  rows: MetaAdRow[];
+}
+
+export interface MarketingAdsMetaDrilldownInput {
+  datePreset?: AdsDatePreset;
+  accountId?: string | null;
+  campaignId?: string | null;
+  adSetId?: string | null;
+  refresh?: boolean;
+}
+
+export type MarketingAdsMetaAdSetsResult =
+  | { ok: true; payload: MetaAdSetsPayload }
+  | MarketingAdsFailure;
+
+export type MarketingAdsMetaAdsResult =
+  | { ok: true; payload: MetaAdsPayload }
+  | MarketingAdsFailure;
+
+/** Phase 4 (ADS-04): Watchdog Telegram alert delivery (Zero-PII owner self-notifications, encrypted token in main). */
+export interface AdsWatchTelegramStatus {
+  configured: boolean;
+  enabled: boolean;
+  chatIdMasked: string | null;
+  botUsername: string | null;
+  lastSentAt: string | null;
+  lastError: string | null;
+  updatedAt: string | null;
+}
+
+export interface AdsWatchTelegramSaveInput {
+  /** Optional when updating enabled/chatId on an already-connected bot. */
+  botToken?: string;
+  chatId: string;
+  enabled?: boolean;
+}
+
+export type AdsWatchTelegramResult =
+  | { ok: true; status: AdsWatchTelegramStatus }
+  | { ok: false; error: 'auth' | 'forbidden' | 'invalid_input' | 'unavailable' | 'kill_switch_engaged'; message: string };

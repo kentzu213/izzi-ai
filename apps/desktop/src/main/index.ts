@@ -158,6 +158,7 @@ import { MarketingAdsService } from './marketing/marketing-ads-service';
 import { MarketingAdsOAuthCoordinator } from './marketing/marketing-ads-oauth';
 import { MarketingAdsOptimizerService } from './marketing/marketing-ads-optimizer-service';
 import { AdsWatchdogService } from './marketing/marketing-ads-watchdog';
+import { AdsWatchTelegramNotifier } from './marketing/marketing-ads-telegram-notifier';
 import { resolveAdsOptimizerSkillsRoot } from './marketing/marketing-ads-skills';
 import { registerMarketingAdsIpc } from './marketing/marketing-ads-ipc';
 import { MarketingSeoGeoClient } from './marketing/marketing-seo-geo-client';
@@ -1513,6 +1514,15 @@ function setupIPC() {
       void vaultSyncEngine?.syncNow();
     },
   });
+  const marketingAdsTelegramNotifier = new AdsWatchTelegramNotifier({
+    resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
+    currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
+    settingsStore: dbManager,
+    crypto: safeStorage,
+    killSwitchOptions: {
+      killSwitchFilePath: path.join(app.getPath('userData'), 'marketing-kill-switch'),
+    },
+  });
   const marketingAdsWatchdog = new AdsWatchdogService({
     resolveAuthority: () => customerMarketingService.resolveCustomerCareAuthority(),
     currentIdentityId: () => authManager.getCurrentUser()?.id ?? null,
@@ -1539,10 +1549,19 @@ function setupIPC() {
         note.show();
       }
     },
+    notifyTelegram: async (authority, run) => {
+      await marketingAdsTelegramNotifier.sendScheduledAlert(authority, run);
+    },
     eventBus: departmentEventBus,
     log: (message, error) => console.warn('[MarketingAdsWatchdog]', message, error),
   });
-  registerMarketingAdsIpc(marketingAdsService, marketingAdsOAuth, marketingAdsOptimizerService, marketingAdsWatchdog);
+  registerMarketingAdsIpc(
+    marketingAdsService,
+    marketingAdsOAuth,
+    marketingAdsOptimizerService,
+    marketingAdsWatchdog,
+    marketingAdsTelegramNotifier,
+  );
   const marketingSeoGeoClient = new MarketingSeoGeoClient(authManager, {
     baseUrl: DESKTOP_RUNTIME_PROFILE.marketingApiBaseUrl
       ?? process.env.IZZI_NATIVE_MARKETING_API_URL,
