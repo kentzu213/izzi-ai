@@ -194,6 +194,7 @@ export interface GeoFiveStateDelta {
 
 export type GeoRowGapFilter = 'all' | 'unmentioned' | 'mentioned_unlinked' | 'error';
 
+export const GEO_SAMPLE_SOURCE_ID = 'growth-py-format-preview';
 export const GEO_HISTORY_MAX_SNAPSHOTS = 12;
 export const GEO_HISTORY_MAX_BYTES = 1_500_000;
 
@@ -347,7 +348,9 @@ const VALID_GEO_OK_STATUSES = new Set(['', 'ok', 'success']);
  * `timeout`, `skipped`, `blocked`, `rate_limited`, `pending`, typos) is marked `'error'` so
  * failed/incomplete runs never inflate denominator `n` with false negatives.
  */
-export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCitationObservation[] } | { ok: false; error: string } {
+export function parseGeoSnapshotJson(
+  rawJson: string,
+): { ok: true; rows: GeoCitationObservation[]; isSamplePreview: boolean } | { ok: false; error: string } {
   if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
     return { ok: false, error: 'Vui lòng dán hoặc tải file JSON snapshot GEO hợp lệ.' };
   }
@@ -360,6 +363,11 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
   } catch {
     return { ok: false, error: 'JSON không hợp lệ. Vui lòng kiểm tra cú pháp file snapshot.' };
   }
+  const sourceTag =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof (parsed as { source?: unknown }).source === 'string'
+      ? (parsed as { source: string }).source.trim().toLowerCase()
+      : '';
+  const isSamplePreview = sourceTag === GEO_SAMPLE_SOURCE_ID;
   const rawList: unknown[] | null = Array.isArray(parsed)
     ? parsed
     : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { rows?: unknown }).rows)
@@ -405,7 +413,7 @@ export function parseGeoSnapshotJson(rawJson: string): { ok: true; rows: GeoCita
   if (rows.length === 0) {
     return { ok: false, error: 'Không tìm thấy dòng quan sát GEO hợp lệ nào (cần ít nhất trường "query").' };
   }
-  return { ok: true, rows };
+  return { ok: true, rows, isSamplePreview };
 }
 
 function buildStateDelta(
@@ -451,10 +459,18 @@ export function filterGeoCitationRows(
   return rows.filter((r) => r.status === 'ok' && r.mention && !r.linked);
 }
 
-/** Workspace-scoped localStorage key for local $0 GEO snapshot history (prevents cross-workspace leakage). */
-export function geoSnapshotStorageKey(workspaceId: string): string {
-  const safe = workspaceId.trim().replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'default';
-  return `izzi.seo_geo.snapshots.v1.${safe}`;
+/**
+ * Workspace-scoped localStorage key for local $0 GEO snapshot history.
+ * Returns `null` for empty/blank or non-identifier workspace IDs so callers safely no-op
+ * instead of sharing a global fallback bucket (LOW-1).
+ */
+export function geoSnapshotStorageKey(workspaceId: string): string | null {
+  if (typeof workspaceId !== 'string') return null;
+  const trimmed = workspaceId.trim();
+  if (!trimmed || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmed)) {
+    return null;
+  }
+  return `izzi.seo_geo.snapshots.v1.${trimmed}`;
 }
 
 /**
@@ -488,6 +504,7 @@ export function parseGeoSnapshotHistoryJson(raw: string | null | undefined): Geo
     const label = cleanGeoCell(rec.label, 80, true) ?? `Snapshot ${result.length + 1}`;
     const savedAt = cleanGeoCell(rec.savedAt, 40, false) ?? new Date(0).toISOString();
     const source = cleanGeoCell(rec.source, 64, true) ?? 'local-json';
+    if (source.toLowerCase() === GEO_SAMPLE_SOURCE_ID) continue;
     const panelVersion = cleanGeoCell(rec.panelVersion, 32, false);
     seenIds.add(id);
     result.push({

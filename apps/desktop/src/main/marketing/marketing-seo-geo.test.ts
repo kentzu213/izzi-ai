@@ -400,9 +400,31 @@ describe('Dedicated SEO & GEO Command Center (Phase 2)', () => {
     expect(filterGeoCitationRows(currParsed.rows, 'mentioned_unlinked')).toHaveLength(1);
     expect(filterGeoCitationRows(currParsed.rows, 'error')).toHaveLength(1);
 
-    // Workspace storage key isolation
+    // Workspace storage key isolation & fail-closed rejection of invalid/empty workspace IDs (LOW-1)
+    expect(geoSnapshotStorageKey('ws-A')).toBe('izzi.seo_geo.snapshots.v1.ws-A');
     expect(geoSnapshotStorageKey('ws-A')).not.toBe(geoSnapshotStorageKey('ws-B'));
-    expect(geoSnapshotStorageKey('ws/../../evil')).toBe('izzi.seo_geo.snapshots.v1.ws_______evil');
+    expect(geoSnapshotStorageKey('')).toBeNull();
+    expect(geoSnapshotStorageKey('   ')).toBeNull();
+    expect(geoSnapshotStorageKey('ws/../../evil')).toBeNull();
+
+    // HIGH-1: Sample preview detected by content (`source: growth-py-format-preview`) even when caller passes isSample=false
+    const sampleParsed = parseGeoSnapshotJson(JSON.stringify({
+      source: 'growth-py-format-preview',
+      rows: [{ query: 'demo prompt', engine: 'Perplexity', status: 'ok', mention: true }],
+    }));
+    expect(sampleParsed.ok).toBe(true);
+    if (sampleParsed.ok) {
+      expect(sampleParsed.isSamplePreview).toBe(true);
+    }
+    // Tampered history containing sample source is also dropped on reload
+    expect(parseGeoSnapshotHistoryJson(JSON.stringify([{
+      id: 'sample-1',
+      label: 'Sneaky Sample',
+      savedAt: '2026-12-05T00:00:00.000Z',
+      source: 'growth-py-format-preview',
+      panelVersion: null,
+      rows: [{ query: 'demo', engine: 'Perplexity', status: 'ok', mention: true }],
+    }]))).toEqual([]);
 
     // Defense-in-depth history parser re-scrubs PII and enforces cap of GEO_HISTORY_MAX_SNAPSHOTS (12)
     const manyRecords: GeoSavedSnapshotRecord[] = Array.from({ length: 15 }, (_, idx) => ({

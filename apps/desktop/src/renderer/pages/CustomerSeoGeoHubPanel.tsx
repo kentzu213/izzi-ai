@@ -231,8 +231,10 @@ function formatDeltaBadge(entry: GeoStateDeltaEntry): { text: string; tone: 'goo
 
 function loadGeoHistoryFromStorage(workspaceId: string): GeoSavedSnapshotRecord[] {
   if (typeof window === 'undefined') return [];
+  const key = geoSnapshotStorageKey(workspaceId);
+  if (!key) return [];
   try {
-    const raw = window.localStorage.getItem(geoSnapshotStorageKey(workspaceId));
+    const raw = window.localStorage.getItem(key);
     return parseGeoSnapshotHistoryJson(raw);
   } catch {
     return [];
@@ -241,8 +243,9 @@ function loadGeoHistoryFromStorage(workspaceId: string): GeoSavedSnapshotRecord[
 
 function saveGeoHistoryToStorage(workspaceId: string, records: readonly GeoSavedSnapshotRecord[]): boolean {
   if (typeof window === 'undefined') return false;
+  const key = geoSnapshotStorageKey(workspaceId);
+  if (!key) return false;
   try {
-    const key = geoSnapshotStorageKey(workspaceId);
     if (records.length === 0) {
       window.localStorage.removeItem(key);
       return true;
@@ -340,6 +343,7 @@ export function CustomerSeoGeoHubPanel({
   const paidOrganicSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
   const psiSeqRef = useRef(0);
+  const geoSeqRef = useRef(0);
   const hasOverviewRef = useRef(false);
   const auditUrlRef = useRef(defaultWebsiteUrl);
 
@@ -399,6 +403,7 @@ export function CustomerSeoGeoHubPanel({
     paidOrganicSeqRef.current += 1;
     auditSeqRef.current += 1;
     psiSeqRef.current += 1;
+    geoSeqRef.current += 1;
     hasOverviewRef.current = false;
     setStatus(null);
     setOverview(null);
@@ -702,10 +707,11 @@ export function CustomerSeoGeoHubPanel({
       setGeoImportError(parsed.error);
       return;
     }
+    const detectedSample = isSample || parsed.isSamplePreview || rawText.trim() === SAMPLE_GEO_SNAPSHOT_JSON.trim();
     setGeoImportError(null);
     setGeoStorageNotice(null);
     setGeoRows(parsed.rows);
-    setGeoIsSamplePreview(isSample);
+    setGeoIsSamplePreview(detectedSample);
     setActiveGeoSnapshotId('');
     setGeoRowFilter('all');
   }, []);
@@ -715,7 +721,13 @@ export function CustomerSeoGeoHubPanel({
       setGeoImportError('Chưa có dòng quan sát GEO hợp lệ để lưu.');
       return;
     }
-    if (geoIsSamplePreview) {
+    const recheckedDraft = geoJsonDraft.trim() ? parseGeoSnapshotJson(geoJsonDraft) : null;
+    const isBlockedSample =
+      geoIsSamplePreview
+      || geoJsonDraft.trim() === SAMPLE_GEO_SNAPSHOT_JSON.trim()
+      || Boolean(recheckedDraft?.ok && recheckedDraft.isSamplePreview);
+    if (isBlockedSample) {
+      setGeoIsSamplePreview(true);
       setGeoImportError('Không lưu dữ liệu mẫu minh họa vào lịch sử đo thật. Hãy nạp file JSON đo thực tế trước khi lưu.');
       return;
     }
@@ -743,9 +755,9 @@ export function CustomerSeoGeoHubPanel({
     setGeoStorageNotice(
       persisted
         ? `Đã lưu "${record.label}" (${record.rows.length} dòng) vào lịch sử cục bộ của workspace.`
-        : 'Đã giữ kỳ đo trong phiên hiện tại nhưng trình duyệt từ chối ghi localStorage.',
+        : 'Đã giữ kỳ đo trong phiên hiện tại nhưng không thể ghi vào localStorage cho workspace này.',
     );
-  }, [geoHistory, geoIsSamplePreview, geoRows, geoSnapshotLabel, workspaceId]);
+  }, [geoHistory, geoIsSamplePreview, geoJsonDraft, geoRows, geoSnapshotLabel, workspaceId]);
 
   const handleSelectSavedGeoSnapshot = useCallback((snapshotId: string) => {
     setActiveGeoSnapshotId(snapshotId);
@@ -806,13 +818,16 @@ export function CustomerSeoGeoHubPanel({
       setGeoImportError('File JSON snapshot vượt quá giới hạn 500 KB.');
       return;
     }
+    const seq = ++geoSeqRef.current;
     const reader = new FileReader();
     reader.onload = () => {
+      if (seq !== geoSeqRef.current) return;
       const text = typeof reader.result === 'string' ? reader.result : '';
       setGeoJsonDraft(text);
       handleParseGeoSnapshot(text, false);
     };
     reader.onerror = () => {
+      if (seq !== geoSeqRef.current) return;
       setGeoImportError('Không đọc được file JSON vừa chọn.');
     };
     reader.readAsText(file, 'utf-8');
