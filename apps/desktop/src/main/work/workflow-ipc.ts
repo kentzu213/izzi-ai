@@ -16,7 +16,9 @@ import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electro
 import {
   WORKFLOW_MAX_JSON_BYTES,
   parseAndValidateWorkflowJson,
+  sanitizeWorkflowDefinition,
   serializeWorkflowJson,
+  validateWorkflowDefinition,
   type WorkflowDefinition,
 } from '../../shared/workflow-types';
 import { isTrustedMarketingSender } from '../marketing/marketing-ipc';
@@ -30,8 +32,101 @@ import {
 } from './unified-action-gate';
 import type { WorkflowEngine } from './workflow-engine';
 
+const WORKFLOW_MAX_TRIGGER_PAYLOAD_BYTES = 32 * 1024;
+const WORKFLOW_MAX_TRIGGER_DEPTH = 8;
+const WORKFLOW_MAX_TRIGGER_KEYS = 200;
+const FORBIDDEN_TRIGGER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function assertTrustedWorkflowSender(event: IpcMainInvokeEvent): boolean {
   return isTrustedMarketingSender(event);
+}
+
+const WORKFLOW_MAX_SAVE_DEPTH = 12;
+const WORKFLOW_MAX_SAVE_ITEMS = 3_000;
+
+/** Fast identity-tracking walk rejecting shared-reference DAG bombs / cycles BEFORE `JSON.stringify` (G2 R3 N-2). */
+function isSafeBoundedJsonTree(value: unknown, maxDepth: number, maxItems: number): boolean {
+  const seen = new WeakSet<object>();
+  let totalItems = 0;
+  const visit = (node: unknown, depth: number): boolean => {
+    if (depth > maxDepth) return false;
+    if (node === null || node === undefined || typeof node === 'string' || typeof node === 'boolean') return true;
+    if (typeof node === 'number') return Number.isFinite(node);
+    if (Array.isArray(node)) {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      totalItems += node.length;
+      if (totalItems > maxItems) return false;
+      for (const item of node) {
+        if (!visit(item, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (typeof node === 'object') {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      const p = Object.getPrototypeOf(node);
+      if (p !== Object.prototype && p !== null) return false;
+      const keys = Object.keys(node as Record<string, unknown>);
+      totalItems += keys.length;
+      if (totalItems > maxItems) return false;
+      for (const k of keys) {
+        if (FORBIDDEN_TRIGGER_KEYS.has(k)) return false;
+        if (!visit((node as Record<string, unknown>)[k], depth + 1)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+  return visit(value, 0);
+}
+
+/**
+ * Recursive fail-closed validation for untrusted renderer IPC `triggerPayload` (G2 R2 P2-1):
+ *  - Rejects prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ *  - Rejects shared-reference DAG bombs (`Array(200).fill(x)` × N) & circular graphs via `WeakSet`
+ *  - Rejects non-finite numbers, symbols, functions, non-plain class instances
+ *  - Caps nesting depth (`<= 8`) and total object keys + array elements (`<= 200`)
+ */
+export function isSafeTriggerPayloadRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const seen = new WeakSet<object>();
+  const state = { totalItems: 0 };
+  const visit = (node: unknown, depth: number): boolean => {
+    if (depth > WORKFLOW_MAX_TRIGGER_DEPTH) return false;
+    if (node === null || (depth > 0 && node === undefined) || typeof node === 'string' || typeof node === 'boolean') {
+      return true;
+    }
+    if (typeof node === 'number') return Number.isFinite(node);
+    if (Array.isArray(node)) {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      state.totalItems += node.length;
+      if (state.totalItems > WORKFLOW_MAX_TRIGGER_KEYS) return false;
+      for (const item of node) {
+        if (!visit(item, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (typeof node === 'object') {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      const p = Object.getPrototypeOf(node);
+      if (p !== Object.prototype && p !== null) return false;
+      const keys = Object.keys(node as Record<string, unknown>);
+      state.totalItems += keys.length;
+      if (state.totalItems > WORKFLOW_MAX_TRIGGER_KEYS) return false;
+      for (const k of keys) {
+        if (FORBIDDEN_TRIGGER_KEYS.has(k)) return false;
+        if (!visit((node as Record<string, unknown>)[k], depth + 1)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+  return visit(value, 0);
 }
 
 /** Create a main-process-owned Electron native confirmation dialog presenter (P1-1, fail-closed on unauthenticated owner). */
@@ -204,6 +299,10 @@ export function registerWorkflowIpc(
     if (authErr) {
       return { ok: false, errors: [authErr] };
     }
+    // G2 R3 N-2: Reject shared-reference DAG bombs / cyclic structures in O(<=3000) BEFORE calling JSON.stringify!
+    if (!isSafeBoundedJsonTree(rawDef, WORKFLOW_MAX_SAVE_DEPTH, WORKFLOW_MAX_SAVE_ITEMS)) {
+      return { ok: false, errors: ['Định nghĩa workflow không hợp lệ (chặn tham chiếu lặp, prototype hoặc lồng quá sâu)'] };
+    }
     // P2 #7: enforce byte-size ceiling before validating raw IPC object!
     let serializedBytes = 0;
     try {
@@ -214,7 +313,21 @@ export function registerWorkflowIpc(
     if (serializedBytes > WORKFLOW_MAX_JSON_BYTES) {
       return { ok: false, errors: [`Định nghĩa workflow vượt giới hạn ${WORKFLOW_MAX_JSON_BYTES} bytes`] };
     }
-    return engine.saveWorkflow(rawDef as WorkflowDefinition);
+    const validation = validateWorkflowDefinition(rawDef);
+    if (!validation.ok) {
+      return { ok: false, errors: validation.errors };
+    }
+    // G2 R2 P2-2 & P1-4: Renderer IPC saves ALWAYS force hostToolsEnabled=false and requireNativeConfirmation=true!
+    const { workflow: safeDef, strippedHostToolsCount } = sanitizeWorkflowDefinition(
+      rawDef as WorkflowDefinition,
+      { forceDisableHostTools: true, forceRequireNativeConfirmation: true },
+    );
+    const savedRes = engine.saveWorkflow(safeDef);
+    if (!savedRes.ok) return savedRes;
+    return {
+      ...savedRes,
+      strippedHostToolsCount,
+    };
   });
 
   ipcMain.handle('workflow:importJson', (event, rawJson: unknown) => {
@@ -225,9 +338,20 @@ export function registerWorkflowIpc(
     if (authErr) {
       return { ok: false, errors: [authErr] };
     }
-    const parsed = parseAndValidateWorkflowJson(typeof rawJson === 'string' ? rawJson : '');
+    if (typeof rawJson !== 'string' || !rawJson.trim()) {
+      return { ok: false, errors: ['JSON trống'] };
+    }
+    if (Buffer.byteLength(rawJson, 'utf8') > WORKFLOW_MAX_JSON_BYTES) {
+      return { ok: false, errors: [`Workflow JSON vượt giới hạn ${WORKFLOW_MAX_JSON_BYTES} bytes`] };
+    }
+    const parsed = parseAndValidateWorkflowJson(rawJson);
     if (!parsed.ok) return { ok: false, errors: parsed.errors };
-    return engine.saveWorkflow(parsed.workflow);
+    const savedRes = engine.saveWorkflow(parsed.workflow);
+    if (!savedRes.ok) return savedRes;
+    return {
+      ...savedRes,
+      strippedHostToolsCount: parsed.strippedHostToolsCount,
+    };
   });
 
   ipcMain.handle('workflow:exportJson', (event, workflowId: unknown) => {
@@ -262,15 +386,36 @@ export function registerWorkflowIpc(
       if (!input || typeof input.workflowId !== 'string' || !input.workflowId.trim()) {
         return { ok: false, error: 'Thiếu workflowId' };
       }
+      let safePayload: Record<string, unknown> = {};
+      if (input.triggerPayload !== undefined) {
+        if (!isSafeTriggerPayloadRecord(input.triggerPayload)) {
+          return { ok: false, error: 'triggerPayload không hợp lệ (chặn khóa prototype, kiểu dữ liệu lạ hoặc lồng quá sâu)' };
+        }
+        let payloadBytes = 0;
+        try {
+          payloadBytes = Buffer.byteLength(JSON.stringify(input.triggerPayload), 'utf8');
+        } catch {
+          return { ok: false, error: 'triggerPayload không thể serialize JSON' };
+        }
+        if (payloadBytes > WORKFLOW_MAX_TRIGGER_PAYLOAD_BYTES) {
+          return {
+            ok: false,
+            error: `triggerPayload vượt giới hạn ${WORKFLOW_MAX_TRIGGER_PAYLOAD_BYTES} bytes`,
+          };
+        }
+        safePayload = input.triggerPayload;
+      }
+      const cleanBusinessKey =
+        typeof input.businessKey === 'string'
+          ? sanitizeSingleLineForDialog(input.businessKey, 80) || undefined
+          : undefined;
       try {
-        // P2 #6: Renderer IPC runs ALWAYS start tainted=true (untrusted renderer/external input!).
+        // P2 #6 & G2: Renderer IPC runs ALWAYS start tainted=true and bind workspaceId strictly from main process!
         const result = await engine.runWorkflow({
           workflowId: input.workflowId.trim(),
-          businessKey: typeof input.businessKey === 'string' ? input.businessKey.trim().slice(0, 80) : undefined,
-          triggerPayload:
-            input.triggerPayload && typeof input.triggerPayload === 'object' && !Array.isArray(input.triggerPayload)
-              ? input.triggerPayload
-              : {},
+          workspaceId: resolveWorkspaceFilter() ?? undefined,
+          businessKey: cleanBusinessKey,
+          triggerPayload: safePayload,
           triggerTainted: true,
         });
         return { ok: true, result };
@@ -321,7 +466,10 @@ export function registerWorkflowIpc(
           expectedGraphDigest: input.expectedGraphDigest.trim(),
           expectedArtifactDigest: input.expectedArtifactDigest.trim(),
           approved: input.approved,
-          reviewerNote: typeof input.reviewerNote === 'string' ? input.reviewerNote : undefined,
+          reviewerNote:
+            typeof input.reviewerNote === 'string'
+              ? sanitizeSingleLineForDialog(input.reviewerNote, 240) || undefined
+              : undefined,
         });
         return { ok: true, result };
       } catch (err) {
@@ -346,10 +494,11 @@ export function registerWorkflowIpc(
       return { ok: false, error: 'Lượt chạy workflow không thuộc workspace hiện hành' };
     }
     try {
-      const result = engine.cancelWorkflowRun(
-        cleanRunId,
-        typeof reason === 'string' && reason.trim() ? reason.trim() : 'cancelled_by_operator',
-      );
+      const cleanReason =
+        typeof reason === 'string'
+          ? sanitizeSingleLineForDialog(reason, 240) || 'cancelled_by_operator'
+          : 'cancelled_by_operator';
+      const result = engine.cancelWorkflowRun(cleanRunId, cleanReason);
       return { ok: true, result };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -358,10 +507,12 @@ export function registerWorkflowIpc(
 
   ipcMain.handle('workflow:listGrants', (event, workflowId?: unknown) => {
     if (!assertTrustedWorkflowSender(event)) return [];
-    // P2 #10: never expose raw main-process HMAC signatures to renderer!
-    return actionGate.listPublicGrants(
-      typeof workflowId === 'string' && workflowId.trim() ? workflowId.trim() : undefined,
-    );
+    // P2 #10 & G2: Workspace-scoped SQL filter + HMAC stripped + secret/PII redacted!
+    void actionGate;
+    return engine.listPublicGrants({
+      workflowId: typeof workflowId === 'string' && workflowId.trim() ? workflowId.trim() : undefined,
+      workspaceId: resolveWorkspaceFilter(),
+    });
   });
 
   ipcMain.handle(

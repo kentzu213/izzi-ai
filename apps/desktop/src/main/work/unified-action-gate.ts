@@ -43,6 +43,7 @@ import {
   type CustomerMarketingKillSwitchOptions,
 } from '../customer-marketing/customer-marketing-loop-guardrails';
 import { canonicalizeJson } from '../../shared/canonical-json';
+import { redactSensitiveText } from '../../shared/secret-pii-gate';
 import {
   DEFAULT_CONNECTOR_CAPABILITIES,
   type ConnectorCapabilitySpec,
@@ -590,7 +591,14 @@ function mapGrant(row: RawGrantRow): ActionGateGrantRecord {
 export function toPublicGrantRecord(grant: ActionGateGrantRecord): PublicActionGateGrantRecord {
   const { hmacSignature: _redacted, ...rest } = grant;
   void _redacted;
-  return rest;
+  return {
+    ...rest,
+    reviewerNote: rest.reviewerNote ? redactSensitiveText(rest.reviewerNote).text : '',
+    lastError: rest.lastError ? redactSensitiveText(rest.lastError).text : null,
+    reconciliationMarker: rest.reconciliationMarker
+      ? redactSensitiveText(rest.reconciliationMarker).text
+      : null,
+  };
 }
 
 const DEFAULT_SAFE_CONNECTOR_ACTIONS = [

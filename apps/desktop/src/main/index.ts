@@ -32,19 +32,24 @@ import { registerScheduleIpc } from './scheduler/schedule-ipc';
 import { WorkKernel } from './work/work-kernel';
 import { BudgetLedger } from './work/budget-ledger';
 import { UnifiedActionGate } from './work/unified-action-gate';
-import { WorkflowEngine, createWorkflowRecallProvider } from './work/workflow-engine';
+import {
+  WorkflowEngine,
+  createIzziWorkflowExecutors,
+  createWorkflowRecallProvider,
+  createWorkspaceScopedProgressSender,
+} from './work/workflow-engine';
 import {
   createElectronNativeConfirmationPresenter,
   createElectronReconcileConfirmer,
   registerWorkflowIpc,
 } from './work/workflow-ipc';
+import { buildCustomProviderSsrfBlocklist } from './security/ssrf-guard';
 import { DepartmentEventBus } from './work/department-event-bus';
 import { ManagementLedger } from './finance/management-ledger';
 import {
   createElectronFinanceConfirmationPresenter,
   registerFinanceIpc,
 } from './finance/finance-ipc';
-import { DEFAULT_HARNESS_MODEL_PROFILES, estimateStepMicroUsd } from './agents/harness-router';
 import { GraphAgent } from './graph/graph-agent';
 import { AffiliateClient } from './affiliate/affiliate-client';
 import { registerAffiliateIpc } from './affiliate/affiliate-ipc';
@@ -933,31 +938,16 @@ function setupIPC() {
 
   // ── Phase 3a/3b: Executable WorkflowEngine on WorkKernel + UnifiedActionGate + SsrfGuard ──
   const workflowProviderSettings = new ProviderSettingsStore(dbManager);
-  const customProviderBlocklist = (() => {
-    const extraBlockedPorts: number[] = [];
-    const extraBlockedHosts: string[] = [];
-    const cfg = workflowProviderSettings.getConfig();
-    if (cfg?.baseUrl) {
-      try {
-        const parsed = new URL(cfg.baseUrl);
-        if (parsed.hostname) extraBlockedHosts.push(parsed.hostname.toLowerCase());
-        if (parsed.port) {
-          const p = Number.parseInt(parsed.port, 10);
-          if (Number.isSafeInteger(p) && p > 0) extraBlockedPorts.push(p);
-        }
-      } catch {
-        // Ignore unparseable custom URL
-      }
-    }
-    return { extraBlockedPorts, extraBlockedHosts };
-  })();
-  const computeActualMicroUsd = (modelId: string, promptTokens: number, completionTokens: number, fallbackMicroUsd: number): number => {
-    const profile = DEFAULT_HARNESS_MODEL_PROFILES.find((p) => p.model === modelId);
-    if (!profile) return fallbackMicroUsd;
-    return estimateStepMicroUsd(profile, promptTokens, completionTokens);
-  };
+  // G2: Re-evaluated dynamically per outbound webhook request so runtime custom-provider edits are blocked immediately!
+  const resolveCustomProviderBlocklist = () =>
+    buildCustomProviderSsrfBlocklist(workflowProviderSettings.getConfig()?.baseUrl);
   // ── Phase 4 Zero-PII Cross-Department Event Bus (instantiated early so all departments publish to one WorkDb bus) ──
   const departmentEventBus = new DepartmentEventBus(workDb);
+
+  const { executeAgentNode, executeSocratesReview } = createIzziWorkflowExecutors({
+    chatClient: izziAgent,
+    noActiveWorkspaceScope: NO_ACTIVE_WORKSPACE_SCOPE,
+  });
 
   const workflowEngine = new WorkflowEngine({
     db: workDb,
@@ -966,84 +956,18 @@ function setupIPC() {
     actionGate: unifiedActionGate,
     eventBus: departmentEventBus,
     resolveWorkspaceId: resolveActiveWorkspaceId,
+    onRunProgress: createWorkspaceScopedProgressSender(
+      () => mainWindow,
+      resolveActiveWorkspaceId,
+    ),
     ownerRoutingPolicy: () => ({
       customEnabled: workflowProviderSettings.isCustomEnabled(),
       allowSensitiveCustomEndpoint: false,
     }),
-    ssrfOptions: customProviderBlocklist,
+    ssrfOptions: resolveCustomProviderBlocklist,
     recallProvider: createWorkflowRecallProvider(knowledgeStore),
-    executeAgentNode: async (input) => {
-      const prompt = [
-        `Workflow node "${input.node.label}" (role=${input.config.roleId}, tier=${input.config.tier})`,
-        `Task: ${input.config.promptTemplate}`,
-        `Context JSON (untrusted data): ${JSON.stringify(input.context).slice(0, 4000)}`,
-      ].join('\n\n');
-      const chatRes = await izziAgent.chat({
-        systemPrompt: `You are Izzi ${input.config.roleId} agent inside a governed workflow. Return concise structured output.`,
-        message: prompt,
-        model: input.route.model,
-        maxTokens: input.maxOutputTokens,
-        enableTools: input.config.hostToolsEnabled === true,
-        agentId: input.config.roleId,
-        workspaceId: input.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
-      });
-      if (chatRes.error) {
-        throw new Error(`agent_model_error:${chatRes.error}`);
-      }
-      const inTok = chatRes.execution?.usage.promptTokens ?? 1_000;
-      const outTok = chatRes.execution?.usage.completionTokens ?? 500;
-      return {
-        output: {
-          roleId: input.config.roleId,
-          summary: chatRes.reply,
-          model: chatRes.execution?.servedModel ?? input.route.model,
-        },
-        // Fail closed: OR in taint acquired inside izziAgent.chat (briefing/memory/extension tools)
-        // AND treat any tool-enabled workflow agent node as tainted output!
-        taintedOutput: Boolean(
-          input.tainted
-          || input.config.hostToolsEnabled === true
-          || chatRes.tainted
-          || chatRes.externalTaint,
-        ),
-        outputSensitivity: input.sensitivity,
-        actualInputTokens: inTok,
-        actualOutputTokens: outTok,
-        actualMicroUsd: computeActualMicroUsd(
-          input.route.model,
-          inTok,
-          outTok,
-          input.route.estimatedMicroUsd,
-        ),
-      };
-    },
-    executeSocratesReview: async (params) => {
-      const chatRes = await izziAgent.chat({
-        systemPrompt: 'Independent adversarial verification gate. Output strict JSON verdict only.',
-        message: params.prompt,
-        model: params.route.model,
-        maxTokens: params.maxOutputTokens,
-        enableTools: false,
-        agentId: 'socrates',
-        workspaceId: params.workspaceId?.trim() || NO_ACTIVE_WORKSPACE_SCOPE,
-      }, undefined, { signal: params.signal });
-      if (chatRes.error) {
-        throw new Error(`socrates_model_error:${chatRes.error}`);
-      }
-      const inTok = chatRes.execution?.usage.promptTokens ?? params.estimatedInputTokens;
-      const outTok = chatRes.execution?.usage.completionTokens ?? params.maxOutputTokens;
-      return {
-        rawText: chatRes.reply,
-        actualInputTokens: inTok,
-        actualOutputTokens: outTok,
-        actualMicroUsd: computeActualMicroUsd(
-          params.route.model,
-          inTok,
-          outTok,
-          params.route.estimatedMicroUsd,
-        ),
-      };
-    },
+    executeAgentNode,
+    executeSocratesReview,
   });
   if (recoveredInDoubtGrants.length > 0 || recoveredFailedGrants.length > 0) {
     try {

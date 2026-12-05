@@ -38,6 +38,35 @@ export const HARD_BLOCKED_LOCAL_ROUTER_PORTS: ReadonlySet<number> = new Set([
 export const DEFAULT_ALLOWED_HTTPS_PORTS: ReadonlySet<number> = new Set([443]);
 export const MAX_SSRF_REDIRECT_HOPS = 3;
 
+/**
+ * Derive dynamic SSRF extra-blocked host/port entries from a custom provider `baseUrl`
+ * (re-evaluated per request so runtime settings changes take effect immediately without restart).
+ */
+export function buildCustomProviderSsrfBlocklist(
+  baseUrl: string | null | undefined,
+): Pick<SsrfValidationOptions, 'extraBlockedHosts' | 'extraBlockedPorts'> {
+  const extraBlockedPorts: number[] = [];
+  const extraBlockedHosts: string[] = [];
+  if (typeof baseUrl === 'string' && baseUrl.trim()) {
+    try {
+      const parsed = new URL(baseUrl.trim());
+      if (parsed.hostname) {
+        const cleanedHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+        if (cleanedHost) extraBlockedHosts.push(cleanedHost);
+      }
+      if (parsed.port) {
+        const p = Number.parseInt(parsed.port, 10);
+        if (Number.isSafeInteger(p) && p > 0 && p <= 65535) {
+          extraBlockedPorts.push(p);
+        }
+      }
+    } catch {
+      // Ignore unparseable custom URL
+    }
+  }
+  return { extraBlockedPorts, extraBlockedHosts };
+}
+
 export interface ResolvedDnsRecord {
   address: string;
   family: 4 | 6;
@@ -193,7 +222,7 @@ export function isBlockedIpAddress(ip: string): boolean {
 }
 
 function isBlockedHostname(hostname: string, extraBlocked: ReadonlySet<string>): boolean {
-  const h = hostname.trim().toLowerCase().replace(/\.$/, '');
+  const h = hostname.trim().toLowerCase().replace(/\.+$/, '');
   if (!h) return true;
   if (
     h === 'localhost' ||
@@ -257,16 +286,22 @@ export async function validateAndPinOutboundUrl(
     return { ok: false, code: 'blocked_port', reason: `Cổng ${String(port)} bị chặn bởi SSRF Guard` };
   }
 
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   const extraBlockedHosts = new Set<string>(
-    Array.from(options.extraBlockedHosts ?? [], (h) => h.trim().toLowerCase().replace(/^\[|\]$/g, '')),
+    Array.from(options.extraBlockedHosts ?? [], (h) =>
+      h.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''),
+    ).filter(Boolean),
   );
   if (isBlockedHostname(hostname, extraBlockedHosts)) {
     return { ok: false, code: 'blocked_hostname', reason: `Hostname nội bộ/cấm "${hostname}" bị chặn` };
   }
 
   if (options.allowedHosts) {
-    const allowSet = new Set<string>(Array.from(options.allowedHosts, (h) => h.trim().toLowerCase()));
+    const allowSet = new Set<string>(
+      Array.from(options.allowedHosts, (h) =>
+        h.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''),
+      ).filter(Boolean),
+    );
     if (!allowSet.has(hostname)) {
       return { ok: false, code: 'host_not_in_allowlist', reason: `Hostname "${hostname}" không nằm trong allowlist` };
     }
@@ -344,6 +379,8 @@ export interface PinnedHttpsRequestOptions extends SsrfValidationOptions {
   maxRedirects?: number;
   /** Optional injectable low-level transport for deterministic unit/red-team tests. */
   transport?: PinnedTransportFn;
+  /** Optional external AbortSignal (e.g. Operator Kill Switch) merged with total wall-clock deadline. */
+  signal?: AbortSignal;
 }
 
 export interface PinnedHttpsResponse {
@@ -365,6 +402,17 @@ const CROSS_ORIGIN_SAFE_REDIRECT_HEADERS = new Set([
 
 const defaultPinnedTransport: PinnedTransportFn = (req) => {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (val: { statusCode: number; headers: Record<string, string | string[] | undefined>; body: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const bareHostname = req.url.hostname.replace(/^\[|\]$/g, '');
     const isIpLiteral = net.isIP(bareHostname) !== 0;
     const request = https.request(
@@ -405,19 +453,24 @@ const defaultPinnedTransport: PinnedTransportFn = (req) => {
           chunks.push(chunk);
         });
         res.on('end', () => {
-          resolve({
+          settleResolve({
             statusCode: res.statusCode ?? 0,
             headers: res.headers as Record<string, string | string[] | undefined>,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
-        res.on('error', reject);
+        res.on('error', settleReject);
+        res.on('close', () => {
+          if (!settled) {
+            settleReject(new Error('HTTPS response stream closed prematurely before end'));
+          }
+        });
       },
     );
     request.on('timeout', () => {
       request.destroy(new Error(`HTTPS request timed out after ${req.timeoutMs}ms`));
     });
-    request.on('error', reject);
+    request.on('error', settleReject);
     if (req.body !== undefined) {
       request.write(req.body);
     }
@@ -448,8 +501,27 @@ export async function executeSsrfGuardedHttpsRequest(
   const transport = options.transport ?? defaultPinnedTransport;
 
   const controller = new AbortController();
+  const callerSignal = options.signal;
+  const onCallerAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal?.reason ?? new Error('SSRF guarded request aborted by caller'));
+    }
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      return {
+        ok: false,
+        code: 'aborted',
+        reason: 'Yêu cầu mạng ngoài đã bị hủy trước khi gửi',
+        requestSent: false,
+      };
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
   const deadlineTimer = setTimeout(() => {
-    controller.abort(new Error(`SSRF guarded request exceeded total deadline (${totalDeadlineMs}ms)`));
+    if (!controller.signal.aborted) {
+      controller.abort(new Error(`SSRF guarded request exceeded total deadline (${totalDeadlineMs}ms)`));
+    }
   }, totalDeadlineMs);
   if (typeof deadlineTimer.unref === 'function') {
     deadlineTimer.unref();
@@ -468,6 +540,14 @@ export async function executeSsrfGuardedHttpsRequest(
   try {
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       const remainingMs = deadlineEpochMs - Date.now();
+      if (callerSignal?.aborted) {
+        return {
+          ok: false,
+          code: 'aborted',
+          reason: 'Yêu cầu mạng ngoài đã bị hủy bởi Kill Switch',
+          requestSent: anyRequestSent,
+        };
+      }
       if (remainingMs <= 0 || controller.signal.aborted) {
         return {
           ok: false,
@@ -480,6 +560,16 @@ export async function executeSsrfGuardedHttpsRequest(
       const check = await validateAndPinOutboundUrl(currentUrl, options);
       if (!check.ok) {
         return { ok: false, code: check.code, reason: check.reason, requestSent: anyRequestSent };
+      }
+      if (callerSignal?.aborted || controller.signal.aborted) {
+        return {
+          ok: false,
+          code: callerSignal?.aborted ? 'aborted' : 'timeout',
+          reason: callerSignal?.aborted
+            ? 'Yêu cầu mạng ngoài đã bị hủy trước khi mở kết nối'
+            : `Vượt quá giới hạn thời gian tổng ${totalDeadlineMs}ms`,
+          requestSent: anyRequestSent,
+        };
       }
 
       anyRequestSent = true;
@@ -553,7 +643,28 @@ export async function executeSsrfGuardedHttpsRequest(
     }
 
     return { ok: false, code: 'too_many_redirects', reason: 'Vượt quá giới hạn chuyển hướng', requestSent: anyRequestSent };
+  } catch (err) {
+    if (callerSignal?.aborted) {
+      return {
+        ok: false,
+        code: 'aborted',
+        reason: 'Yêu cầu mạng ngoài đã bị hủy trong khi đang thực thi',
+        requestSent: anyRequestSent,
+      };
+    }
+    if (controller.signal.aborted) {
+      return {
+        ok: false,
+        code: 'timeout',
+        reason: `Vượt quá giới hạn thời gian tổng ${totalDeadlineMs}ms`,
+        requestSent: anyRequestSent,
+      };
+    }
+    throw err;
   } finally {
     clearTimeout(deadlineTimer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
 }
