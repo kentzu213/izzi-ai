@@ -1,0 +1,676 @@
+name: Release Desktop
+
+# Builds a desktop release from the PRIVATE source repo kentzu213/izzi-ai-source on
+# the free GitHub-hosted runners of this PUBLIC releases-only repo and publishes the
+# release here. Canonical copy: .github/public-release/release-desktop.yml in the
+# source repo, guarded by tools/public-release-workflow-contract.test.mjs and kept
+# byte-identical with `node tools/sync-public-release-workflow.mjs --check`.
+#
+# Required repository setup (owner):
+# - Environment `release-build` with deployment branch policy "main" only. Store
+#   SOURCE_READ_TOKEN (fine-grained PAT, Contents: read on izzi-ai-source only),
+#   GH_PACKAGES_TOKEN (read:packages) and the optional WIN_CSC_LINK /
+#   WIN_CSC_KEY_PASSWORD as ENVIRONMENT secrets of `release-build`, never as
+#   repository secrets. Only the build jobs use that environment.
+# - Release tags in izzi-ai-source must point at a neutral release commit whose
+#   subject is exactly "chore(desktop): release <version>". actions/checkout logs
+#   "HEAD is now at <sha> <subject>", so any other subject would be published; the
+#   build jobs fail when the checked-out subject does not match.
+#
+# Low reverse-engineering (REA) conditions. Logs of a public repo are public, so:
+# - Manual trigger only: workflow_dispatch with a validated tag input. No push,
+#   pull_request, pull_request_target, schedule or workflow_run triggers.
+# - Every job runs only on refs/heads/main and only when both github.actor and
+#   github.triggering_actor are the repository owner.
+# - Source checkout uses SOURCE_READ_TOKEN with persist-credentials: false.
+# - No actions/upload-artifact, no actions/cache, no setup-node/pnpm cache: source
+#   and build output leave the runner only as the 12 release assets.
+# - No set -x, no env/printenv dumps, no cat of source files. Every gate that runs
+#   repository code (contracts, install, lint, tsc/build, tests, safety suites,
+#   signing policy, packaging) writes stdout+stderr to $RUNNER_TEMP/gate-<id>.log
+#   via quiet-gate.sh or a pwsh redirect. The log shows only the gate name, its
+#   result and numeric test counts; failures say "details withheld from public log;
+#   reproduce locally". Moved-prompt scans print only paths and counts.
+# - Every action is pinned by commit SHA, identical to the source release workflow.
+# - One release at a time (concurrency). Default token is contents: read; only the
+#   jobs that write the draft release get contents: write.
+# - Dependency install never sees a token: `pnpm fetch --ignore-scripts` downloads
+#   with GH_PACKAGES_TOKEN, then `pnpm install --offline` runs the allowlisted build
+#   scripts (pnpm.onlyBuiltDependencies) without any token in its environment.
+# - Every asset upload re-checks that the release is still a draft first.
+# - The release tag is created on this repo's README-only main branch; no source
+#   commit is ever pushed here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Source tag to build and publish, for example v1.14.0-beta.214'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASES_REPO: ${{ github.repository }}
+
+jobs:
+  build-windows:
+    if: github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner && github.actor == github.repository_owner
+    runs-on: windows-latest
+    # SOURCE_READ_TOKEN, GH_PACKAGES_TOKEN and the optional legacy signing secrets
+    # (WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD) are environment secrets (main only).
+    environment: release-build
+    # Writes the draft release and its Windows assets (no artifact store is used).
+    permissions:
+      contents: write
+    outputs:
+      broad_distribution_allowed: ${{ steps.windows-signing-policy.outputs.broad_distribution_allowed }}
+      publish_allowed: ${{ steps.windows-signing-policy.outputs.publish_allowed }}
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Validate release tag
+        shell: bash
+        working-directory: .
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "Release tag must look like v1.2.3 or v1.2.3-beta.4." >&2
+            exit 1
+          fi
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kentzu213/izzi-ai-source
+          ref: refs/tags/${{ inputs.tag }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Verify neutral release commit
+        shell: bash
+        working-directory: .
+        run: |
+          subject="$(git log -1 --format=%s)"
+          pattern='^chore\(desktop\): release [0-9.]+(-beta\.[0-9]+)?$'
+          if [[ ! "$subject" =~ $pattern ]]; then
+            echo "::error::The release tag must point at a neutral 'chore(desktop): release <version>' commit." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          version: 9
+
+      - name: Prepare quiet gate runner
+        shell: bash
+        working-directory: .
+        run: |
+          cat > "$RUNNER_TEMP/quiet-gate.sh" <<'EOF'
+          # Usage: bash "$RUNNER_TEMP/quiet-gate.sh" <gate-id> <command> [args...]
+          # Runs one release gate with stdout+stderr kept in $RUNNER_TEMP/gate-<id>.log.
+          # The public log shows only the gate name, its result and numeric test counts.
+          set -uo pipefail
+          gate="$1"
+          shift
+          log="$RUNNER_TEMP/gate-$gate.log"
+          if NO_COLOR=1 "$@" >"$log" 2>&1; then
+            echo "gate $gate passed"
+            LC_ALL=C grep -E '^[^[:alnum:]]*(tests|suites|pass|fail|cancelled|skipped|todo) [0-9]+$|^ *(Test Files|Tests) +[0-9]+ ' "$log" \
+              | LC_ALL=C grep -Eo '(Test Files|Tests|tests|suites|pass|fail|cancelled|skipped|todo) +[0-9]+( (passed|failed|skipped|todo))?( \| [0-9]+ (passed|failed|skipped|todo))*( \([0-9]+\))?' \
+              | sed 's/^/  /' || true
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::gate $gate failed with exit status $status (details withheld from public log; reproduce locally)"
+          exit 1
+          EOF
+
+      - name: Run GitHub Actions runtime contract
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" actions-contract pnpm test:actions
+        working-directory: .
+
+      - name: Run public release workflow contract
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" public-release-contract pnpm test:public-release
+        working-directory: .
+
+      # Moved from the private Desktop CI (Windows-only pwsh contracts).
+      - name: Run clean-host lifecycle contract
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/quiet-gate.sh" clean-host-lifecycle pnpm --filter @openclaw/desktop test:clean-host-lifecycle
+          bash "$RUNNER_TEMP/quiet-gate.sh" clean-host-bundle pnpm --filter @openclaw/desktop test:clean-host-bundle
+        working-directory: .
+
+      - name: Run Customer Marketing staging launcher contract
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" marketing-staging-launcher pnpm --filter @openclaw/desktop test:marketing-staging-launcher
+        working-directory: .
+
+      # Downloads every package into the store without running any install script,
+      # so GH_PACKAGES_TOKEN never reaches dependency code.
+      - name: Fetch dependencies
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" fetch-dependencies pnpm fetch --frozen-lockfile --ignore-scripts
+        working-directory: .
+        env:
+          # Cross-repo private package read (@kentzu213/graph-view in izzi-web).
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+
+      # Offline install from the store: runs only the allowlisted build scripts
+      # (pnpm.onlyBuiltDependencies) and has no token in its environment.
+      - name: Install dependencies
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" install-dependencies pnpm install --offline --frozen-lockfile
+        working-directory: .
+
+      - name: Test Windows signing policy
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" signing-policy pnpm test:signing-policy
+
+      - name: Run workspace lint
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" lint pnpm lint
+        working-directory: .
+
+      - name: Run ESLint config contract tests
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" lint-config pnpm test:lint-config
+        working-directory: .
+
+      - name: Build desktop app
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" build pnpm build
+
+      - name: Enforce renderer bundle budget
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" renderer-budget pnpm test:renderer-budget
+        working-directory: .
+
+      - name: Enforce anti-RE packaging hardening
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" anti-re pnpm test:anti-re
+        working-directory: .
+
+      - name: Enforce moved-prompt fingerprints (no server-only prompt text in dist)
+        run: pnpm test:moved-prompts
+        working-directory: .
+
+      - name: Run desktop tests
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" desktop-tests pnpm test
+
+      - name: Run Socrates vendored-integrity tests
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" socrates pnpm test:socrates
+        working-directory: .
+
+      - name: Package Windows
+        id: package-windows
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+          $rawLink = $env:WIN_CSC_LINK
+          $rawPass = $env:WIN_CSC_KEY_PASSWORD
+          Remove-Item Env:WIN_CSC_LINK, Env:WIN_CSC_KEY_PASSWORD, Env:CSC_LINK, Env:CSC_KEY_PASSWORD -ErrorAction SilentlyContinue
+          $csc = & ./scripts/validate-windows-csc-secrets.ps1 -RawLink $rawLink -RawPass $rawPass
+          "signing_configured=$($csc.configured.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          pnpm rebuild:native:electron *> "$env:RUNNER_TEMP/gate-rebuild-native.log"
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error::gate rebuild-native failed (details withheld from public log; reproduce locally)' }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            if ($csc.configured) {
+              $env:CSC_LINK = $csc.cleanLink
+              $env:CSC_KEY_PASSWORD = $rawPass
+            }
+            pnpm exec electron-builder --win --config electron-builder.json --config.npmRebuild=false --publish never *> "$env:RUNNER_TEMP/gate-package-windows.log"
+            if ($LASTEXITCODE -ne 0) { Write-Host '::error::gate package-windows failed (details withheld from public log; reproduce locally)' }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:CSC_LINK, Env:CSC_KEY_PASSWORD -ErrorAction SilentlyContinue
+            $rawLink = $null
+            $rawPass = $null
+            $csc = $null
+          }
+          } catch { Write-Host '::error::gate package-windows failed (details withheld from public log; reproduce locally)'; exit 1 }
+
+      - name: List packaged Windows assets
+        shell: bash
+        run: |
+          for asset in release/Izzi-AI-* release/latest*.yml; do
+            if [[ -f "$asset" ]]; then echo "produced ${asset##*/}"; fi
+          done
+
+      # Reads the fuses back from the packaged binary: after-pack.cjs must have
+      # flipped them, not just declared them in source (test:anti-re).
+      - name: Verify packaged Electron fuses
+        run: node scripts/verify-packaged-fuses.cjs "release/win-unpacked/Izzi AI.exe"
+
+      # The pre-package scan cannot see app.asar (production node_modules) or the .ocx
+      # archives before-pack.cjs builds during packaging, so scan the packaged output too.
+      - name: Enforce moved-prompt fingerprints on packaged Windows output
+        run: pnpm test:moved-prompts
+        working-directory: .
+        env:
+          MOVED_PROMPTS_SCAN_ROOT: apps/desktop/release/win-unpacked/resources
+
+      # Electron 42+ downloads its binary on first run instead of on postinstall; the safety
+      # suite below runs node_modules/electron/dist/electron.exe, so fetch it (checksum-verified).
+      - name: Download pinned Electron binary
+        run: pnpm exec install-electron
+
+      # Also covers the private Desktop CI "Customer Marketing safety core" step: it runs
+      # the same core harness against the packaged app.asar.
+      - name: Run packaged Customer Marketing safety suite
+        shell: pwsh
+        run: |
+          try {
+          ./scripts/run-customer-marketing-packaged-safety-suite.ps1 `
+            -PackagedAppRoot ./release/win-unpacked `
+            -ElectronPath ./node_modules/electron/dist/electron.exe `
+            -ProofDirectory "$env:RUNNER_TEMP/izzi-mkt04-packaged-safety" `
+            *> "$env:RUNNER_TEMP/gate-packaged-safety.log"
+          } catch { Write-Host '::error::gate packaged-safety failed (details withheld from public log; reproduce locally)'; exit 1 }
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { Write-Host '::error::gate packaged-safety failed (details withheld from public log; reproduce locally)' }
+
+      - name: Enforce Windows signing policy
+        id: windows-signing-policy
+        shell: pwsh
+        env:
+          # Explicit opt-in for publishing an unsigned prerelease. Absent or any
+          # value other than 'true' keeps the release a draft. Stable releases
+          # always require a valid Authenticode signature regardless of this.
+          UNSIGNED_PRERELEASE_PUBLISH_OPT_IN: ${{ vars.ALLOW_UNSIGNED_PRERELEASE_PUBLISH }}
+          WINDOWS_SIGNING_CONFIGURED: ${{ steps.package-windows.outputs.signing_configured }}
+        run: |
+          try {
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $installer = (Resolve-Path "release/Izzi-AI-$version-win-x64.exe").Path
+          $optIn = "$($env:UNSIGNED_PRERELEASE_PUBLISH_OPT_IN)"
+          $requireSigned = $env:WINDOWS_SIGNING_CONFIGURED -eq 'true'
+          $receipt = & ./scripts/verify-windows-signing-policy.ps1 `
+            -Tag $env:RELEASE_TAG -InstallerPath $installer `
+            -UnsignedPrereleaseOptIn $optIn `
+            -RequireSigned:$requireSigned | ConvertFrom-Json
+          "channel=$($receipt.channel)" >> $env:GITHUB_OUTPUT
+          "signature=$($receipt.signature)" >> $env:GITHUB_OUTPUT
+          "broad_distribution_allowed=$($receipt.broadDistributionAllowed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "publish_allowed=$($receipt.publishAllowed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          } catch { Write-Host '::error::gate windows-signing-policy failed (details withheld from public log; reproduce locally)'; exit 1 }
+
+      - name: Ensure GitHub release exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_SIGNING_CHANNEL: ${{ steps.windows-signing-policy.outputs.channel }}
+          WINDOWS_SIGNATURE: ${{ steps.windows-signing-policy.outputs.signature }}
+          WINDOWS_BROAD_DISTRIBUTION_ALLOWED: ${{ steps.windows-signing-policy.outputs.broad_distribution_allowed }}
+          WINDOWS_PUBLISH_ALLOWED: ${{ steps.windows-signing-policy.outputs.publish_allowed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $notes = @"
+          Automated Izzi AI desktop release $($tag -replace '^v', '').
+
+          Windows signing policy receipt:
+          - channel=$env:WINDOWS_SIGNING_CHANNEL
+          - signature=$env:WINDOWS_SIGNATURE
+          - broadDistributionAllowed=$env:WINDOWS_BROAD_DISTRIBUTION_ALLOWED
+          - publishAllowed=$env:WINDOWS_PUBLISH_ALLOWED
+          "@
+          $existing = gh release view $tag --repo $env:RELEASES_REPO `
+            --json tagName,isDraft,isPrerelease 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $release = $existing | ConvertFrom-Json
+            if (-not $release.isDraft) {
+              throw "Release $tag is already published; refusing to replace its assets."
+            }
+            if ($release.isPrerelease -ne $tag.Contains('-')) {
+              throw "Draft release $tag has the wrong prerelease state."
+            }
+          } else {
+            $title = $tag -replace '^v', ''
+            # The tag is created on this repo's README-only default branch when the
+            # draft is published, so no source commit is ever pushed here.
+            $arguments = @(
+              'release', 'create', $tag,
+              '--repo', $env:RELEASES_REPO,
+              '--draft',
+              '--title', $title,
+              '--notes', $notes,
+              '--target', 'main'
+            )
+            if ($tag.Contains('-')) {
+              $arguments += '--prerelease'
+            } else {
+              $arguments += '--latest'
+            }
+            & gh @arguments
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unable to create GitHub release $tag."
+            }
+          }
+          & gh release edit $tag --repo $env:RELEASES_REPO --notes $notes
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to persist the Windows signing policy receipt for $tag."
+          }
+
+      - name: Confirm release is still a draft
+        shell: bash
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          is_draft="$(gh release view "$RELEASE_TAG" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft)"
+          if [[ "$is_draft" != "true" ]]; then
+            echo "::error::Release $RELEASE_TAG is no longer a draft; refusing to replace its assets." >&2
+            exit 1
+          fi
+
+      - name: Upload Windows release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $assets = @(
+            (Resolve-Path "release/Izzi-AI-$version-win-x64.exe").Path,
+            (Resolve-Path "release/Izzi-AI-$version-win-x64.exe.blockmap").Path,
+            (Resolve-Path 'release/latest.yml').Path
+          )
+          & gh release upload $env:RELEASE_TAG @assets `
+            --repo $env:RELEASES_REPO --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Unable to upload the Windows release assets.'
+          }
+
+  build-mac:
+    if: github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner && github.actor == github.repository_owner
+    runs-on: macos-latest
+    # Windows creates the draft and uploads its assets first. macOS extends the
+    # same draft; the final job publishes only after all 12 assets are verified.
+    needs: build-windows
+    # SOURCE_READ_TOKEN and GH_PACKAGES_TOKEN are environment secrets (main only).
+    environment: release-build
+    # Uploads the macOS assets to the draft release (no artifact store is used).
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Validate release tag
+        shell: bash
+        working-directory: .
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "Release tag must look like v1.2.3 or v1.2.3-beta.4." >&2
+            exit 1
+          fi
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kentzu213/izzi-ai-source
+          ref: refs/tags/${{ inputs.tag }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Verify neutral release commit
+        shell: bash
+        working-directory: .
+        run: |
+          subject="$(git log -1 --format=%s)"
+          pattern='^chore\(desktop\): release [0-9.]+(-beta\.[0-9]+)?$'
+          if [[ ! "$subject" =~ $pattern ]]; then
+            echo "::error::The release tag must point at a neutral 'chore(desktop): release <version>' commit." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          version: 9
+
+      - name: Prepare quiet gate runner
+        shell: bash
+        working-directory: .
+        run: |
+          cat > "$RUNNER_TEMP/quiet-gate.sh" <<'EOF'
+          # Usage: bash "$RUNNER_TEMP/quiet-gate.sh" <gate-id> <command> [args...]
+          # Runs one release gate with stdout+stderr kept in $RUNNER_TEMP/gate-<id>.log.
+          # The public log shows only the gate name, its result and numeric test counts.
+          set -uo pipefail
+          gate="$1"
+          shift
+          log="$RUNNER_TEMP/gate-$gate.log"
+          if NO_COLOR=1 "$@" >"$log" 2>&1; then
+            echo "gate $gate passed"
+            LC_ALL=C grep -E '^[^[:alnum:]]*(tests|suites|pass|fail|cancelled|skipped|todo) [0-9]+$|^ *(Test Files|Tests) +[0-9]+ ' "$log" \
+              | LC_ALL=C grep -Eo '(Test Files|Tests|tests|suites|pass|fail|cancelled|skipped|todo) +[0-9]+( (passed|failed|skipped|todo))?( \| [0-9]+ (passed|failed|skipped|todo))*( \([0-9]+\))?' \
+              | sed 's/^/  /' || true
+            exit 0
+          else
+            status=$?
+          fi
+          echo "::error::gate $gate failed with exit status $status (details withheld from public log; reproduce locally)"
+          exit 1
+          EOF
+
+      - name: Provision macOS native architectures
+        run: >-
+          npm pkg set --json
+          'pnpm.supportedArchitectures.os=["darwin"]'
+          'pnpm.supportedArchitectures.cpu=["x64","arm64"]'
+        working-directory: .
+
+      # Downloads every package into the store without running any install script,
+      # so GH_PACKAGES_TOKEN never reaches dependency code.
+      - name: Fetch dependencies
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" fetch-dependencies pnpm fetch --frozen-lockfile --ignore-scripts
+        working-directory: .
+        env:
+          # Cross-repo private package read (@kentzu213/graph-view in izzi-web).
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+
+      # Offline install from the store: runs only the allowlisted build scripts
+      # (pnpm.onlyBuiltDependencies) and has no token in its environment.
+      - name: Install dependencies
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" install-dependencies pnpm install --offline --frozen-lockfile
+        working-directory: .
+
+      - name: Build desktop app
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" build pnpm build
+
+      - name: Enforce anti-RE packaging hardening
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" anti-re pnpm test:anti-re
+        working-directory: .
+
+      - name: Enforce moved-prompt fingerprints (no server-only prompt text in dist)
+        run: pnpm test:moved-prompts
+        working-directory: .
+
+      - name: Package macOS
+        shell: bash
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" package-macos npx electron-builder --mac --config electron-builder.json --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: List packaged macOS assets
+        shell: bash
+        run: |
+          for asset in release/Izzi-AI-* release/latest*.yml; do
+            if [[ -f "$asset" ]]; then echo "produced ${asset##*/}"; fi
+          done
+
+      - name: Keep macOS 12 installs off this update
+        run: node scripts/stamp-mac-update-minimum-os.cjs release/latest-mac.yml
+
+      - name: Verify packaged Electron fuses
+        run: >-
+          node scripts/verify-packaged-fuses.cjs
+          "release/mac/Izzi AI.app/Contents/MacOS/Izzi AI"
+          "release/mac-arm64/Izzi AI.app/Contents/MacOS/Izzi AI"
+
+      # Same packaged-output scan as Windows: app.asar entries plus bundled .ocx archives.
+      - name: Enforce moved-prompt fingerprints on packaged macOS output
+        run: pnpm test:moved-prompts
+        working-directory: .
+        env:
+          MOVED_PROMPTS_SCAN_ROOT: "apps/desktop/release/mac/Izzi AI.app/Contents/Resources:apps/desktop/release/mac-arm64/Izzi AI.app/Contents/Resources"
+
+      - name: Confirm release is still a draft
+        shell: bash
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          is_draft="$(gh release view "$RELEASE_TAG" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft)"
+          if [[ "$is_draft" != "true" ]]; then
+            echo "::error::Release $RELEASE_TAG is no longer a draft; refusing to replace its assets." >&2
+            exit 1
+          fi
+
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          assets=(
+            "release/Izzi-AI-${version}-mac-x64.dmg"
+            "release/Izzi-AI-${version}-mac-x64.dmg.blockmap"
+            "release/Izzi-AI-${version}-mac-x64.zip"
+            "release/Izzi-AI-${version}-mac-x64.zip.blockmap"
+            "release/Izzi-AI-${version}-mac-arm64.dmg"
+            "release/Izzi-AI-${version}-mac-arm64.dmg.blockmap"
+            "release/Izzi-AI-${version}-mac-arm64.zip"
+            "release/Izzi-AI-${version}-mac-arm64.zip.blockmap"
+            "release/latest-mac.yml"
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          gh release upload "$RELEASE_TAG" "${assets[@]}" \
+            --repo "$RELEASES_REPO" --clobber
+
+  verify-and-publish-release:
+    if: github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-mac]
+    # Publishes the verified draft release. Uses only the job token (no checkout),
+    # so it needs no environment secrets.
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release tag
+        shell: bash
+        working-directory: .
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "Release tag must look like v1.2.3 or v1.2.3-beta.4." >&2
+            exit 1
+          fi
+
+      - name: Verify complete release inventory
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_BROAD_DISTRIBUTION_ALLOWED: ${{ needs.build-windows.outputs.broad_distribution_allowed }}
+          WINDOWS_PUBLISH_ALLOWED: ${{ needs.build-windows.outputs.publish_allowed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $requiredNames = @(
+            "Izzi-AI-$version-win-x64.exe",
+            "Izzi-AI-$version-win-x64.exe.blockmap",
+            'latest.yml',
+            "Izzi-AI-$version-mac-x64.dmg",
+            "Izzi-AI-$version-mac-x64.dmg.blockmap",
+            "Izzi-AI-$version-mac-x64.zip",
+            "Izzi-AI-$version-mac-x64.zip.blockmap",
+            "Izzi-AI-$version-mac-arm64.dmg",
+            "Izzi-AI-$version-mac-arm64.dmg.blockmap",
+            "Izzi-AI-$version-mac-arm64.zip",
+            "Izzi-AI-$version-mac-arm64.zip.blockmap",
+            'latest-mac.yml'
+          )
+          $release = gh release view $env:RELEASE_TAG `
+            --repo $env:RELEASES_REPO `
+            --json isDraft,isPrerelease,assets | ConvertFrom-Json
+          if (-not $release.isDraft) {
+            throw 'Release must remain a draft until the inventory is complete.'
+          }
+          if ($release.isPrerelease -ne $env:RELEASE_TAG.Contains('-')) {
+            throw 'Release prerelease state does not match the tag.'
+          }
+          $assets = @($release.assets)
+          foreach ($name in $requiredNames) {
+            $asset = $assets | Where-Object name -eq $name
+            if (-not $asset) {
+              throw "Missing release asset: $name"
+            }
+            if ($asset.size -le 0) {
+              throw "Release asset is empty: $name"
+            }
+            if ($asset.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+              throw "Release asset has no valid SHA-256 digest: $name"
+            }
+          }
+          if ($assets.Count -ne $requiredNames.Count) {
+            $unexpected = $assets.name | Where-Object { $_ -notin $requiredNames }
+            throw "Unexpected release inventory: $($unexpected -join ', ')"
+          }
+          if ($env:WINDOWS_PUBLISH_ALLOWED -ne 'true') {
+            Write-Host 'Unsigned prerelease inventory verified; keeping the release draft for internal evaluation.'
+            Write-Host 'Set the ALLOW_UNSIGNED_PRERELEASE_PUBLISH repository variable to true to publish it.'
+            exit 0
+          }
+          if ($env:WINDOWS_BROAD_DISTRIBUTION_ALLOWED -ne 'true' -and -not $env:RELEASE_TAG.Contains('-')) {
+            throw 'Stable releases require a valid Authenticode signature before publication.'
+          }
+          & gh release edit $env:RELEASE_TAG `
+            --repo $env:RELEASES_REPO --draft=false
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Unable to publish the verified desktop release.'
+          }
+          $published = gh release view $env:RELEASE_TAG `
+            --repo $env:RELEASES_REPO `
+            --json isDraft,isPrerelease,assets | ConvertFrom-Json
+          $expectedPrerelease = $env:RELEASE_TAG.Contains('-')
+          $publishedAssetCount = @($published.assets).Count
+          if ($published.isDraft -or ($published.isPrerelease -ne $expectedPrerelease) -or ($publishedAssetCount -ne $requiredNames.Count)) {
+            throw 'Published release state does not match the verified draft.'
+          }
