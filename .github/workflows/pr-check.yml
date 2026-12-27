@@ -1,0 +1,121 @@
+name: PR Check
+
+# Runs the desktop checks for one commit of the PRIVATE source repo kentzu213/izzi-ai-source on
+# the free GitHub-hosted runners of this PUBLIC releases-only repo. Canonical copy:
+# .github/public-release/pr-check.yml in the source repo, guarded by tools/pr-check.test.mjs and
+# copied here with tools/sync-public-release-workflow.mjs. Start it in the source repo with
+# `node tools/pr-check.mjs`, which also writes the result on the pull request.
+#
+# Logs of a public repo are public. The rules at the top of release-desktop.yml apply here too, and:
+# - Pull request commits describe unreleased work, and actions/checkout prints the commit subject.
+#   So git fetches the source here, with its output kept in a file on the runner.
+# - Nothing leaves the runner: no artifact, no cache, no release and no job summary. Vitest would
+#   write a summary by itself, so the gates run without the runner's command files.
+# - The code is not merged yet, so the job gets no GitHub permission, no signing secret and no
+#   package token. It uses one secret of the environment `release-build`: SOURCE_READ_TOKEN, only to
+#   fetch the source, before any code of the commit runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Full commit SHA in the source repo'
+        required: true
+        type: string
+
+run-name: PR Check ${{ inputs.sha }}
+
+permissions: {}
+
+env:
+  SOURCE_SHA: ${{ inputs.sha }}
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner && github.actor == github.repository_owner
+    # Windows, like the release build: the clean-host, launcher and signing checks need it.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: release-build
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate commit SHA
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The commit must be a full lowercase SHA." >&2
+            exit 1
+          fi
+
+      - name: Prepare quiet gate runner
+        run: |
+          cat > "$RUNNER_TEMP/quiet-gate.sh" <<'EOF'
+          # Usage: bash "$RUNNER_TEMP/quiet-gate.sh" <gate-id> <command> [args...]
+          # Runs one check with stdout+stderr kept in $RUNNER_TEMP/gate-<id>.log.
+          # The public log shows only the gate name, its result and numeric test counts.
+          set -uo pipefail
+          gate="$1"
+          shift
+          log="$RUNNER_TEMP/gate-$gate.log"
+          status=0
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE NO_COLOR=1 "$@" >"$log" 2>&1 || status=$?
+          if [[ "$status" -eq 0 ]]; then
+            echo "gate $gate passed"
+          else
+            echo "::error::gate $gate failed with exit status $status (details withheld from public log; reproduce locally)"
+          fi
+          LC_ALL=C grep -E '^[^[:alnum:]]*(tests|suites|pass|fail|cancelled|skipped|todo) [0-9]+$|^ *(Test Files|Tests) +[0-9]+ ' "$log" \
+            | LC_ALL=C grep -Eo '(Test Files|Tests|tests|suites|pass|fail|cancelled|skipped|todo) +[0-9]+( (passed|failed|skipped|todo))?( \| [0-9]+ (passed|failed|skipped|todo))*( \([0-9]+\))?' \
+            | sed 's/^/  /' || true
+          exit "$status"
+          EOF
+
+      - name: Fetch source
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: |
+          basic="$(printf 'x-access-token:%s' "$SOURCE_READ_TOKEN" | base64 -w0)"
+          export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          bash "$RUNNER_TEMP/quiet-gate.sh" init-source git init .
+          bash "$RUNNER_TEMP/quiet-gate.sh" fetch-source git fetch --depth=1 https://github.com/kentzu213/izzi-ai-source "$SOURCE_SHA"
+          bash "$RUNNER_TEMP/quiet-gate.sh" checkout-source git checkout --detach FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        with:
+          version: 9
+          # The action prints a parse error of package.json, with a piece of it. This file does not exist.
+          package_json_file: no-manifest.json
+
+      # Needs no token: the only private package is a file in the source (apps/desktop/vendor).
+      - name: Install dependencies
+        run: bash "$RUNNER_TEMP/quiet-gate.sh" install-dependencies pnpm install --frozen-lockfile
+
+      # One failed check does not stop the others, so one run shows everything that has to be fixed.
+      - name: Run checks
+        run: |
+          failed=0
+          check() { bash "$RUNNER_TEMP/quiet-gate.sh" "$@" || failed=1; }
+          check actions-contract pnpm test:actions
+          check public-release-contract pnpm test:public-release
+          check clean-host-lifecycle pnpm --filter @openclaw/desktop test:clean-host-lifecycle
+          check clean-host-bundle pnpm --filter @openclaw/desktop test:clean-host-bundle
+          check marketing-staging-launcher pnpm --filter @openclaw/desktop test:marketing-staging-launcher
+          check signing-policy pnpm --filter @openclaw/desktop test:signing-policy
+          check lint pnpm lint
+          check lint-config pnpm test:lint-config
+          check build pnpm build:all
+          check marketing-safety-core pnpm --filter @openclaw/desktop test:marketing-safety-core
+          check renderer-budget pnpm test:renderer-budget
+          check anti-re pnpm test:anti-re
+          check moved-prompts pnpm test:moved-prompts
+          check desktop-tests pnpm --filter @openclaw/desktop test
+          check socrates pnpm test:socrates
+          exit "$failed"
